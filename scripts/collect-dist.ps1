@@ -99,7 +99,6 @@ foreach ($Name in @('debugger', 'network', 'render2d', 'audio')) {
 $Executables = @('feather', 'featherc', 'feathervm')
 if ($Options['debugger']) { $Executables += 'feather-debugger' }
 $Modules = @('stdio.felib', 'time.felib', 'text.felib', 'threads.felib')
-if (@($Targets | Where-Object { $_.name -eq 'ffi.felib' }).Count) { $Modules += 'ffi.felib' }
 if ($Options['network']) { $Modules += 'network.felib' }
 if ($Options['audio']) { $Modules += 'audio.felib' }
 if ($Options['render2d'] -eq 'enabled' -or
@@ -140,6 +139,18 @@ foreach ($Name in ($Executables + $Modules)) {
     }
 }
 
+foreach ($Module in $Modules) {
+    $Relative = 'modules/' + [IO.Path]::GetFileNameWithoutExtension($Module) + '.fdecl'
+    $Source = Join-Path $Build $Relative
+    $Target = @($Targets | Where-Object {
+        $_.type -eq 'custom' -and $_.installed -and @($_.filename).Count -eq 1 -and
+            (FullPath $_.filename[0]) -eq (FullPath $Source)
+    })
+    if ($Target.Count -ne 1) { throw "Missing or ambiguous declaration target: $Relative" }
+    RejectLinks $Source
+    $Files += [pscustomobject]@{ Source = $Source; Path = $Relative; Sha256 = (Sha256 $Source) }
+}
+
 if ($Modules -contains 'audio.felib' -or $Modules -contains 'render2d.felib') {
     $Candidates = @($Targets | Where-Object {
         $_.type -eq 'custom' -and $_.installed -and -not $_.subproject -and
@@ -178,7 +189,7 @@ if ($Options['audio']) {
     $Files += [pscustomobject]@{ Source = $Source; Path = 'modules/audio-licenses.txt'; Sha256 = (Sha256 $Source) }
 }
 
-if ($Modules -contains 'ffi.felib') {
+if ($Machines.host.cpu_family -eq 'x86_64' -and ($Options['ffi'] -eq 'enabled' -or ($Options['ffi'] -eq 'auto' -and $Options['auto_features'] -ne 'disabled'))) {
     $Source = Join-Path $Project 'modules/ffi/THIRD-PARTY.txt'
     RejectLinks $Source
     $Files += [pscustomobject]@{ Source = $Source; Path = 'modules/ffi-licenses.txt'; Sha256 = (Sha256 $Source) }

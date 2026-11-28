@@ -51,17 +51,20 @@ void CheckMessageArchive() {
         Vm Sender(Program);
         auto* State = Sender.CreateScriptObject();
         auto* Items = Sender.CreateArray();
-        auto* Meta = Sender.CreateMetaObject();
         auto Buffer = ByteBufferLibrary(Sender).Create(std::string("a\0b", 3));
-        // FTM1 encoding from before the buffer type identity moved into the runtime.
-        const std::vector<std::uint8_t> LegacyPacket{
-            'F','T','M','1', 1,0,0,0, 1,0,0,0, 9,
+        // Check the wire encoding independently of the reader.
+        const std::vector<std::uint8_t> ExpectedPacket{
+            'F','T','M','2', 1,0,0,0, 1,0,0,0, 8,
             0x2d,0x33,0xd7,0x69,0x4a,0x83,0x46,0xc0,0xb5,0x87,0x65,0x72,0x47,0x4f,0x1f,0xd2,
             10,0,0,0, 'B','y','t','e','B','u','f','f','e','r', 3,0,0,0, 'a',0,'b', 5,0,0,0,0};
-        Check(Sender.SerializeArguments(std::array{Buffer}) == LegacyPacket,
+        auto Obsolete = ExpectedPacket;
+        Obsolete[3] = '1';
+        bool Rejected = false;
+        try { Sender.DeserializeArguments(Obsolete); } catch (const std::invalid_argument&) { Rejected = true; }
+        Check(Rejected, "obsolete message format accepted");
+        Check(Sender.SerializeArguments(std::array{Buffer}) == ExpectedPacket,
               "ByteBuffer message encoding changed");
-        Sender.SetMetaObject(State, Meta);
-        Meta->SetRaw(Value::String("owner"), Value::FromScript(State));
+        State->SetRaw(Value::String("owner"), Value::FromScript(State));
         Items->AppendArray(Value::FromScript(State));
         Items->AppendArray(Buffer);
         State->SetRaw(Value::Number(2.5), Value::FromScript(Items));
@@ -84,12 +87,10 @@ void CheckMessageArchive() {
         Receiver.CollectGarbage();
         auto* State = Root.Get().AsScriptObject();
         auto* Items = Arguments[6].AsScriptObject();
-        auto* Meta = State->GetMetaObject();
         Check(State->GetRaw(Value::Number(2.5))->AsScriptObject() == Items &&
                   Items->GetArrayElements()[0].AsScriptObject() == State &&
-                  Meta->GetRaw(Value::String("owner"))->AsScriptObject() == State &&
-                  Meta->GetMetaObject() == Receiver.GetRootMetaObject(),
-              "message preserves shared references, cycles and MetaObjects");
+                  State->GetRaw(Value::String("owner"))->AsScriptObject() == State,
+              "message preserves shared references, cycles and self references");
         Check(Items->GetArrayElements()[1].AsObject() == Arguments[7].AsObject() &&
                   *ByteBufferData(Arguments[7]) == std::string("a\0b", 3) &&
                   &static_cast<NativeObject*>(Arguments[7].AsObject())->GetNativeObjectType()->GetVm() == &Receiver,

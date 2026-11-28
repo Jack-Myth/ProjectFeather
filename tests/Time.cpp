@@ -1,6 +1,7 @@
 #include "Time.hpp"
 #include <Feather/Compiler.hpp>
 #include <Feather/Import.hpp>
+#include <Feather/NativeModule.hpp>
 
 #include <cmath>
 #include <iostream>
@@ -40,21 +41,77 @@ int main() {
         TimeLibrary Library(Machine, Fake);
         auto Time = Library.GetModule();
 
+        auto ClockClass = Time.AsNativeObject()->GetMember(Value::String("Clock"));
+        auto Method = [&](const char* Name, Value Self) {
+            auto Ref = ClockClass.AsNativeObject()->GetMember(Value::String(Name));
+            return Machine.Call(Ref.AsNativeObject()->GetMember(Value::String("Invoke")), {Self});
+        };
         Check(Call(Time, "Monotonic").AsNumber() == 10, "monotonic time mismatch");
         Check(Call(Time, "UnixTime").AsNumber() == 1000, "Unix time mismatch");
         auto Clock = Call(Time, "CreateClock");
         Check(!Call(Time, "Sleep", {Value::Number(0.25)}).IsError(), "sleep failed");
-        Check(std::abs(Call(Time, "Tick", {Clock}).AsNumber() - 0.25) < 1e-9,
+        Check(std::abs(Method("Tick", Clock).AsNumber() - 0.25) < 1e-9,
               "clock tick mismatch");
         Check(!Call(Time, "SleepUntil", {Value::Number(12)}).IsError() && Fake->Now == 12,
               "sleep until mismatch");
-        Check(!Call(Time, "Reset", {Clock}).IsError(), "clock reset failed");
+        Check(!Method("Reset", Clock).IsError(), "clock reset failed");
         Fake->Now += 0.5;
-        Check(std::abs(Call(Time, "Tick", {Clock}).AsNumber() - 0.5) < 1e-9,
+        Check(std::abs(Method("Tick", Clock).AsNumber() - 0.5) < 1e-9,
               "clock reset baseline mismatch");
         Check(Call(Time, "Sleep", {Value::Number(-1)}).IsError(),
               "negative sleep was accepted");
-        Check(Call(Time, "Tick", {Value{}}).IsError(), "invalid Clock was accepted");
+        Check(Method("Tick", Value{}).IsError(), "invalid Clock was accepted");
+
+        NativeModuleGuid TestGuid{{0x52}};
+        struct Counter { double Add(double N) const { return N + 1; } };
+        using Type = NativeValueType;
+        NativeModuleDeclaration Schema{TestGuid, "probe"};
+        auto& Methods = Schema.Classes["Counter"].Methods;
+        Methods.emplace("Add", NativeSignature{Type::Number, {{"n", Type::Number}}});
+        Methods.emplace("Sum", NativeSignature{Type::Number, {{"start", Type::Number, Value::Number(4)}},
+            NativeParameter{"values", Type::Number}});
+        auto Decl = CompileNativeDeclarations(Schema.Describe());
+        auto RegisterCounter = [&](NativeModuleBuilder& Builder) -> NativeClass<Counter>& {
+            auto& C = Builder.Class<Counter>("Counter");
+            C.Method<&Counter::Add>("Add", Methods.at("Add"));
+            C.Method("Sum", Methods.at("Sum"), [](NativeCallFrame& Frame) {
+                double N = Frame.ArgumentOrDefault(0).AsNumber();
+                for (std::size_t I = 1; I < Frame.Arguments().size(); ++I) N += Frame.Argument(I).AsNumber();
+                return Value::Number(N);
+            });
+            return C;
+        };
+        NativeModuleBuilder Incomplete(Machine, Schema);
+        Incomplete.Class<Counter>("Counter");
+        bool Rejected = false;
+        try { Incomplete.Build(); } catch (const std::logic_error&) { Rejected = true; }
+        Check(Rejected, "missing runtime method bindings were accepted");
+        auto Resolve = [&](std::string_view) -> std::optional<CompiledProgram> { return Decl; };
+        auto User = Compile(R"(
+            var p = import("probe");
+            def Sum(c: p.Counter): number {
+                var method = p.Counter.Sum;
+                return c.Sum() + method.Invoke(c, 1, 2, 3) + c.Add(4);
+            }
+        )", Resolve);
+        for (const auto& P : {User, DeserializeProgram(SerializeProgram(User))}) {
+            Vm V(P.Program);
+            NativeModuleBuilder B(V, Schema);
+            auto& C = RegisterCounter(B);
+            V.SetGlobal("p", B.Build());
+            auto Result = V.Run(P.Functions.at("Sum"), {C.New()});
+            Check(!Result.IsError() && Result.AsNumber() == 15, "native default/rest/method reference mismatch");
+            Check(V.Run(P.Functions.at("Sum"), {Value::Number(1)}).IsError(), "wrong native class accepted");
+        }
+        for (auto Source : {
+            "var p = import(\"probe\"); def F(c: p.Counter) { c.Sum(1, true); }",
+            "var p = import(\"probe\"); def F(c: p.Counter) { c.Add(); }",
+            "var p = import(\"probe\"); var c = p.Counter();"
+        }) {
+            bool Failed = false;
+            try { Compile(Source, Resolve); } catch (const std::exception&) { Failed = true; }
+            Check(Failed, "invalid native call compiled");
+        }
 
         std::cout << "Time tests passed\n";
         return 0;

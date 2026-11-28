@@ -1,3 +1,10 @@
+ExportOnlyFixture = shared_module('exportonly.felib', 'NativeExportOnly.cpp',
+  name_prefix : '', name_suffix : NativeModuleSuffix, dependencies : FeatherDependency)
+test('native-export-only', FeatherCli, args : ['export-native', 'exportonly', ExportOnlyFixture,
+  meson.current_build_dir() / 'exportonly.fdecl'])
+
+ClassTests = executable('class-tests', 'Classes.cpp', dependencies : FeatherDependency)
+test('class-dispatch', ClassTests)
 M1Tests = executable('m1-tests', 'M1.cpp', dependencies : FeatherDependency)
 test('bytecode-vm', M1Tests)
 M2Tests = executable('m2-tests', 'M2.cpp', dependencies : FeatherDependency)
@@ -16,7 +23,7 @@ test('cli-threads-source', FeatherCli,
   depends : [ThreadsNativeModule, StdioNativeModule])
 ThreadArtifacts = []
 foreach Name : ['threads-root', 'threads-jobs', 'threads-messages']
-  ThreadArtifacts += custom_target(Name + '-fbc',
+  ThreadArtifacts += custom_target(Name + '-fbc', depends : NativeDeclarationFiles,
     input : 'fixtures/' + Name + '.fe', output : Name + '.fbc',
     command : [FeatherCompilerCli, '@INPUT@', '-o', '@OUTPUT@'],
     build_by_default : true)
@@ -50,10 +57,13 @@ test('cli-multifile-cycle', FeatherCli,
   expected_fail : true)
 
 MultiArtifacts = []
-foreach Name : ['multi-root', 'math', 'util']
+foreach Name : ['multi-root', 'math', 'util', 'oop-base', 'oop-main', 'oop-leaf']
   MultiArtifacts += custom_target(Name + '-fbc', input : 'fixtures/' + Name + '.fe', output : Name + '.fbc',
-    command : [FeatherCompilerCli, '@INPUT@', '-o', '@OUTPUT@'], build_by_default : true)
+    command : [FeatherCompilerCli, '@INPUT@', '-o', '@OUTPUT@'], depends : NativeDeclarationFiles, build_by_default : true)
 endforeach
+test('cli-class-modules', FeatherCli, args : ['run', meson.current_source_dir() / 'fixtures/oop-main.fe'])
+test('cli-class-bytecode-modules', FeatherVmCli, args : [MultiArtifacts[4]], depends : MultiArtifacts)
+test('cli-transitive-types', FeatherVmCli, args : [MultiArtifacts[5]], depends : MultiArtifacts)
 ModuleDependencies = [HelperBytecode, StdioNativeModule, TimeNativeModule, TextNativeModule]
 test('cli-multifile-bytecode', FeatherVmCli, args : [MultiArtifacts[0]],
   depends : MultiArtifacts + ModuleDependencies)
@@ -166,7 +176,7 @@ test('get-type', GetTypeTests)
 AnonymousFunctionTests = executable('anonymous-function-tests', 'AnonymousFunction.cpp', dependencies : FeatherDependency)
 test('anonymous-function', AnonymousFunctionTests)
 test('cli-anonymous-function', FeatherCli, args : ['run', files('fixtures/anonymous-function.fe')], depends : StdioNativeModule)
-AnonymousFunctionBytecode = custom_target('anonymous-function-bytecode', input : 'fixtures/anonymous-function.fe', output : 'anonymous-function.fbc', command : [FeatherCompilerCli, '@INPUT@', '-o', '@OUTPUT@'], build_by_default : true)
+AnonymousFunctionBytecode = custom_target('anonymous-function-bytecode', depends : NativeDeclarationFiles, input : 'fixtures/anonymous-function.fe', output : 'anonymous-function.fbc', command : [FeatherCompilerCli, '@INPUT@', '-o', '@OUTPUT@'], build_by_default : true)
 test('cli-anonymous-function-bytecode', FeatherVmCli, args : [AnonymousFunctionBytecode], depends : [StdioNativeModule, AnonymousFunctionBytecode])
 
 DelegateTestSource = files('fixtures/delegate.fe')
@@ -181,7 +191,7 @@ if AudioEnabled
   configure_file(input : 'fixtures/audio-test.opus', output : 'audio-test.opus', copy : true)
   AudioTestSource = files('fixtures/audio-test.fe')
   AudioTestBytecode = custom_target('audio-test-bytecode',
-    input : AudioTestSource, output : 'audio-test.fbc',
+    input : AudioTestSource, output : 'audio-test.fbc', depends : NativeDeclarationFiles,
     command : [FeatherCompilerCli, '@INPUT@', '-o', '@OUTPUT@'], build_by_default : true)
   AudioTestEnv = {'SDL_AUDIO_DRIVER': 'dummy'}
   test('cli-audio-bytecode', FeatherVmCli, args : [AudioTestBytecode],
@@ -189,13 +199,13 @@ if AudioEnabled
     depends : [AudioNativeModule, StdioNativeModule, TimeNativeModule, DelegateModuleBytecode])
 endif
 
-if is_variable('FfiNativeModule')
+if FfiEnabled
   FfiFixture = shared_library('ffi-fixture', 'FfiFixture.cpp', name_prefix : '', install : false)
   FfiSource = files('fixtures/ffi.fe')
-  FfiBytecode = custom_target('ffi-bytecode', input : FfiSource, output : 'ffi.fbc', build_by_default : true,
+  FfiBytecode = custom_target('ffi-bytecode', depends : NativeDeclarationFiles, input : FfiSource, output : 'ffi.fbc', build_by_default : true,
     command : [FeatherCompilerCli, '@INPUT@', '-o', '@OUTPUT@'])
   test('ffi-source', FeatherCli, args : ['run', FfiSource],
-    workdir : meson.current_build_dir(), depends : [FfiFixture, FfiNativeModule, TextNativeModule])
+    workdir : meson.current_build_dir(), depends : [FfiFixture, TextNativeModule])
   test('ffi-bytecode', FeatherVmCli, args : [FfiBytecode],
-    workdir : meson.current_build_dir(), depends : [FfiFixture, FfiNativeModule, TextNativeModule])
+    workdir : meson.current_build_dir(), depends : [FfiFixture, TextNativeModule])
 endif

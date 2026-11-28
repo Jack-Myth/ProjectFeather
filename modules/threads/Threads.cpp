@@ -84,91 +84,53 @@ struct ThreadGroup {
     }
     ~ThreadGroup() { Stop(); }
 
-    class Method final : public NativeObject {
-    public:
-        Method(ThreadGroup& Group, Vm& Machine, Operation Action, ThreadIdentifier CurrentId)
-            : Group(Group), Machine(Machine), Action(Action), CurrentId(CurrentId) {}
-        ObjectType GetObjectType() const override { return ObjectType::Host; }
-        bool IsCallable() const override { return true; }
-        Value Call(const std::vector<Value>& Args) override {
-            try {
-                switch (Action) {
-                case Operation::Start:
-                    if (Args.size() != 2) return Value::Error("threads.Start expects a function and context");
-                    return Value::Number(static_cast<double>(Group.Start(
-                        Pack(Args[0], std::span(Args).subspan(1)), Machine.GetModulePaths())));
-                case Operation::Post: {
-                    if (Args.size() < 2 || Args.size() > 3)
-                        return Value::Error("threads.Post expects a target thread ID, function and optional arguments");
-                    auto Arguments = std::span(Args).subspan(2);
-                    if (!Arguments.empty() && Arguments.front().IsScriptObject() &&
-                        Arguments.front().AsScriptObject()->IsArray())
-                        Arguments = Arguments.front().AsScriptObject()->GetArrayElements();
-                    Group.Post(ThreadId(Args[0]), Pack(Args[1], Arguments));
-                    return Value::Bool(true);
-                }
-                case Operation::Current:
-                    if (!Args.empty()) return Value::Error("threads.Current expects no arguments");
-                    return Value::Number(static_cast<double>(CurrentId));
-                case Operation::GetMainThread:
-                    if (!Args.empty()) return Value::Error("threads.GetMainThread expects no arguments");
-                    return Value::Number(static_cast<double>(Group.MainThreadId));
-                case Operation::Pump: {
-                    if (CurrentId != Group.MainThreadId) return Value::Error("threads.Pump requires the entry thread");
-                    if (Args.size() != 1 || !Args[0].IsNumeric()) return Value::Error("threads.Pump expects a message limit");
-                    double Limit = Args[0].AsNumber();
-                    if (!std::isfinite(Limit) || Limit < 0 || Limit > static_cast<double>(MaxThreadId) ||
-                        std::trunc(Limit) != Limit)
-                        return Value::Error("threads.Pump expects a nonnegative integer limit");
-                    return Value::Number(static_cast<double>(Group.Pump(static_cast<std::uint64_t>(Limit))));
-                }
-                case Operation::Join:
-                    if (Args.size() != 1) return Value::Error("threads.Join expects a worker thread ID");
-                    if (CurrentId != Group.MainThreadId)
-                        return Value::Error("threads.Join is available on the CLI entry thread");
-                    Group.Join(ThreadId(Args[0]));
-                    return Value::Bool(true);
-                }
-            } catch (const std::exception& Failure) {
-                return Value::Error(Failure.what());
-            }
-            return Value::Error("unknown threads operation");
-        }
-    private:
-        Message Pack(const Value& Function, std::span<const Value> Arguments) {
+    Value Invoke(Operation Action, NativeCallFrame& Frame) {
+        auto& Group = *this;
+        auto& Machine = Frame.Machine();
+        auto Args = Frame.Arguments();
+        auto CurrentId = NativeThreadId();
+        auto Pack = [&](const Value& Function, std::span<const Value> Arguments) -> Message {
             return {Machine.GetFunctionAddress(Function), Machine.SerializeArguments(Arguments)};
+        };
+        switch (Action) {
+        case Operation::Start:
+            if (Args.size() != 2) return Value::Error("threads.Start expects a function and context");
+            return Value::Number(static_cast<double>(Group.Start(
+                Pack(Args[0], Args.subspan(1)), Machine.GetModulePaths())));
+        case Operation::Post: {
+            if (Args.size() < 2 || Args.size() > 3)
+                return Value::Error("threads.Post expects a target thread ID, function and optional arguments");
+            auto Arguments = Args.subspan(2);
+            if (!Arguments.empty() && Arguments.front().IsScriptObject() &&
+                Arguments.front().AsScriptObject()->IsArray())
+                Arguments = Arguments.front().AsScriptObject()->GetArrayElements();
+            Group.Post(ThreadId(Args[0]), Pack(Args[1], Arguments));
+            return Value::Bool(true);
         }
-        ThreadGroup& Group;
-        Vm& Machine;
-        Operation Action;
-        ThreadIdentifier CurrentId;
-    };
-
-    class Library final : public NativeObject {
-    public:
-        Library(ThreadGroup& Group, Vm& Machine, ThreadIdentifier CurrentId)
-            : Group(Group), Machine(Machine), CurrentId(CurrentId) {}
-        ObjectType GetObjectType() const override { return ObjectType::Host; }
-        Value GetMember(const Value& Key) override {
-            if (Key.GetType() == ValueType::String) {
-                const auto& Name = Key.AsString();
-                if (Name == "Start") return MakeMethod(Operation::Start);
-                if (Name == "Post") return MakeMethod(Operation::Post);
-                if (Name == "Current") return MakeMethod(Operation::Current);
-                if (Name == "GetMainThread") return MakeMethod(Operation::GetMainThread);
-                if (Name == "Pump") return MakeMethod(Operation::Pump);
-                if (Name == "Join") return MakeMethod(Operation::Join);
-            }
-            return Value::Error("unknown threads member");
+        case Operation::Current:
+            if (!Args.empty()) return Value::Error("threads.Current expects no arguments");
+            return Value::Number(static_cast<double>(CurrentId));
+        case Operation::GetMainThread:
+            if (!Args.empty()) return Value::Error("threads.GetMainThread expects no arguments");
+            return Value::Number(static_cast<double>(Group.MainThreadId));
+        case Operation::Pump: {
+            if (CurrentId != Group.MainThreadId) return Value::Error("threads.Pump requires the entry thread");
+            if (Args.size() != 1 || !Args[0].IsNumeric()) return Value::Error("threads.Pump expects a message limit");
+            double Limit = Args[0].AsNumber();
+            if (!std::isfinite(Limit) || Limit < 0 || Limit > static_cast<double>(MaxThreadId) ||
+                std::trunc(Limit) != Limit)
+                return Value::Error("threads.Pump expects a nonnegative integer limit");
+            return Value::Number(static_cast<double>(Group.Pump(static_cast<std::uint64_t>(Limit))));
         }
-    private:
-        Value MakeMethod(Operation Action) {
-            return Value::FromObject(std::make_shared<Method>(Group, Machine, Action, CurrentId));
+        case Operation::Join:
+            if (Args.size() != 1) return Value::Error("threads.Join expects a worker thread ID");
+            if (CurrentId != Group.MainThreadId)
+                return Value::Error("threads.Join is available on the CLI entry thread");
+            Group.Join(ThreadId(Args[0]));
+            return Value::Bool(true);
         }
-        ThreadGroup& Group;
-        Vm& Machine;
-        ThreadIdentifier CurrentId;
-    };
+        return Value::Error("unknown threads operation");
+    }
 
     ThreadIdentifier Start(Message Input, std::vector<std::string> ModulePaths) {
         std::unique_lock Lock(Mutex);
@@ -370,14 +332,13 @@ struct ThreadGroup {
 Value CreateThreads(const NativeModuleContext& Context) {
     if (!Context.Host) return Value::Error("threads requires native host worker support");
     if (auto* Group = static_cast<ThreadGroup*>(Context.Host->GetWorkerState(ThreadsGuid))) {
-        return Value::FromObject(
-            std::make_shared<ThreadGroup::Library>(*Group, Context.Machine, NativeThreadId()));
+        Context.Machine.ModuleState(ThreadsGuid) = Group;
+        return {};
     }
     auto Group = std::make_shared<ThreadGroup>(*Context.Host);
-    auto Library = Value::FromObject(
-        std::make_shared<ThreadGroup::Library>(*Group, Context.Machine, Group->MainThreadId));
+    Context.Machine.ModuleState(ThreadsGuid) = Group.get();
     Context.Host->RegisterShutdown([Group] { Group->Finish(); }, [Group] { Group->Stop(); });
-    return Library;
+    return {};
 }
 
 constexpr NativeModuleDescriptor Descriptor{ThreadsGuid, "threads", CreateThreads};
@@ -385,6 +346,23 @@ constexpr NativeModuleDescriptor Descriptor{ThreadsGuid, "threads", CreateThread
 } // namespace
 } // namespace Feather
 
-extern "C" FEATHER_NATIVE_EXPORT const Feather::NativeModuleDescriptor* FeatherNativeModule() {
+extern "C" FEATHER_NATIVE_EXPORT const Feather::NativeModuleDescriptor* FeatherNativeModuleV2() {
     return &Feather::Descriptor;
+}
+
+extern "C" FEATHER_NATIVE_EXPORT void FeatherExportTypesV2(Feather::NativeRegistry& Registry) {
+    using namespace Feather;
+    using T = NativeValueType;
+    auto Add = [&](const char* Name, Operation Op, NativeSignature Signature) {
+        Registry.Function(Name, std::move(Signature), [Op](NativeCallFrame& Frame) {
+            auto* Group = std::any_cast<ThreadGroup*>(Frame.Machine().ModuleState(ThreadsGuid));
+            return Group->Invoke(Op, Frame);
+        });
+    };
+    Add("Start", Operation::Start, {T::Number, {{"function", T::Dynamic}, {"context", T::Dynamic}}});
+    Add("Post", Operation::Post, {T::Bool, {{"target", T::Number}, {"function", T::Dynamic}, {"arguments", T::Dynamic, Value{}}}});
+    Add("Current", Operation::Current, {T::Number, {}});
+    Add("GetMainThread", Operation::GetMainThread, {T::Number, {}});
+    Add("Pump", Operation::Pump, {T::Number, {{"limit", T::Number}}});
+    Add("Join", Operation::Join, {T::Bool, {{"worker", T::Number}}});
 }

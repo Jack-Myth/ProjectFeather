@@ -21,7 +21,7 @@
       Error 值类型，详见 5.2 节
 - 不做协程 / 多任务。VM 单线程执行，由宿主负责维护/驱动一个 VM 实例
 - 不做传统面向对象（class / 继承），不做任意层级的 metatable 查找链或
-      运算符重载。ScriptObject 采用受限的单层 MetaObject 行为协议，
+      运算符重载。ScriptObject 支持名义类和固定字段，
       NativeObject 仍通过虚函数接口实现行为，详见 1.4～1.5 节。
 
 ---
@@ -45,7 +45,7 @@
 - `number`：不区分 int / float，底层统一使用 `double` 存储
       （精度权衡：放弃 2^53 以上的精确整数表示；若未来需要精确大整数，
       作为独立的 BigInt 类型单独引入，不改变 number 的既有语义）
-- `object`：所有复合类型（脚本自定义数据、数组、Map、函数、宿主对象、
+- `object`：所有复合类型（脚本自定义数据、数组、函数、宿主对象、
       Error）统一归为 object，细分为 ScriptObject 与 NativeObject 两类，
       详见 1.4 节
 
@@ -76,19 +76,8 @@ C++ 宿主通过 `Value::FromObject(std::shared_ptr<NativeObject>)` 传入原生
 
 - 划分依据：由**脚本代码**定义的 object 实例 → `ScriptObject`；由 **VM 或
       宿主**定义的 object 实例 → `NativeObject`
-- ScriptObject 自身的数据是一张哈希表；其可定制行为由关联的单层
-      MetaObject 提供，不在数据表内查找元函数。
-- 每个 ScriptObject 创建时默认关联同一个 `RootMetaObject`。它是唯一
-      没有关联 MetaObject 的 ScriptObject；Env 提供获取它的接口。修改
-      RootMetaObject 的成员会影响所有仍关联它的对象。
-- 元函数查找只对关联的 MetaObject 自身做原始哈希表查找；即使该
-      MetaObject 另有关联 MetaObject，也不继续查找。RootMetaObject 自身
-      可直接读写其数据表，缺失成员返回 Error。
-- 元函数包含 `__index(self, key)`、`__set_index(self, key, value)` 和 `__call(self, ...args)`；
-      `__index` 仅在 ScriptObject 自身缺少成员时调用，`__call` 用于调用
-      ScriptObject。元函数存在但不可调用时返回 Error。
-- NativeObject 不使用 MetaObject；其行为由 `call`、`get_member`、
-      `set_member` 等虚函数接口实现。
+- 类实例按所属模块和类索引保存身份。每种类布局共享一张字段槽位表。实例拥有独立的字段值，虚方法按实际类选择实现。
+- 普通 `object()` 支持字符串和数值键。NativeObject 通过虚函数提供成员访问和调用。
 - NativeObject 涵盖：`Function`（脚本中定义的函数，其本质是创建了一个
       Function 类型的 NativeObject 实例）、Native 容器、宿主对象、`Error`
   - `array()` 返回由 VM 管理的 ScriptObject 数组，元素保存在连续的 Value 容器中。
@@ -99,51 +88,12 @@ C++ 宿主通过 `Value::FromObject(std::shared_ptr<NativeObject>)` 传入原生
         Function 只能落在"不可再分解"的 NativeObject 一侧
 - **每个 object 都有一个 Type 标记，标识其是 ScriptObject 还是
       NativeObject**（具体到 NativeObject 还需能区分其种类，如 Function /
-      Array / Map / 宿主对象 / Error，用于虚函数分派与 `get_type()`）
+      宿主对象 / Error，用于虚函数分派与 `get_type()`）
 
 ### 1.5 三个基础原语操作（调用 / 取成员 / 写成员）
 
-> 语言中一切"行为"（函数调用、数组索引、属性访问、类似继承的委托效果）都由
-> 这三个原语组合表达。ScriptObject 的调用与缺失成员读写可经单层
-> MetaObject 元函数实现；NativeObject 由虚函数接口实现。不做任意层级的
-> 隐式查找链或运算符重载。
-
-- **调用**（对应概念上的 `Env.CallObject(obj, args)`）
-  - 若 `obj` 是 NativeObject：直接调用其虚函数表中的 `call` 实现
-  - 若 `obj` 是 ScriptObject：原始查找其 MetaObject 的 `__call`；若存在
-        可调用值，则以 `obj` 为首参数、后接原始实参调用之；否则返回 Error。
-  - 对不可调用的值（如 number、无有效 `__call` 的 ScriptObject）执行调用：
-        视为未定义操作，返回 Error（呼应 5.2 节 total 化原则）
-- **取成员**（对应概念上的 `Env.FetchObjectMember(obj, key)`）
-  - 若 `obj` 是 NativeObject：直接调用其虚函数表中的 `get_member` 实现
-  - 若 `obj` 是 ScriptObject：先原始查找自身数据表；若缺失，则原始查找其
-        MetaObject 中的 `__index`，存在可调用值时调用 `__index(obj, key)`，
-        否则返回 Error。VM 不自动追踪更多层的 MetaObject。
-- `a.b` 与 `a[b]` 在 VM 原语层面统一为 `GetMember`/`SetMember`；
-      点访问由编译器提供字符串 key，方括号访问先求值 key 表达式。
-- ScriptObject 允许 string 与数值（number/byte）作为成员 key；byte key 无损归一为 number；点访问 `a.b` 只表示
-      字符串 key `"b"`，方括号访问可使用 number key，以允许脚本层实现数组式容器。
-- NaN 不允许作为 ScriptObject 成员 key；读取 NaN key 始终返回 Error，
-      不调用 `__index`。
-      `+0` 与 `-0` 视为同一个 key，哈希值必须一致。
-- 写入 NaN key 时不创建或存储成员；写入表达式返回新的 Error，
-      并按普通 Error 产生规则通知已启用的调试钩子。
-- 宿主可用 `CreateMetaObject()` 创建普通 ScriptObject，并用
-      `SetMetaObject(target, meta)` 替换普通 ScriptObject 的关联对象；
-      target 与 meta 均须为 ScriptObject，RootMetaObject 不可作为 target。
-      脚本通过 `vm.SetMetaObject` 替换普通对象的元对象。
-- 原始查找区分“key 不存在”与“存在但值为 null/Error”。`__index`
-      的返回值（包括 Error）就是读取结果，不再重试查找。缺失元函数和不可调用
-      元函数分别生成新的 Error；NaN key 在查找元函数前生成 Error。
-- **写成员**（对应概念上的 `Env.StoreObjectMember(obj, key, value)`）
-  - 若 `obj` 是 NativeObject：调用其虚函数表中的 `set_member` 实现
-  - 普通脚本对象覆盖已有键（包括值为 null 或 Error 的键）。写入缺失的合法键时，原始查找其元对象上的 `__set_index`。存在时调用它并返回其结果；缺少钩子时创建成员。数组直接覆盖已有元素。
-- **NativeObject 虚函数表（vtable）现阶段确定的槽位**：`call`、
-      `get_member`、`set_member` —— 先解决"完备性"（三个操作足以表达目前所有
-      已讨论的语义），GC 相关钩子（标记子对象、释放资源）等后续按需在第 2 节
-      GC 设计时补充，不在此阶段展开
-- **取成员对不存在的 key**：ScriptObject 先尝试 `__index`；无有效
-      元函数时返回 Error（不是 null）。NativeObject 由其实现决定。
+- 普通对象读取缺失成员返回 Error，写入合法的新键会创建成员。类实例仅允许写入声明的字段，并检查字段类型。数组只允许覆盖已有元素。
+- 实例方法接收隐式的 `this`。类型限定的实例方法引用通过 `Invoke(receiver, ...)` 调用，静态方法按普通函数调用。
 - `vm.RawSet` 直接写入脚本对象，复用 C++ 的 `ScriptObject::SetRaw`。调试器对脚本对象的属性编辑也使用该原始写入路径。
 - NativeObject 的 `set_member` 返回一个 Value：成功必须返回传入的写入值，
       语言层失败返回新的 Error。未知 key 的 `get_member` 默认返回新的 Error。
@@ -153,10 +103,7 @@ C++ 宿主通过 `Value::FromObject(std::shared_ptr<NativeObject>)` 传入原生
 ## 2. 内存管理（GC）
 
 - 初版 ScriptObject 使用非移动标记清除 GC。
-- VM 独占 ScriptObject 堆，`CreateScriptObject` 和 `CreateMetaObject` 是
-      创建入口；RootMetaObject 是该堆的永久根。对象存稳定地址，成员表与
-      MetaObject 引用不持有堆所有权。跨 VM 的 ScriptObject 不能作为本 VM
-      的实参、成员、MetaObject 或根使用。
+- VM 独占脚本对象堆，成员引用稳定到下一次可能回收对象的安全点。跨 VM 传值通过消息归档重建对象图。
 - VM 在没有 native 回调活跃的指令边界按对象数量软阈值
       自动执行完整标记清除。收集后的下一阈值至少增长 1024，并至少为当前存活
       对象数的两倍；有限的 ScriptObject 硬上限同时限制该阈值。宿主仍可查询统计，
@@ -165,11 +112,10 @@ C++ 宿主通过 `Value::FromObject(std::shared_ptr<NativeObject>)` 传入原生
       初始化和收集后按新阈值同步标记，指令边界只读取该标记。
 - 达到 ScriptObject 硬上限前，VM 在可收集的指令安全点强制尝试完整收集；
       收集后仍无空间、或 native 回调中无法安全收集时，以
-      `std::bad_alloc` 走宿主致命故障通道，不生成语言层 Error。RootMetaObject
-      占用一个对象名额；不提供 fatal 回调。
+      `std::bad_alloc` 走宿主致命故障通道，不生成语言层 Error。不提供 fatal 回调。
 - 宿主显式 GC 仅允许 VM 未执行指令、没有 native 回调活跃时调用；运行中
       显式请求仍是宿主 API 错误。自动 GC 只由 VM 自己在已知安全的指令边界触发。
-- 根集包括 RootMetaObject、全部模块的私有全局表、运行中帧的局部槽位和表达式栈、
+- 根集包括全部模块的私有全局表、运行中帧的局部槽位和表达式栈、
       宿主根句柄、native 回调登记的临时值及仍存活 NativeObject 的 GC 可见成员。
 - 单条指令执行和 native 回调期间不触发 GC。回调中的分配达到软阈值时只
       记录待收集请求，返回值压回 VM 栈后在下一指令边界处理。native 回调若持有
@@ -191,14 +137,14 @@ C++ 宿主通过 `Value::FromObject(std::shared_ptr<NativeObject>)` 传入原生
       清理后按剩余登记数加上 `max(1024, 剩余登记数)` 设置下次阈值。登记时清表不会触发脚本 GC。
       NativeObject 的 GC 可见成员由专用 setter/移除接口维护，不扫描任意
       C++ 字段。NativeObject 本体由 C++ `shared_ptr` 持有，不由 ScriptObject GC 释放。
-      RootMetaObject 随 VM 存活；string 生命周期见 1.2 节。公开宿主 API 返回
+      string 生命周期见 1.2 节。公开宿主 API 返回
       的 GC 对象需由根句柄持有，VM 销毁后句柄失效，重复释放为 API 误用。
 - `AddToRoot(Value)` 返回不可复制、可移动的 `RootHandle`；析构或一次
       `Reset()` 解除根。VM 销毁后读取句柄报 API 错误。裸 ScriptObject Value
       在下一次 GC 后可能失效；宿主不可在未持根时跨 GC 使用它。
-- 收集器从 RootMetaObject、函数对象、全部模块全局表、宿主根句柄、登记的
+- 收集器从函数对象、全部模块全局表、宿主根句柄、登记的
       NativeObject 成员以及自动收集时的活跃帧局部槽位和表达式栈开始标记，沿
-      ScriptObject 成员和 MetaObject 引用遍历，清除未标记对象。宿主显式收集
+      ScriptObject 的字段、成员和数组元素遍历，清除未标记对象。宿主显式收集
       仍只发生在空闲安全点，因而没有活跃帧。
 - `GetGcStatistics()` 提供 ScriptObject 数、成员数、估算字节数、收集次数、
       累计分配/回收数和下一对象数阈值。估算值不包含所有 C++ 分配器开销、
@@ -241,7 +187,7 @@ C++ 宿主通过 `Value::FromObject(std::shared_ptr<NativeObject>)` 传入原生
 | `Pop` | 无 | `[值] → []` | 丢弃栈顶；表达式语句的结果也由此丢弃 |
 | `GetLocal` / `GetGlobal` | 槽位/名称索引 | `[] → [值]` | 读取局部或全局变量；未定义全局返回新 Error |
 | `SetLocal` / `SetGlobal` | 槽位/名称索引 | `[值] → [结果]` | 写入变量，成功时结果是被写入的值 |
-| `NewObject` | 无 | `[] → [对象]` | 新建 ScriptObject，默认关联 RootMetaObject |
+| `NewObject` | 无 | `[] → [对象]` | 新建 ScriptObject |
 | `GetMember` | 无 | `[对象, key] → [结果]` | 执行取成员原语；点访问由编译器压入字符串 key |
 | `SetMember` | 无 | `[对象, key, 值] → [结果]` | 执行写成员原语，留下原始写入结果、Native 接口结果或写入钩子的返回值 |
 | `Add` / `Sub` / `Mul` / `Div` | 无 | `[左, 右] → [结果]` | 按 5.3 节运算规则；非法类型组合返回 Error |
@@ -273,13 +219,12 @@ C++ 宿主通过 `Value::FromObject(std::shared_ptr<NativeObject>)` 传入原生
 - 源码 `break` 和 `continue` 不增加 ISA 指令：编译器把它们分别降级为
       跳到最近外层 `while` 之后、跳回该 `while` 条件求值处的 `JUMP`。
 - `Call` 的实参数量是源码已经求值并入栈的数量。调用帧保留原实参供 VM 模块读取。
-- ScriptObject 的 `__call` 接收原对象 `self` 作为首参数，再接原始
-      实参；NativeObject 直接走自身 `call` 接口。
+- 实例方法调用将接收者置于调用帧的第一个实参位置。
 - 加载或执行前校验指令边界、操作数与常量类型、跳转目标、局部槽位、
       所有可达路径的栈下溢和合流处栈高度。栈下溢、非法槽位、坏跳转、PC
       越界、超出资源上限都属于无效字节码或 VM 故障，不生成语言层 Error。
       栈容量、调用深度与模块大小的具体上限由实现配置，不属于语言语义。
-- 宿主可在构造 VM 时设置每次最外层执行的指令预算；解释器每实际分派一条指令消耗一单位。融合指令计为一条，调试单步和类型回退按各自实际分派的指令计数。同一 VM 的 native 回调中再次调用 `Run` 共用当前预算，不能通过重入重置计数。预算耗尽抛 VM 故障异常，不生成普通 Error，也不回滚已发生的脚本副作用。下一次独立 `Run` 重新取得完整预算；预算是宿主资源策略，由宿主控制。嵌入式 VM 默认不限指令数；独立运行程序限制每次最外层执行最多 10,000,000 条指令和 100,000 个同时存活的 ScriptObject（含 RootMetaObject）。
+- 宿主可在构造 VM 时设置每次最外层执行的指令预算；解释器每实际分派一条指令消耗一单位。融合指令计为一条，调试单步和类型回退按各自实际分派的指令计数。同一 VM 的 native 回调中再次调用 `Run` 共用当前预算，不能通过重入重置计数。预算耗尽抛 VM 故障异常，不生成普通 Error，也不回滚已发生的脚本副作用。下一次独立 `Run` 重新取得完整预算；预算是宿主资源策略，由宿主控制。嵌入式 VM 默认不限指令数；独立运行程序限制每次最外层执行最多 10,000,000 条指令和 100,000 个同时存活的 ScriptObject。
 - 局部槽位和表达式栈逻辑分开。每帧保存 Function、下一条指令 PC、
       调用者恢复位置、局部槽位及表达式栈起点。`Return` 前当前帧表达式栈
       必须恰有一个值；取走该值并销毁当前帧，然后压入调用者表达式栈，
@@ -319,7 +264,7 @@ C++ 宿主通过 `Value::FromObject(std::shared_ptr<NativeObject>)` 传入原生
       `GetLocal` 读取已分配槽位，`SetLocal` 写入并留下写入值。
       全局变量存入 VM 私有的字符串键哈希表；全局名称索引必须引用 string
       常量。`GetGlobal` 读取不存在的名称返回新 Error；`SetGlobal` 创建或覆盖。
-- `__index`、`__set_index`、`__call` 元成员存在但不是可调用值时，当前操作返回 Error。
+- 调用不可调用的值时返回 Error。
 - 普通 number 相等比较遵循浮点语义：NaN 不等于自身；`+0` 等于 `-0`。
 - 普通赋值操作成功时留下右侧值，失败时留下 Error；独立的赋值语句
       可以丢弃结果，但不会自动传播 Error。
@@ -444,7 +389,7 @@ C++ 宿主通过 `Value::FromObject(std::shared_ptr<NativeObject>)` 传入原生
 
 `Vm::Idle(seconds, monotonic, wait)` 在单调 deadline 内轮转服务；宿主可提供时钟/等待器，默认使用 steady_clock 和真实 sleep。无服务时等待剩余时长，无工作时每轮最多等待 5 ms。每次最多 256 次服务调用，达到上限后只等待剩余时间；截止时间前停止启动新工作。Idle(0) 给一个服务一次机会。回调不能被时间预算抢占，超时回调可能使 Idle 超时；嵌套 Idle 只等待，不递归派发。调度中的注销安全，新增服务下一轮生效。
 
-`Vm::Call(value, args)` 使用已有 callable/__call 规则，校验 VM 归属并固定参数根；脚本回调的嵌套 Execute 共用外层 InstructionsRemaining，不重置配额。嵌套调用期间沿用现有禁止重入 GC 的边界，对象分配硬上限仍生效。IsCallable 可预检注册值。脚本 Error 由 Idle 原样返回并停止该轮；抛出的故障通过 IdleCallbackFault 携带原异常继续传播。time 的 Sleep/SleepUntil 已接入该机制。
+`Vm::Call(value, args)` 使用已有 callable 规则，校验 VM 归属并固定参数根；脚本回调的嵌套 Execute 共用外层 InstructionsRemaining，不重置配额。嵌套调用期间沿用现有禁止重入 GC 的边界，对象分配硬上限仍生效。IsCallable 可预检注册值。脚本 Error 由 Idle 原样返回并停止该轮；抛出的故障通过 IdleCallbackFault 携带原异常继续传播。time 的 Sleep/SleepUntil 已接入该机制。
 
 ## 8. byte 的存储边界
 

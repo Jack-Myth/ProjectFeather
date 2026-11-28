@@ -37,3 +37,13 @@ EXPORT int32_t SumNine(int32_t A, int32_t B, int32_t C, int32_t D, int32_t E,
 EXPORT int32_t InvokeNested(int32_t (*Callback)(int32_t), int32_t Depth) {
     return Depth == 0 ? 50 : Callback(Depth - 1) + Depth;
 }
+
+static int32_t (*SavedCallback)(int32_t);
+EXPORT void SaveCallback(int32_t (*Callback)(int32_t)) { SavedCallback = Callback; }
+EXPORT int32_t RunSaved() { return SavedCallback(7); }
+EXPORT float InvokeFloat(float (*Callback)(float)) { return Callback(2.5f); }
+EXPORT int32_t InvokeReference(int32_t (*Callback)(int32_t*, int32_t*)) {
+    int32_t N = 10;
+    auto Result = Callback(&N, &N);
+    return N == Result ? N : -1;
+}

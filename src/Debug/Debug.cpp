@@ -1,3 +1,4 @@
+#include "../Vm/LocalReference.hpp"
 #include <Feather/Debug.hpp>
 #include <Feather/Compiler.hpp>
 
@@ -217,7 +218,7 @@ struct DebugTarget::Impl final {
         Arguments.reserve(Plan->LocalSlots.size());
         for (auto Slot : Plan->LocalSlots) {
             if (Slot >= Frame.Locals.size()) throw std::logic_error("debug local slot is invalid");
-            Arguments.push_back(Frame.Locals[Slot]);
+            Arguments.push_back(LocalReference::Read(Frame.Locals[Slot]));
         }
         return Context.Evaluate(FrameId, Plan->Compiled.Program,
             Plan->Compiled.Functions.at("__debug_expression"), Arguments);
@@ -263,9 +264,6 @@ struct DebugTarget::Impl final {
                 Match = &Property;
             }
             if (!Match) throw std::invalid_argument("property was not found");
-            if (Match->Key.GetType() == ValueType::String &&
-                Match->Key.AsString() == "[[MetaObject]]")
-                throw std::invalid_argument("MetaObject inspection entry is read-only");
             Written = Context.SetProperty(Target, Match->Key, std::move(Input));
         } else {
             auto ScopeValue = Find(Params, "scope");
@@ -323,7 +321,7 @@ struct DebugTarget::Impl final {
             if (Frame.LocalVariables.empty()) {
                 Variables.reserve(Frame.Locals.size());
                 for (std::size_t I = 0; I < Frame.Locals.size(); ++I) {
-                    auto Summary = ValueSummary(Frame.Locals[I]);
+                    auto Summary = ValueSummary(LocalReference::Read(Frame.Locals[I]));
                     Summary.emplace("name", Json("$" + std::to_string(I)));
                     Variables.emplace_back(std::move(Summary));
                 }
@@ -333,7 +331,7 @@ struct DebugTarget::Impl final {
                     const auto& Variable = *It;
                     if (Frame.Pc < Variable.StartPc || Frame.Pc >= Variable.EndPc) continue;
                     if (!SeenNames.insert(Variable.Name).second) continue;
-                    auto Summary = ValueSummary(Frame.Locals[Variable.Slot]);
+                    auto Summary = ValueSummary(LocalReference::Read(Frame.Locals[Variable.Slot]));
                     Summary.emplace("name", Json(Variable.Name));
                     Variables.emplace_back(std::move(Summary));
                 }

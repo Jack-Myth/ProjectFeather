@@ -3,14 +3,16 @@
 
 namespace {
 Feather::Value Create(const Feather::NativeModuleContext& Context) {
-    Feather::Render2DLibrary Library(Context.Machine, Feather::CreateBgfxRender2DHost());
-    return Library.GetModule();
+    Feather::InitRender2D(Context.Machine, Feather::CreateBgfxRender2DHost());
+    return {};
 }
 }
 
-extern "C" FEATHER_NATIVE_EXPORT const Feather::NativeModuleDescriptor* FeatherNativeModule() {
+extern "C" FEATHER_NATIVE_EXPORT const Feather::NativeModuleDescriptor* FeatherNativeModuleV2() {
     static const Feather::NativeModuleDescriptor Descriptor{
         Feather::Render2DModuleGuid,
         "render2d", &Create};
     return &Descriptor;
 }
+
+extern "C" FEATHER_NATIVE_EXPORT void FeatherExportTypesV2(Feather::NativeRegistry& Registry) { Feather::ExportRender2D(Registry); }

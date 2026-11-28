@@ -1,0 +1,238 @@
+#pragma once
+
+#include <Feather/Runtime.hpp>
+#include <tuple>
+
+namespace Feather {
+
+struct NativeValueType {
+    enum Kind { Void, Bool, Number, Byte, String, Dynamic, Buffer, Instance, Unspecified } Tag;
+    std::optional<NativeTypeId> Class;
+    NativeValueType(Kind Tag) : Tag(Tag) {
+        if (Tag == Instance) throw std::invalid_argument("native class ID required");
+    }
+    NativeValueType(NativeTypeId Id) : Tag(Instance), Class(std::move(Id)) {}
+    bool operator==(const NativeValueType&) const = default;
+    FEATHER_API bool Accepts(const Value& Input) const;
+    FEATHER_API std::string Name() const;
+};
+
+struct NativeParameter {
+    std::string Name;
+    NativeValueType Type;
+    std::optional<Value> Default;
+    bool operator==(const NativeParameter& Other) const {
+        return Name == Other.Name && Type == Other.Type && Default.has_value() == Other.Default.has_value() &&
+            (!Default || Default->Equals(*Other.Default));
+    }
+};
+struct NativeSignature {
+    NativeValueType Result;
+    std::vector<NativeParameter> Parameters;
+    std::optional<NativeParameter> Rest;
+    bool operator==(const NativeSignature&) const = default;
+    FEATHER_API void Validate() const;
+};
+
+class NativeCallFrame final {
+public:
+    NativeCallFrame(const NativeCallFrame&) = delete;
+    Vm& Machine() const { return Owner; }
+    const Value& Receiver() const { return Self; }
+    std::span<const Value> Arguments() const { return Args; }
+    const Value& Argument(std::size_t Index) const {
+        if (Index >= Args.size()) throw std::out_of_range("missing native argument");
+        return Args[Index];
+    }
+    const Value& ArgumentOrDefault(std::size_t Index) const {
+        if (Index < Args.size()) return Args[Index];
+        return Declaration.Parameters.at(Index).Default.value();
+    }
+private:
+    friend class NativeBinding;
+    NativeCallFrame(Vm& Owner, const Value& Self, std::span<const Value> Args, const NativeSignature& Declaration)
+        : Owner(Owner), Self(Self), Args(Args), Declaration(Declaration) {}
+    Vm& Owner;
+    const Value& Self;
+    std::span<const Value> Args;
+    const NativeSignature& Declaration;
+};
+
+class FEATHER_API NativeBinding final {
+public:
+    using Callback = std::function<Value(NativeCallFrame&)>;
+    NativeBinding(NativeSignature Signature, Callback Body);
+    const NativeSignature& GetSignature() const { return Declaration; }
+    Value Call(Vm& Machine, const Value& Self, std::span<const Value> Args) const;
+private:
+    NativeSignature Declaration;
+    Callback Body;
+};
+
+class FEATHER_API NativeClassBase : public NativeObjectType {
+public:
+    NativeClassBase(Vm& Machine, NativeModuleGuid Module, std::string Name);
+    void Method(std::string Name, NativeSignature Signature, NativeBinding::Callback Body);
+    const std::map<std::string,NativeBinding>& GetMethods() const { return Methods; }
+protected:
+    void Field(std::string Name, NativeValueType Type);
+public:
+    const auto& GetFields() const { return Fields; }
+    void StaticMethod(std::string Name, NativeSignature Signature, NativeBinding::Callback Body);
+    const auto& GetStaticMethods() const { return StaticMethods; }
+    const NativeBinding* FindStaticMethod(const std::string& Name) const {
+        auto It = StaticMethods.find(Name);
+        if (It != StaticMethods.end()) return &It->second;
+        return Parent ? Parent->FindStaticMethod(Name) : nullptr;
+    }
+    bool IsA(const NativeTypeId& Id) const {
+        for (auto* Type = this; Type; Type = Type->Parent.get())
+            if (Type->GetId() == Id) return true;
+        return false;
+    }
+    bool HasMethod(const std::string& Name) const {
+        return Methods.contains(Name) || (Parent && Parent->HasMethod(Name));
+    }
+    Value ClassValue();
+    Value FindMethod(std::string_view Name);
+private:
+protected:
+    std::shared_ptr<NativeClassBase> Parent;
+private:
+    std::map<std::string,NativeBinding> Methods, StaticMethods;
+    std::map<std::string,NativeValueType> Fields;
+};
+
+namespace NativeDetail {
+template<class T> NativeValueType Type() {
+    using U = std::remove_cvref_t<T>;
+    if constexpr (std::is_same_v<U,void>) return NativeValueType::Void;
+    else if constexpr (std::is_same_v<U,double>) return NativeValueType::Number;
+    else if constexpr (std::is_same_v<U,bool>) return NativeValueType::Bool;
+    else if constexpr (std::is_same_v<U,std::string>) return NativeValueType::String;
+    else if constexpr (std::is_same_v<U,std::uint8_t>) return NativeValueType::Byte;
+    else if constexpr (std::is_same_v<U,Value>) return NativeValueType::Dynamic;
+    else static_assert(!sizeof(U), "register a NativeCallFrame callback for this C++ type");
+}
+template<class T> decltype(auto) Read(const Value& V) {
+    using U = std::remove_cvref_t<T>;
+    if constexpr (std::is_same_v<U,double>) return V.AsNumber();
+    else if constexpr (std::is_same_v<U,bool>) return V.AsBool();
+    else if constexpr (std::is_same_v<U,std::string>) return V.AsString();
+    else if constexpr (std::is_same_v<U,std::uint8_t>) return V.AsByte();
+    else if constexpr (std::is_same_v<U,Value>) return (V);
+}
+inline Value Write(double V) { return Value::Number(V); }
+inline Value Write(bool V) { return Value::Bool(V); }
+inline Value Write(std::uint8_t V) { return Value::Byte(V); }
+inline Value Write(std::string V) { return Value::String(std::move(V)); }
+inline Value Write(Value V) { return V; }
+template<class F> struct Member;
+template<class C, class R, class... A> struct Member<R(C::*)(A...)> {
+    using Result = R;
+    using Args = std::tuple<A...>;
+};
+template<class C, class R, class... A> struct Member<R(C::*)(A...) const> : Member<R(C::*)(A...)> {};
+
+template<auto F> void ValidateMember(const NativeSignature& Sig) {
+    using Traits = Member<decltype(F)>;
+    using A = typename Traits::Args;
+    using R = typename Traits::Result;
+    if (Sig.Rest || Sig.Parameters.size() != std::tuple_size_v<A>)
+        throw std::invalid_argument("C++ member parameter count mismatch");
+    [&]<std::size_t... I>(std::index_sequence<I...>) {
+        auto Matches = [](NativeValueType Reflected, const NativeValueType& Declared) {
+            return Reflected.Tag == NativeValueType::Dynamic || Reflected == Declared;
+        };
+        if (!(Matches(NativeDetail::Type<std::tuple_element_t<I,A>>(), Sig.Parameters[I].Type) && ...) ||
+            !Matches(NativeDetail::Type<R>(), Sig.Result)) throw std::invalid_argument("C++ member signature mismatch");
+    }(std::make_index_sequence<std::tuple_size_v<A>>{});
+}
+}
+
+class FEATHER_API NativeClassInstance : public NativeObject {
+protected:
+    explicit NativeClassInstance(NativeClassBase& Type) : NativeObject(Type) {}
+};
+
+template<class T> class NativeClass final : public NativeClassBase {
+    class Instance final : public NativeClassInstance {
+    public:
+        template<class... Args> Instance(NativeObjectType& Type, Args&&... A)
+            : NativeClassInstance(static_cast<NativeClassBase&>(Type)), Data(std::forward<Args>(A)...) {}
+        ObjectType GetObjectType() const override { return ObjectType::Host; }
+        Value GetMember(const Value& Key) override {
+            auto& Class = static_cast<NativeClass&>(*GetNativeObjectType());
+            if (Key.GetType() != ValueType::String) return Value::Error("expected property name");
+            auto* Property = Class.FindProperty(Key.AsString());
+            if (!Property) return Value::Error("unknown native property");
+            auto V = Property->Read(Data);
+            if (!V.IsError() && !Property->Type.Accepts(V)) return Value::Error("invalid native property value");
+            return V;
+        }
+        Value SetMember(const Value& Key, const Value& V) override {
+            auto& Class = static_cast<NativeClass&>(*GetNativeObjectType());
+            if (Key.GetType() != ValueType::String) return Value::Error("expected property name");
+            auto* Property = Class.FindProperty(Key.AsString());
+            if (!Property || !Property->Write) return Value::Error("property is not writable");
+            if (!Property->Type.Accepts(V)) return Value::Error("invalid native property type");
+            return Property->Write(Data, V);
+        }
+        T Data;
+    };
+public:
+    using Getter = std::function<Value(T&)>;
+    using Setter = std::function<Value(T&, const Value&)>;
+    void Property(std::string Name, NativeValueType Type, Getter Read, Setter Write = {}) {
+        if (!Read) throw std::invalid_argument("missing property getter");
+        Field(Name, Type);
+        Properties.emplace(std::move(Name), PropertyBinding{Type, std::move(Read), std::move(Write)});
+    }
+    using NativeClassBase::NativeClassBase;
+    NativeClass(Vm& Machine, NativeModuleGuid Id, std::string Name, NativeClass<T>& Base)
+        : NativeClassBase(Machine, Id, std::move(Name)) { Parent = std::static_pointer_cast<NativeClassBase>(Base.shared_from_this()); }
+    using NativeClassBase::Method;
+    template<class... Args> Value New(Args&&... A) {
+        return Value::FromObject(CreateObject<Instance>(std::forward<Args>(A)...));
+    }
+    T& Get(const Value& V) const {
+        if (V.GetType() != ValueType::Object || V.IsScriptObject() || !V.AsNativeObject()->GetInstanceClass() || !V.AsNativeObject()->GetInstanceClass()->IsA(GetId()))
+            throw std::invalid_argument("expected " + GetId().Name);
+        return dynamic_cast<Instance&>(*V.AsNativeObject()).Data;
+    }
+    template<auto F> void Method(std::string Name, std::vector<std::string> Names = {}) {
+        using Traits = NativeDetail::Member<decltype(F)>;
+        using A = typename Traits::Args;
+        using R = typename Traits::Result;
+        if (Names.size() != std::tuple_size_v<A>) throw std::invalid_argument("native parameter name count mismatch");
+        [&]<std::size_t... I>(std::index_sequence<I...>) {
+            NativeSignature Sig{NativeDetail::Type<R>(), {{Names[I], NativeDetail::Type<std::tuple_element_t<I,A>>()}...}};
+            Method<F>(std::move(Name), std::move(Sig));
+        }(std::make_index_sequence<std::tuple_size_v<A>>{});
+    }
+    template<auto F> void Method(std::string Name, NativeSignature Sig) {
+        using Traits = NativeDetail::Member<decltype(F)>;
+        using A = typename Traits::Args;
+        using R = typename Traits::Result;
+        NativeDetail::ValidateMember<F>(Sig);
+        [&]<std::size_t... I>(std::index_sequence<I...>) {
+            Method(std::move(Name), std::move(Sig), [this](NativeCallFrame& Frame) {
+                auto& Self = Get(Frame.Receiver());
+                if constexpr (std::is_void_v<R>) {
+                    (Self.*F)(NativeDetail::Read<std::tuple_element_t<I,A>>(Frame.ArgumentOrDefault(I))...);
+                    return Value{};
+                } else return NativeDetail::Write((Self.*F)(NativeDetail::Read<std::tuple_element_t<I,A>>(Frame.ArgumentOrDefault(I))...));
+            });
+        }(std::make_index_sequence<std::tuple_size_v<A>>{});
+    }
+private:
+    struct PropertyBinding { NativeValueType Type; Getter Read; Setter Write; };
+    const PropertyBinding* FindProperty(const std::string& Name) const {
+        auto It = Properties.find(Name);
+        if (It != Properties.end()) return &It->second;
+        return Parent ? static_cast<const NativeClass<T>*>(Parent.get())->FindProperty(Name) : nullptr;
+    }
+    std::map<std::string, PropertyBinding> Properties;
+};
+
+} // namespace Feather

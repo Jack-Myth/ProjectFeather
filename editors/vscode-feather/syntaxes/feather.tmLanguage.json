@@ -73,6 +73,36 @@
     "declarations": {
       "patterns": [
         {
+          "match": "\\b(def)\\s+(meta):(index_set|index|call)\\b",
+          "captures": {
+            "1": { "name": "keyword.declaration.feather" },
+            "2": { "name": "storage.modifier.feather" },
+            "3": { "name": "entity.name.function.feather" }
+          }
+        },
+        {
+          "match": "\\b(class|interface|type)\\s+([A-Za-z_]\\w*)",
+          "captures": {
+            "1": {
+              "name": "storage.type.feather"
+            },
+            "2": {
+              "name": "entity.name.type.feather"
+            }
+          }
+        },
+        {
+          "match": "(:|\\bas\\b|\\bextend\\b|\\bimplement\\b)\\s*([A-Za-z_]\\w*(?:\\.[A-Za-z_]\\w*)*)",
+          "captures": {
+            "1": {
+              "name": "keyword.operator.feather"
+            },
+            "2": {
+              "name": "entity.name.type.feather"
+            }
+          }
+        },
+        {
           "match": "\\b(def)\\s+([A-Za-z_][A-Za-z0-9_]*)",
           "captures": {
             "1": {
@@ -100,7 +130,7 @@
       "patterns": [
         {
           "name": "keyword.control.feather",
-          "match": "\\b(?:export|return|if|else|while|break|continue)\\b"
+          "match": "\\b(?:declare|from|byref|class|interface|extend|implement|override|static|this|dynamic|as|export|return|if|else|while|break|continue)\\b"
         },
         {
           "name": "constant.language.feather",

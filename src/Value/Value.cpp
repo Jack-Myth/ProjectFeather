@@ -146,4 +146,18 @@ bool Value::IsTruthy() const {
     }
     return false;
 }
+bool Value::Equals(const Value& Right) const {
+    const auto& Left = *this;
+    if (Left.IsNumeric() && Right.IsNumeric()) return Left.AsNumber() == Right.AsNumber();
+    if (Left.GetType() != Right.GetType()) return false;
+    switch (Left.GetType()) {
+    case ValueType::Null: return true;
+    case ValueType::Bool: return Left.AsBool() == Right.AsBool();
+    case ValueType::Number: return Left.AsNumber() == Right.AsNumber();
+    case ValueType::Byte: return Left.AsByte() == Right.AsByte();
+    case ValueType::String: return Left.AsString() == Right.AsString();
+    case ValueType::Object: return Left.AsObject() == Right.AsObject();
+    }
+    return false;
+}
 } // namespace Feather

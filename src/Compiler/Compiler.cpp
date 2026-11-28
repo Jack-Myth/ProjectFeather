@@ -1,6 +1,13 @@
+#include "../FunctionType.hpp"
+#include <cmath>
+#ifdef FEATHER_ENABLE_FFI
+#include "../ForeignAbi.hpp"
+#endif
 #include <Feather/Compiler.hpp>
 #include <Feather/Utf8.hpp>
+#include "../FileModulePath.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <charconv>
 #include <cctype>
@@ -16,10 +23,11 @@ namespace {
 
 enum class TokenKind {
     End, Name, Number, String, Def, Var, Export, Return, If, Else, While, Break,
-    Continue, Null,
+    Class, Interface, Extend, Implement, Static, Override, Colon, As, Dynamic, This,
+    Declare, ByRef, Continue, Null,
     True, False, Byte, Object, LeftParen, RightParen, LeftBrace, RightBrace,
     LeftBracket, RightBracket, Comma, Dot, Semicolon, Assign, Equal, NotEqual,
-    Less, Plus, Minus, Star, Slash, QuickHash, QuickDollar,
+    Arrow, TypeAlias, Less, Plus, Minus, Star, Slash, QuickHash, QuickDollar,
     QuickAmpersand, QuickRightAngle, At
 };
 struct Token {
@@ -95,6 +103,10 @@ public:
                 do { Advance(); } while (Position < Input.size() && (Alpha(Input[Position]) || Digit(Input[Position])));
                 Start.Text = std::string(Input.substr(Begin, Position - Begin));
                 static const std::unordered_map<std::string, TokenKind> Keywords{
+                    {"class", TokenKind::Class}, {"interface", TokenKind::Interface}, {"this", TokenKind::This}, {"dynamic", TokenKind::Dynamic},
+                    {"extend", TokenKind::Extend}, {"implement", TokenKind::Implement},
+                    {"static", TokenKind::Static}, {"override", TokenKind::Override}, {"as", TokenKind::As},
+                    {"type", TokenKind::TypeAlias}, {"declare", TokenKind::Declare}, {"byref", TokenKind::ByRef},
                     {"def", TokenKind::Def}, {"var", TokenKind::Var},
                     {"export", TokenKind::Export}, {"return", TokenKind::Return},
                     {"if", TokenKind::If}, {"else", TokenKind::Else}, {"while", TokenKind::While},
@@ -148,6 +160,7 @@ public:
             } else {
                 Advance();
                 switch (C) {
+                case ':': Start.Kind = TokenKind::Colon; break;
                 case '@': Start.Kind = TokenKind::At; break;
                 case '(': Start.Kind = TokenKind::LeftParen; break;
                 case ')': Start.Kind = TokenKind::RightParen; break;
@@ -160,7 +173,10 @@ public:
                 case ';': Start.Kind = TokenKind::Semicolon; break;
                 case '<': Start.Kind = TokenKind::Less; break;
                 case '+': Start.Kind = TokenKind::Plus; break;
-                case '-': Start.Kind = TokenKind::Minus; break;
+                case '-':
+                    if (Position < Input.size() && Input[Position] == '>') { Advance(); Start.Kind = TokenKind::Arrow; }
+                    else Start.Kind = TokenKind::Minus;
+                    break;
                 case '*': Start.Kind = TokenKind::Star; break;
                 case '/': Start.Kind = TokenKind::Slash; break;
                 case '=':
@@ -191,7 +207,7 @@ private:
 };
 
 struct FunctionAst;
-enum class NodeKind { AnonymousFunction, Literal, Name, Byte, Object, Member, Call, Unary, Binary, Assign,
+enum class NodeKind { AnonymousFunction, Literal, Name, Byte, Object, Member, Call, Construct, VirtualCall, Cast, ForeignFunction, FunctionRef, MethodRef, Unary, Binary, Assign,
     Var, Return, If, While, Break, Continue, Block, Expression };
 struct Node {
     NodeKind Kind;
@@ -199,6 +215,9 @@ struct Node {
     std::string Name;
     std::unique_ptr<FunctionAst> Function;
     Value Literal;
+    bool ByRef = false, CheckedRef = false;
+    std::string Type, RequiredType;
+    std::uint32_t Index = 0;
     TokenKind Operator = TokenKind::End;
     std::vector<std::unique_ptr<Node>> Children;
 };
@@ -212,8 +231,36 @@ struct FunctionAst {
     std::vector<std::string> Parameters;
     std::vector<std::optional<Value>> Defaults;
     NodePtr Body;
+    std::vector<std::string> ParameterTypes;
+    std::string ReturnType;
+    std::string RestType;
+    std::string ForeignSignature;
+    std::vector<std::string> AbiParameters;
+    std::unordered_set<std::string> ReferenceParameters;
+    bool NativeParameters = false;
+    bool Static = false, Override = false;
+};
+struct ClassAst {
+    ClassAst() = default;
+    ClassAst(ClassAst&&) = default;
+    ClassAst(const ClassAst&) = delete;
+    Token At;
+    bool Interface = false;
+    std::optional<NativeModuleGuid> NativeModule;
+    std::string Alias, ImportedName;
+    std::string DefinitionPath, DefinitionName;
+    std::uint64_t Fingerprint = 0;
+    std::vector<std::string> ImportedSupers;
+    std::map<std::string, std::uint32_t> ImportedBodies;
+    std::string Parent;
+    std::vector<std::string> Interfaces;
+    std::vector<FunctionAst> Methods;
+    std::vector<NodePtr> Fields;
 };
 struct ProgramAst {
+    std::vector<std::pair<Token, std::string>> Aliases;
+    std::vector<Token> QualifiedTypeReferences;
+    std::vector<ClassAst> Classes;
     std::vector<FunctionAst> Functions;
     std::vector<NodePtr> Statements;
     std::vector<std::string> Exports;
@@ -221,17 +268,64 @@ struct ProgramAst {
 
 class Parser {
 public:
-    explicit Parser(std::vector<Token> Tokens) : Tokens(std::move(Tokens)) {}
+    explicit Parser(std::vector<Token> Tokens, bool Declarations) : Tokens(std::move(Tokens)), Declarations(Declarations) {}
+    bool Declarations;
     ProgramAst Parse() {
         ProgramAst Result;
+        // Index declarations first so annotations can precede their aliases.
+        for (std::size_t I = 0; I + 3 < Tokens.size(); ++I)
+            if (Tokens[I].Kind == TokenKind::TypeAlias && Tokens[I + 1].Kind == TokenKind::Name &&
+                Tokens[I + 2].Kind == TokenKind::Assign)
+                AliasPositions.emplace(Tokens[I + 1].Text, I + 3);
+#ifdef FEATHER_ENABLE_FFI
+        for (std::size_t I = 0; I + 4 < Tokens.size(); ++I) {
+            if (Tokens[I].Kind != TokenKind::Declare || Tokens[I+1].Kind != TokenKind::Def ||
+                Tokens[I+2].Kind != TokenKind::Name || Tokens[I+3].Kind != TokenKind::LeftParen) continue;
+            auto End = I + 4;
+            while (End < Tokens.size() && (Tokens[End].Kind == TokenKind::Name || Tokens[End].Kind == TokenKind::ByRef ||
+                   Tokens[End].Kind == TokenKind::Colon || Tokens[End].Kind == TokenKind::Comma)) ++End;
+            if (End + 3 >= Tokens.size() || Tokens[End].Kind != TokenKind::RightParen ||
+                Tokens[End+1].Kind != TokenKind::Colon || Tokens[End+3].Kind != TokenKind::Semicolon) continue;
+            Position = I + 3;
+            auto F = ParseForeign(Tokens[I], Tokens[I+2].Text);
+            if (Foreign::Lookup(F.Name) || F.Name == "number" || F.Name == "bool" || F.Name == "string")
+                Fail(Tokens[I+2], "reserved callback type name");
+            CallbackTypes.emplace(F.Name, F.ForeignSignature);
+            I = Position - 1;
+        }
+        Position = 0;
+#endif
         std::unordered_set<std::string> Declared;
         while (!Check(TokenKind::End)) {
             bool Exported = Match(TokenKind::Export);
-            if (Match(TokenKind::Def)) {
+            if (Match(TokenKind::TypeAlias)) {
+                if (Exported) Fail(Previous(), "type aliases are local to the module");
+                auto Name = Expect(TokenKind::Name, "expected alias name");
+                if (!Declared.insert(Name.Text).second || Name.Text == "number" || Name.Text == "bool" ||
+                    Name.Text == "void" || Name.Text == "string" || Name.Text == "pointer")
+                    Fail(Name, "duplicate or reserved type alias");
+                Expect(TokenKind::Assign, "expected '='");
+                Result.Aliases.emplace_back(Name, TypeName());
+                Expect(TokenKind::Semicolon, "expected ';'");
+            } else if (Match(TokenKind::Class) || Match(TokenKind::Interface)) {
+                auto Type = ParseClass(Previous().Kind == TokenKind::Interface);
+                if (!Declared.insert(Type.At.Text).second) Fail(Type.At, "duplicate global declaration");
+                if (Exported) Result.Exports.push_back(Type.At.Text);
+                Result.Classes.push_back(std::move(Type));
+            } else if (Check(TokenKind::Declare) || Check(TokenKind::Def)) {
+                bool Foreign = Match(TokenKind::Declare);
+                Expect(TokenKind::Def, "expected def");
                 auto At = Previous();
                 auto Name = Expect(TokenKind::Name, "expected function name").Text;
-                auto Function = ParseFunction(At, std::move(Name));
+                auto Function = Foreign ? ParseForeign(At, std::move(Name)) : ParseFunction(At, std::move(Name));
                 if (!Declared.insert(Function.Name).second) Fail(Function.At, "duplicate global declaration");
+                if (!Function.Body && Foreign) {
+                    if (Exported) Fail(At, "callback type names are local to the module");
+                    auto Alias = At;
+                    Alias.Text = Function.Name;
+                    Result.Aliases.emplace_back(Alias, Function.ForeignSignature);
+                    continue;
+                }
                 if (Exported) Result.Exports.push_back(Function.Name);
                 Result.Functions.push_back(std::move(Function));
             } else {
@@ -244,6 +338,7 @@ public:
                 Result.Statements.push_back(std::move(Statement));
             }
         }
+        Result.QualifiedTypeReferences = std::move(QualifiedTypeReferences);
         return Result;
     }
 private:
@@ -255,9 +350,108 @@ private:
         if (!Check(Kind)) Fail(Peek(), Message);
         return Tokens[Position++];
     }
+    std::unordered_map<std::string, std::size_t> AliasPositions;
+    std::unordered_map<std::string, std::string> ExpandedAliases;
+    std::unordered_set<std::string> Expanding;
+    std::unordered_map<std::string, std::string> CallbackTypes;
+    std::string TypeName() {
+        DepthGuard Guard(Depth, Peek());
+        if (Match(TokenKind::LeftParen)) {
+            FunctionType F;
+            std::unordered_set<std::string> Names;
+            std::size_t Length = 0;
+            if (!Check(TokenKind::RightParen)) do {
+                bool Ref = Match(TokenKind::ByRef);
+                if (Check(TokenKind::Name) && Tokens[Position + 1].Kind == TokenKind::Colon) {
+                    if (!Names.insert(Peek().Text).second) Fail(Peek(), "duplicate parameter name");
+                    Position += 2;
+                }
+                auto Parameter = TypeName();
+                Length += Parameter.size() + 7;
+                if (Length > 65536) Fail(Peek(), "function type too large");
+                F.Parameters.push_back((Ref ? "byref " : "") + Parameter);
+            } while (Match(TokenKind::Comma));
+            Expect(TokenKind::RightParen, "expected ')'");
+            Expect(TokenKind::Arrow, "expected '->' in function type");
+            F.Result = TypeName();
+            if (Length + F.Result.size() > 65536) Fail(Peek(), "function type too large");
+            return F.Text();
+        }
+        if (Match(TokenKind::Byte) || Match(TokenKind::Dynamic)) return Previous().Text;
+        auto Name = Expect(TokenKind::Name, "expected type name");
+        if (Match(TokenKind::Dot)) {
+            Name.Text += "." + Expect(TokenKind::Name, "expected qualified type name").Text;
+            QualifiedTypeReferences.push_back(Name);
+        } else if (auto It = AliasPositions.find(Name.Text); It != AliasPositions.end()) {
+            if (auto Cached = ExpandedAliases.find(Name.Text); Cached != ExpandedAliases.end()) return Cached->second;
+            if (!Expanding.insert(Name.Text).second) Fail(Name, "cyclic type alias");
+            auto Saved = Position; Position = It->second;
+            auto Type = TypeName(); Position = Saved;
+            Expanding.erase(Name.Text); ExpandedAliases.emplace(Name.Text, Type);
+            return Type;
+        }
+        if (auto It = CallbackTypes.find(Name.Text); It != CallbackTypes.end()) return It->second;
+        return Name.Text;
+    }
+    ClassAst ParseClass(bool Interface) {
+        ClassAst Type;
+        Type.Interface = Interface;
+        Type.At = Expect(TokenKind::Name, "expected type name");
+        if (!Interface && Match(TokenKind::Extend)) Type.Parent = TypeName();
+        if (!Interface && Match(TokenKind::Implement)) {
+            do { Type.Interfaces.push_back(TypeName()); } while (Match(TokenKind::Comma));
+        }
+        Expect(TokenKind::LeftBrace, "expected type body");
+        std::unordered_set<std::string> Names;
+        while (!Match(TokenKind::RightBrace)) {
+            if (!Interface && Check(TokenKind::Var)) {
+                auto Field = ParseStatement();
+                if (!Names.insert(Field->Name).second) Fail(Field->At, "duplicate member");
+                Type.Fields.push_back(std::move(Field));
+                continue;
+            }
+            bool Static = !Interface && Match(TokenKind::Static);
+            bool Override = !Interface && Match(TokenKind::Override);
+            if (Static && Override) Fail(Previous(), "static method cannot override");
+            Expect(TokenKind::Def, "expected method declaration");
+            auto Name = Expect(TokenKind::Name, "expected method name");
+            bool Meta = Name.Text == "meta" && Match(TokenKind::Colon);
+            if (Meta) {
+                auto Slot = Expect(TokenKind::Name, "expected metamethod name");
+                if (Slot.Text != "index" && Slot.Text != "index_set" && Slot.Text != "call")
+                    Fail(Slot, "unknown metamethod");
+                if (Static) Fail(Slot, "metamethod must be an instance method");
+                Name.Text += ":" + Slot.Text;
+            }
+            if (!Names.insert(Name.Text).second) Fail(Name, "duplicate member");
+            FunctionAst Method;
+            Method.At = Name; Method.Name = Name.Text;
+            Method.Static = Static; Method.Override = Override;
+            ParseParameters(Method);
+            if (Match(TokenKind::Colon)) Method.ReturnType = TypeName();
+            if (Meta && Name.Text != "meta:call") {
+                bool Setter = Name.Text == "meta:index_set";
+                if (Method.Parameters.size() != (Setter ? 2u : 1u) || !Method.ReferenceParameters.empty() ||
+                    !Method.RestType.empty() || std::any_of(Method.Defaults.begin(), Method.Defaults.end(),
+                        [](const auto& D) { return D.has_value(); }))
+                    Fail(Name, "invalid index metamethod parameters");
+                if (Setter && !Method.ReturnType.empty() && Method.ReturnType != "void")
+                    Fail(Name, "meta:index_set must return void");
+                if (!Setter && Method.ReturnType == "void") Fail(Name, "meta:index must return a value");
+            }
+            if (Interface) Expect(TokenKind::Semicolon, "expected ';' after interface method");
+            else Method.Body = ParseBlock();
+            Type.Methods.push_back(std::move(Method));
+        }
+        return Type;
+    }
     Value ParseLiteral() {
         Token Item = Tokens[Position++];
         switch (Item.Kind) {
+        case TokenKind::Minus: {
+            if (!Check(TokenKind::Number)) Fail(Item, "expected numeric default");
+            return Value::Number(-ParseLiteral().AsNumber());
+        }
         case TokenKind::Byte: {
             Expect(TokenKind::LeftParen, "expected '(' after byte");
             if (!Check(TokenKind::Number)) Fail(Peek(), "byte default requires a numeric literal");
@@ -280,10 +474,61 @@ private:
         default: Fail(Item, "expected literal");
         }
     }
+    FunctionAst ParseForeign(const Token& At, std::string Name) {
+#ifndef FEATHER_ENABLE_FFI
+        Fail(At, "FFI is disabled in this build");
+#else
+        FunctionAst F; F.At = At; F.Name = Name;
+        std::unordered_set<std::string> Names;
+        Expect(TokenKind::LeftParen, "expected '('");
+        if (!Check(TokenKind::RightParen)) do {
+            bool Ref = Match(TokenKind::ByRef);
+            auto T = Expect(TokenKind::Name, "expected ABI type or parameter name");
+            std::string Param;
+            if (Match(TokenKind::Colon)) {
+                Param = T.Text;
+                if (!Names.insert(Param).second) Fail(T, "duplicate parameter");
+                T = Expect(TokenKind::Name, "expected ABI type");
+            } else Param = "$" + std::to_string(F.Parameters.size());
+            auto* Abi = Foreign::Lookup(T.Text);
+            auto Callback = CallbackTypes.find(T.Text);
+            if (Abi && (Abi->Base == Foreign::Kind::Void || (Ref && Abi->Script == "string")))
+                Fail(T, "invalid foreign parameter type");
+            if (!Abi && (Callback == CallbackTypes.end() || Ref)) Fail(T, "invalid foreign parameter type");
+            auto Type = Abi ? T.Text : Callback->second;
+            F.Parameters.push_back(Param);
+            F.AbiParameters.push_back((Ref ? "byref " : "") + Type);
+            F.ParameterTypes.push_back(Abi ? std::string(Abi->Script) : Type);
+            F.Defaults.emplace_back();
+        } while (Match(TokenKind::Comma));
+        Expect(TokenKind::RightParen, "expected ')'");
+        Expect(TokenKind::Colon, "expected foreign return type");
+        auto T = Expect(TokenKind::Name, "expected ABI type");
+        auto* Result = Foreign::Lookup(T.Text);
+        if (!Result || Result->Script == "string") Fail(T, "invalid foreign return type");
+        F.ReturnType = Result->Script;
+        if (Match(TokenKind::Semicolon)) {
+            F.ForeignSignature = "callback" + FunctionType{F.AbiParameters, T.Text}.Text();
+            try { Foreign::CallbackAbi(F.ForeignSignature); }
+            catch (const std::invalid_argument& E) { Fail(T, E.what()); }
+            return F;
+        }
+        if (Expect(TokenKind::Name, "expected from").Text != "from") Fail(Previous(), "expected from");
+        auto Lib = Expect(TokenKind::String, "expected library name");
+        if (Lib.Text.empty() || Lib.Text.find('\0') != std::string::npos) Fail(Lib, "invalid library name");
+        F.ForeignSignature = Lib.Text + '\0' + Name + '\0' + T.Text;
+        for (const auto& P : F.AbiParameters) F.ForeignSignature += '\0' + P;
+        if (Match(TokenKind::As)) F.Name = Expect(TokenKind::Name, "expected local function name").Text;
+        Expect(TokenKind::Semicolon, "expected ';'");
+        F.Body = Make(NodeKind::Block, At);
+        return F;
+#endif
+    }
     FunctionAst ParseFunction(const Token& At, std::string Name) {
         FunctionAst Result; Result.At = At;
         Result.Name = std::move(Name);
         if (!Result.Name.empty() || Check(TokenKind::LeftParen)) ParseParameters(Result);
+        if (Match(TokenKind::Colon)) Result.ReturnType = TypeName();
         Result.Body = ParseBlock();
         return Result;
     }
@@ -292,9 +537,22 @@ private:
         std::unordered_set<std::string> Names;
         bool SawDefault = false;
         if (!Check(TokenKind::RightParen)) do {
+            if (Declarations && Match(TokenKind::Dot)) {
+                Expect(TokenKind::Dot, "expected ...");
+                Expect(TokenKind::Dot, "expected ...");
+                auto Rest = Expect(TokenKind::Name, "expected rest parameter name");
+                if (Names.contains(Rest.Text)) Fail(Rest, "duplicate rest parameter");
+                Expect(TokenKind::Colon, "expected rest parameter type");
+                Result.RestType = TypeName();
+                break;
+            }
+            bool Ref = Match(TokenKind::ByRef);
             auto Parameter = Expect(TokenKind::Name, "expected parameter name");
+            if (Ref) Result.ReferenceParameters.insert(Parameter.Text);
             if (!Names.insert(Parameter.Text).second) Fail(Parameter, "duplicate parameter");
             Result.Parameters.push_back(Parameter.Text);
+            Result.ParameterTypes.push_back(Match(TokenKind::Colon) ? TypeName() : std::string{});
+            if (Ref && (Result.ParameterTypes.back().empty() || Check(TokenKind::Assign))) Fail(Parameter, "byref requires an explicit type and no default");
             if (Match(TokenKind::Assign)) { SawDefault = true; Result.Defaults.push_back(ParseLiteral()); }
             else { if (SawDefault) Fail(Parameter, "required parameter after default"); Result.Defaults.push_back(std::nullopt); }
         } while (Match(TokenKind::Comma));
@@ -321,6 +579,7 @@ private:
         if (Match(TokenKind::Var)) {
             auto Result = Make(NodeKind::Var, Previous());
             Result->Name = Expect(TokenKind::Name, "expected variable name").Text;
+            if (Match(TokenKind::Colon)) Result->Type = TypeName();
             if (Match(TokenKind::Assign)) Result->Children.push_back(ParseExpression());
             Expect(TokenKind::Semicolon, "expected ';'"); return Result;
         }
@@ -424,7 +683,11 @@ private:
                 auto Result = Make(NodeKind::Call, Previous());
                 Result->Children.push_back(std::move(Left));
                 if (!Check(TokenKind::RightParen)) do {
-                    Result->Children.push_back(ParseExpression());
+                    bool Ref = Match(TokenKind::ByRef);
+                    auto Argument = ParseExpression();
+                    if (Ref && Argument->Kind != NodeKind::Name) Fail(Argument->At, "byref requires a local variable");
+                    Argument->ByRef = Ref;
+                    Result->Children.push_back(std::move(Argument));
                 } while (Match(TokenKind::Comma));
                 Expect(TokenKind::RightParen, "expected ')'"); Left = std::move(Result);
             } else if (Match(TokenKind::Dot)) {
@@ -438,6 +701,9 @@ private:
                 Result->Children.push_back(std::move(Left));
                 Result->Children.push_back(ParseExpression());
                 Expect(TokenKind::RightBracket, "expected ']'"); Left = std::move(Result);
+            } else if (Match(TokenKind::As)) {
+                auto Cast = Make(NodeKind::Cast, Previous());
+                Cast->Type = TypeName(); Cast->Children.push_back(std::move(Left)); Left = std::move(Cast);
             } else return Left;
         }
     }
@@ -457,7 +723,7 @@ private:
             LoopDepth = SavedLoopDepth;
             return Result;
         }
-        if (Match(TokenKind::Name)) {
+        if (Match(TokenKind::Name) || Match(TokenKind::This)) {
             auto Result = Make(NodeKind::Name, At); Result->Name = At.Text; return Result;
         }
         if (Match(TokenKind::Byte)) {
@@ -477,7 +743,7 @@ private:
         }
         Fail(At, "expected expression");
     }
-    std::vector<Token> Tokens;
+    std::vector<Token> Tokens, QualifiedTypeReferences;
     std::size_t Position = 0;
     std::size_t Depth = 0;
     std::size_t LoopDepth = 0;
@@ -504,6 +770,13 @@ public:
         Prototype.DebugName = Function.Name.empty() ? "<anonymous>" : Function.Name;
         Prototype.ParameterCount = static_cast<std::uint32_t>(Function.Parameters.size());
         Prototype.Defaults = Function.Defaults;
+        Prototype.ParameterTypes = Function.ParameterTypes;
+        for (std::size_t I = 0; I < Function.AbiParameters.size(); ++I)
+            Prototype.ParameterTypes[I] = "ffi " + Function.AbiParameters[I];
+        for (std::size_t I = 0; I < Function.Parameters.size(); ++I)
+            if (Function.ReferenceParameters.contains(Function.Parameters[I])) Prototype.ParameterTypes[I] = "byref " + Function.ParameterTypes[I];
+        Prototype.ReturnType = Function.ReturnType;
+        Prototype.RestType = Function.RestType;
         Prototype.LocalCount = Output.GetLocalCount();
         Prototype.LocalVariables = Output.FinishLocalVariables();
         Prototype.Code = Output.Finish();
@@ -513,15 +786,38 @@ public:
         if (Function.Parameters.size() > 65'536) Fail(Function.At, "too many parameters");
         for (const auto& Name : Function.Parameters) {
             auto Slot = LocalCount++;
+            if (Function.ReferenceParameters.contains(Name)) RefSlots.insert(Slot);
             Scopes.back()[Name] = Slot;
             ScopeSymbols.back().push_back(LocalVariables.size());
             LocalVariables.push_back({Name, Slot, 0, std::numeric_limits<std::size_t>::max()});
         }
     }
     void EmitFunctionBody(const FunctionAst& Function) {
+#ifdef FEATHER_ENABLE_FFI
+        if (!Function.ForeignSignature.empty()) {
+            if (Function.Parameters.size() > UINT16_MAX) Fail(Function.At, "too many foreign parameters");
+            EmitU32(Op::FfiBind, StringConstant(Function.ForeignSignature));
+            for (std::uint32_t I = 0; I < Function.Parameters.size(); ++I) EmitU32(Op::GetLocal, I);
+            EmitU16(Op::Call, static_cast<std::uint16_t>(Function.Parameters.size()));
+            Emit(Op::Return);
+            return;
+        }
+#endif
+        ReturnType = Function.ReturnType;
+        for (std::size_t I = 0; I < Function.ParameterTypes.size(); ++I) {
+            const auto& Type = Function.ParameterTypes[I];
+            if ((Type.empty() || Type == "dynamic") && !RefSlots.contains(static_cast<std::uint32_t>(I))) continue;
+            ReadLocal(static_cast<std::uint32_t>(I));
+            EmitU32(Op::RequireType, StringConstant(Type));
+            if (Type.starts_with("callback(") && !RefSlots.contains(static_cast<std::uint32_t>(I)))
+                EmitU32(Op::StoreLocal, static_cast<std::uint32_t>(I));
+            else Emit(Op::Pop);
+        }
         for (const auto& Statement : Function.Body->Children) EmitStatement(*Statement, false);
         BreakableGuard Synthetic(CurrentBreakable, false);
-        Emit(Op::Null); Emit(Op::Return);
+        Emit(Op::Null);
+        if (!ReturnType.empty()) EmitU32(Op::RequireType, StringConstant(ReturnType));
+        Emit(Op::Return);
     }
     void EmitInitializer(const ProgramAst& Ast,
                          const std::unordered_map<std::string, std::uint32_t>& Functions) {
@@ -531,6 +827,12 @@ public:
             EmitU32(Op::Const, Functions.at(Function.Name));
             EmitU32(Op::SetGlobal, StringConstant(Function.Name));
             Emit(Op::Pop);
+        }
+        for (std::uint32_t I = 0; I < Ast.Classes.size(); ++I) {
+            if (!Ast.Classes[I].Alias.empty()) continue;
+            SourceGuard Source(CurrentAt, Ast.Classes[I].At);
+            EmitU32(Op::ClassValue, I);
+            EmitU32(Op::SetGlobal, StringConstant(Ast.Classes[I].At.Text)); Emit(Op::Pop);
         }
         for (const auto& Statement : Ast.Statements) EmitStatement(*Statement, true);
         BreakableGuard Synthetic(CurrentBreakable, false);
@@ -625,7 +927,7 @@ private:
             Target.At.Line != Sum.At.Line || Left.At.Line != Sum.At.Line ||
             Assignment.At.Line != Sum.At.Line || Right.At.Line != Sum.At.Line) return false;
         auto Destination = FindLocal(Target.Name);
-        if (!Destination) return false;
+        if (!Destination || RefSlots.contains(*Destination)) return false;
         SourceGuard Source(CurrentAt, Sum.At);
         if (Right.Kind == NodeKind::Literal && Right.Literal.GetType() == ValueType::Number) {
             auto Index = ConstantFor(Right.Literal, Right.At);
@@ -634,6 +936,7 @@ private:
         }
         if (Right.Kind == NodeKind::Name) {
             if (auto Slot = FindLocal(Right.Name)) {
+                if (RefSlots.contains(*Slot)) return false;
                 EmitU32(Op::AddToLocal, *Destination | (*Slot << 16));
                 return true;
             }
@@ -666,6 +969,7 @@ private:
         case NodeKind::Return:
             if (Statement.Children.empty()) Emit(Op::Null);
             else EmitExpression(*Statement.Children[0]);
+            if (!ReturnType.empty()) EmitU32(Op::RequireType, StringConstant(ReturnType));
             Emit(Op::Return); break;
         case NodeKind::Expression: {
             const auto& Expression = *Statement.Children[0];
@@ -674,7 +978,8 @@ private:
                 if (const auto Local = FindLocal(Expression.Children[0]->Name)) {
                     EmitExpression(*Expression.Children[1]);
                     SourceGuard Source(CurrentAt, Expression.At);
-                    EmitU32(Op::StoreLocal, *Local);
+                    if (RefSlots.contains(*Local)) { EmitU32(Op::WriteRef, *Local); Emit(Op::Pop); }
+                    else EmitU32(Op::StoreLocal, *Local);
                     break;
                 }
             }
@@ -726,10 +1031,37 @@ private:
         default: Fail(Statement.At, "internal invalid statement");
         }
     }
+    void ReadLocal(std::uint32_t Slot) {
+        EmitU32(RefSlots.contains(Slot) ? Op::ReadRef : Op::GetLocal, Slot);
+    }
+    void EmitArgument(const Node& Arg) {
+        if (!Arg.ByRef) { EmitExpression(Arg); return; }
+        auto Local = FindLocal(Arg.Name);
+        if (!Arg.CheckedRef || !Local || Arg.Name == "this")
+            Fail(Arg.At, "byref requires a writable local and a declared byref parameter");
+        EmitU32(RefSlots.contains(*Local) ? Op::GetLocal : Op::LocalRef, *Local);
+    }
     void EmitExpression(const Node& Expression) {
+        EmitValue(Expression);
+        if (!Expression.RequiredType.empty()) EmitU32(Op::RequireType, StringConstant(Expression.RequiredType));
+    }
+    void EmitValue(const Node& Expression) {
         DepthGuard Guard(Depth, Expression.At);
         SourceGuard Source(CurrentAt, Expression.At);
         switch (Expression.Kind) {
+        case NodeKind::Construct: EmitU32(Op::NewInstance, Expression.Index); break;
+        case NodeKind::Cast:
+            EmitExpression(*Expression.Children[0]); EmitU32(Op::CheckType, StringConstant(Expression.Type)); break;
+        case NodeKind::ForeignFunction: EmitU32(Op::ForeignFunction, Expression.Index); break;
+        case NodeKind::FunctionRef: EmitU32(Op::Const, Expression.Index); break;
+        case NodeKind::MethodRef: EmitU32(Op::MethodRef, Expression.Index); break;
+        case NodeKind::VirtualCall:
+            EmitExpression(*Expression.Children[0]);
+            EmitU32(Op::ResolveMethod, StringConstant(Expression.Name));
+            if (Expression.Children.size() > UINT16_MAX) Fail(Expression.At, "too many method arguments");
+            for (std::size_t I = 1; I < Expression.Children.size(); ++I) EmitArgument(*Expression.Children[I]);
+            EmitU16(Op::Call, static_cast<std::uint16_t>(Expression.Children.size()));
+            break;
         case NodeKind::AnonymousFunction: {
             auto Prototype = std::make_shared<FunctionPrototype>();
             CompileFunction(Program, Indices, *Expression.Function, *Prototype);
@@ -761,7 +1093,7 @@ private:
         }
         case NodeKind::Name: {
             auto Local = FindLocal(Expression.Name);
-            if (Local) EmitU32(Op::GetLocal, *Local);
+            if (Local) ReadLocal(*Local);
             else EmitU32(Op::GetGlobal, StringConstant(Expression.Name));
             break;
         }
@@ -779,7 +1111,14 @@ private:
         case NodeKind::Call: {
             if (Expression.Children.size() - 1 > std::numeric_limits<std::uint16_t>::max())
                 Fail(Expression.At, "too many call arguments");
-            for (const auto& Child : Expression.Children) EmitExpression(*Child);
+            const auto& Target = *Expression.Children.front();
+            if (Target.Kind == NodeKind::Member && Target.At.Kind == TokenKind::Dot) {
+                EmitExpression(*Target.Children[0]);
+                SourceGuard Source(CurrentAt, Target.At);
+                EmitU32(Op::GetCallField, ConstantFor(Target.Children[1]->Literal, Target.At));
+                if (!Target.RequiredType.empty()) EmitU32(Op::RequireType, StringConstant(Target.RequiredType));
+            } else EmitExpression(Target);
+            for (std::size_t I = 1; I < Expression.Children.size(); ++I) EmitArgument(*Expression.Children[I]);
             EmitU16(Op::Call, static_cast<std::uint16_t>(Expression.Children.size() - 1));
             break;
         }
@@ -820,7 +1159,7 @@ private:
             if (Target.Kind == NodeKind::Name) {
                 EmitExpression(*Expression.Children[1]);
                 auto Local = FindLocal(Target.Name);
-                if (Local) EmitU32(Op::SetLocal, *Local);
+                if (Local) EmitU32(RefSlots.contains(*Local) ? Op::WriteRef : Op::SetLocal, *Local);
                 else EmitU32(Op::SetGlobal, StringConstant(Target.Name));
             } else {
                 EmitExpression(*Target.Children[0]);
@@ -836,10 +1175,12 @@ private:
     Module& Program;
     ConstantIndices& Indices;
     Token At;
+    std::string ReturnType;
     const Token* CurrentAt;
     bool CurrentBreakable = true;
     Builder Code;
     std::vector<InstructionLocation> Locations;
+    std::unordered_set<std::uint32_t> RefSlots;
     std::uint32_t LocalCount = 0;
     std::size_t Depth = 0;
     std::vector<std::unordered_map<std::string, std::uint32_t>> Scopes;
@@ -848,9 +1189,11 @@ private:
     std::vector<LoopContext> Loops;
 };
 
+#include "ClassAnalysis.inc"
+
 } // namespace
 
-CompiledProgram Compile(std::string_view Source) {
+static CompiledProgram CompileUnit(std::string_view Source, const DeclarationResolver& Resolve, std::optional<NativeModuleGuid> Native) {
     auto Tokens = Lexer(Source).Scan();
     // A script may provide its own shortcut handlers. Only unresolved handlers
     // require host injection; preserve the existing CLI rejection otherwise.
@@ -864,7 +1207,8 @@ CompiledProgram Compile(std::string_view Source) {
         default: break;
         }
     }
-    auto Ast = Parser(std::move(Tokens)).Parse();
+    auto Ast = Parser(std::move(Tokens), Native.has_value()).Parse();
+    if (Native) for (auto& C : Ast.Classes) { C.NativeModule = Native; C.DefinitionName = C.At.Text; }
     bool UsesQuickOperators = false;
     for (const auto& Handler : QuickHandlers) {
         bool Defined = false;
@@ -875,6 +1219,12 @@ CompiledProgram Compile(std::string_view Source) {
     CompiledProgram Result;
     Result.UsesQuickOperators = UsesQuickOperators;
     Result.Exports = std::move(Ast.Exports);
+    Result.NativeDeclaration = Native.has_value();
+    if (Native) {
+        for (const auto& Statement : Ast.Statements)
+            if (Statement->Kind == NodeKind::Var && std::find(Result.Exports.begin(), Result.Exports.end(), Statement->Name) != Result.Exports.end())
+                Result.NativeValueTypes.emplace(Statement->Name, Statement->Type);
+    }
     Result.Program = std::make_shared<Module>();
     for (const auto& Function : Ast.Functions) {
         auto Prototype = std::make_shared<FunctionPrototype>();
@@ -883,6 +1233,9 @@ CompiledProgram Compile(std::string_view Source) {
     auto Initializer = std::make_shared<FunctionPrototype>();
     Result.Initializer = Result.Program->AddFunction(Initializer);
     ConstantIndices Indices;
+    ClassAnalysis Analyzer(Ast, *Result.Program);
+    if (Resolve) Analyzer.Import(Resolve);
+    Analyzer.Run(Indices);
     for (const auto& Function : Ast.Functions) {
         auto Prototype = Result.Program->Constants[Result.Functions.at(Function.Name)].Function;
         Emitter::CompileFunction(*Result.Program, Indices, Function, *Prototype);
@@ -897,7 +1250,24 @@ CompiledProgram Compile(std::string_view Source) {
     Initializer->Locations = Output.FinishLocations();
     try { Result.Program->Validate(); }
     catch (const std::exception& Error) { Fail(Start, std::string("generated bytecode invalid: ") + Error.what()); }
+    if (!Result.Program->Classes.empty()) Result.Program->SourceIdentity = Module::Fingerprint(SerializeProgram(Result));
     return Result;
 }
 
+CompiledProgram Compile(std::string_view Source, const DeclarationResolver& Resolve) {
+    return CompileUnit(Source, Resolve, {});
+}
+CompiledProgram CompileNativeDeclarations(std::string_view Source) {
+    constexpr std::string_view Prefix = "// Feather native ";
+    if (!Source.starts_with(Prefix)) throw std::invalid_argument("missing native declaration header");
+    const auto Line = Source.substr(Prefix.size(), Source.find_first_of("\r\n") - Prefix.size());
+    NativeModuleGuid Guid{};
+    if (Line.size() != Guid.Bytes.size() * 2) throw std::invalid_argument("invalid native module GUID");
+    for (std::size_t I = 0; I < Guid.Bytes.size(); ++I) {
+        const char* Begin = Line.data() + I * 2;
+        auto End = std::from_chars(Begin, Begin + 2, Guid.Bytes[I], 16);
+        if (End.ec != std::errc{} || End.ptr != Begin + 2) throw std::invalid_argument("invalid native module GUID");
+    }
+    return CompileUnit(Source, {}, Guid);
+}
 } // namespace Feather

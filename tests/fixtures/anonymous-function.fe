@@ -1,15 +1,6 @@
 var vm = import("vm");
 var count = 0;
 var code = @(context) { count = count + 1; context.value = context.value + 1; return context.value; };
-def Store(self, key, value) {
-    vm.RawSet(self, key, value);
-    return 73;
-}
-
-def Forward(self, key, value) {
-    return vm.RawSet(self.backing, key, value);
-}
-
 def main() {
     if (vm != import("vm")) { return byte(-1); }
     if (get_type(code) != "Function") { return byte(-1); }
@@ -50,23 +41,6 @@ def main() {
     if (get_type(stdio) != "NativeObject") { return byte(-1); }
     if (count != 0) { return byte(-1); }
     var state = object(); state.value = 40;
-    var meta = object();
-    meta.__set_index = Store;
-    vm.SetMetaObject(state, meta);
-    if ((state.extra = null) != 73) { return byte(-1); }
-    if ((state["extra"] = 9) != 9) { return byte(-1); }
-    if ((state[byte(2)] = 18) != 73) { return byte(-1); }
-    if (state[2] != 18) { return byte(-1); }
-    if (get_type(state[false] = 1) != "Error") { return byte(-1); }
-    if (get_type(vm.RawSet(vm, "key", 1)) != "Error") { return byte(-1); }
-    vm.RawSet(state, "backing", object());
-    meta.__set_index = Forward;
-    if ((state.redirected = 8) != 8) { return byte(-1); }
-    if (state.backing.redirected != 8) { return byte(-1); }
-    if (get_type(state.redirected) != "Error") { return byte(-1); }
-    meta.__set_index = null;
-    if (get_type(state.absent = 1) != "Error") { return byte(-1); }
-    if (get_type(state.absent) != "Error") { return byte(-1); }
     code(state);
     if (code(state) != 42) { return byte(-1); }
     return null;

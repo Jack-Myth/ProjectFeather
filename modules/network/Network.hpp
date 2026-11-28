@@ -10,6 +10,10 @@ struct NetworkLimits {
 };
 // Exposing this optional library grants network access, like exposing stdio grants file access.
 // A host that disallows networking must not register/import it.
+class NativeRegistry;
+void ExportNetwork(NativeRegistry&);
+void InitNetwork(Vm&, NetworkLimits Limits);
+
 class NetworkLibrary final {
 public:
     explicit NetworkLibrary(Vm& Machine, NetworkLimits Limits = {});

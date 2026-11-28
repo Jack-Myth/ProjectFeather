@@ -1,0 +1,683 @@
+// Included beside the private parser AST and emitter.
+class ClassAnalysis {
+    struct Method {
+        FunctionAst* Ast;
+        std::uint32_t Body;
+        std::uint32_t Reference;
+        std::string Owner;
+    };
+    struct Type {
+        ClassAst* Ast;
+        std::uint32_t Index;
+        enum { Pending, Visiting, Ready } State = Pending;
+        std::map<std::string, Method> Methods;
+        std::map<std::string, std::string> Fields;
+    };
+    using Scope = std::unordered_map<std::string, std::string>;
+    ProgramAst& Ast;
+    Module& Program;
+    std::map<std::string, Type> Types;
+    std::unordered_map<std::string, FunctionAst*> Functions;
+    std::map<std::string, FunctionAst> ImportedFunctions;
+    Scope Globals, ImportedValues;
+    std::unordered_set<std::string> ModuleAliases, PublicTypes, TypeAliases;
+    std::vector<Scope> Scopes;
+    std::string ReturnType;
+    std::size_t Depth = 0;
+    std::vector<std::pair<std::uint32_t, FunctionAst>> Wrappers;
+
+    static std::string LiteralType(const Value& Input) {
+        switch (Input.GetType()) {
+        case ValueType::Bool: return "bool";
+        case ValueType::Byte: return "byte";
+        case ValueType::Number: return "number";
+        case ValueType::String: return "string";
+        case ValueType::Null: return "null";
+        default: return {};
+        }
+    }
+    bool SameType(const std::string& A, const std::string& B) const {
+        if (A == B) return true;
+        if (A.starts_with("byref ") && B.starts_with("byref ")) return SameType(A.substr(6), B.substr(6));
+        if (A.starts_with("(") && B.starts_with("(")) {
+            auto Left = FunctionType::Parse(A), Right = FunctionType::Parse(B);
+            if (Left.Parameters.size() != Right.Parameters.size() || !SameType(Left.Result, Right.Result)) return false;
+            for (std::size_t I = 0; I < Left.Parameters.size(); ++I)
+                if (!SameType(Left.Parameters[I], Right.Parameters[I])) return false;
+            return true;
+        }
+        auto L = Types.find(A), R = Types.find(B);
+        if (L == Types.end() || R == Types.end()) return false;
+        const auto& Left = *L->second.Ast;
+        const auto& Right = *R->second.Ast;
+        if (Left.NativeModule || Right.NativeModule) return Left.NativeModule == Right.NativeModule && Left.DefinitionName == Right.DefinitionName;
+        return !Left.DefinitionPath.empty() && Left.DefinitionPath == Right.DefinitionPath &&
+            Left.DefinitionName == Right.DefinitionName;
+    }
+    bool SameSignature(const FunctionAst& A, const FunctionAst& B) const {
+        if (A.ParameterTypes.size() != B.ParameterTypes.size() || !SameType(A.ReturnType, B.ReturnType)) return false;
+        for (std::size_t I = 0; I < A.ParameterTypes.size(); ++I)
+            if (A.ReferenceParameters.contains(A.Parameters[I]) != B.ReferenceParameters.contains(B.Parameters[I]) || !SameType(A.ParameterTypes[I], B.ParameterTypes[I])) return false;
+        for (std::size_t I = 0; I < A.Defaults.size(); ++I) {
+            if (A.Defaults[I].has_value() != B.Defaults[I].has_value()) return false;
+            if (A.Defaults[I] && !A.Defaults[I]->Equals(*B.Defaults[I])) return false;
+        }
+        return true;
+    }
+    std::uint32_t Prototype() {
+        if (Program.Constants.size() >= 65536) throw std::invalid_argument("too many method constants");
+        return Program.AddFunction(std::make_shared<FunctionPrototype>());
+    }
+    std::uint32_t MakeWrapper(const ClassAst& Owner, const FunctionAst& Method) {
+        FunctionAst Wrapper;
+        Wrapper.At = Method.At;
+        Wrapper.Name = Owner.At.Text + "." + Method.Name + ".Invoke";
+        Wrapper.Parameters = Method.Parameters;
+        Wrapper.ReferenceParameters = Method.ReferenceParameters;
+        Wrapper.Defaults = Method.Defaults;
+        Wrapper.ParameterTypes = Method.ParameterTypes;
+        Wrapper.ParameterTypes.insert(Wrapper.ParameterTypes.begin(), Owner.At.Text);
+        Wrapper.ReturnType = Method.ReturnType;
+        Wrapper.RestType = Method.RestType;
+        Wrapper.Parameters.insert(Wrapper.Parameters.begin(), "this");
+        Wrapper.Defaults.insert(Wrapper.Defaults.begin(), std::nullopt);
+        Wrapper.Body = Make(NodeKind::Block, Method.At);
+        auto Return = Make(NodeKind::Return, Method.At);
+        auto Call = Make(NodeKind::VirtualCall, Method.At);
+        Call->Name = Method.Name;
+        for (const auto& Param : Wrapper.Parameters) {
+            auto Arg = Make(NodeKind::Name, Method.At);
+            Arg->Name = Param; Arg->ByRef = Arg->CheckedRef = Method.ReferenceParameters.contains(Param);
+            Call->Children.push_back(std::move(Arg));
+        }
+        Return->Children.push_back(std::move(Call));
+        Wrapper.Body->Children.push_back(std::move(Return));
+        auto Index = Prototype();
+        Wrappers.emplace_back(Index, std::move(Wrapper));
+        return Index;
+    }
+    void Build(Type& T) {
+        if (T.State == Type::Ready) return;
+        auto& Decl = *T.Ast;
+        DepthGuard Guard(Depth, Decl.At);
+        if (T.State == Type::Visiting) Fail(Decl.At, "inheritance cycle");
+        T.State = Type::Visiting;
+        auto& Layout = Program.Classes[T.Index];
+        Layout.NativeModule = Decl.NativeModule;
+        Layout.Supertypes = Decl.ImportedSupers;
+        Layout.DefinitionPath = Decl.DefinitionPath; Layout.DefinitionName = Decl.DefinitionName;
+        Layout.ImportAlias = Decl.Alias; Layout.ImportName = Decl.ImportedName; Layout.ImportFingerprint = Decl.Fingerprint;
+        if (!Decl.Parent.empty()) {
+            auto It = Types.find(Decl.Parent);
+            if (It == Types.end() || It->second.Ast->Interface || It->second.Ast->NativeModule != Decl.NativeModule) Fail(Decl.At, "expected parent class");
+            Build(It->second);
+            const auto& Base = Program.Classes[It->second.Index];
+            Layout.Fields = Base.Fields;
+            Layout.Methods = Base.Methods;
+            Layout.MethodReferences = Base.MethodReferences;
+            Layout.StaticMethods = Base.StaticMethods;
+            Layout.Supertypes = Base.Supertypes;
+            Layout.Supertypes.push_back(Decl.Parent);
+            T.Methods = It->second.Methods;
+            T.Fields = It->second.Fields;
+        }
+        for (const auto& F : Decl.Fields) {
+            if (T.Fields.contains(F->Name) || T.Methods.contains(F->Name)) Fail(F->At, "duplicate inherited field");
+            Value Default;
+            if (!F->Children.empty()) {
+                auto& Init = *F->Children.front();
+                if (Init.Kind == NodeKind::Unary && Init.Children[0]->Kind == NodeKind::Literal &&
+                    Init.Children[0]->Literal.IsNumeric()) {
+                    Init.Literal = Value::Number(-Init.Children[0]->Literal.AsNumber()); Init.Kind = NodeKind::Literal;
+                } else if (Init.Kind == NodeKind::Byte && Init.Children[0]->Kind == NodeKind::Literal &&
+                           Init.Children[0]->Literal.IsNumeric()) {
+                    try { Init.Literal = Value::Byte(Init.Children[0]->Literal.AsNumber()); }
+                    catch (const std::exception&) { Fail(Init.At, "invalid byte field initializer"); }
+                    Init.Kind = NodeKind::Literal;
+                }
+                if (F->Children.front()->Kind != NodeKind::Literal) Fail(F->At, "field initializer requires a literal");
+                Default = F->Children.front()->Literal;
+            }
+            if (F->Children.empty()) {
+                if (F->Type == "number") Default = Value::Number(0);
+                if (F->Type == "bool") Default = Value::Bool(false);
+                if (F->Type == "byte") Default = Value::Byte(0);
+                if (F->Type == "string") Default = Value::String("");
+            }
+            auto Name = F->Type.empty() ? (Default.GetType() == ValueType::Null ? "dynamic" : LiteralType(Default)) : F->Type;
+            if (!F->Children.empty() && Name != "dynamic" && Name != LiteralType(Default) && !(Default.GetType() == ValueType::Null && (Types.contains(Name) || Name == "ByteBuffer")))
+                Fail(F->At, "field initializer type mismatch");
+            T.Fields.emplace(F->Name, Name);
+            Layout.Fields.push_back({F->Name, Name, std::move(Default)});
+        }
+        for (auto& M : Decl.Methods) {
+            if (auto Foreign = Decl.ImportedBodies.find(M.Name); Foreign != Decl.ImportedBodies.end()) {
+                auto Call = Make(NodeKind::Call, M.At);
+                auto Fn = Make(NodeKind::ForeignFunction, M.At);
+                Fn->Index = (T.Index << 16) | Foreign->second;
+                Call->Children.push_back(std::move(Fn));
+                auto Add = [&](const std::string& Name) {
+                    auto N = Make(NodeKind::Name, M.At); N->Name = Name; N->ByRef = N->CheckedRef = M.ReferenceParameters.contains(Name); Call->Children.push_back(std::move(N));
+                };
+                if (!M.Static) Add("this");
+                for (const auto& Name : M.Parameters) Add(Name);
+                auto Return = Make(NodeKind::Return, M.At);
+                Return->Children.push_back(std::move(Call));
+                M.Body = Make(NodeKind::Block, M.At); M.Body->Children.push_back(std::move(Return));
+            }
+            if (Decl.NativeModule && !M.Body) M.Body = Make(NodeKind::Block, M.At);
+            if (M.Name == "this") Fail(M.At, "reserved member name");
+            if (T.Fields.contains(M.Name)) Fail(M.At, "method conflicts with field");
+            auto Base = T.Methods.find(M.Name);
+            if (M.Override != (Base != T.Methods.end())) Fail(M.At, "invalid or missing override");
+            if (Base != T.Methods.end() && (Base->second.Ast->Static || !SameSignature(*Base->second.Ast, M)))
+                Fail(M.At, "override signature mismatch");
+            if (std::find(M.Parameters.begin(), M.Parameters.end(), "this") != M.Parameters.end())
+                Fail(M.At, "this is reserved for the receiver");
+            Method Info{&M, Decl.Interface ? 0 : Prototype(), M.Static ? 0 : MakeWrapper(Decl, M), Decl.At.Text};
+            T.Methods.insert_or_assign(M.Name, Info);
+            if (M.Static) Layout.StaticMethods[M.Name] = Info.Body;
+            else {
+                Layout.MethodReferences[M.Name] = Info.Reference;
+                if (!Decl.Interface) Layout.Methods[M.Name] = Info.Body;
+            }
+        }
+        std::unordered_set<std::string> Implemented;
+        for (const auto& Name : Decl.Interfaces) {
+            if (!Implemented.insert(Name).second) Fail(Decl.At, "duplicate interface " + Name);
+            auto It = Types.find(Name);
+            if (It == Types.end() || !It->second.Ast->Interface) Fail(Decl.At, "expected interface");
+            Build(It->second);
+            for (const auto& [Key, Contract] : It->second.Methods) {
+                auto Actual = T.Methods.find(Key);
+                if (Actual == T.Methods.end() || Actual->second.Ast->Static ||
+                    !SameSignature(*Contract.Ast, *Actual->second.Ast)) Fail(Decl.At, "missing interface method " + Key);
+            }
+            Layout.Supertypes.push_back(Name);
+        }
+        T.State = Type::Ready;
+    }
+    bool Assignable(const std::string& Expected, const std::string& Actual) const {
+#ifdef FEATHER_ENABLE_FFI
+        if (Foreign::IsCallback(Expected) && Actual.starts_with("(")) return SameType(Foreign::CallbackScript(Expected), Actual);
+#endif
+        if ((Expected == "pointer" || Expected == "ByteBuffer") && Actual == "null") return true;
+        if ((Actual == "null" && Types.contains(Expected)) || Expected.empty() || Actual.empty() || SameType(Expected, Actual) || Expected == "dynamic") return true;
+        auto It = Types.find(Actual);
+        if (It == Types.end()) return false;
+        const auto& Parents = Program.Classes[It->second.Index].Supertypes;
+        return std::any_of(Parents.begin(), Parents.end(), [&](const auto& P){ return SameType(P, Expected); });
+    }
+    void Check(const Token& At, const std::string& Expected, const std::string& Actual) {
+        if (!Assignable(Expected, Actual)) Fail(At, "expected " + Expected + ", got " + Actual);
+    }
+    std::string Lookup(const std::string& Name) const {
+        for (auto S = Scopes.rbegin(); S != Scopes.rend(); ++S)
+            if (auto It = S->find(Name); It != S->end()) return It->second;
+        if (auto It = Globals.find(Name); It != Globals.end()) return It->second;
+        if (Types.contains(Name)) return "#" + Name;
+        if (auto It = Functions.find(Name); It != Functions.end()) return Signature(*It->second);
+        return {};
+    }
+    static std::string Signature(const FunctionAst& F) {
+        if (!Typed(F) || !F.RestType.empty()) return {};
+        FunctionType Type;
+        for (std::size_t I = 0; I < F.Parameters.size(); ++I) {
+            auto P = F.ParameterTypes[I].empty() ? "dynamic" : F.ParameterTypes[I];
+            bool Ref = F.ReferenceParameters.contains(F.Parameters[I]) ||
+                (I < F.AbiParameters.size() && F.AbiParameters[I].starts_with("byref "));
+            Type.Parameters.push_back(Ref ? "byref " + P : P);
+        }
+        Type.Result = F.ReturnType.empty() ? "dynamic" : F.ReturnType;
+        return Type.Text();
+    }
+    std::string CallSignature(Node& Call, const std::string& Name) {
+        auto Type = FunctionType::Parse(Name);
+        FunctionAst F;
+        for (const auto& P : Type.Parameters) {
+            auto Arg = std::to_string(F.Parameters.size());
+            F.Parameters.push_back(Arg);
+            if (P.starts_with("byref ")) F.ReferenceParameters.insert(Arg);
+            F.ParameterTypes.push_back(P.starts_with("byref ") ? P.substr(6) : P);
+            F.Defaults.emplace_back();
+        }
+        CheckArgs(Call, F);
+        return Type.Result;
+    }
+    void ValidateType(const Token& At, const std::string& Name, bool AllowVoid = false) const {
+        if (Name.starts_with("(")) {
+            auto Type = FunctionType::Parse(Name);
+            if (Type.Result.empty()) Fail(At, "invalid function type");
+            for (const auto& P : Type.Parameters) ValidateType(At, P.starts_with("byref ") ? P.substr(6) : P);
+            ValidateType(At, Type.Result, true);
+            return;
+        }
+#ifdef FEATHER_ENABLE_FFI
+        if (Foreign::IsCallback(Name) || Name == "pointer") return;
+#endif
+        if (Name.empty() || Name == "dynamic" || Name == "number" || Name == "byte" ||
+            Name == "string" || Name == "ByteBuffer" || Name == "bool" || Types.contains(Name) || (AllowVoid && Name == "void")) return;
+        Fail(At, "unknown type " + Name);
+    }
+    static bool Typed(const FunctionAst& F) {
+        return !F.ReturnType.empty() || std::any_of(F.ParameterTypes.begin(), F.ParameterTypes.end(),
+            [](const auto& Type){ return !Type.empty(); });
+    }
+    void CheckArgs(Node& Call, const FunctionAst& Method, std::size_t First = 1) {
+        auto N = Call.Children.size() - First;
+        if ((N > Method.Parameters.size() && Method.RestType.empty()) || (N < Method.Parameters.size() && !Method.Defaults[N]))
+            Fail(Call.At, "wrong argument count");
+        std::unordered_map<std::string, std::string> RefTypes;
+        for (std::size_t I = 0; I < N; ++I) {
+            auto& Arg = *Call.Children[I + First];
+            const auto Abi = I < Method.AbiParameters.size() ? Method.AbiParameters[I] : std::string{};
+            bool Ref = I < Method.Parameters.size() && Method.ReferenceParameters.contains(Method.Parameters[I]);
+            if ((Ref || Abi.starts_with("byref ")) != Arg.ByRef) Fail(Arg.At, "byref argument modifier mismatch");
+            if (Arg.ByRef) {
+                auto [It, New] = RefTypes.emplace(Arg.Name, Abi);
+                if (!New && It->second != Abi) Fail(Arg.At, "conflicting byref types for the same local");
+                if (!SameType(Method.ParameterTypes[I], Lookup(Arg.Name)))
+                    Fail(Arg.At, "byref requires a variable of type " + Method.ParameterTypes[I]);
+                Arg.CheckedRef = true;
+            }
+            auto Actual = Analyze(Arg);
+            auto& Expected = I < Method.Parameters.size() ? Method.ParameterTypes[I] : Method.RestType;
+            bool WidensByte = Method.NativeParameters && !Arg.ByRef && Expected == "number" && Actual == "byte";
+            if (!WidensByte && !(Actual == "null" && (Abi == "utf8z" || Abi == "utf16z")))
+                Check(Arg.At, Expected, Actual);
+#ifdef FEATHER_ENABLE_FFI
+            if (Abi != "intptr" && (Abi.starts_with("int") || Abi.starts_with("uint"))) {
+                bool Negative = Arg.Kind == NodeKind::Unary && Arg.At.Kind == TokenKind::Minus;
+                const auto& Literal = Negative ? *Arg.Children.front() : Arg;
+                if (Literal.Kind == NodeKind::Literal && Literal.Literal.IsNumeric()) {
+                    double V = Literal.Literal.AsNumber() * (Negative ? -1 : 1);
+                    bool Signed = Abi.starts_with("int");
+                    int Bits = std::stoi(Abi.substr(Signed ? 3 : 4));
+                    double Limit = static_cast<double>(std::uint64_t{1} << (Bits - Signed));
+                    if (std::trunc(V) != V || V < (Signed ? -Limit : 0) || V >= Limit)
+                        Fail(Arg.At, "integer outside " + Abi + " range");
+                }
+            }
+#endif
+        }
+    }
+    std::string CallResult(Node& N, const std::string& Target) {
+        if (auto It = Types.find(Target); It != Types.end()) {
+            auto Method = It->second.Methods.find("meta:call");
+            if (Method == It->second.Methods.end()) Fail(N.At, "class has no meta:call");
+            CheckArgs(N, *Method->second.Ast);
+            return Method->second.Ast->ReturnType;
+        }
+        if (Target.starts_with("(")) return CallSignature(N, Target);
+        if (!Target.empty()) Fail(N.At, "value is not callable");
+        for (std::size_t I = 1; I < N.Children.size(); ++I) Analyze(*N.Children[I]);
+        return {};
+    }
+    std::string Analyze(Node& N, bool Writing = false) {
+        DepthGuard Guard(Depth, N.At);
+        if (N.Kind == NodeKind::Literal) return LiteralType(N.Literal);
+        if (N.Kind == NodeKind::Name) {
+            if (N.Name == "this" && Lookup("this").empty()) Fail(N.At, "this requires an instance method");
+            if (TypeAliases.contains(N.Name) && !std::any_of(Scopes.begin(), Scopes.end(), [&](const auto& S) { return S.contains(N.Name); }))
+                Fail(N.At, "type alias used as a value: " + N.Name);
+            return Lookup(N.Name);
+        }
+        if (N.Kind == NodeKind::Cast) {
+            if (N.Type == "dynamic") Fail(N.At, "as requires a concrete type or interface");
+            ValidateType(N.At, N.Type);
+            auto Source = Analyze(*N.Children[0]);
+#ifdef FEATHER_ENABLE_FFI
+            if (Foreign::IsCallback(N.Type) && Source != "dynamic") Check(N.At, N.Type, Source);
+#endif
+            return N.Type;
+        }
+        if (N.Kind == NodeKind::Var) {
+            if (N.Name == "this" || N.Name == "dynamic" || Types.contains(N.Name)) Fail(N.At, "reserved variable name");
+            ValidateType(N.At, N.Type);
+            std::string Actual;
+            if (!N.Children.empty()) Actual = Analyze(*N.Children[0]);
+            if (!N.Type.empty() && N.Children.empty() && N.Type != "dynamic" && !Types.contains(N.Type)) {
+                auto Init = Make(NodeKind::Literal, N.At);
+                if (N.Type == "bool") Init->Literal = Value::Bool(false);
+                else if (N.Type == "number") Init->Literal = Value::Number(0);
+                else if (N.Type == "byte") Init->Literal = Value::Byte(0);
+                else if (N.Type == "string") Init->Literal = Value::String("");
+                else if (N.Type != "pointer" && N.Type != "ByteBuffer") Fail(N.At, "initializer required for " + N.Type);
+                Actual = N.Type;
+                N.Children.push_back(std::move(Init));
+            }
+            if (Scopes.empty() && ModuleAliases.contains(N.Name)) Actual = "module:" + N.Name;
+            Check(N.At, N.Type, Actual);
+            if (!N.Children.empty() && !N.Type.empty() && N.Type != "dynamic" &&
+                (Actual.empty() || (N.Type.starts_with("callback(") && N.Type != Actual)))
+                N.Children[0]->RequiredType = N.Type;
+            (Scopes.empty() ? Globals : Scopes.back())[N.Name] = N.Type.empty() ? (Actual == "null" ? std::string{} : Actual) : N.Type;
+            return {};
+        }
+        if (N.Kind == NodeKind::Block) {
+            Scopes.emplace_back();
+            for (auto& S : N.Children) Analyze(*S);
+            Scopes.pop_back();
+            return {};
+        }
+        if (N.Kind == NodeKind::Return) {
+            Check(N.At, ReturnType, N.Children.empty() ? "void" : Analyze(*N.Children[0]));
+            return {};
+        }
+        if (N.Kind == NodeKind::Assign) {
+            auto& Left = *N.Children[0];
+            auto Target = Analyze(Left, true);
+            if ((Left.Kind != NodeKind::Name && Left.Kind != NodeKind::Member) || Left.Name == "this" || Target.starts_with("#") || Target.starts_with("module:"))
+                Fail(Left.At, "invalid assignment target");
+            auto Value = Analyze(*N.Children[1]);
+            Check(N.At, Target, Value);
+            if ((Value.empty() || (Target.starts_with("callback(") && Value != Target)) && !Target.empty() && Target != "dynamic" && !Target.starts_with("&"))
+                N.Children[1]->RequiredType = Target;
+            return Value;
+        }
+        bool Call = N.Kind == NodeKind::Call;
+        if (Call && N.Children[0]->Kind == NodeKind::Name) {
+            auto& Name = N.Children[0]->Name;
+            auto Target = Lookup(Name);
+            if (Name == "import" && N.Children.size() == 2 && N.Children[1]->Kind != NodeKind::Literal) {
+                Analyze(*N.Children[1]); return "dynamic";
+            }
+            if (Target.starts_with("#")) {
+                auto& T = Types.at(Target.substr(1));
+                if (T.Ast->NativeModule || T.Ast->Interface || N.Children.size() != 1) Fail(N.At, "invalid constructor call");
+                if (T.Ast->Alias.empty()) { N.Kind = NodeKind::Construct; N.Index = T.Index; }
+                return T.Ast->At.Text;
+            }
+            if (Target == "dynamic" || Target.starts_with("&")) Fail(N.At, "explicit cast or Invoke required");
+            bool Shadowed = Globals.contains(Name) || std::any_of(Scopes.begin(), Scopes.end(), [&](const auto& S){ return S.contains(Name); });
+            if (!Shadowed && !Functions.contains(Name) && Name == "ByteBuffer") {
+                if (N.Children.size() != 2 || N.Children[1]->ByRef) Fail(N.At, "ByteBuffer expects one byte count");
+                auto Size = Analyze(*N.Children[1]);
+                if (Size != "byte") Check(N.At, "number", Size);
+                return "ByteBuffer";
+            }
+            if (auto F = Functions.find(Name); !Shadowed && F != Functions.end() && Typed(*F->second)) {
+                CheckArgs(N, *F->second);
+                return F->second->ReturnType;
+            }
+        }
+        Node* Member = Call ? N.Children[0].get() : &N;
+        if (Member->Kind == NodeKind::Member) {
+            auto Owner = Analyze(*Member->Children[0]);
+            if (Owner.starts_with("module:")) {
+                auto& Key = *Member->Children[1];
+                if (Key.Kind == NodeKind::Literal && Key.Literal.GetType() == ValueType::String) {
+                    auto Qualified = Owner.substr(7) + "." + Key.Literal.AsString();
+                    if (auto Fn = ImportedFunctions.find(Qualified); Fn != ImportedFunctions.end() && Typed(Fn->second)) {
+                        if (!Call) return Signature(Fn->second);
+                        CheckArgs(N, Fn->second);
+                        return Fn->second.ReturnType;
+                    }
+                    if (auto V = ImportedValues.find(Qualified); V != ImportedValues.end()) {
+                        if (Call) Fail(Key.At, "native constant is not callable");
+                        return V->second;
+                    }
+                    if (PublicTypes.contains(Qualified)) {
+                        if (!Call) return "#" + Qualified;
+                        auto& T = Types.at(Qualified);
+                        if (T.Ast->NativeModule || T.Ast->Interface || N.Children.size() != 1) Fail(N.At, "invalid constructor call");
+                        return Qualified;
+                    }
+                }
+            }
+            if (Owner == "dynamic") Fail(Member->At, "cast dynamic with as before member access");
+            bool Qualified = Owner.starts_with("#");
+            auto It = Types.find(Qualified ? Owner.substr(1) : Owner);
+            auto& Key = *Member->Children[1];
+            if (Owner == "ByteBuffer") {
+                if (Key.Kind != NodeKind::Literal || Key.Literal.GetType() != ValueType::String)
+                    Fail(Key.At, "ByteBuffer member requires a name");
+                const auto& Name = Key.Literal.AsString();
+                if (Name == "Length" && !Call) return "number";
+                if (Name == "ToString") return Call ? CallSignature(N, "()->string") : "()->string";
+                if (Name == "Get") {
+                    if (!Call) return "(number)->byte";
+                    if (N.Children.size() != 2 || N.Children[1]->ByRef) Fail(Key.At, "Get expects one byte index");
+                    auto Index = Analyze(*N.Children[1]);
+                    if (Index != "byte") Check(Key.At, "number", Index);
+                    return "byte";
+                }
+                Fail(Key.At, "unknown ByteBuffer member " + Name);
+            }
+            if (It != Types.end()) {
+                bool Known = Key.Kind == NodeKind::Literal && Key.Literal.GetType() == ValueType::String;
+                auto Name = Known ? Key.Literal.AsString() : std::string{};
+                if (Name.starts_with("meta:")) Fail(Key.At, "metamethods require operator syntax");
+                auto& T = It->second;
+                auto Method = T.Methods.find(Name);
+                if (Method == T.Methods.end()) {
+                    if (Qualified) Fail(Key.At, "unknown member " + Name);
+                    if (Known && T.Fields.contains(Name))
+                        return Call ? CallResult(N, T.Fields.at(Name)) : T.Fields.at(Name);
+                    auto Hook = T.Methods.find(Writing ? "meta:index_set" : "meta:index");
+                    if (Hook == T.Methods.end()) Fail(Key.At, "unknown member " + Name);
+                    const auto& F = *Hook->second.Ast;
+                    auto KeyType = Analyze(Key);
+                    Check(Key.At, F.ParameterTypes[0], KeyType);
+                    auto Result = Writing ? F.ParameterTypes[1] : F.ReturnType;
+                    // A runtime string key can select a field with a different type.
+                    if (!Known && (KeyType.empty() || KeyType == "string" || KeyType == "dynamic") &&
+                        std::any_of(T.Fields.begin(), T.Fields.end(),
+                            [&](const auto& Field) { return !SameType(Field.second, Result); }))
+                        Result = "dynamic";
+                    if (Writing) return Result;
+                    if (!Result.empty() && Result != "dynamic") Member->RequiredType = Result;
+                    return Call ? CallResult(N, Result) : Result;
+                }
+                auto& M = Method->second;
+                if (Writing) Fail(Key.At, "cannot assign to a method");
+                if (M.Ast->Static && !Qualified) Fail(Key.At, "static method requires class name");
+                if (!M.Ast->Static && Qualified && Call) Fail(Key.At, "member method requires Invoke");
+                if (!M.Ast->Static && !Qualified && !Call) Fail(Key.At, "use class name for method reference");
+                if (Call) CheckArgs(N, *M.Ast);
+                if (Call && !Qualified) {
+                    auto Receiver = std::move(Member->Children[0]);
+                    N.Children[0] = std::move(Receiver);
+                    N.Kind = NodeKind::VirtualCall; N.Name = Name;
+                } else if (!T.Ast->NativeModule) {
+                    Member->Kind = M.Ast->Static ? NodeKind::FunctionRef : NodeKind::MethodRef;
+                    Member->Index = M.Ast->Static ? M.Body : M.Reference;
+                }
+                return Call ? M.Ast->ReturnType : (M.Ast->Static ? Signature(*M.Ast) : "&" + M.Owner + "." + Name);
+            }
+            if (Owner.starts_with("&") && Key.Kind == NodeKind::Literal && Key.Literal.GetType() == ValueType::String) {
+                if (Key.Literal.AsString() != "Invoke") Fail(Key.At, "member method requires Invoke");
+                if (Call) {
+                    auto Dot = Owner.rfind('.');
+                    auto Declaring = Owner.substr(1, Dot - 1);
+                    const auto& Method = *Types.at(Declaring).Methods.at(Owner.substr(Dot + 1)).Ast;
+                    if (N.Children.size() < 2) Fail(Key.At, "Invoke requires a receiver");
+                    Check(Key.At, Declaring, Analyze(*N.Children[1]));
+                    CheckArgs(N, Method, 2);
+                    return Method.ReturnType;
+                }
+            }
+            Analyze(Key);
+            if (Call) for (std::size_t I = 1; I < N.Children.size(); ++I) Analyze(*N.Children[I]);
+            return {};
+        }
+        if (Call) {
+            auto Target = Analyze(*N.Children[0]);
+            if (Types.contains(Target)) return CallResult(N, Target);
+            if (Target.starts_with("callback(")) Fail(N.At, "native callback addresses can only be called by native code");
+            if (Target.starts_with("(")) return CallSignature(N, Target);
+            if (Target == "dynamic" || Target.starts_with("&")) Fail(N.At, "explicit cast or Invoke required");
+            for (std::size_t I = 1; I < N.Children.size(); ++I) Analyze(*N.Children[I]);
+            return {};
+        }
+        if (N.Kind == NodeKind::AnonymousFunction) {
+            auto Saved = std::move(Scopes);
+            auto Ret = ReturnType;
+            Body(*N.Function);
+            ReturnType = Ret;
+            Scopes = std::move(Saved);
+            return Signature(*N.Function);
+        }
+        if (N.Kind == NodeKind::Binary || N.Kind == NodeKind::Unary) {
+            auto Left = Analyze(*N.Children[0]);
+            auto Right = N.Children.size() == 2 ? Analyze(*N.Children[1]) : Left;
+            if (Left == "dynamic" || Right == "dynamic") Fail(N.At, "cast dynamic before applying an operator");
+            if (N.Operator == TokenKind::Equal || N.Operator == TokenKind::NotEqual || N.Operator == TokenKind::Less) return "bool";
+            if (Left == "number" && Right == "number") return "number";
+            if (N.Operator == TokenKind::Plus && Left == "string" && Right == "string") return "string";
+            return {};
+        }
+        for (auto& Child : N.Children) Analyze(*Child);
+        return N.Kind == NodeKind::Byte ? "byte" : "";
+    }
+    void Body(FunctionAst& F) {
+        ValidateType(F.At, F.ReturnType, true);
+        ValidateType(F.At, F.RestType);
+        for (std::size_t I = 0; I < F.ParameterTypes.size(); ++I) {
+            ValidateType(F.At, F.ParameterTypes[I]);
+            if (F.Defaults[I]) Check(F.At, F.ParameterTypes[I], LiteralType(*F.Defaults[I]));
+        }
+        ReturnType = F.ReturnType;
+        Scopes.emplace_back();
+        for (std::size_t I = 0; I < F.Parameters.size(); ++I) Scopes.back()[F.Parameters[I]] = F.ParameterTypes[I];
+        Analyze(*F.Body);
+        Scopes.pop_back();
+    }
+public:
+    ClassAnalysis(ProgramAst& Ast, Module& Program) : Ast(Ast), Program(Program) {}
+    void Import(const DeclarationResolver& Resolve) {
+        for (auto& S : Ast.Statements) {
+            if (S->Kind != NodeKind::Var || S->Children.empty()) continue;
+            const auto& Call = *S->Children[0];
+            if (Call.Kind != NodeKind::Call || Call.Children.size() != 2 ||
+                Call.Children[0]->Kind != NodeKind::Name || Call.Children[0]->Name != "import") continue;
+            const auto& Path = *Call.Children[1];
+            if (Path.Kind != NodeKind::Literal || Path.Literal.GetType() != ValueType::String) continue;
+            auto Dependency = Resolve(Path.Literal.AsString());
+            if (!Dependency) continue;
+            ModuleAliases.insert(S->Name);
+            auto Fingerprint = Module::Fingerprint(SerializeProgram(*Dependency));
+            const auto& Module = *Dependency->Program;
+            auto Qualify = [&](const std::string& Name) {
+                return MapTypeNames(Name, [&](const std::string& Part) {
+                    for (const auto& T : Module.Classes) if (T.Name == Part) return S->Name + "." + Part;
+                    return Part;
+                });
+            };
+            for (const auto& [Name, Type] : Dependency->NativeValueTypes)
+                ImportedValues.emplace(S->Name + "." + Name, Qualify(Type));
+            for (const auto& Name : Dependency->Exports) {
+                auto It = Dependency->Functions.find(Name);
+                if (It == Dependency->Functions.end()) continue;
+                const auto& Proto = *Module.Constants[It->second].Function;
+                auto& F = ImportedFunctions[S->Name + "." + Name];
+                F.NativeParameters = Dependency->NativeDeclaration;
+                F.RestType = Qualify(Proto.RestType); F.ReturnType = Qualify(Proto.ReturnType); F.Defaults = Proto.Defaults;
+                for (std::size_t I = 0; I < Proto.ParameterCount; ++I) {
+                    F.Parameters.push_back("arg" + std::to_string(I));
+                    auto Type = Proto.ParameterTypes.empty() ? "" : Qualify(Proto.ParameterTypes[I]);
+#ifdef FEATHER_ENABLE_FFI
+                    if (Type.starts_with("ffi ")) {
+                        auto Abi = Type.substr(4);
+                        F.AbiParameters.resize(Proto.ParameterCount);
+                        F.AbiParameters[I] = Abi;
+                        auto* Entry = Foreign::Lookup(Abi.starts_with("byref ") ? Abi.substr(6) : Abi);
+                        if (Foreign::IsCallback(Abi)) Type = Abi;
+                        else if (Entry) Type = Entry->Script;
+                        else Fail(S->At, "invalid imported ABI type");
+                    }
+#endif
+                    if (Type.starts_with("byref ")) { F.ReferenceParameters.insert(F.Parameters.back()); Type = Qualify(Type.substr(6)); }
+                    F.ParameterTypes.push_back(Type);
+                }
+            }
+            for (const auto& T : Module.Classes) {
+                if (Ast.Classes.size() >= 65536) Fail(S->At, "too many imported types");
+                auto& C = Ast.Classes.emplace_back();
+                C.At = S->At; C.At.Text = S->Name + "." + T.Name; C.Interface = T.Interface;
+                C.NativeModule = T.NativeModule;
+                C.Alias = S->Name; C.ImportedName = T.Name; C.Fingerprint = Fingerprint;
+                auto Origin = FileModulePath::FromUtf8(Path.Literal.AsString());
+                if (!T.NativeModule && !T.DefinitionPath.empty()) Origin = Origin.parent_path() / FileModulePath::FromUtf8(T.DefinitionPath);
+                if (Origin.extension() == ".fe" || Origin.extension() == ".fbc") Origin.replace_extension();
+                C.DefinitionPath = FileModulePath::ToUtf8(Origin.lexically_normal());
+                C.DefinitionName = T.DefinitionName.empty() ? T.Name : T.DefinitionName;
+                if (std::find(Dependency->Exports.begin(), Dependency->Exports.end(), T.Name) != Dependency->Exports.end())
+                    PublicTypes.insert(C.At.Text);
+                for (const auto& Name : T.Supertypes) C.ImportedSupers.push_back(Qualify(Name));
+                for (const auto& F : T.Fields) {
+                    auto Field = Make(NodeKind::Var, C.At); Field->Name = F.Name; Field->Type = Qualify(F.Type);
+                    auto Init = Make(NodeKind::Literal, C.At); Init->Literal = F.Default;
+                    Field->Children.push_back(std::move(Init)); C.Fields.push_back(std::move(Field));
+                }
+                for (const auto* Table : {&T.StaticMethods, &T.MethodReferences}) {
+                    bool Static = Table == &T.StaticMethods;
+                    for (const auto& [Name, Index] : *Table) {
+                        const auto& Proto = *Module.Constants[Index].Function;
+                        auto& M = C.Methods.emplace_back();
+                        M.NativeParameters = C.NativeModule.has_value();
+                        M.RestType = Qualify(Proto.RestType);
+                        M.At = C.At; M.Name = Name; M.Static = Static; M.ReturnType = Qualify(Proto.ReturnType);
+                        for (std::size_t I = Static ? 0 : 1; I < Proto.ParameterCount; ++I) {
+                            M.Parameters.push_back("arg" + std::to_string(I));
+                            M.ParameterTypes.push_back(Proto.ParameterTypes.empty() ? "" : Qualify(Proto.ParameterTypes[I]));
+                            auto& Type = M.ParameterTypes.back();
+                            if (Type.starts_with("byref ")) { M.ReferenceParameters.insert(M.Parameters.back()); Type = Qualify(Type.substr(6)); }
+                            M.Defaults.push_back(Proto.Defaults[I]);
+                        }
+                        if (!C.Interface && !C.NativeModule) C.ImportedBodies[Name] = Static ? Index : T.Methods.at(Name);
+                    }
+                }
+            }
+        }
+    }
+    void Run(ConstantIndices& Indices) {
+        for (const auto& Name : Ast.QualifiedTypeReferences)
+            if (!PublicTypes.contains(Name.Text)) Fail(Name, "type is not exported: " + Name.Text);
+        for (auto& C : Ast.Classes) {
+            auto Index = static_cast<std::uint32_t>(Program.Classes.size());
+            Types.emplace(C.At.Text, Type{&C, Index});
+            Program.Classes.push_back({C.At.Text, C.Interface});
+        }
+        for (auto& C : Ast.Classes) {
+            if (C.At.Text == "ByteBuffer" || C.At.Text == "this" || C.At.Text == "pointer" || C.At.Text == "dynamic" || C.At.Text == "number" ||
+                C.At.Text == "string" || C.At.Text == "bool" || C.At.Text == "void") Fail(C.At, "reserved type name");
+            for (auto& F : C.Fields) ValidateType(F->At, F->Type);
+            for (auto& M : C.Methods) {
+                for (auto& P : M.ParameterTypes) ValidateType(M.At, P);
+                ValidateType(M.At, M.ReturnType, true);
+            }
+        }
+        for (auto& [Name, Type] : Ast.Aliases) {
+            ValidateType(Name, Type, true);
+            TypeAliases.insert(Name.Text);
+        }
+        for (auto& [_, T] : Types) Build(T);
+        for (auto& F : Ast.Functions) Functions[F.Name] = &F;
+        for (auto& S : Ast.Statements) Analyze(*S);
+        for (auto& F : Ast.Functions) Body(F);
+        for (auto& C : Ast.Classes) {
+            if (C.Interface) continue;
+            for (auto& M : C.Methods) {
+                Scopes.emplace_back();
+                if (!M.Static) Scopes.back()["this"] = C.At.Text;
+                Body(M);
+                Scopes.pop_back();
+            }
+        }
+        for (auto& C : Ast.Classes) {
+            if (C.Interface) continue;
+            for (auto& M : C.Methods) {
+                auto Id = Types.at(C.At.Text).Methods.at(M.Name).Body;
+                if (!M.Static) {
+                    M.Parameters.insert(M.Parameters.begin(), "this"); M.ParameterTypes.insert(M.ParameterTypes.begin(), C.At.Text);
+                    M.Defaults.insert(M.Defaults.begin(), std::nullopt);
+                }
+                M.Name = C.At.Text + "." + M.Name;
+                Emitter::CompileFunction(Program, Indices, M, *Program.Constants[Id].Function);
+            }
+        }
+        for (auto& [Id, Wrapper] : Wrappers)
+            Emitter::CompileFunction(Program, Indices, Wrapper, *Program.Constants[Id].Function);
+    }
+};

@@ -1,3 +1,4 @@
+#include <Feather/NativeModule.hpp>
 #include "Render2D.hpp"
 #include <Feather/Utf8.hpp>
 
@@ -16,38 +17,6 @@
 namespace Feather {
 namespace {
 
-
-using Method = std::function<Value(const std::vector<Value>&)>;
-
-class Function final : public NativeObject {
-public:
-    Function(NativeObjectType& Type, Method Body)
-        : NativeObject(Type), Body(std::move(Body)) {}
-    ObjectType GetObjectType() const override { return ObjectType::Host; }
-    bool IsCallable() const override { return true; }
-    Value Call(const std::vector<Value>& Arguments) override {
-        try { return Body(Arguments); }
-        catch (const std::exception& Failure) { return Value::Error(Failure.what()); }
-    }
-private:
-    Method Body;
-};
-
-class Namespace final : public NativeObject {
-public:
-    explicit Namespace(NativeObjectType& Type) : NativeObject(Type) {}
-    ObjectType GetObjectType() const override { return ObjectType::Host; }
-    void Add(std::string Name, Value Input) {
-        Members.emplace(std::move(Name), std::move(Input));
-    }
-    Value GetMember(const Value& Key) override {
-        if (Key.GetType() != ValueType::String) return Value::Error("member name must be a string");
-        auto Found = Members.find(Key.AsString());
-        return Found == Members.end() ? Value::Error("unknown render2d member") : Found->second;
-    }
-private:
-    std::unordered_map<std::string, Value> Members;
-};
 
 struct LibraryState {
     LibraryState(Vm& InputMachine, std::shared_ptr<Render2DHost> InputHost)
@@ -76,7 +45,7 @@ float FiniteFloat(const Value& Input, const char* Name) {
     return static_cast<float>(Input.AsNumber());
 }
 
-Render2DColor Color(const std::vector<Value>& A, std::size_t At) {
+Render2DColor Color(std::span<const Value> A, std::size_t At) {
     Render2DColor Result{FiniteFloat(A[At], "red"), FiniteFloat(A[At + 1], "green"),
                          FiniteFloat(A[At + 2], "blue"), FiniteFloat(A[At + 3], "alpha")};
     if (Result.Red < 0 || Result.Red > 1 || Result.Green < 0 || Result.Green > 1 ||
@@ -131,11 +100,11 @@ std::string NormalizeResourcePath(std::string_view Input) {
     return Result;
 }
 
-class ContextObject final : public NativeObject {
+class ContextObject final : public NativeClassInstance {
 public:
     ContextObject(NativeObjectType& Type, std::shared_ptr<LibraryState> State,
                   std::uint64_t Id, Render2DConfig Config, bool WasOpen)
-        : NativeObject(Type), State(std::move(State)), Id(Id), Options(std::move(Config)),
+        : NativeClassInstance(static_cast<NativeClassBase&>(Type)), State(std::move(State)), Id(Id), Options(std::move(Config)),
           ShouldOpen(WasOpen) {}
     ~ContextObject() override { CloseNoThrow(); }
     ObjectType GetObjectType() const override { return ObjectType::Host; }
@@ -185,10 +154,9 @@ private:
     std::shared_ptr<Render2DContext> Backend;
 };
 
-class ContextType final : public NativeObjectType {
+class ContextType final : public NativeClassBase {
 public:
-    ContextType(Vm& Machine, std::shared_ptr<LibraryState> State)
-        : NativeObjectType(Machine, Render2DModuleGuid, "RenderContext"), State(std::move(State)) {}
+    using NativeClassBase::NativeClassBase;
     std::shared_ptr<ContextObject> Create(Render2DConfig Config, bool OpenNow) {
         auto Id = State->NextContextId;
         if (Id == std::numeric_limits<std::uint64_t>::max())
@@ -199,15 +167,14 @@ public:
         return Result;
     }
 
-private:
     std::shared_ptr<LibraryState> State;
 };
 
 template<class BackendResource>
-class ResourceObject final : public NativeObject {
+class ResourceObject final : public NativeClassInstance {
 public:
     ResourceObject(NativeObjectType& Type, std::uint64_t ContextId, std::string Path)
-        : NativeObject(Type), ContextId(ContextId), Path(std::move(Path)) {}
+        : NativeClassInstance(static_cast<NativeClassBase&>(Type)), ContextId(ContextId), Path(std::move(Path)) {}
     ObjectType GetObjectType() const override { return ObjectType::Host; }
     std::uint64_t GetContextId() const { return ContextId; }
     const std::string& GetPath() const { return Path; }
@@ -219,10 +186,9 @@ private:
 };
 
 template<class BackendResource>
-class ResourceType final : public NativeObjectType {
+class ResourceType final : public NativeClassBase {
 public:
-    ResourceType(Vm& Machine, std::string Name)
-        : NativeObjectType(Machine, Render2DModuleGuid, std::move(Name)) {}
+    using NativeClassBase::NativeClassBase;
     std::shared_ptr<ResourceObject<BackendResource>> Create(std::uint64_t ContextId,
                                                              std::string Path) {
         return CreateObject<ResourceObject<BackendResource>>(ContextId, std::move(Path));
@@ -252,70 +218,87 @@ Resource& ResourceArgument(const Value& Input, std::uint64_t ContextId, const ch
     return *Result;
 }
 
-Value MetricsValue(Vm& Machine, const Render2DWindowMetrics& M) {
-    auto* Result = Machine.CreateScriptObject();
-    auto Number = [&](const char* Name, double N) { Result->SetRaw(Value::String(Name), Value::Number(N)); };
-    Number("WindowWidth", M.WindowWidth); Number("WindowHeight", M.WindowHeight);
-    Number("PixelWidth", M.PixelWidth); Number("PixelHeight", M.PixelHeight);
-    Number("PixelDensity", M.PixelDensity); Number("DisplayScale", M.DisplayScale);
-    Result->SetRaw(Value::String("Minimized"), Value::Bool(M.Minimized));
-    return Value::FromScript(Result);
-}
-Value EventValue(Vm& Machine, const std::optional<Render2DEvent>& Event) {
-    if (!Event) return {};
-    auto* Result = Machine.CreateScriptObject();
-    Result->SetRaw(Value::String("Type"), Value::String(Event->Type));
-    auto Root = Machine.AddToRoot(Value::FromScript(Result));
-    if (Event->Metrics) Result->SetRaw(Value::String("Metrics"), MetricsValue(Machine, *Event->Metrics));
-    if (!Event->Key.empty()) Result->SetRaw(Value::String("Key"), Value::String(Event->Key));
-    if (Event->Type == "PointerDown" || Event->Type == "PointerUp" || Event->Type == "PointerMove") {
-        Result->SetRaw(Value::String("X"), Value::Number(Event->X));
-        Result->SetRaw(Value::String("Y"), Value::Number(Event->Y));
-        Result->SetRaw(Value::String("WindowX"), Value::Number(Event->WindowX));
-        Result->SetRaw(Value::String("WindowY"), Value::Number(Event->WindowY));
-        Result->SetRaw(Value::String("InsideViewport"), Value::Bool(Event->InsideViewport));
-        Result->SetRaw(Value::String("Button"), Value::Number(Event->Button));
-    }
-    return Value::FromScript(Result);
-}
+struct EventSnapshot {
+    Render2DEvent Event;
+    Value Metrics;
+};
 
 } // namespace
 
-Render2DLibrary::Render2DLibrary(Vm& Machine, std::shared_ptr<Render2DHost> Host) {
+void InitRender2D(Vm& Machine, std::shared_ptr<Render2DHost> Host) {
     if (!Host) throw std::invalid_argument("render2d requires a host backend");
-    auto State = std::make_shared<LibraryState>(Machine, std::move(Host));
-    Shared = State;
-    auto& Contexts = Machine.CreateNativeObjectType<ContextType>(State);
-    auto& Textures = Machine.CreateNativeObjectType<ResourceType<Render2DTexture>>("Texture");
-    auto& Fonts = Machine.CreateNativeObjectType<ResourceType<Render2DFont>>("Font");
-    auto& ModuleType = Machine.CreateNativeObjectType<NativeSingletonType>(
-        Render2DModuleGuid, "Module");
-    auto Module = ModuleType.Create<Namespace>();
-    auto Add = [&](std::string Name, Method Body) {
-        auto TypeName = Name;
-        auto& Type = Machine.CreateNativeObjectType<NativeSingletonType>(
-            Render2DModuleGuid, std::move(TypeName));
-        Module->Add(std::move(Name), Value::FromObject(Type.Create<Function>(std::move(Body))));
-    };
+    auto& Contexts = static_cast<ContextType&>(*Machine.FindNativeObjectType({Render2DModuleGuid, "RenderContext"}));
+    Contexts.State = std::make_shared<LibraryState>(Machine, std::move(Host));
+}
+void ExportRender2D(NativeRegistry& Registry) {
+    using T = NativeValueType;
+    auto Context = Registry.ResourceClass<ContextType>("RenderContext");
+    auto Texture = Registry.ResourceClass<ResourceType<Render2DTexture>>("Texture");
+    auto Font = Registry.ResourceClass<ResourceType<Render2DFont>>("Font");
+    auto Metrics = Registry.Class<Render2DWindowMetrics>("WindowMetrics");
+    Metrics.Property("WindowWidth", T::Number, [](const Render2DWindowMetrics& M) { return Value::Number(M.WindowWidth); });
+    Metrics.Property("WindowHeight", T::Number, [](const Render2DWindowMetrics& M) { return Value::Number(M.WindowHeight); });
+    Metrics.Property("PixelWidth", T::Number, [](const Render2DWindowMetrics& M) { return Value::Number(M.PixelWidth); });
+    Metrics.Property("PixelHeight", T::Number, [](const Render2DWindowMetrics& M) { return Value::Number(M.PixelHeight); });
+    Metrics.Property("PixelDensity", T::Number, [](const Render2DWindowMetrics& M) { return Value::Number(M.PixelDensity); });
+    Metrics.Property("DisplayScale", T::Number, [](const Render2DWindowMetrics& M) { return Value::Number(M.DisplayScale); });
+    Metrics.Property("Minimized", T::Bool, [](const Render2DWindowMetrics& M) { return Value::Bool(M.Minimized); });
+    auto Base = Registry.Class<EventSnapshot>("EventBase");
+    Base.Property("Type", T::String, [](const EventSnapshot& E) { return Value::String(E.Event.Type); });
+    auto Mouse = Registry.DerivedClass("MouseEvent", Base.Key);
+    Mouse.Property("X", T::Number, [](const EventSnapshot& E) { return Value::Number(E.Event.X); });
+    Mouse.Property("Y", T::Number, [](const EventSnapshot& E) { return Value::Number(E.Event.Y); });
+    Mouse.Property("WindowX", T::Number, [](const EventSnapshot& E) { return Value::Number(E.Event.WindowX); });
+    Mouse.Property("WindowY", T::Number, [](const EventSnapshot& E) { return Value::Number(E.Event.WindowY); });
+    Mouse.Property("InsideViewport", T::Bool, [](const EventSnapshot& E) { return Value::Bool(E.Event.InsideViewport); });
+    Mouse.Property("Button", T::Number, [](const EventSnapshot& E) { return Value::Number(E.Event.Button); });
+    auto Key = Registry.DerivedClass("KeyEvent", Base.Key);
+    Key.Property("Key", T::String, [](const EventSnapshot& E) { return Value::String(E.Event.Key); });
+    auto Window = Registry.DerivedClass("WindowEvent", Base.Key);
+    Window.Property("Metrics", Metrics.Key.Id, [](const EventSnapshot& E) { return E.Metrics; });
 
-    Add("CreateRenderContext", [&Contexts](const std::vector<Value>& A) {
+    auto EventValue = [Base = Base.Key, Mouse = Mouse.Key, Key = Key.Key, Window = Window.Key,
+                       Metrics = Metrics.Key](Vm& Machine, std::optional<Render2DEvent> Input) -> Value {
+        if (!Input) return {};
+        EventSnapshot Snapshot{std::move(*Input), {}};
+        const auto& Type = Snapshot.Event.Type;
+        auto Class = Base;
+        if (Type == "PointerDown" || Type == "PointerUp" || Type == "PointerMove")
+            Class = Mouse;
+        else if (Type == "KeyDown" || Type == "KeyUp")
+            Class = Key;
+        else if (Type == "WindowResized" || Type == "PixelSizeChanged" || Type == "DisplayScaleChanged" ||
+                 Type == "Minimized" || Type == "Restored") {
+            Class = Window;
+            if (Snapshot.Event.Metrics) Snapshot.Metrics = Metrics.In(Machine).New(*Snapshot.Event.Metrics);
+        }
+        return Class.In(Machine).New(std::move(Snapshot));
+    };
+    Registry.Function("CreateRenderContext", {Context, {{"config", T::Dynamic}}}, [](NativeCallFrame& Frame) {
+        auto A = Frame.Arguments();
+        auto& Contexts = static_cast<ContextType&>(*Frame.Machine().FindNativeObjectType({Render2DModuleGuid, "RenderContext"}));
         if (A.size() != 1) return Value::Error("CreateRenderContext expects one config object");
         return Value::FromObject(Contexts.Create(Config(A[0]), true));
     });
-    Add("Close", [](const std::vector<Value>& A) {
+    Registry.Function("Close", {T::Bool, {{"context", Context}}}, [](NativeCallFrame& Frame) {
+        auto A = Frame.Arguments();
         if (A.size() != 1) return Value::Error("Close expects one RenderContext");
         ContextArgument(A[0]).Close();
         return Value::Bool(true);
     });
-    Add("IsOpen", [](const std::vector<Value>& A) {
+    Registry.Function("IsOpen", {T::Bool, {{"context", Context}}}, [](NativeCallFrame& Frame) {
+        auto A = Frame.Arguments();
         if (A.size() != 1) return Value::Error("IsOpen expects one RenderContext");
         return Value::Bool(ContextArgument(A[0]).IsOpen());
     });
-    Add("GetWindowMetrics", [State](const std::vector<Value>& A) {
+    Registry.Function("GetWindowMetrics", {Metrics.Key.Id, {{"context", Context}}}, [Metrics = Metrics.Key](NativeCallFrame& Frame) {
+        auto A = Frame.Arguments();
+        auto& Machine = Frame.Machine();
         if (A.size() != 1) return Value::Error("GetWindowMetrics expects context");
-        return MetricsValue(State->Machine, ContextArgument(A[0]).RequireOpen().GetWindowMetrics());
+        return Metrics.In(Machine).New(ContextArgument(A[0]).RequireOpen().GetWindowMetrics());
     });
-    Add("SetViewport", [](const std::vector<Value>& A) {
+    Registry.Function("SetViewport", {T::Void, {{"context", Context}, {"xOrNull", T::Dynamic}}, NativeParameter{"rectangle", T::Number}}, [](NativeCallFrame& Frame) {
+        auto A = Frame.Arguments();
         if (A.size() != 2 && A.size() != 5) return Value::Error("SetViewport expects context, null or x,y,width,height");
         auto& Context = ContextArgument(A[0]);
         if (Context.IsFrameOpen()) return Value::Error("SetViewport must precede BeginRender");
@@ -331,34 +314,42 @@ Render2DLibrary::Render2DLibrary(Vm& Machine, std::shared_ptr<Render2DHost> Host
         Context.RequireOpen().SetViewport(View);
         return Value{};
     });
-    Add("WindowToCanvas", [State](const std::vector<Value>& A) {
+    Registry.Function("WindowToCanvas", {T::Unspecified, {{"context", Context}, {"x", T::Number}, {"y", T::Number}}}, [](NativeCallFrame& Frame) {
+        auto A = Frame.Arguments();
+        auto& Machine = Frame.Machine();
         if (A.size() != 3) return Value::Error("WindowToCanvas expects context,x,y");
         auto P = ContextArgument(A[0]).RequireOpen().WindowToCanvas(
             FiniteFloat(A[1], "x"), FiniteFloat(A[2], "y"));
-        auto* Result = State->Machine.CreateScriptObject();
+        auto* Result = Machine.CreateScriptObject();
         Result->SetRaw(Value::String("X"), Value::Number(P.X));
         Result->SetRaw(Value::String("Y"), Value::Number(P.Y));
         Result->SetRaw(Value::String("InsideViewport"), Value::Bool(P.Inside));
         return Value::FromScript(Result);
     });
-    Add("LoadTexture", [&Textures](const std::vector<Value>& A) {
+    Registry.Function("LoadTexture", {Texture, {{"context", Context}, {"path", T::String}}}, [](NativeCallFrame& Frame) {
+        auto A = Frame.Arguments();
+        auto& Textures = static_cast<ResourceType<Render2DTexture>&>(*Frame.Machine().FindNativeObjectType({Render2DModuleGuid, "Texture"}));
         if (A.size() != 2 || A[1].GetType() != ValueType::String)
             return Value::Error("LoadTexture expects RenderContext and path");
         auto& Context = ContextArgument(A[0]); Context.RequireOpen();
         return Value::FromObject(Textures.Create(Context.GetId(), NormalizeResourcePath(A[1].AsString())));
     });
-    Add("LoadFont", [&Fonts](const std::vector<Value>& A) {
+    Registry.Function("LoadFont", {Font, {{"context", Context}, {"path", T::String}}}, [](NativeCallFrame& Frame) {
+        auto A = Frame.Arguments();
+        auto& Fonts = static_cast<ResourceType<Render2DFont>&>(*Frame.Machine().FindNativeObjectType({Render2DModuleGuid, "Font"}));
         if (A.size() != 2 || A[1].GetType() != ValueType::String)
             return Value::Error("LoadFont expects RenderContext and path");
         auto& Context = ContextArgument(A[0]); Context.RequireOpen();
         return Value::FromObject(Fonts.Create(Context.GetId(), NormalizeResourcePath(A[1].AsString())));
     });
-    Add("BeginRender", [](const std::vector<Value>& A) {
+    Registry.Function("BeginRender", {T::Bool, {{"context", Context}, {"r", T::Number}, {"g", T::Number}, {"b", T::Number}, {"a", T::Number}}}, [](NativeCallFrame& Frame) {
+        auto A = Frame.Arguments();
         if (A.size() != 5) return Value::Error("BeginRender expects context and RGBA");
         ContextArgument(A[0]).Begin(Color(A, 1));
         return Value::Bool(true);
     });
-    Add("DrawTexture", [](const std::vector<Value>& A) {
+    Registry.Function("DrawTexture", {T::Bool, {{"context", Context}, {"texture", Texture}, {"x", T::Number}, {"y", T::Number}, {"width", T::Number}, {"height", T::Number}, {"r", T::Number}, {"g", T::Number}, {"b", T::Number}, {"a", T::Number}}}, [](NativeCallFrame& Frame) {
+        auto A = Frame.Arguments();
         if (A.size() != 10) return Value::Error("DrawTexture expects context, texture, rectangle, and RGBA");
         auto& Context = ContextArgument(A[0]);
         if (!Context.IsFrameOpen()) return Value::Error("DrawTexture requires an open render frame");
@@ -370,7 +361,8 @@ Render2DLibrary::Render2DLibrary(Vm& Machine, std::shared_ptr<Render2DHost> Host
         Context.RequireOpen().DrawTexture(*Loaded, Rect, Color(A, 6));
         return Value::Bool(true);
     });
-    Add("DrawLine", [](const std::vector<Value>& A) {
+    Registry.Function("DrawLine", {T::Bool, {{"context", Context}, {"x1", T::Number}, {"y1", T::Number}, {"x2", T::Number}, {"y2", T::Number}, {"width", T::Number}, {"r", T::Number}, {"g", T::Number}, {"b", T::Number}, {"a", T::Number}}}, [](NativeCallFrame& Frame) {
+        auto A = Frame.Arguments();
         if (A.size() != 10) return Value::Error("DrawLine expects context, x1,y1,x2,y2,width, and RGBA");
         auto& Context = ContextArgument(A[0]);
         if (!Context.IsFrameOpen()) return Value::Error("DrawLine requires an open render frame");
@@ -381,7 +373,8 @@ Render2DLibrary::Render2DLibrary(Vm& Machine, std::shared_ptr<Render2DHost> Host
         Context.RequireOpen().DrawLine(X1, Y1, X2, Y2, Width, Color(A, 6));
         return Value::Bool(true);
     });
-    Add("DrawText", [](const std::vector<Value>& A) {
+    Registry.Function("DrawText", {T::Bool, {{"context", Context}, {"font", Font}, {"text", T::String}, {"x", T::Number}, {"y", T::Number}, {"size", T::Number}, {"r", T::Number}, {"g", T::Number}, {"b", T::Number}, {"a", T::Number}}}, [](NativeCallFrame& Frame) {
+        auto A = Frame.Arguments();
         if (A.size() != 10 || A[2].GetType() != ValueType::String)
             return Value::Error("DrawText expects context, font, text, position, size, and RGBA");
         auto& Context = ContextArgument(A[0]);
@@ -395,12 +388,15 @@ Render2DLibrary::Render2DLibrary(Vm& Machine, std::shared_ptr<Render2DHost> Host
             FiniteFloat(A[4], "y"), Size, Color(A, 6));
         return Value::Bool(true);
     });
-    Add("EndRender", [](const std::vector<Value>& A) {
+    Registry.Function("EndRender", {T::Bool, {{"context", Context}}}, [](NativeCallFrame& Frame) {
+        auto A = Frame.Arguments();
         if (A.size() != 1) return Value::Error("EndRender expects one RenderContext");
         ContextArgument(A[0]).End();
         return Value::Bool(true);
     });
-    Add("MeasureText", [State](const std::vector<Value>& A) {
+    Registry.Function("MeasureText", {T::Unspecified, {{"context", Context}, {"font", Font}, {"text", T::String}, {"size", T::Number}}}, [](NativeCallFrame& Frame) {
+        auto A = Frame.Arguments();
+        auto& Machine = Frame.Machine();
         if (A.size() != 4 || A[2].GetType() != ValueType::String)
             return Value::Error("MeasureText expects context, font, text, size");
         auto& Context = ContextArgument(A[0]); Context.RequireOpen();
@@ -410,14 +406,15 @@ Render2DLibrary::Render2DLibrary(Vm& Machine, std::shared_ptr<Render2DHost> Host
         auto Size = FiniteFloat(A[3], "size");
         if (Size <= 0) return Value::Error("text size must be positive");
         auto M = Context.RequireOpen().MeasureText(*Loaded, A[2].AsString(), Size);
-        auto* Result = State->Machine.CreateScriptObject();
+        auto* Result = Machine.CreateScriptObject();
         Result->SetRaw(Value::String("Width"), Value::Number(M.Width));
         Result->SetRaw(Value::String("Height"), Value::Number(M.Height));
         Result->SetRaw(Value::String("Baseline"), Value::Number(M.Baseline));
         Result->SetRaw(Value::String("LineHeight"), Value::Number(M.LineHeight));
         return Value::FromScript(Result);
     });
-    Add("FillRect", [](const std::vector<Value>& A) {
+    Registry.Function("FillRect", {T::Bool, {{"context", Context}, {"x", T::Number}, {"y", T::Number}, {"width", T::Number}, {"height", T::Number}, {"r", T::Number}, {"g", T::Number}, {"b", T::Number}, {"a", T::Number}}}, [](NativeCallFrame& Frame) {
+        auto A = Frame.Arguments();
         if (A.size() != 9) return Value::Error("FillRect expects context, rectangle, RGBA");
         auto& Context = ContextArgument(A[0]);
         if (!Context.IsFrameOpen()) return Value::Error("FillRect requires an open render frame");
@@ -427,7 +424,8 @@ Render2DLibrary::Render2DLibrary(Vm& Machine, std::shared_ptr<Render2DHost> Host
         Context.RequireOpen().FillRect(Rect, Color(A, 5));
         return Value::Bool(true);
     });
-    Add("SetClipRect", [](const std::vector<Value>& A) {
+    Registry.Function("SetClipRect", {T::Bool, {{"context", Context}, {"xOrNull", T::Dynamic}}, NativeParameter{"rectangle", T::Number}}, [](NativeCallFrame& Frame) {
+        auto A = Frame.Arguments();
         if (A.size() != 2 && A.size() != 5) return Value::Error("SetClipRect expects context, null or rectangle");
         auto& Context = ContextArgument(A[0]);
         if (!Context.IsFrameOpen()) return Value::Error("SetClipRect requires an open render frame");
@@ -442,25 +440,36 @@ Render2DLibrary::Render2DLibrary(Vm& Machine, std::shared_ptr<Render2DHost> Host
         Context.RequireOpen().SetClipRect(Rect);
         return Value::Bool(true);
     });
-    Add("CaptureMouse", [](const std::vector<Value>& A) {
+    Registry.Function("CaptureMouse", {T::Bool, {{"context", Context}, {"capture", T::Bool}}}, [](NativeCallFrame& Frame) {
+        auto A = Frame.Arguments();
         if (A.size() != 2 || A[1].GetType() != ValueType::Bool)
             return Value::Error("CaptureMouse expects context, bool");
         ContextArgument(A[0]).RequireOpen().CaptureMouse(A[1].AsBool());
         return Value::Bool(true);
     });
-    Add("PollEvent", [State](const std::vector<Value>& A) {
+    Registry.Function("PollEvent", {Base.Key.Id, {{"context", Context}}}, [EventValue](NativeCallFrame& Frame) {
+        auto A = Frame.Arguments();
+        auto& Machine = Frame.Machine();
         if (A.size() != 1) return Value::Error("PollEvent expects one RenderContext");
-        return EventValue(State->Machine, ContextArgument(A[0]).RequireOpen().PollEvent());
+        return EventValue(Machine, ContextArgument(A[0]).RequireOpen().PollEvent());
     });
-    Add("WaitEvent", [State](const std::vector<Value>& A) {
+    Registry.Function("WaitEvent", {Base.Key.Id, {{"context", Context}, {"timeoutMs", T::Number}}}, [EventValue](NativeCallFrame& Frame) {
+        auto A = Frame.Arguments();
+        auto& Machine = Frame.Machine();
         std::uint32_t Timeout = 0;
         if (A.size() != 2 || !ExactInteger(A[1], Timeout, 0,
                 static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())))
             return Value::Error("WaitEvent expects RenderContext and a non-negative integer timeout");
-        return EventValue(State->Machine, ContextArgument(A[0]).RequireOpen().WaitEvent(
+        return EventValue(Machine, ContextArgument(A[0]).RequireOpen().WaitEvent(
             static_cast<std::int32_t>(Timeout)));
     });
-    ModuleObject = std::move(Module);
+}
+
+Render2DLibrary::Render2DLibrary(Vm& Machine, std::shared_ptr<Render2DHost> Host) {
+    NativeRegistry Registry(Render2DModuleGuid, "render2d");
+    ExportRender2D(Registry);
+    ModuleObject = Registry.Install(Machine).AsNativeObject();
+    InitRender2D(Machine, std::move(Host));
 }
 
 Render2DLibrary::~Render2DLibrary() = default;

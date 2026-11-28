@@ -26,13 +26,14 @@ class ByteBuffer final : public ByteBufferView {
 public:
     ByteBuffer(NativeObjectType& Type, std::string Input,
                BufferMethodType* InputMethodType)
-        : ByteBufferView(Type), Bytes(std::make_shared<const std::string>(std::move(Input))),
+        : ByteBufferView(Type), Bytes(std::make_shared<std::string>(std::move(Input))),
           MethodType(InputMethodType) {}
     ObjectType GetObjectType() const override { return ObjectType::Host; }
     const std::string& Data() const { return *Bytes; }
+    std::span<char> WritableBytes() override { return {Bytes->data(), Bytes->size()}; }
     Value GetMember(const Value& Key) override;
 private:
-    std::shared_ptr<const std::string> Bytes;
+    std::shared_ptr<std::string> Bytes;
     BufferMethodType* MethodType = nullptr;
 };
 
@@ -40,7 +41,7 @@ enum class BufferOperation : std::uint8_t { ToString, Get };
 
 class BufferMethod final : public NativeObject {
 public:
-    BufferMethod(NativeObjectType& Type, std::shared_ptr<const std::string> Bytes,
+    BufferMethod(NativeObjectType& Type, std::shared_ptr<std::string> Bytes,
                  BufferOperation Operation)
         : NativeObject(Type), Bytes(std::move(Bytes)), Operation(Operation) {}
     ObjectType GetObjectType() const override { return ObjectType::Host; }
@@ -59,7 +60,7 @@ public:
     const std::string& Data() const { return *Bytes; }
     BufferOperation GetOperation() const { return Operation; }
 private:
-    std::shared_ptr<const std::string> Bytes;
+    std::shared_ptr<std::string> Bytes;
     BufferOperation Operation;
 };
 
@@ -67,7 +68,7 @@ class BufferMethodType final : public NativeObjectType {
 public:
     explicit BufferMethodType(Vm& Machine)
         : NativeObjectType(Machine, Guid, MethodName) {}
-    std::shared_ptr<BufferMethod> Create(std::shared_ptr<const std::string> Bytes,
+    std::shared_ptr<BufferMethod> Create(std::shared_ptr<std::string> Bytes,
                                          BufferOperation Operation) {
         return CreateObject<BufferMethod>(std::move(Bytes), Operation);
     }

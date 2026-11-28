@@ -3,7 +3,7 @@
 const fs = require('node:fs');
 const vscode = require('vscode');
 const { FeatherDebugSession } = require('./src/session');
-const { completionModel } = require('./src/completion');
+const { registerLanguage } = require('./src/language');
 const { finalizeConfiguration } = require('./src/configuration');
 
 class InlineAdapter {
@@ -55,46 +55,14 @@ class AdapterFactory {
   }
 }
 
-function completionItems(document) {
-  const model = completionModel(document.getText());
-  const items = [];
-  for (const entry of model.keywords) {
-    const item = new vscode.CompletionItem(entry.name, vscode.CompletionItemKind.Keyword);
-    item.detail = entry.detail;
-    items.push(item);
-  }
-  for (const entry of model.builtins) {
-    const item = new vscode.CompletionItem(entry.name, vscode.CompletionItemKind.Function);
-    item.detail = entry.detail;
-    items.push(item);
-  }
-  for (const entry of model.snippets) {
-    const item = new vscode.CompletionItem(entry.name, vscode.CompletionItemKind.Snippet);
-    item.detail = entry.detail;
-    item.insertText = new vscode.SnippetString(entry.insertText);
-    item.sortText = `0-${entry.name}`;
-    items.push(item);
-  }
-  for (const entry of model.symbols) {
-    const kind = entry.kind === 'function'
-      ? vscode.CompletionItemKind.Function : vscode.CompletionItemKind.Variable;
-    const item = new vscode.CompletionItem(entry.name, kind);
-    item.detail = entry.detail;
-    items.push(item);
-  }
-  return items;
-}
-
 function activate(context) {
+  registerLanguage(vscode, context);
   context.subscriptions.push(
     vscode.debug.registerDebugConfigurationProvider('feather', new ConfigurationProvider()),
-    vscode.debug.registerDebugAdapterDescriptorFactory('feather', new AdapterFactory()),
-    vscode.languages.registerCompletionItemProvider('feather', {
-      provideCompletionItems(document) { return completionItems(document); }
-    })
+    vscode.debug.registerDebugAdapterDescriptorFactory('feather', new AdapterFactory())
   );
 }
 
 function deactivate() {}
 
-module.exports = { activate, deactivate, completionItems };
+module.exports = { activate, deactivate };

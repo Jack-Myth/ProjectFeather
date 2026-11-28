@@ -1,3 +1,4 @@
+#include <Feather/NativeModule.hpp>
 #include "Network.hpp"
 #include "Platform.hpp"
 #include <Feather/ByteBuffer.hpp>
@@ -12,33 +13,7 @@
 namespace Feather {
 namespace {
 namespace Net = NetworkPlatform;
-using Method = std::function<Value(const std::vector<Value>&)>;
-class Function final : public NativeObject {
-public:
-    Function(NativeObjectType& Type, Method Body) : NativeObject(Type), Body(std::move(Body)) {}
-    ObjectType GetObjectType() const override { return ObjectType::Host; }
-    bool IsCallable() const override { return true; }
-    Value Call(const std::vector<Value>& A) override {
-        try { return Body(A); }
-        catch (const std::exception& Failure) { return Value::Error(Failure.what()); }
-    }
-private:
-    Method Body;
-};
-class Namespace final : public NativeObject {
-public:
-    explicit Namespace(NativeObjectType& Type) : NativeObject(Type) {}
-    ObjectType GetObjectType() const override { return ObjectType::Host; }
-    void Add(std::string Name, Value Input) { Members.emplace(std::move(Name), std::move(Input)); }
-    Value GetMember(const Value& Key) override {
-        if (Key.GetType() != ValueType::String) return Value::Error("network member name must be a string");
-        auto Found = Members.find(Key.AsString());
-        return Found == Members.end() ? Value::Error("unknown network member") : Found->second;
-    }
-private:
-    std::unordered_map<std::string, Value> Members;
-};
-void Arity(const std::vector<Value>& A, std::size_t Minimum, std::size_t Maximum) {
+void Arity(std::span<const Value> A, std::size_t Minimum, std::size_t Maximum) {
     if (A.size() < Minimum || A.size() > Maximum)
         throw std::invalid_argument("network invalid argument count");
 }
@@ -53,7 +28,7 @@ const std::string& Text(const Value& Input) {
     if (Input.GetType() != ValueType::String) throw std::invalid_argument("network expected string");
     return Input.AsString();
 }
-Net::Family Family(const std::vector<Value>& A, std::size_t Index) {
+Net::Family Family(std::span<const Value> A, std::size_t Index) {
     if (A.size() <= Index) return Net::Family::IPv4;
     auto& Name = Text(A[Index]);
     if (Name == "ipv4") return Net::Family::IPv4;
@@ -105,19 +80,18 @@ struct Connection {
     bool ReadClosed = false;
     bool Receiving = false;
 };
-class SocketObject final : public NativeObject {
+class SocketObject final : public NativeClassInstance {
 public:
     SocketObject(NativeObjectType& Type, std::shared_ptr<Connection> Body)
-        : NativeObject(Type), Body(std::move(Body)) {}
+        : NativeClassInstance(static_cast<NativeClassBase&>(Type)), Body(std::move(Body)) {}
     ObjectType GetObjectType() const override { return ObjectType::Host; }
     std::shared_ptr<Connection> Body;
     Value Callback;
     std::uint64_t Generation = 0;
 };
-class SocketType final : public NativeObjectType {
+class SocketType final : public NativeClassBase {
 public:
-    SocketType(Vm& Machine, std::shared_ptr<State> Shared)
-        : NativeObjectType(Machine, NetworkModuleGuid, "Socket"), Shared(std::move(Shared)) {}
+    using NativeClassBase::NativeClassBase;
     std::shared_ptr<Connection> Allocate(Net::Family Version, bool Tcp) {
         if (Shared->ActiveSockets >= Shared->Limits.MaxSockets)
             throw std::runtime_error("network socket limit exceeded");
@@ -234,35 +208,38 @@ Value DispatchOne(Vm& Machine, const std::shared_ptr<State>& Shared, const ByteB
 }
 } // namespace
 
-NetworkLibrary::NetworkLibrary(Vm& Machine, NetworkLimits Limits) {
-    if (Limits.MaxSockets == 0 || Limits.MaxSockets > 65536 ||
-        Limits.MaxTransferBytes == 0 || Limits.MaxTransferBytes > 16 * 1024 * 1024)
+void InitNetwork(Vm& Machine, NetworkLimits Limits) {
+    if (!Limits.MaxSockets || Limits.MaxSockets > 65536 || !Limits.MaxTransferBytes || Limits.MaxTransferBytes > 16 * 1024 * 1024)
         throw std::invalid_argument("network invalid resource limits");
-    auto Shared = std::make_shared<State>(Limits);
-    ByteBufferLibrary Buffers(Machine);
-    auto& Sockets = Machine.CreateNativeObjectType<SocketType>(Shared);
-    auto& ModuleType = Machine.CreateNativeObjectType<NativeSingletonType>(NetworkModuleGuid, "Module");
-    auto Module = ModuleType.Create<Namespace>();
-    auto Add = [&](std::string Name, Method Body) {
-        auto& Type = Machine.CreateNativeObjectType<NativeSingletonType>(NetworkModuleGuid, Name);
-        Module->Add(std::move(Name), Value::FromObject(Type.Create<Function>(std::move(Body))));
-    };
-    auto Create = [&Sockets](bool Tcp, const std::vector<Value>& A) {
+    auto& Sockets = static_cast<SocketType&>(*Machine.FindNativeObjectType({NetworkModuleGuid, "Socket"}));
+    Sockets.Shared = std::make_shared<State>(Limits);
+}
+
+void ExportNetwork(NativeRegistry& Registry) {
+    using T = NativeValueType;
+    auto Socket = Registry.ResourceClass<SocketType>("Socket");
+    auto Create = [](NativeCallFrame& Frame, bool Tcp) {
+        auto A = Frame.Arguments();
+        auto& Sockets = static_cast<SocketType&>(*Frame.Machine().FindNativeObjectType({NetworkModuleGuid, "Socket"}));
         Arity(A, 0, 1);
         auto Body = Sockets.Allocate(Family(A, 0), Tcp);
         Body->Adopt(Net::Open(Body->Version, Tcp));
         return Sockets.Wrap(std::move(Body));
     };
-    Add("CreateTcp", [Create](const auto& A) { return Create(true, A); });
-    Add("CreateUdp", [Create](const auto& A) { return Create(false, A); });
-    Add("Bind", [&Sockets](const auto& A) {
+    Registry.Function("CreateTcp", {Socket, {{"family", T::String, Value::String("ipv4")}}}, [Create](NativeCallFrame& Frame) { return Create(Frame, true); });
+    Registry.Function("CreateUdp", {Socket, {{"family", T::String, Value::String("ipv4")}}}, [Create](NativeCallFrame& Frame) { return Create(Frame, false); });
+    Registry.Function("Bind", {T::Void, {{"socket", Socket}, {"address", T::String}, {"port", T::Number}}}, [](NativeCallFrame& Frame) {
+        auto A = Frame.Arguments();
+        auto& Sockets = static_cast<SocketType&>(*Frame.Machine().FindNativeObjectType({NetworkModuleGuid, "Socket"}));
         Arity(A, 3, 3); auto& C = Sockets.Get(A[0]);
         if (C.Status != Phase::Created) return Value::Error("network Bind requires a new socket");
         Net::Bind(C.Handle, C.Version, Text(A[1]), Port(A[2], true));
         C.Status = Phase::Bound;
         return Value{};
     });
-    Add("Listen", [&Sockets](const auto& A) {
+    Registry.Function("Listen", {T::Void, {{"socket", Socket}, {"backlog", T::Number, Value::Number(16)}}}, [](NativeCallFrame& Frame) {
+        auto A = Frame.Arguments();
+        auto& Sockets = static_cast<SocketType&>(*Frame.Machine().FindNativeObjectType({NetworkModuleGuid, "Socket"}));
         Arity(A, 1, 2); auto& C = Sockets.Get(A[0]);
         if (!C.Tcp || C.Status != Phase::Bound) return Value::Error("network Listen requires a bound TCP socket");
         auto Backlog = A.size() == 2 ? Integer(A[1], 1024, "backlog") : 16;
@@ -270,7 +247,9 @@ NetworkLibrary::NetworkLibrary(Vm& Machine, NetworkLimits Limits) {
         Net::Listen(C.Handle, static_cast<int>(Backlog)); C.Status = Phase::Listening;
         return Value{};
     });
-    Add("Connect", [&Sockets](const auto& A) {
+    Registry.Function("Connect", {T::Bool, {{"socket", Socket}, {"address", T::String}, {"port", T::Number}}}, [](NativeCallFrame& Frame) {
+        auto A = Frame.Arguments();
+        auto& Sockets = static_cast<SocketType&>(*Frame.Machine().FindNativeObjectType({NetworkModuleGuid, "Socket"}));
         Arity(A, 3, 3); auto& C = Sockets.Get(A[0]);
         if (!C.Tcp || (C.Status != Phase::Created && C.Status != Phase::Bound))
             return Value::Error("network Connect requires a new or bound TCP socket");
@@ -281,7 +260,9 @@ NetworkLibrary::NetworkLibrary(Vm& Machine, NetworkLimits Limits) {
             return Value::Bool(Done);
         } catch (const std::runtime_error&) { C.Close(); throw; }
     });
-    Add("FinishConnect", [&Sockets](const auto& A) {
+    Registry.Function("FinishConnect", {T::Bool, {{"socket", Socket}}}, [](NativeCallFrame& Frame) {
+        auto A = Frame.Arguments();
+        auto& Sockets = static_cast<SocketType&>(*Frame.Machine().FindNativeObjectType({NetworkModuleGuid, "Socket"}));
         Arity(A, 1, 1); auto& C = Sockets.Get(A[0]);
         if (!C.Tcp) return Value::Error("network FinishConnect requires TCP");
         if (C.Status == Phase::Connected) return Value::Bool(true);
@@ -292,7 +273,9 @@ NetworkLibrary::NetworkLibrary(Vm& Machine, NetworkLimits Limits) {
             return Value::Bool(Done);
         } catch (const std::runtime_error&) { C.Close(); throw; }
     });
-    Add("Accept", [&Sockets](const auto& A) {
+    Registry.Function("Accept", {Socket, {{"socket", Socket}}}, [](NativeCallFrame& Frame) {
+        auto A = Frame.Arguments();
+        auto& Sockets = static_cast<SocketType&>(*Frame.Machine().FindNativeObjectType({NetworkModuleGuid, "Socket"}));
         Arity(A, 1, 1); auto& C = Sockets.Get(A[0]);
         if (C.Status != Phase::Listening) return Value::Error("network Accept requires a listener");
         auto Body = Sockets.Allocate(C.Version, true);
@@ -301,7 +284,10 @@ NetworkLibrary::NetworkLibrary(Vm& Machine, NetworkLimits Limits) {
         Body->Adopt(Accepted); Body->Status = Phase::Connected;
         return Sockets.Wrap(std::move(Body));
     });
-    Add("Poll", [&Sockets, &Machine](const auto& A) {
+    Registry.Function("Poll", {T::Unspecified, {{"socket", Socket}, {"read", T::Bool}, {"write", T::Bool}, {"timeoutMs", T::Number, Value::Number(0)}}}, [](NativeCallFrame& Frame) {
+        auto A = Frame.Arguments();
+        auto& Machine = Frame.Machine();
+        auto& Sockets = static_cast<SocketType&>(*Frame.Machine().FindNativeObjectType({NetworkModuleGuid, "Socket"}));
         Arity(A, 3, 4); auto& C = Sockets.Get(A[0]);
         if (A[1].GetType() != ValueType::Bool || A[2].GetType() != ValueType::Bool ||
             (!A[1].AsBool() && !A[2].AsBool()))
@@ -312,7 +298,9 @@ NetworkLibrary::NetworkLibrary(Vm& Machine, NetworkLimits Limits) {
             {"Writable", Value::Bool(Ready.Writable)},
             {"TimedOut", Value::Bool(!Ready.Readable && !Ready.Writable)}});
     });
-    Add("Send", [&Sockets](const auto& A) {
+    Registry.Function("Send", {T::Unspecified, {{"socket", Socket}, {"data", T::Dynamic}, {"offset", T::Number, Value::Number(0)}, {"count", T::Dynamic, Value{}}}}, [](NativeCallFrame& Frame) {
+        auto A = Frame.Arguments();
+        auto& Sockets = static_cast<SocketType&>(*Frame.Machine().FindNativeObjectType({NetworkModuleGuid, "Socket"}));
         Arity(A, 2, 4); auto& C = Sockets.Get(A[0]); TcpConnected(C);
         if (C.WriteClosed) return Value::Error("network write side is closed");
         char Single = 0; auto Bytes = Data(A[1], Single);
@@ -326,7 +314,10 @@ NetworkLibrary::NetworkLibrary(Vm& Machine, NetworkLimits Limits) {
             return Value::Number(static_cast<double>(Written));
         } catch (const std::runtime_error&) { C.Close(); throw; }
     });
-    Add("Receive", [&Sockets, Buffers](const auto& A) {
+    Registry.Function("Receive", {T::Unspecified, {{"socket", Socket}, {"maxBytes", T::Dynamic, Value{}}}}, [](NativeCallFrame& Frame) {
+        auto A = Frame.Arguments();
+        auto& Sockets = static_cast<SocketType&>(*Frame.Machine().FindNativeObjectType({NetworkModuleGuid, "Socket"}));
+        ByteBufferLibrary Buffers(Frame.Machine());
         Arity(A, 1, 2); auto& C = Sockets.Get(A[0]); TcpConnected(C);
         if (C.Receiving) return Value::Error("network receive callback owns this socket");
         if (C.ReadClosed) return Value::Bool(false);
@@ -342,7 +333,9 @@ NetworkLibrary::NetworkLibrary(Vm& Machine, NetworkLimits Limits) {
         Bytes.resize(static_cast<std::size_t>(Read));
         return Buffers.Create(std::move(Bytes));
     });
-    Add("SendTo", [&Sockets](const auto& A) {
+    Registry.Function("SendTo", {T::Unspecified, {{"socket", Socket}, {"data", T::Dynamic}, {"address", T::String}, {"port", T::Number}}}, [](NativeCallFrame& Frame) {
+        auto A = Frame.Arguments();
+        auto& Sockets = static_cast<SocketType&>(*Frame.Machine().FindNativeObjectType({NetworkModuleGuid, "Socket"}));
         Arity(A, 4, 4); auto& C = Sockets.Get(A[0]); Udp(C);
         char Single = 0; auto Bytes = Data(A[1], Single);
         if (Bytes.size() > std::min<std::size_t>(65507, C.Owner->Limits.MaxTransferBytes))
@@ -352,7 +345,11 @@ NetworkLibrary::NetworkLibrary(Vm& Machine, NetworkLimits Limits) {
         if (static_cast<std::size_t>(Written) != Bytes.size()) return Value::Error("network incomplete datagram send");
         return Value::Number(static_cast<double>(Written));
     });
-    Add("ReceiveFrom", [&Sockets, Buffers, &Machine](const auto& A) {
+    Registry.Function("ReceiveFrom", {T::Unspecified, {{"socket", Socket}, {"maxBytes", T::Dynamic, Value{}}}}, [](NativeCallFrame& Frame) {
+        auto A = Frame.Arguments();
+        auto& Machine = Frame.Machine();
+        auto& Sockets = static_cast<SocketType&>(*Frame.Machine().FindNativeObjectType({NetworkModuleGuid, "Socket"}));
+        ByteBufferLibrary Buffers(Frame.Machine());
         Arity(A, 1, 2); auto& C = Sockets.Get(A[0]); Udp(C);
         if (C.Receiving) return Value::Error("network receive callback owns this socket");
         auto Limit = std::min<std::size_t>(65507, C.Owner->Limits.MaxTransferBytes);
@@ -368,12 +365,19 @@ NetworkLibrary::NetworkLibrary(Vm& Machine, NetworkLimits Limits) {
         return Record(Machine, {{"Data", Buffers.Create(std::move(Bytes))},
             {"Address", Value::String(Packet.From.Host)}, {"Port", Value::Number(Packet.From.Port)}});
     });
-    Add("ShutdownWrite", [&Sockets](const auto& A) {
+    Registry.Function("ShutdownWrite", {T::Void, {{"socket", Socket}}}, [](NativeCallFrame& Frame) {
+        auto A = Frame.Arguments();
+        auto& Sockets = static_cast<SocketType&>(*Frame.Machine().FindNativeObjectType({NetworkModuleGuid, "Socket"}));
         Arity(A, 1, 1); auto& C = Sockets.Get(A[0]); TcpConnected(C);
         if (!C.WriteClosed) { Net::ShutdownWrite(C.Handle); C.WriteClosed = true; }
         return Value{};
     });
-    Add("OnReceive", [&Sockets, Shared, Buffers, &Machine](const auto& A) {
+    Registry.Function("OnReceive", {T::Void, {{"socket", Socket}, {"callback", T::Dynamic}}}, [](NativeCallFrame& Frame) {
+        auto A = Frame.Arguments();
+        auto& Machine = Frame.Machine();
+        auto& Sockets = static_cast<SocketType&>(*Frame.Machine().FindNativeObjectType({NetworkModuleGuid, "Socket"}));
+        auto Shared = Sockets.Shared;
+        ByteBufferLibrary Buffers(Frame.Machine());
         Arity(A, 2, 2); auto& Socket = Sockets.GetObject(A[0]);
         if (A[1].GetType() == ValueType::Null) { ClearCallback(Socket); return Value{}; }
         auto& C = Sockets.Get(A[0]);
@@ -400,22 +404,37 @@ NetworkLibrary::NetworkLibrary(Vm& Machine, NetworkLimits Limits) {
         Socket.Callback = A[1]; C.Receiving = true; ++Socket.Generation;
         return Value{};
     });
-    Add("Close", [&Sockets](const auto& A) {
+    Registry.Function("Close", {T::Void, {{"socket", Socket}}}, [](NativeCallFrame& Frame) {
+        auto A = Frame.Arguments();
+        auto& Sockets = static_cast<SocketType&>(*Frame.Machine().FindNativeObjectType({NetworkModuleGuid, "Socket"}));
         Arity(A, 1, 1); auto& Socket = Sockets.GetObject(A[0]);
         ClearCallback(Socket); Socket.Body->Close(); return Value{};
     });
-    Add("LocalAddress", [&Sockets, &Machine](const auto& A) {
+    Registry.Function("LocalAddress", {T::Unspecified, {{"socket", Socket}}}, [](NativeCallFrame& Frame) {
+        auto A = Frame.Arguments();
+        auto& Machine = Frame.Machine();
+        auto& Sockets = static_cast<SocketType&>(*Frame.Machine().FindNativeObjectType({NetworkModuleGuid, "Socket"}));
         Arity(A, 1, 1); return Address(Machine, Net::LocalAddress(Sockets.Get(A[0]).Handle));
     });
-    Add("PeerAddress", [&Sockets, &Machine](const auto& A) {
+    Registry.Function("PeerAddress", {T::Unspecified, {{"socket", Socket}}}, [](NativeCallFrame& Frame) {
+        auto A = Frame.Arguments();
+        auto& Machine = Frame.Machine();
+        auto& Sockets = static_cast<SocketType&>(*Frame.Machine().FindNativeObjectType({NetworkModuleGuid, "Socket"}));
         Arity(A, 1, 1); auto& C = Sockets.Get(A[0]); TcpConnected(C);
         return Address(Machine, Net::PeerAddress(C.Handle));
     });
-    Add("Resolve", [Shared](const auto& A) {
+    Registry.Function("Resolve", {T::String, {{"host", T::String}, {"family", T::String, Value::String("ipv4")}}}, [](NativeCallFrame& Frame) {
+        auto A = Frame.Arguments();
+        auto& Sockets = static_cast<SocketType&>(*Frame.Machine().FindNativeObjectType({NetworkModuleGuid, "Socket"}));
+        auto Shared = Sockets.Shared;
         Arity(A, 1, 2);
         return Value::String(Net::Resolve(Text(A[0]), Family(A, 1)));
     });
-    Add("Buffer", [Shared, Buffers](const auto& A) {
+    Registry.Function("Buffer", {T::Buffer, {}, NativeParameter{"parts", T::Dynamic}}, [](NativeCallFrame& Frame) {
+        auto A = Frame.Arguments();
+        auto& Sockets = static_cast<SocketType&>(*Frame.Machine().FindNativeObjectType({NetworkModuleGuid, "Socket"}));
+        auto Shared = Sockets.Shared;
+        ByteBufferLibrary Buffers(Frame.Machine());
         std::string Bytes;
         for (const auto& Item : A) {
             char Single = 0; auto Part = Data(Item, Single);
@@ -425,7 +444,13 @@ NetworkLibrary::NetworkLibrary(Vm& Machine, NetworkLimits Limits) {
         }
         return Buffers.Create(std::move(Bytes));
     });
-    ModuleObject = std::move(Module);
+}
+
+NetworkLibrary::NetworkLibrary(Vm& Machine, NetworkLimits Limits) {
+    NativeRegistry Registry(NetworkModuleGuid, "network");
+    ExportNetwork(Registry);
+    ModuleObject = Registry.Install(Machine).AsNativeObject();
+    InitNetwork(Machine, Limits);
 }
 NetworkLibrary::~NetworkLibrary() = default;
 Value NetworkLibrary::GetModule() const { return Value::FromObject(ModuleObject); }

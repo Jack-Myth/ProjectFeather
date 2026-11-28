@@ -61,12 +61,12 @@ void CyclesAndRoots() {
     auto B = Machine.CreateScriptObject();
     A->SetRaw(Value::String("peer"), Value::FromScript(B));
     B->SetRaw(Value::String("peer"), Value::FromScript(A));
-    Check(Machine.GetScriptObjectCount() == 3, "root and cycle allocations");
+    Check(Machine.GetScriptObjectCount() == 2, "cycle allocations");
     auto BeforeGc = Machine.GetGcStatistics();
-    Check(BeforeGc.ScriptObjectCount == 3 && BeforeGc.ScriptMemberCount == 2 &&
+    Check(BeforeGc.ScriptObjectCount == 2 && BeforeGc.ScriptMemberCount == 2 &&
           BeforeGc.EstimatedScriptBytes >= 3 * sizeof(void*), "GC statistics before collection");
     Check(Machine.CollectGarbage() == 2, "unrooted cycle should collect");
-    Check(Machine.GetScriptObjectCount() == 1, "only RootMetaObject remains");
+    Check(Machine.GetScriptObjectCount() == 0, "all objects collected");
     Check(Machine.GetGcStatistics().ScriptMemberCount == 0, "GC statistics after collection");
 
     auto Array = Machine.CreateArray();
@@ -85,11 +85,6 @@ void CyclesAndRoots() {
     Reject([&] { Handle.Reset(); }, "double RootHandle release accepted");
     Check(Machine.CollectGarbage() == 1, "released root should collect");
 
-    A = Machine.CreateScriptObject();
-    Machine.GetRootMetaObject()->SetRaw(Value::String("kept"), Value::FromScript(A));
-    Check(Machine.CollectGarbage() == 0, "RootMetaObject member should retain");
-    Machine.GetRootMetaObject()->SetRaw(Value::String("kept"), Value{});
-    Check(Machine.CollectGarbage() == 1, "replaced RootMetaObject member should collect");
 }
 void NativeVisibilityAndBoundaries() {
     Vm Machine(Program());
@@ -106,12 +101,10 @@ void NativeVisibilityAndBoundaries() {
     auto Foreign = std::make_unique<Vm>(Program());
     auto ForeignScript = Foreign->CreateScriptObject();
     Reject([&] { Machine.ValidateOwnedValue(Value::FromScript(ForeignScript)); }, "host validation accepted a foreign object");
-    Reject([&] { Machine.SetMetaObject(Machine.CreateScriptObject(), ForeignScript); },
-           "foreign MetaObject accepted");
     Native->SetGcVisibleMember("foreign", Value::FromScript(ForeignScript));
     Reject([&] { Machine.CollectGarbage(); }, "foreign native GC member accepted");
     Native->RemoveGcVisibleMember("foreign");
-    Check(Machine.CollectGarbage() == 1, "GC should recover after rejected foreign member");
+    Check(Machine.CollectGarbage() == 0, "GC should recover after rejected foreign member");
 
     RootHandle Old;
     {
@@ -215,7 +208,7 @@ void AutomaticCollection() {
 void CollectionPendingAtThreshold() {
     auto Source = Compile("def idle() { return 7; }");
     auto Idle = Source.Functions.at("idle");
-    Vm Machine(Source.Program, 3);
+    Vm Machine(Source.Program, 2);
     Machine.Run(Idle);
     Check(Machine.GetGcStatistics().CollectionCount == 0, "root creation requested a premature GC");
 
@@ -223,7 +216,7 @@ void CollectionPendingAtThreshold() {
     Machine.CreateScriptObject();
     Check(Machine.GetGcStatistics().CollectionCount == 0, "host allocation collected while idle");
     Machine.Run(Idle);
-    Check(Machine.GetGcStatistics().ScriptObjectCount == 1, "idle allocation missed the next safe point");
+    Check(Machine.GetGcStatistics().ScriptObjectCount == 0, "idle allocation missed the next safe point");
 
     auto Kept = Machine.AddToRoot(Value::FromScript(Machine.CreateScriptObject()));
     {
@@ -231,7 +224,7 @@ void CollectionPendingAtThreshold() {
         Check(Machine.CollectGarbage() == 0, "rooted objects must survive collection at the limit");
     }
     Machine.Run(Idle);
-    Check(Machine.GetGcStatistics().ScriptObjectCount == 2,
+    Check(Machine.GetGcStatistics().ScriptObjectCount == 1,
           "full live heap lost its pending collection when the threshold was recomputed");
 }
 void NativeCollectionDeferral() {
@@ -242,12 +235,12 @@ void NativeCollectionDeferral() {
     Body->Code = std::move(Code).Finish(); Body->ParameterCount = 1; Body->LocalCount = 1;
     Body->Defaults.resize(1);
     auto Id = ModuleValue->AddFunction(Body);
-    Vm Machine(ModuleValue, 8);
+    Vm Machine(ModuleValue, 7);
     auto Result = Machine.Run(Id, {Value::FromObject(std::make_shared<AllocateDuringCall>(Machine))});
     Check(Result.IsScriptObject(), "deferred GC lost the native result");
     auto Statistics = Machine.GetGcStatistics();
     Check(Statistics.CollectionCount == 1 && Statistics.TotalCollectedScriptObjects == 6 &&
-          Statistics.ScriptObjectCount == 2,
+          Statistics.ScriptObjectCount == 1,
           "native allocations were not collected at the next safe point");
 }
 void FatalAllocationPath() {
@@ -256,7 +249,8 @@ void FatalAllocationPath() {
     Builder Code; Code.Emit(Op::NewObject); Code.Emit(Op::Return);
     Body->Code = std::move(Code).Finish();
     auto Id = ModuleValue->AddFunction(Body);
-    Vm Limited(ModuleValue, 1); // The permanent RootMetaObject occupies the only slot.
+    Vm Limited(ModuleValue, 1);
+    auto Full = Limited.AddToRoot(Value::FromScript(Limited.CreateScriptObject()));
     try { Limited.Run(Id); }
     catch (const std::bad_alloc&) { return; }
     throw std::runtime_error("allocation limit did not reach fatal host path");

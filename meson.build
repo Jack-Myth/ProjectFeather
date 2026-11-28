@@ -9,6 +9,17 @@ project(
   ],
 )
 
+FfiEnabled = get_option('ffi').require(
+  host_machine.system() == 'windows' and host_machine.cpu_family() == 'x86_64',
+  error_message : 'FFI requires Windows x64').allowed()
+FfiDependencies = []
+if FfiEnabled
+  add_languages('c', native : false)
+  FfiDependencies += dependency('libffi', static : true,
+    default_options : ['default_library=static', 'tests=false'], allow_fallback : true)
+  add_project_arguments('-DFEATHER_ENABLE_FFI=1', language : 'cpp')
+endif
+
 if not get_option('render2d').disabled() or get_option('audio')
   add_languages('c', native : false)
 endif
@@ -28,6 +39,8 @@ FeatherSources = files(
   'src/Vm/Optimize.cpp',
   'src/Vm/Gc.cpp',
   'src/Embed/NativeModuleBuilder.cpp',
+  'src/Embed/NativeClass.cpp',
+  'src/Protocol/Json.cpp',
   'src/Vm/Idle.cpp',
   'src/Vm/MessageArchive.cpp',
   'src/Object/Object.cpp',
@@ -35,9 +48,12 @@ FeatherSources = files(
   'src/Embed/Import.cpp',
 )
 
+if FfiEnabled
+  FeatherSources += files('modules/ffi/Ffi.cpp', 'modules/ffi/Utilities.cpp')
+endif
+
 if get_option('debugger')
   FeatherSources += files(
-    'src/Protocol/Json.cpp',
     'src/Debug/Debug.cpp',
     'src/Debug/Dap.cpp',
   )
@@ -51,16 +67,19 @@ FeatherRuntime = static_library(
   'feather-runtime',
   FeatherSources,
   include_directories : include_directories('include'),
+  dependencies : FfiDependencies,
   pic : true,
   install : true,
 )
 
 FeatherDependency = declare_dependency(
   link_with : FeatherRuntime,
+  dependencies : FfiDependencies,
   include_directories : include_directories('include'),
 )
 FeatherBundledDependency = declare_dependency(
   link_whole : FeatherRuntime,
+  dependencies : FfiDependencies,
   include_directories : include_directories('include'),
 )
 install_subdir('include/Feather', install_dir : get_option('includedir'))
@@ -87,7 +106,8 @@ FeatherCli = executable('feather', FeatherCliSources,
   dependencies : [FeatherBundledDependency, NativeLoaderSystemDependency] + SocketSystemDependencies,
   install : true)
 FeatherCompilerCli = executable('featherc', 'src/Cli/CompilerMain.cpp',
-  'src/Cli/File.cpp', dependencies : FeatherDependency, install : true)
+  'src/Cli/File.cpp', 'src/Cli/NativeModules.cpp', cpp_args : '-DFEATHER_CLI_SOURCE_LOADER=1',
+  dependencies : [FeatherDependency, NativeLoaderSystemDependency], install : true)
 FeatherVmCli = executable('feathervm', FeatherVmCliSources,
   dependencies : [FeatherDependency, NativeLoaderSystemDependency],
   install : true)

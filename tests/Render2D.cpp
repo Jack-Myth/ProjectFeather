@@ -2,6 +2,7 @@
 #include "LineGeometry.hpp"
 #include <Feather/Compiler.hpp>
 #include <Feather/Import.hpp>
+#include <Feather/NativeModule.hpp>
 
 #include <iostream>
 #include <span>
@@ -104,7 +105,25 @@ void Set(ScriptObject* Object, const char* Name, Value Input) {
 
 int main() {
     try {
-        auto Program = Compile("def main() { return null; }");
+        NativeRegistry Registry(Render2DModuleGuid, "render2d");
+        ExportRender2D(Registry);
+        auto Decl = CompileNativeDeclarations(Registry.Declaration().Describe());
+        auto Resolve = [&](std::string_view) -> std::optional<CompiledProgram> { return Decl; };
+        auto Program = Compile(R"(
+            var r = import("render2d");
+            def mouseX(e: r.EventBase): number {
+                var mouse = e as r.MouseEvent;
+                return mouse.X;
+            }
+            def eventType(e: r.MouseEvent): string {
+                var base: r.EventBase = e;
+                return base.Type;
+            }
+        )", Resolve);
+        bool RejectedBaseField = false;
+        try { Compile("var r = import(\"render2d\"); def bad(c: r.RenderContext) { return r.PollEvent(c).X; }", Resolve); }
+        catch (const std::exception&) { RejectedBaseField = true; }
+        Check(RejectedBaseField, "base event exposed a mouse-only field");
         Vm Machine(Program.Program);
         auto HostBackend = std::make_shared<Host>();
         Render2DLibrary Library(Machine, HostBackend);
@@ -252,10 +271,17 @@ int main() {
               "backend did not receive render commands");
 
         auto Event = Call(ModuleValue, "PollEvent", {ContextValue});
-        Check(Event.IsScriptObject() &&
-              Event.AsScriptObject()->GetRaw(Value::String("Type"))->AsString() == "PointerDown" &&
-              Event.AsScriptObject()->GetRaw(Value::String("X"))->AsNumber() == 12,
-              "event was not converted to a script object");
+        Check(Event.AsNativeObject()->GetInstanceClass()->GetId().Name == "MouseEvent" &&
+              Member(Event, "Type").AsString() == "PointerDown" && Member(Event, "X").AsNumber() == 12,
+              "pointer event lost its class or fields");
+        auto X = Machine.Run(Program.Functions.at("mouseX"), {Event});
+        Check(!X.IsError() && X.AsNumber() == 12, "script failed to downcast mouse event");
+        auto TypeName = Machine.Run(Program.Functions.at("eventType"), {Event});
+        Check(!TypeName.IsError() && TypeName.AsString() == "PointerDown", "script lost base field");
+        HostBackend->Last->NextEvent = Render2DEvent{"KeyDown", 0, 0, "Escape"};
+        auto KeyEvent = Call(ModuleValue, "PollEvent", {ContextValue});
+        Check(Member(KeyEvent, "Key").AsString() == "Escape" &&
+              Machine.Run(Program.Functions.at("mouseX"), {KeyEvent}).IsError(), "wrong event cast succeeded");
         Render2DEvent RightClick{"PointerDown", 1, 2, {}}; RightClick.Button = 3;
         HostBackend->Last->NextEvent = RightClick;
         Check(Member(Call(ModuleValue, "PollEvent", {ContextValue}), "Button").AsNumber() == 3,

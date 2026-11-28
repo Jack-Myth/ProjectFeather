@@ -1,8 +1,19 @@
+#include "../FunctionType.hpp"
+#include "../Vm/Internal.hpp"
+#ifdef FEATHER_ENABLE_FFI
+#include "../ForeignAbi.hpp"
+#endif
+#ifdef FEATHER_ENABLE_FFI
+#include "../ForeignRuntime.hpp"
+#endif
+#include <Feather/NativeClass.hpp>
+#include <Feather/ByteBuffer.hpp>
 #include <Feather/Runtime.hpp>
 #include <Feather/Utf8.hpp>
 #include "InstructionWidth.hpp"
 
 #include <algorithm>
+#include <unordered_set>
 #include <bit>
 #include <limits>
 #include <utility>
@@ -35,6 +46,7 @@ void VerifyFunction(const Module& Program, const FunctionPrototype& Function) {
     if (Function.Code.empty() || Function.Code.size() > MaxCode) Invalid("invalid function code size");
     if (Function.ParameterCount > Function.LocalCount || Function.LocalCount > MaxStack ||
         Function.Defaults.size() != Function.ParameterCount) Invalid("invalid function locals or defaults");
+    if (!Function.ParameterTypes.empty() && Function.ParameterTypes.size() != Function.ParameterCount) Invalid("invalid parameter type count");
     for (const auto& Default : Function.Defaults) {
         if (!Default) continue;
         if (Default->GetType() == ValueType::Object)
@@ -51,7 +63,6 @@ void VerifyFunction(const Module& Program, const FunctionPrototype& Function) {
     };
     for (std::size_t Pc = 0; Pc < Code.size();) {
         Instruction Current{static_cast<Op>(Code[Pc]), Pc, Pc + 1};
-        if (Current.Code == Op::NotEqual && Program.InstructionVersion < 6) Invalid("opcode requires instruction version 6");
         const auto Width = OperandWidth(Current.Code);
         if (Code.size() - Pc - 1 < Width) Invalid("truncated instruction");
         Current.End += Width;
@@ -74,13 +85,39 @@ void VerifyFunction(const Module& Program, const FunctionPrototype& Function) {
                 Invalid("invalid instruction constant");
             Current.Consumes = 1; Current.Produces = 1; break;
         }
+        case Op::FfiBind:
+            if (Current.Operand >= Program.Constants.size() || Program.Constants[Current.Operand].Type != Constant::Kind::String)
+                Invalid("invalid FFI signature");
+            Current.Produces = 1; break;
+        case Op::MethodRef:
+            if (Current.Operand >= Program.Constants.size() || Program.Constants[Current.Operand].Type != Constant::Kind::Function) Invalid("invalid method reference");
+            Current.Produces = 1; break;
+        case Op::ForeignFunction:
+            if ((Current.Operand >> 16) >= Program.Classes.size() ||
+                Program.Classes[Current.Operand >> 16].ImportAlias.empty()) Invalid("invalid foreign function owner");
+            Current.Produces = 1; break;
+        case Op::ClassValue:
+            if (Current.Operand >= Program.Classes.size()) Invalid("invalid class value");
+            Current.Produces = 1; break;
+        case Op::GetCallField:
+            if (Current.Operand >= Program.Constants.size() || Program.Constants[Current.Operand].Type != Constant::Kind::String) Invalid("invalid method name");
+            Current.Consumes = 1; Current.Produces = 1; break;
+        case Op::NewInstance:
+            if (Current.Operand >= Program.Classes.size() || Program.Classes[Current.Operand].Interface)
+                Invalid("invalid constructor type");
+            Current.Produces = 1; break;
+        case Op::RequireType: case Op::ResolveMethod: case Op::CheckType:
+            if (Current.Operand >= Program.Constants.size() || Program.Constants[Current.Operand].Type != Constant::Kind::String)
+                Invalid("invalid member or type name");
+            Current.Consumes = 1; Current.Produces = Current.Code == Op::ResolveMethod ? 2 : 1; break;
         case Op::Const:
             if (Current.Operand >= Program.Constants.size()) Invalid("constant index out of range");
             [[fallthrough]];
         case Op::Null: case Op::True: case Op::False: case Op::NewObject:
+        case Op::LocalRef: case Op::ReadRef:
         case Op::GetLocal: case Op::GetGlobal: Current.Produces = 1; break;
         case Op::Pop: case Op::StoreLocal: Current.Consumes = 1; break;
-        case Op::SetLocal: case Op::SetGlobal: case Op::ToByte: case Op::Negate: Current.Consumes = 1; Current.Produces = 1; break;
+        case Op::WriteRef: case Op::SetLocal: case Op::SetGlobal: case Op::ToByte: case Op::Negate: Current.Consumes = 1; Current.Produces = 1; break;
         case Op::GetMember: case Op::Add: case Op::Sub: case Op::Mul: case Op::Div:
         case Op::NotEqual: case Op::Equal: case Op::Less: Current.Consumes = 2; Current.Produces = 1; break;
         case Op::SetMember: Current.Consumes = 3; Current.Produces = 1; break;
@@ -89,7 +126,7 @@ void VerifyFunction(const Module& Program, const FunctionPrototype& Function) {
         case Op::Return: Current.Consumes = 1; break;
         case Op::Jump: break;
         }
-        if ((Current.Code == Op::GetLocal || Current.Code == Op::SetLocal || Current.Code == Op::StoreLocal) &&
+        if ((Current.Code == Op::LocalRef || Current.Code == Op::ReadRef || Current.Code == Op::WriteRef || Current.Code == Op::GetLocal || Current.Code == Op::SetLocal || Current.Code == Op::StoreLocal) &&
             Current.Operand >= Function.LocalCount) Invalid("local index out of range");
         if (Current.Code == Op::GetGlobal || Current.Code == Op::SetGlobal) {
             if (Current.Operand >= Program.Constants.size() ||
@@ -187,9 +224,109 @@ std::uint32_t Module::AddString(std::string Input) {
 std::uint32_t Module::AddFunction(std::shared_ptr<FunctionPrototype> Input) {
     Constants.push_back(Constant::FunctionRef(std::move(Input))); return static_cast<std::uint32_t>(Constants.size() - 1);
 }
+std::uint64_t Module::Fingerprint(std::span<const std::uint8_t> Bytes) {
+    std::uint64_t Hash = 14'695'981'039'346'656'037ull;
+    for (auto B : Bytes) { Hash ^= B; Hash *= 1'099'511'628'211ull; }
+    return Hash;
+}
+
+bool Module::Accepts(std::string_view Type, const Value& Input) const {
+#ifdef FEATHER_ENABLE_FFI
+    if (Foreign::IsCallback(Type))
+        return Foreign::MatchesCallback(Input, Type) || Accepts(Foreign::CallbackScript(Type), Input);
+    if (Type == "pointer") return Foreign::IsPointer(Input);
+#endif
+    if (Type == "dynamic" || Type.empty()) return true;
+    if (Type == "number") return Input.GetType() == ValueType::Number;
+    if (Type == "ByteBuffer") return Input.GetType() == ValueType::Null || ByteBufferData(Input);
+    if (Type == "byte") return Input.GetType() == ValueType::Byte;
+    if (Type == "bool") return Input.GetType() == ValueType::Bool;
+    if (Type == "string") return Input.GetType() == ValueType::String;
+    if (Type == "void" || Type == "null") return Input.GetType() == ValueType::Null;
+    auto Identity = [](const Module* Owner, std::string_view Name) -> std::pair<const Module*, std::string_view> {
+        for (unsigned I = 0; I < 256; ++I) {
+            auto It = Owner->LinkedTypes.find(std::string(Name));
+            if (It == Owner->LinkedTypes.end()) return {Owner, Name};
+            auto Linked = It->second.first.lock();
+            if (!Linked) break;
+            Owner = Linked.get(); Name = Owner->Classes[It->second.second].Name;
+        }
+        return {nullptr, {}};
+    };
+    if (Type.starts_with("(")) {
+        if (Input.GetType() != ValueType::Object) return false;
+        auto* Function = FunctionObject::FromObject(Input.AsObject());
+        if (!Function) return false;
+        const auto& Body = Function->GetBody();
+        if (!Body.RestType.empty()) return false;
+        FunctionType Actual;
+        for (auto P : Body.ParameterTypes) {
+#ifdef FEATHER_ENABLE_FFI
+            if (P.starts_with("ffi ")) {
+                P.erase(0, 4);
+                if (Foreign::IsCallback(P)) { Actual.Parameters.push_back(P); continue; }
+                bool Ref = P.starts_with("byref ");
+                auto* Abi = Foreign::Lookup(Ref ? P.substr(6) : P);
+                if (!Abi) return false;
+                P = (Ref ? "byref " : "") + std::string(Abi->Script);
+            }
+#endif
+            Actual.Parameters.push_back(P.empty() ? "dynamic" : P);
+        }
+        Actual.Parameters.resize(Body.ParameterCount, "dynamic");
+        Actual.Result = Body.ReturnType.empty() ? "dynamic" : Body.ReturnType;
+        auto ActualType = Actual.Text();
+        const Module* Owner = Function->GetOwner().get();
+        if (Owner == this && Type == ActualType) return true;
+        std::string_view Remaining = ActualType;
+        while (!Type.empty() && !Remaining.empty()) {
+            auto Expected = TakeTypeToken(Type), Found = TakeTypeToken(Remaining);
+            const auto Class = [](const Module* M, std::string_view Name) {
+                return std::find_if(M->Classes.begin(), M->Classes.end(), [&](const auto& C) { return C.Name == Name; });
+            };
+            auto Left = Class(this, Expected), Right = Class(Owner, Found);
+            if (Left == Classes.end() || Right == Owner->Classes.end()) {
+                if (Left != Classes.end() || Right != Owner->Classes.end() || Expected != Found) return false;
+            } else if (Left->NativeModule || Right->NativeModule) {
+                if (Left->NativeModule != Right->NativeModule || Left->DefinitionName != Right->DefinitionName) return false;
+            } else if (Identity(this, Expected) != Identity(Owner, Found)) return false;
+        }
+        return Type.empty() && Remaining.empty();
+    }
+    if (Input.GetType() == ValueType::Null) return std::any_of(Classes.begin(), Classes.end(), [&](const auto& C){ return C.Name == Type; });
+    if (!Input.IsScriptObject()) {
+        if (Input.GetType() != ValueType::Object) return false;
+        auto* Native = Input.AsNativeObject()->GetInstanceClass();
+        if (!Native) return false;
+        return std::any_of(Classes.begin(), Classes.end(), [&](const auto& C) {
+            return C.Name == Type && C.NativeModule && Native->IsA({*C.NativeModule, C.DefinitionName});
+        });
+    }
+    const auto* ActualOwner = Input.AsScriptObject()->GetClassModule();
+    if (!ActualOwner) return false;
+    const auto& Actual = ActualOwner->Classes[Input.AsScriptObject()->GetClassIndex()];
+    const auto Expected = Identity(this, Type);
+    if (!Expected.first) return false;
+    if (Identity(ActualOwner, Actual.Name) == Expected) return true;
+    return std::any_of(Actual.Supertypes.begin(), Actual.Supertypes.end(),
+        [&](const auto& Name) { return Identity(ActualOwner, Name) == Expected; });
+}
+
 void Module::Validate() const {
-    if (InstructionVersion != 5 && InstructionVersion != CurrentInstructionVersion)
-        Invalid("unsupported instruction version");
+    if (Classes.size() > MaxConstants) Invalid("invalid class table");
+    std::unordered_set<std::string> Names;
+    for (const auto& Type : Classes) {
+        if (Type.Name.empty() || !Names.insert(Type.Name).second || Type.ImportName.empty() != Type.ImportAlias.empty()) Invalid("invalid class declaration");
+        if (Type.Fields.size() > MaxConstants || Type.Supertypes.size() > MaxConstants) Invalid("oversized class declaration");
+        for (const auto* Table : {&Type.Methods, &Type.StaticMethods, &Type.MethodReferences})
+            for (const auto& [Name, Function] : *Table)
+                if (Function >= Constants.size() || Constants[Function].Type != Constant::Kind::Function)
+                    Invalid("invalid method function");
+        std::unordered_set<std::string> Fields;
+        for (const auto& F : Type.Fields)
+            if (F.Default.GetType() == ValueType::Object || !Fields.insert(F.Name).second ||
+                Type.Methods.contains(F.Name)) Invalid("invalid field");
+    }
     if (Constants.size() > MaxConstants) Invalid("too many constants");
     for (const auto& Item : Constants) {
         if (Item.Type == Constant::Kind::String) ValidateUtf8(Item.Text);

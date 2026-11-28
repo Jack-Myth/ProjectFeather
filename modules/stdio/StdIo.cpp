@@ -1,4 +1,5 @@
 #include "StdIo.hpp"
+#include <Feather/NativeModule.hpp>
 #include <Feather/ByteBuffer.hpp>
 
 #include <algorithm>
@@ -17,38 +18,6 @@
 namespace Feather {
 namespace {
 
-
-using Method = std::function<Value(const std::vector<Value>&)>;
-
-class Function final : public NativeObject {
-public:
-    Function(NativeObjectType& Type, Method Body)
-        : NativeObject(Type), Body(std::move(Body)) {}
-    ObjectType GetObjectType() const override { return ObjectType::Host; }
-    bool IsCallable() const override { return true; }
-    Value Call(const std::vector<Value>& Arguments) override {
-        try { return Body(Arguments); }
-        catch (const std::exception& Failure) { return Value::Error(Failure.what()); }
-    }
-private:
-    Method Body;
-};
-
-class Namespace final : public NativeObject {
-public:
-    explicit Namespace(NativeObjectType& Type) : NativeObject(Type) {}
-    ObjectType GetObjectType() const override { return ObjectType::Host; }
-    void AddValue(std::string Name, Value Input) {
-        Members.emplace(std::move(Name), std::move(Input));
-    }
-    Value GetMember(const Value& Key) override {
-        if (Key.GetType() != ValueType::String) return Value::Error("member name must be a string");
-        auto Found = Members.find(Key.AsString());
-        return Found == Members.end() ? Value::Error("unknown standard IO member") : Found->second;
-    }
-private:
-    std::unordered_map<std::string, Value> Members;
-};
 
 bool Integer(const Value& Input, std::uint64_t& Result, std::uint64_t Limit) {
     if (!Input.IsNumeric()) return false;
@@ -69,11 +38,11 @@ bool Offset(const Value& Input, std::int64_t& Result) {
     return true;
 }
 
-class FileHandle final : public NativeObject {
+class FileHandle final : public NativeClassInstance {
 public:
     FileHandle(NativeObjectType& Type, std::FILE* File, std::shared_ptr<void> Owner,
                std::string Path, std::string Mode, bool Readable, bool Writable)
-        : NativeObject(Type), File(File), Owner(std::move(Owner)), Path(std::move(Path)),
+        : NativeClassInstance(static_cast<NativeClassBase&>(Type)), File(File), Owner(std::move(Owner)), Path(std::move(Path)),
           Mode(std::move(Mode)), Readable(Readable), Writable(Writable) {}
     ~FileHandle() override { if (File) std::fclose(File); }
     ObjectType GetObjectType() const override { return ObjectType::Host; }
@@ -96,7 +65,7 @@ private:
     bool Writable;
 };
 
-FileHandle* Handle(const std::vector<Value>& A, const std::shared_ptr<void>& Owner) {
+FileHandle* Handle(std::span<const Value> A, const std::shared_ptr<void>& Owner) {
     if (A.empty() || A[0].GetType() != ValueType::Object || A[0].IsScriptObject()) return nullptr;
     auto* File = dynamic_cast<FileHandle*>(A[0].AsObject());
     return File && File->OwnedBy(Owner) && File->Get() ? File : nullptr;
@@ -151,18 +120,13 @@ std::pair<bool, bool> ModeAccess(std::string_view Mode) {
     return {Readable, Writable};
 }
 
-class FileHandleType final : public NativeObjectType {
+class FileHandleType final : public NativeClassBase {
 public:
-    FileHandleType(Vm& Machine, std::shared_ptr<void> Owner)
-        : NativeObjectType(Machine, StdIoModuleGuid, "FileHandle"), Owner(std::move(Owner)) {}
-    std::shared_ptr<FileHandle> Create(std::FILE* File, std::string Path, std::string Mode,
+    using NativeClassBase::NativeClassBase;
+    std::shared_ptr<FileHandle> Create(std::FILE* File, std::shared_ptr<void> Owner, std::string Path, std::string Mode,
                                        bool Readable, bool Writable) {
-        return CreateObject<FileHandle>(File, Owner, std::move(Path), std::move(Mode),
-                                        Readable, Writable);
+        return CreateObject<FileHandle>(File, std::move(Owner), std::move(Path), std::move(Mode), Readable, Writable);
     }
-
-private:
-    std::shared_ptr<void> Owner;
 };
 
 std::string Display(const Value& Input) {
@@ -184,55 +148,52 @@ std::string Display(const Value& Input) {
 
 } // namespace
 
-struct StdIoLibrary::State {
-    State(std::istream& Input, std::ostream& Output) : Input(Input), Output(Output) {}
-    std::istream& Input;
-    std::ostream& Output;
+struct Streams {
+    std::istream* Input;
+    std::ostream* Output;
 };
 
-StdIoLibrary::StdIoLibrary(Vm& Machine, std::istream& Input, std::ostream& Output)
-    : Shared(std::make_shared<State>(Input, Output)) {
-    auto MakeNamespace = [&](std::string Name) {
-        auto& Type = Machine.CreateNativeObjectType<NativeSingletonType>(
-            StdIoModuleGuid, std::move(Name));
-        return Type.Create<Namespace>();
-    };
-    auto AddMethod = [&](const std::shared_ptr<Namespace>& Target, std::string TypeName,
-                         std::string Name, Method Body) {
-        auto& Type = Machine.CreateNativeObjectType<NativeSingletonType>(
-            StdIoModuleGuid, std::move(TypeName));
-        Target->AddValue(std::move(Name), Value::FromObject(Type.Create<Function>(std::move(Body))));
-    };
-    ByteBufferLibrary Buffers(Machine);
-    auto* Files = &Machine.CreateNativeObjectType<FileHandleType>(
-        std::static_pointer_cast<void>(Shared));
+void InitStdIo(Vm& Machine, std::istream& Input, std::ostream& Output) {
+    Machine.ModuleState(StdIoModuleGuid) = std::make_shared<Streams>(Streams{&Input, &Output});
+}
 
-    auto ConsoleNamespace = MakeNamespace("Console");
-    AddMethod(ConsoleNamespace, "Console.Print", "Print", [State = Shared](const std::vector<Value>& A) {
+void ExportStdIo(NativeRegistry& Registry) {
+    using T = NativeValueType;
+    struct Console {};
+    struct IO {};
+    auto ConsoleType = Registry.Class<Console>("Console");
+    auto IOType = Registry.Class<IO>("IO");
+    auto File = Registry.ResourceClass<FileHandleType>("FileHandle");
+    ConsoleType.StaticMethod("Print", {T::Void, {{"value", T::Dynamic}}}, [](NativeCallFrame& Frame) {
+        auto A = Frame.Arguments();
+        auto State = std::any_cast<std::shared_ptr<Streams>>(Frame.Machine().ModuleState(StdIoModuleGuid));
         if (A.size() != 1) return Value::Error("Console.Print expects one value");
-        State->Output << Display(A[0]);
-        State->Output.flush();
-        return State->Output ? Value{} : Value::Error("console output failed");
+        *State->Output << Display(A[0]);
+        State->Output->flush();
+        return *State->Output ? Value{} : Value::Error("console output failed");
     });
-    AddMethod(ConsoleNamespace, "Console.PrintLine", "PrintLine", [State = Shared](const std::vector<Value>& A) {
+    ConsoleType.StaticMethod("PrintLine", {T::Void, {{"value", T::Dynamic}}}, [](NativeCallFrame& Frame) {
+        auto A = Frame.Arguments();
+        auto State = std::any_cast<std::shared_ptr<Streams>>(Frame.Machine().ModuleState(StdIoModuleGuid));
         if (A.size() != 1) return Value::Error("Console.PrintLine expects one value");
-        State->Output << Display(A[0]) << '\n';
-        State->Output.flush();
-        return State->Output ? Value{} : Value::Error("console output failed");
+        *State->Output << Display(A[0]) << '\n';
+        State->Output->flush();
+        return *State->Output ? Value{} : Value::Error("console output failed");
     });
-    AddMethod(ConsoleNamespace, "Console.InputLine", "InputLine", [State = Shared](const std::vector<Value>& A) {
+    ConsoleType.StaticMethod("InputLine", {T::Unspecified, {}}, [](NativeCallFrame& Frame) {
+        auto A = Frame.Arguments();
+        auto State = std::any_cast<std::shared_ptr<Streams>>(Frame.Machine().ModuleState(StdIoModuleGuid));
         if (!A.empty()) return Value::Error("Console.InputLine expects no arguments");
         std::string Line;
-        if (!std::getline(State->Input, Line))
-            return State->Input.eof() ? Value{} : Value::Error("console input failed");
+        if (!std::getline(*State->Input, Line))
+            return State->Input->eof() ? Value{} : Value::Error("console input failed");
         try { return Value::String(std::move(Line)); }
         catch (const std::invalid_argument&) { return Value::Error("console input is not valid UTF-8"); }
     });
-    ConsoleObject = ConsoleNamespace;
-
-    auto IONamespace = MakeNamespace("IO");
-    auto Owner = std::static_pointer_cast<void>(Shared);
-    AddMethod(IONamespace, "IO.OpenFile", "OpenFile", [Owner, Files](const std::vector<Value>& A) {
+    IOType.StaticMethod("OpenFile", {File, {{"path", T::String}, {"mode", T::String}}}, [](NativeCallFrame& Frame) {
+        auto A = Frame.Arguments();
+        auto Owner = std::any_cast<std::shared_ptr<Streams>>(Frame.Machine().ModuleState(StdIoModuleGuid));
+        auto* Files = static_cast<FileHandleType*>(Frame.Machine().FindNativeObjectType({StdIoModuleGuid, "FileHandle"}));
         if (A.size() != 2 || A[0].GetType() != ValueType::String || A[1].GetType() != ValueType::String)
             return Value::Error("IO.OpenFile expects path and mode strings");
         const auto& Mode = A[1].AsString();
@@ -242,15 +203,19 @@ StdIoLibrary::StdIoLibrary(Vm& Machine, std::istream& Input, std::ostream& Outpu
         std::FILE* File = Open(Path, Mode + "b");
         if (!File) return Value::Error("cannot open file");
         return Value::FromObject(Files->Create(
-            File, std::move(Path), Mode, Readable, Writable));
+            File, Owner, std::move(Path), Mode, Readable, Writable));
     });
-    AddMethod(IONamespace, "IO.CloseFile", "CloseFile", [Owner](const std::vector<Value>& A) {
+    IOType.StaticMethod("CloseFile", {T::Bool, {{"handle", File}}}, [](NativeCallFrame& Frame) {
+        auto A = Frame.Arguments();
+        auto Owner = std::any_cast<std::shared_ptr<Streams>>(Frame.Machine().ModuleState(StdIoModuleGuid));
         if (A.size() != 1) return Value::Error("IO.CloseFile expects one handle");
         auto* File = Handle(A, Owner);
         if (!File) return Value::Error("invalid or closed file handle");
         return File->Close() == 0 ? Value::Bool(true) : Value::Error("file close failed");
     });
-    AddMethod(IONamespace, "IO.Tell", "Tell", [Owner](const std::vector<Value>& A) {
+    IOType.StaticMethod("Tell", {T::Number, {{"handle", File}}}, [](NativeCallFrame& Frame) {
+        auto A = Frame.Arguments();
+        auto Owner = std::any_cast<std::shared_ptr<Streams>>(Frame.Machine().ModuleState(StdIoModuleGuid));
         if (A.size() != 1) return Value::Error("IO.Tell expects one handle");
         auto* File = Handle(A, Owner);
         if (!File) return Value::Error("invalid or closed file handle");
@@ -258,7 +223,9 @@ StdIoLibrary::StdIoLibrary(Vm& Machine, std::istream& Input, std::ostream& Outpu
         return Position < 0 || Position > 9007199254740991LL ? Value::Error("file position unavailable")
             : Value::Number(static_cast<double>(Position));
     });
-    AddMethod(IONamespace, "IO.Seek", "Seek", [Owner](const std::vector<Value>& A) {
+    IOType.StaticMethod("Seek", {T::Number, {{"handle", File}, {"offset", T::Number}, {"origin", T::String}}}, [](NativeCallFrame& Frame) {
+        auto A = Frame.Arguments();
+        auto Owner = std::any_cast<std::shared_ptr<Streams>>(Frame.Machine().ModuleState(StdIoModuleGuid));
         std::int64_t Distance = 0;
         if (A.size() != 3 || !Offset(A[1], Distance) || A[2].GetType() != ValueType::String)
             return Value::Error("IO.Seek expects handle, integer offset, and origin");
@@ -273,7 +240,10 @@ StdIoLibrary::StdIoLibrary(Vm& Machine, std::istream& Input, std::ostream& Outpu
         return Position < 0 || Position > 9007199254740991LL ? Value::Error("file position unavailable")
             : Value::Number(static_cast<double>(Position));
     });
-    AddMethod(IONamespace, "IO.Read", "Read", [Owner, Buffers](const std::vector<Value>& A) {
+    IOType.StaticMethod("Read", {T::Buffer, {{"handle", File}, {"count", T::Number}}}, [](NativeCallFrame& Frame) {
+        auto A = Frame.Arguments();
+        auto Owner = std::any_cast<std::shared_ptr<Streams>>(Frame.Machine().ModuleState(StdIoModuleGuid));
+        ByteBufferLibrary Buffers(Frame.Machine());
         constexpr std::uint64_t MaxRead = 16 * 1024 * 1024;
         std::uint64_t Count = 0;
         if (A.size() != 2 || !Integer(A[1], Count, MaxRead))
@@ -286,7 +256,9 @@ StdIoLibrary::StdIoLibrary(Vm& Machine, std::istream& Input, std::ostream& Outpu
         Bytes.resize(ReadCount);
         return Buffers.Create(std::move(Bytes));
     });
-    AddMethod(IONamespace, "IO.Write", "Write", [Owner](const std::vector<Value>& A) {
+    IOType.StaticMethod("Write", {T::Number, {{"handle", File}, {"data", T::Dynamic}}}, [](NativeCallFrame& Frame) {
+        auto A = Frame.Arguments();
+        auto Owner = std::any_cast<std::shared_ptr<Streams>>(Frame.Machine().ModuleState(StdIoModuleGuid));
         if (A.size() != 2) return Value::Error("IO.Write expects handle and byte, string or ByteBuffer");
         auto* File = Handle(A, Owner);
         if (!File || !File->CanWrite()) return Value::Error("invalid, closed, or unwritable file handle");
@@ -305,14 +277,14 @@ StdIoLibrary::StdIoLibrary(Vm& Machine, std::istream& Input, std::ostream& Outpu
         if (Written != Bytes->size()) return Value::Error("file write failed");
         return Value::Number(static_cast<double>(Written));
     });
-    IOObject = IONamespace;
-    auto ModuleNamespace = MakeNamespace("Module");
-    ModuleNamespace->AddValue("Console", Value::FromObject(ConsoleObject));
-    ModuleNamespace->AddValue("IO", Value::FromObject(IOObject));
-    ModuleObject = std::move(ModuleNamespace);
 }
 
+StdIoLibrary::StdIoLibrary(Vm& Machine, std::istream& Input, std::ostream& Output) {
+    NativeRegistry Registry(StdIoModuleGuid, "stdio");
+    ExportStdIo(Registry);
+    ModuleObject = Registry.Install(Machine);
+    InitStdIo(Machine, Input, Output);
+}
 StdIoLibrary::~StdIoLibrary() = default;
-Value StdIoLibrary::GetModule() const { return Value::FromObject(ModuleObject); }
-
+Value StdIoLibrary::GetModule() const { return ModuleObject; }
 } // namespace Feather

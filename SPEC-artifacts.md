@@ -1,10 +1,10 @@
 # 编译产物格式
 
-## 字节码（.fbc v6）
+## 字节码（.fbc v7）
 
 `.fbc` 是单个源码文件编译结果的磁盘表示，供 `featherc` 生成，并由 `feather run` 或精简的 `feathervm` 执行。它保存代码、初始化入口、命名函数索引、快捷行需求标记和 `export` 名称表，不保存 VM 全局变量、对象堆、调用栈或依赖图。当前格式实验性，同一版本的编码必须确定性。
 
-当前加载器仅接受 v6。
+当前加载器仅接受 v7。
 
 `import("name")` 仅作为普通全局调用保存于函数代码中；本格式不记录或打包它指向的依赖。宿主提供的导入契约见 [SPEC-modules.md](SPEC-modules.md#导入)。
 
@@ -15,8 +15,8 @@
 | 字段 | 编码 | 含义 |
 |---|---|---|
 | magic | 8 bytes | `46 54 48 52 42 43 00 00`（`FTHRBC` 加两个零字节） |
-| format version | u16 | 6 |
-| instruction version | u16 | 新编译的程序使用 6。加载器也接受版本 5，按文件声明的版本验证指令。 |
+| format version | u16 | 8 |
+| instruction version | u16 | 8。加载器拒绝其他指令版本。 |
 | payload size | u32 | 后续负载的精确字节数 |
 | source size | u64 | 源文件字节数，计入 payload size；无源文件大小信息时为 UINT64_MAX |
 | constant count | u32 | 常量条数，最多 65536 |
@@ -28,15 +28,17 @@
 | export count | u32 | 显式 `export` 名称数，最多 65536 |
 | exports | 逐条 | UTF-8 标识符字符串，按名称字节序升序编码，不重复 |
 
-常量以一个 `u8` tag 开始。tag 3 后跟单个 u8 byte 载荷；tag 0 后跟 binary64 原始 64 位；tag 1 后跟字符串；tag 2 后跟 `parameter count: u32`、`local count: u32`、`default count: u32`、逐个默认值及代码字节串。默认值 tag 为：0 缺省、1 `null`、2 `false`、3 `true`、4 后跟 binary64、5 后跟 UTF-8 字符串、6 后跟单个 u8 byte。默认值数量必须与形参数相等；不编码 object 默认值。
+格式版本 8 在导出名称之后写入类表。每条记录包含名称、接口标志、原生类型标志（置位时紧跟 16 字节模块 GUID）、导入别名、导入类型名、依赖指纹、定义模块相对路径与原始类型名、父类型列表、字段及其类型和默认值，以及实例方法、静态方法和未绑定方法引用的函数常量索引表。各列表以 u32 数量开头。
 
-编译器当前还会在内存函数原型中生成指令位置表；v6 不编码它。可选的独立 `.fbs` 保存这些位置，见[符号格式](#符号fbs-v3)。精简 `feathervm` 不加载符号文件，因而保持无位置回退；嵌入宿主可以显式附加匹配的 `.fbs`。
+常量以一个 `u8` tag 开始。tag 3 后跟单个 u8 byte 载荷；tag 0 后跟 binary64 原始 64 位；tag 1 后跟字符串；tag 2 后跟 `parameter count: u32`、`local count: u32`、`default count: u32`、逐个默认值及代码字节串。格式版本 8 随后编码形参类型的数量、各类型名称、返回类型和可变尾参类型（空字符串代表固定参数个数）；旧式未标注签名允许空类型名。默认值 tag 为：0 缺省、1 `null`、2 `false`、3 `true`、4 后跟 binary64、5 后跟 UTF-8 字符串、6 后跟单个 u8 byte。默认值数量必须与形参数相等；不编码 object 默认值。
+
+编译器当前还会在内存函数原型中生成指令位置表；v8 不编码它。可选的独立 `.fbs` 保存这些位置，见[符号格式](#符号fbs-v3)。精简 `feathervm` 不加载符号文件，因而保持无位置回退；嵌入宿主可以显式附加匹配的 `.fbs`。
 
 加载器在运行任何代码前核对 magic、两个版本、文件总长、各字段边界、常量和函数索引、重复函数名、默认值、UTF-8、标记合法性，并调用 `Module::Validate()` 检查每个函数的指令、跳转、局部槽位及栈效应。CLI 对整个输入文件和输出文件采用 64 MiB 上限，单个函数代码仍受内存模块的 1 MiB 上限。文件没有签名或完整性校验；加载校验保证格式与 VM 不变量，不限制合法脚本的运行时间或副作用。
 
 `featherc input.fe -o output.fbc [--symbols output.fbs]` 只编译和写文件，不执行顶层代码。`feather run input.fbc` 与 `feathervm input.fbc` 都加载字节码、执行初始化函数，再调用存在时的无参数 `main`；`feathervm` 是不包含调试协议、Socket transport 或源码编译器的最小字节码 CLI，也不加载 `.fbs`。独立运行程序拒绝仍需要宿主提供快捷函数的模块。脚本可自行声明同名顶层函数。
 
-`feather run input.fe` 在源码旁存在同名 `input.fbc` 且 `.fbc` 修改时间不早于 `.fe`、v6 中的源码字节数与当前文件大小一致时，优先加载并完整验证该字节码；缓存不存在、较旧、无法读取或验证失败时重新读取并编译源码。相同大小的不同内容可能命中缓存；需要确定性部署时应显式执行 `.fbc`。`feather debug` 总是编译 `.fe`，避免缓存字节码缺少内存调试表。
+`feather run input.fe` 在源码旁存在同名 `input.fbc` 且 `.fbc` 修改时间不早于 `.fe`、v7 中的源码字节数与当前文件大小一致时，优先加载并完整验证该字节码；缓存不存在、较旧、无法读取或验证失败时重新读取并编译源码。相同大小的不同内容可能命中缓存；需要确定性部署时应显式执行 `.fbc`。`feather debug` 总是编译 `.fe`，避免缓存字节码缺少内存调试表。
 
 ## 符号（.fbs v3）
 
@@ -50,10 +52,10 @@
 |---|---|---|
 | magic | 8 bytes | `FTHRSY` 后接两个零字节 |
 | format version | u16 | 3 |
-| instruction version | u16 | 5 或 6，必须匹配对应的 `.fbc` 指令版本。 |
+| instruction version | u16 | 7，必须匹配对应的 `.fbc` 指令版本。 |
 | payload size | u32 | 从头部结束到文件末尾的精确字节数，含校验和 |
 | bytecode size | u32 | 对应 `.fbc` 的总字节数 |
-| bytecode fingerprint | u64 | 标准 v6 程序编码的 FNV-1a 64 位指纹（计算时将源码大小字段统一为 UINT64_MAX） |
+| bytecode fingerprint | u64 | 标准 v7 程序编码的 FNV-1a 64 位指纹（计算时将源码大小字段统一为 UINT64_MAX） |
 | function count | u32 | 模块中的函数常量数，最多 65536 |
 | functions | 逐个 | 按常量索引升序编码，见下文 |
 | CRC32 | u32 | 前面所有字节的 IEEE CRC32 |

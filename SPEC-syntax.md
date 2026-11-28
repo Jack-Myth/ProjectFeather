@@ -4,12 +4,68 @@
 
 ## 命名约定
 
-语言自带的全局操作使用小写和下划线，例如 `array()`、`get_type(value)`。入口 `main`、元对象钩子 `__call`、`__index`、`__set_index` 和快捷行处理函数 `__quick_operator_*` 使用语言指定的拼写。模块名小写。库函数、脚本具名函数及公开方法使用 PascalCase，例如 `vm.GetArgumentCount()`、`items.RemoveAt(0)`。局部变量和参数使用 lowerCamelCase，公开属性沿用 PascalCase。普通标识符的命名是风格约定。
+语言自带的全局操作使用小写和下划线，例如 `array()`、`get_type(value)`。入口 `main` 和快捷行处理函数 `__quick_operator_*` 使用语言指定的拼写。模块名小写。库函数、脚本具名函数及公开方法使用 PascalCase，例如 `vm.GetArgumentCount()`、`items.RemoveAt(0)`。局部变量和参数使用 lowerCamelCase，公开属性沿用 PascalCase。普通标识符的命名是风格约定。
+
+## 函数类型与类型别名
+
+`type 名称 = 类型;` 在模块顶层声明编译期别名。别名可以引用稍后声明的别名。编译器拒绝循环引用，导出的函数签名在字节码中保存展开后的类型。
+
+```feather
+type Score = number;
+type Transform = (value: Score) -> Score;
+
+def Double(n: number): number { return n * 2; }
+def Apply(f: Transform, n: Score): Score { return f(n); }
+
+var transform: (number) -> number = Double;
+var score = Apply(transform, 21);
+```
+
+参数名可逐项省略，只用于说明。函数类型按顺序匹配参数类型、`byref` 和返回类型。通过函数类型调用时须提供签名中的全部参数。`() -> void` 表示无参且无返回值，`(byref number) -> void` 表示通过引用接收一个数值。别名只在声明模块的类型位置可见。
+
+## 类、接口和类型标注
+
+```feather
+interface Damageable {
+    def Hit(amount: number): number;
+}
+
+class Enemy implement Damageable {
+    var health: number = 20;
+    def Hit(amount: number): number {
+        this.health = this.health - amount;
+        return this.health;
+    }
+    static def Spawn(): Enemy { return Enemy(); }
+}
+
+class Boss extend Enemy {
+    override def Hit(amount: number): number {
+        this.health = this.health - amount * 2;
+        return this.health;
+    }
+}
+
+def Example(): number {
+    var boss = Boss();
+    var onHit = Enemy.Hit;
+    onHit.Invoke(boss, 3);
+    var value: dynamic = boss;
+    var target = value as Damageable;
+    return target.Hit(1);
+}
+```
+
+- 类支持一个父类和多个显式接口。成员名称唯一。首次实现接口使用 `def`，覆盖继承方法使用 `override def`，参数类型、返回类型和默认实参须一致。父类已有的方法可以满足接口。
+- 使用 `ClassName()` 创建实例。第一版提供无参构造和字面量字段初始化。基础类型字段默认分别为零、空字符串或 false，类和接口引用可以为 null。实例字段在类声明中确定。
+- 实例调用自动提供 `this`。保存方法时使用 `ClassName.Method`，通过 `ref.Invoke(receiver, ...)` 调用。引用保留虚派发。静态方法按普通函数调用。
+- 参数、字段、局部变量和返回值接受类型标注。显式标注 `dynamic` 的值使用 `as` 检查类型后才能访问成员。
+- 模块可以 `export class` 或 `export interface`。例如顶层声明 `var combat = import("./combat");` 后可以写 `class Boss extend combat.Enemy`，或在形参位置写 `target: combat.Damageable`。CLI 从相对路径读取源码或字节码声明；顶层初始化按运行时导入顺序执行。嵌入宿主可以向 `Compile` 提供声明解析器。运行时路径表达式导入的类型为 `dynamic`。
 
 ## 词法
 
 - 空格、制表符和换行分隔 token；词法器扫描时跳过 `//` 至行尾的注释，不存在先对整个源码删注释的独立预处理步骤。
-- 标识符：`[A-Za-z_][A-Za-z0-9_]*`；保留字为 `def var export return if else while break continue null true false object byte`。
+- 标识符：`[A-Za-z_][A-Za-z0-9_]*`；保留字为 `def var export return if else while break continue null true false object byte class interface extend implement this override static as dynamic`。
 - `import` 是普通标识符和宿主注册的全局函数名，不属于保留字；编译器不解析依赖。契约见 [SPEC-modules.md](SPEC-modules.md#导入)。
 - 数字：十进制 `DIGIT+ ('.' DIGIT+)? ([eE] [+-]? DIGIT+)?`，无符号；负号为一元运算。词法阶段拒绝超出有限 double 范围的字面量。
 - 双引号字符串；支持 `\\`、`\"`、`\n`、`\r`、`\t`，其他反斜线转义报错。原始换行不得出现在字符串中；解码后的字节必须是合法 UTF-8。
@@ -87,8 +143,7 @@ literal       = "null" | "true" | "false" | NUMBER | STRING ;
 
 每个脚本模块默认提供普通全局函数 `get_type(value)`，必须恰好传入一个参数。
 它返回 `null`、`bool`、`byte`、`number`、`string`、`ScriptObject`、`Array`、`Function`、
-`Error` 或 `NativeObject` 字符串。原生函数也属于 `NativeObject`；类型查询不会调用
-对象元方法。该名称不是关键字，可在当前模块内遮蔽。
+`Error` 或 `NativeObject` 字符串。具名脚本实例返回声明的类名，原生函数属于 `NativeObject`。该名称不是关键字，可在当前模块内遮蔽。
 
 ```feather
 var value = byte(256);
@@ -125,3 +180,15 @@ items[0] = "updated";
 var first = items[0];
 items.RemoveAt(0);
 ```
+
+### 引用参数
+
+`def Swap(byref a: number, byref b: number) { var t = a; a = b; b = t; }` 可通过 `Swap(byref x, byref y);` 调用。实参须为类型相同的可写局部变量或参数，引用参数必须显式标注类型且没有默认值。转传以及同一变量作为多个实参时，读写都作用于原变量。接口、覆盖方法和成员方法引用的 Invoke 遵循相同规则。引用只在同步调用中有效；FFI 关闭时仍支持脚本引用参数。
+
+### 类的元方法
+
+类和接口可以声明 `def meta:index(key: string): number`、`def meta:index_set(key: string, value: number): void` 和 `def meta:call(...)`。它们是实例方法，通过 `this` 取得接收者，并遵循普通方法的继承和 `override` 规则。
+
+`obj.name` 和 `obj["name"]` 优先访问已声明成员。即使字段值为 null，也算命中。缺失时，读调用 index，赋值调用 index_set；二者可以独立声明。赋值表达式成功时的值为右侧值。下标也可接受元方法签名指定的其他键类型。`obj(args)` 使用 meta:call 的参数和返回类型。
+
+已知字段名沿用字段声明的类型，已知缺失名使用 index 的返回类型。运行时计算出的字符串键可能选中不同类型的字段时，读取结果按 dynamic 处理，实际写入时检查命中字段或 setter 的类型。

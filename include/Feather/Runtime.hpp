@@ -1,4 +1,6 @@
 #pragma once
+#include <map>
+#include <any>
 #include <Feather/Export.hpp>
 
 #include <array>
@@ -27,10 +29,13 @@ class Vm;
 class ScriptObject;
 class NativeObject;
 class NativeObjectType;
+class NativeClassBase;
 class MessageValueArchive;
 struct Frame;
 struct ExecutionState;
 struct ModuleInstance;
+struct ObjectShape;
+class Module;
 
 struct NativeModuleGuid {
     std::array<std::uint8_t, 16> Bytes{};
@@ -87,6 +92,7 @@ public:
     ScriptObject* AsScriptObject() const;
     const std::shared_ptr<NativeObject>& AsNativeObject() const;
     bool IsTruthy() const;
+    bool Equals(const Value& Other) const;
 
 private:
     friend class Vm;
@@ -129,6 +135,7 @@ private:
 class FEATHER_API NativeObject : public Object {
 public:
     NativeObjectType* GetNativeObjectType() const noexcept { return Type; }
+    NativeClassBase* GetInstanceClass() const noexcept;
     virtual bool IsCallable() const { return false; }
     virtual Value Call(const std::vector<Value>& Arguments);
     virtual Value GetMember(const Value& Key);
@@ -199,12 +206,15 @@ public:
     std::span<const Value> GetArrayElements() const {
         return Elements ? std::span<const Value>(*Elements) : std::span<const Value>{};
     }
-    ScriptObject* GetMetaObject() const { return MetaObject; }
+    const Module* GetClassModule() const { return ClassModule.get(); }
+    std::uint32_t GetClassIndex() const { return ClassIndex; }
 private:
     friend class Vm;
     friend class VmDebugContext;
     friend class MessageValueArchive;
-    explicit ScriptObject(Vm* Owner, ScriptObject* MetaObject = {});
+    friend struct ObjectShape;
+    explicit ScriptObject(Vm* Owner);
+    void TransitionToDictionary();
     struct Key {
         ValueType Type;
         std::string Text;
@@ -217,15 +227,16 @@ private:
         std::size_t operator()(const Key& Input) const;
         std::size_t operator()(std::string_view Text) const;
     };
-    std::optional<Value> FindMetaMethod(std::string_view Name) const;
     static std::optional<Key> ConvertKey(const Value& Input);
-    std::optional<Value> FindSetIndex(const Value& Key) const;
     class ArrayMethod;
     std::optional<std::size_t> GetArrayIndex(const Value& Key) const;
     std::optional<Value> GetArrayMethod(std::string_view Name) const;
     Vm* Owner;
-    ScriptObject* MetaObject;
+    std::shared_ptr<const Module> ClassModule;
+    std::uint32_t ClassIndex = 0;
+    ObjectShape* Shape = nullptr;
     bool Marked = false;
+    std::vector<Value> Slots;
     std::unordered_map<Key, Value, KeyHash, std::equal_to<>> Members;
     std::unique_ptr<std::vector<Value>> Elements;
 };
@@ -358,7 +369,8 @@ enum class Op : std::uint8_t {
     Const, Null, True, False, Pop, GetLocal, GetGlobal, SetLocal, SetGlobal,
     NewObject, GetMember, SetMember, Add, Sub, Mul, Div, Negate, Equal, Less,
     Jump, JumpIf, Call, Return, ToByte,
-    AddToLocal, AddConstToLocal, AddConst, SubConst, MulConst, GetField, StoreLocal, NotEqual
+    AddToLocal, AddConstToLocal, AddConst, SubConst, MulConst, GetField, StoreLocal, NotEqual,
+    NewInstance, ResolveMethod, CheckType, MethodRef, RequireType, ClassValue, GetCallField, ForeignFunction, FfiBind, LocalRef = FfiBind + 2, ReadRef, WriteRef
 };
 
 struct FunctionPrototype {
@@ -367,6 +379,9 @@ struct FunctionPrototype {
     std::vector<InstructionLocation> Locations;
     std::string DebugName;
     std::vector<LocalVariableInfo> LocalVariables;
+    std::vector<std::string> ParameterTypes;
+    std::string ReturnType;
+    std::string RestType;
     std::uint32_t ParameterCount = 0;
     std::uint32_t LocalCount = 0;
     std::vector<std::optional<Value>> Defaults;
@@ -384,16 +399,39 @@ struct FEATHER_API Constant {
     static Constant FunctionRef(std::shared_ptr<FunctionPrototype> Input);
 };
 
+struct ClassField {
+    std::string Name;
+    std::string Type;
+    Value Default;
+};
+struct ClassLayout {
+    std::string Name;
+    bool Interface = false;
+    std::vector<std::string> Supertypes;
+    std::string ImportAlias, ImportName;
+    std::string DefinitionPath, DefinitionName;
+    std::optional<NativeModuleGuid> NativeModule;
+    std::uint64_t ImportFingerprint = 0;
+    std::vector<ClassField> Fields;
+    std::map<std::string, std::uint32_t> Methods;
+    std::map<std::string, std::uint32_t> StaticMethods, MethodReferences;
+};
+
 class FEATHER_API Module final {
 public:
+    std::vector<ClassLayout> Classes;
+    std::optional<std::uint64_t> SourceIdentity;
+    // VM-local links are installed when the corresponding import is initialized.
+    std::unordered_map<std::string, std::pair<std::weak_ptr<Module>, std::uint32_t>> LinkedTypes;
     std::vector<Constant> Constants;
-    static constexpr std::uint16_t CurrentInstructionVersion = 6;
-    std::uint16_t InstructionVersion = CurrentInstructionVersion;
+    static constexpr std::uint16_t CurrentInstructionVersion = 8;
     std::uint32_t AddNumber(double Input);
     std::uint32_t AddByte(double Input);
     std::uint32_t AddString(std::string Input);
     std::uint32_t AddFunction(std::shared_ptr<FunctionPrototype> Input);
     void Validate() const;
+    static std::uint64_t Fingerprint(std::span<const std::uint8_t> Bytes);
+    bool Accepts(std::string_view Type, const Value& Input) const;
 private:
     friend class Vm;
 };
@@ -466,6 +504,8 @@ public:
     void SetModuleGlobal(std::string_view Id, std::string Name, Value Input);
     Value GetModuleNamespace(std::string_view Id) const;
     std::string GetActiveModuleId() const;
+    NativeObjectType* FindNativeObjectType(const NativeTypeId& Id) const;
+    std::any& ModuleState(const NativeModuleGuid& Id) { return NativeStates[Id.Bytes]; }
     template<class Type, class... Arguments>
     Type& CreateNativeObjectType(Arguments&&... Input) {
         static_assert(std::is_base_of_v<NativeObjectType, Type>);
@@ -475,11 +515,9 @@ public:
         return *Result;
     }
     bool IsBuiltFrom(const std::shared_ptr<Module>& Source) const { return SourceProgram == Source; }
-    ScriptObject* GetRootMetaObject() const { return RootMetaObject; }
     ScriptObject* CreateScriptObject();
+    ScriptObject* CreateInstance(const std::shared_ptr<Module>& Owner, std::uint32_t Index);
     ScriptObject* CreateArray();
-    ScriptObject* CreateMetaObject();
-    void SetMetaObject(ScriptObject* Target, ScriptObject* MetaObject);
     Value GetGlobal(const std::string& Name) const;
     std::optional<SourceLocation> GetErrorLocation(const Value& Input) const;
     // Position of the most recent uncaught execution fault; reset on a new outer run.
@@ -505,7 +543,7 @@ private:
     friend class ScriptObject;
     friend class VmDebugContext;
     friend class MessageValueArchive;
-    ScriptObject* AllocateScriptObject(ScriptObject* MetaObject);
+    ScriptObject* AllocateScriptObject();
     void MaybeCollectGarbage() {
         if (CollectionPending)
             CollectGarbageIfSafe();
@@ -515,7 +553,6 @@ private:
     void UpdateCollectionThresholds();
     void RemoveFromRoot(std::uint64_t Token);
     void RegisterNativeObjectType(std::shared_ptr<NativeObjectType> Input);
-    NativeObjectType* FindNativeObjectType(const NativeTypeId& Id) const;
     bool OwnsScript(ScriptObject* Input) const;
     Value EvaluateDebugExpression(ExecutionState& PausedExecution, std::size_t FrameId,
                                   const std::shared_ptr<Module>& EvaluationProgram,
@@ -534,16 +571,28 @@ private:
     void ReachDebugError(ExecutionState& Execution, const Value& Error,
                          DebugErrorOrigin Origin, std::size_t InstructionPc);
     void NotifyDebugExecutionFinished(bool Faulted);
+    std::map<std::array<std::uint8_t, 16>, std::any> NativeStates;
     std::vector<std::shared_ptr<NativeObjectType>> OwnedNativeTypes;
     std::unordered_map<NativeTypeId, NativeObjectType*, NativeTypeIdHash> NativeTypes;
     std::shared_ptr<Module> Program;
     std::shared_ptr<Module> SourceProgram;
     std::vector<Value> ConstantValues;
-    ScriptObject* RootMetaObject = nullptr;
+    std::vector<std::unique_ptr<ObjectShape>> Shapes;
+    std::map<std::pair<std::shared_ptr<Module>, std::uint32_t>, std::unique_ptr<ObjectShape>> ClassShapes;
+    ObjectShape* RootShape = nullptr;
+    struct FieldCacheEntry {
+        const Object* Function = nullptr;
+        std::size_t Pc = 0;
+        const ObjectShape* Shape = nullptr;
+        std::uint32_t Slot = 0;
+    };
+    std::array<FieldCacheEntry, 1024> FieldCaches{};
     std::vector<std::unique_ptr<ScriptObject>> ScriptHeap;
     std::unordered_set<ScriptObject*> ScriptObjects;
     Value BuiltinGetType;
+    const Value* FindScriptMethod(const ScriptObject& Object, const std::string& Name) const;
     Value BuiltinArray;
+    Value BuiltinByteBuffer;
     Value BuiltinVmModule;
     std::unordered_map<std::string, Value> Globals;
     std::vector<const Value*> GlobalBindings;

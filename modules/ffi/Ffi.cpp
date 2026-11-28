@@ -1,5 +1,10 @@
+#include "Interop.hpp"
 #include <Feather/NativeModule.hpp>
 #include <ffi.h>
+#include "../../src/ForeignAbi.hpp"
+#include "../../src/Vm/LocalReference.hpp"
+#include "../../src/Vm/Internal.hpp"
+#include "../../src/ForeignRuntime.hpp"
 #include <Feather/ByteBuffer.hpp>
 #include <array>
 #include <atomic>
@@ -16,36 +21,13 @@
 
 namespace {
 using namespace Feather;
-constexpr NativeModuleGuid ModuleId{{0xb1,0x02,0x76,0x90,0x49,0x22,0x42,0xcd,
-                              0xbd,0x43,0x93,0x47,0x74,0x9d,0xf1,0x60}};
-
-void Require(bool Condition, const char* Message) {
-    if (!Condition) throw std::invalid_argument(Message);
-}
-
-class Host : public NativeObject {
-public:
-    explicit Host(NativeObjectType& Type) : NativeObject(Type) {}
-    ObjectType GetObjectType() const override { return ObjectType::Host; }
-};
-
-class Factory final : public NativeObjectType {
-public:
-    Factory(Vm& Machine) : NativeObjectType(Machine, ModuleId, "ForeignObject") {}
-    template<class T, class... Args> Value Make(Args&&... Input) {
-        return Value::FromObject(CreateObject<T>(std::forward<Args>(Input)...));
-    }
-};
-
-template<class T> T* As(const Value& V) {
-    return V.GetType() == ValueType::Object ? dynamic_cast<T*>(V.AsObject()) : nullptr;
-}
-
-enum class Kind { Void, I8, U8, I16, U16, I32, U32, F32, F64, Word, Ptr, Utf8, Utf16, Buffer };
+using namespace Feather::Foreign::Detail;
+using Foreign::Kind;
 struct Spec {
     Kind Base;
     bool ByRef = false;
     size_t Size = 0;
+    std::string CallbackType;
     ffi_type* Abi() const {
         if (ByRef) return &ffi_type_pointer;
         switch (Base) {
@@ -79,15 +61,8 @@ struct Strings final : Host {
     }
     Value Utf8, Utf16;
 };
-struct Pointer : Host {
-    Pointer(NativeObjectType& Type, void* Address, std::shared_ptr<void> Library)
-        : Host(Type), Address(Address), Library(std::move(Library)) {}
-    Value Owner;
-    void* Address;
-    std::shared_ptr<void> Library;
-};
 struct Ref final : Host {
-    Ref(NativeObjectType& Type, Value Input) : Host(Type) { Assign(Input); }
+    Ref(NativeObjectType& Type, Value Input) : Host(Type), Val(std::move(Input)) {}
     void Assign(const Value& V) {
         Require(V.IsNumeric() || V.GetType() == ValueType::Null || As<Pointer>(V),
                 "ffi.Ref expects a number, pointer or null");
@@ -122,150 +97,21 @@ const std::string& TextOf(const Value& V) {
     Require(S.find('\0') == std::string::npos, "embedded NUL in FFI string");
     return S;
 }
-// The Windows x64 ABI uses little-endian, word-sized storage for narrow integer results.
-struct alignas(8) Scalar {
-    unsigned char Data[8]{};
-    template<class T> void Put(T V) { std::memcpy(Data, &V, sizeof V); }
-    template<class T> T Get() const { T V; std::memcpy(&V, Data, sizeof V); return V; }
-};
-template<class T> T Integer(double N) {
-    Require(std::trunc(N) == N && N >= std::numeric_limits<T>::lowest() &&
-            N <= std::numeric_limits<T>::max(), "FFI integer outside declared range");
-    return static_cast<T>(N);
-}
-void* PointerAddress(const Value& V) {
-    auto* P = As<Pointer>(V);
-    Require(P || V.GetType() == ValueType::Null, "FFI expected a pointer or null");
-    return P ? P->Address : nullptr;
-}
-void WriteScalar(Scalar& S, Kind K, const Value& V) {
-    if (K == Kind::Ptr) {
-        S.Put(PointerAddress(V));
-        return;
-    }
-    Require(V.IsNumeric(), "FFI expected a number");
-    double N = V.AsNumber();
-    switch (K) {
-    case Kind::I8: S.Put(Integer<int8_t>(N)); break;
-    case Kind::U8: S.Put(Integer<uint8_t>(N)); break;
-    case Kind::I16: S.Put(Integer<int16_t>(N)); break;
-    case Kind::U16: S.Put(Integer<uint16_t>(N)); break;
-    case Kind::I32: S.Put(Integer<int32_t>(N)); break;
-    case Kind::U32: S.Put(Integer<uint32_t>(N)); break;
-    case Kind::Word:
-        Require(std::trunc(N) == N && std::abs(N) <= 9007199254740991.0, "IntPtr outside safe integer range");
-        S.Put(static_cast<intptr_t>(N)); break;
-    case Kind::F32:
-        Require(!std::isfinite(N) || std::abs(N) <= std::numeric_limits<float>::max(), "Float32 overflow");
-        S.Put(static_cast<float>(N)); break;
-    case Kind::F64: S.Put(N); break;
-    default: throw std::logic_error("invalid FFI scalar");
-    }
-}
-Value ReadScalar(const Scalar& S, Kind K, Factory& F, const std::shared_ptr<void>& Library) {
-    switch (K) {
-    case Kind::Void: return {};
-    case Kind::I8: return Value::Number(S.Get<int8_t>());
-    case Kind::U8: return Value::Byte(S.Get<uint8_t>());
-    case Kind::I16: return Value::Number(S.Get<int16_t>());
-    case Kind::U16: return Value::Number(S.Get<uint16_t>());
-    case Kind::I32: return Value::Number(S.Get<int32_t>());
-    case Kind::U32: return Value::Number(S.Get<uint32_t>());
-    case Kind::F32: return Value::Number(S.Get<float>());
-    case Kind::Word: {
-        auto N = S.Get<intptr_t>();
-        Require(N >= -9007199254740991LL && N <= 9007199254740991LL, "IntPtr outside safe integer range");
-        return Value::Number(static_cast<double>(N));
-    }
-    case Kind::F64: return Value::Number(S.Get<double>());
-    case Kind::Ptr: {
-        auto P = S.Get<void*>();
-        return P ? F.Make<Pointer>(P, Library) : Value{};
-    }
-    default: throw std::logic_error("invalid FFI return type");
-    }
-}
-
-class Memory final : public ByteBufferView {
-public:
-    Memory(NativeObjectType& T, size_t Size) : ByteBufferView(T), Bytes(Size, '\0') {}
-    ObjectType GetObjectType() const override { return ObjectType::Host; }
-    const std::string& Data() const override { return Bytes; }
-    Value GetMember(const Value& Key) override {
-        if (Key.GetType() == ValueType::String && Key.AsString() == "Length")
-            return Value::Number(static_cast<double>(Bytes.size()));
-        return NativeObject::GetMember(Key);
-    }
-    std::string Bytes;
-    std::unordered_map<size_t, Value> Fields;
-    // Native objects are reference counted. Reject ownership cycles before storing a pointer.
-    bool CanHold(const Pointer& P) const {
-        std::vector<const Memory*> Pending;
-        std::unordered_set<const Memory*> Seen;
-        if (auto* M = As<Memory>(P.Owner)) Pending.push_back(M);
-        while (!Pending.empty()) {
-            auto* M = Pending.back();
-            Pending.pop_back();
-            if (M == this) return false;
-            if (!Seen.insert(M).second) continue;
-            for (const auto& [_, V] : M->Fields)
-                if (auto* Next = As<Memory>(As<Pointer>(V)->Owner)) Pending.push_back(Next);
-        }
-        return true;
-    }
-};
-
-Value Field(Factory& F, Kind K, bool Write, const std::vector<Value>& A) {
-    Require(A.size() == (Write ? 3 : 2) && A[1].IsNumeric(), "invalid Struct arguments");
-    const auto* Bytes = ByteBufferData(A[0]);
-    auto* M = As<Memory>(A[0]);
-    Require(Bytes && (!Write || M), "Struct write needs ffi.Buffer; read needs a ByteBuffer");
-    const auto Offset = Integer<uint32_t>(A[1].AsNumber());
-    size_t Width = Spec{K}.Abi()->size;
-    Require(Offset <= Bytes->size() && Width <= Bytes->size()-Offset, "Struct field out of bounds");
-    Scalar S;
-    if (!Write) {
-        std::memcpy(S.Data, Bytes->data()+Offset, Width);
-        if (M && K == Kind::Ptr) {
-            auto It = M->Fields.find(Offset);
-            if (It != M->Fields.end() && As<Pointer>(It->second)->Address == S.Get<void*>())
-                return It->second;
-        }
-        return ReadScalar(S, K, F, {});
-    }
-    WriteScalar(S, K, A[2]);
-    if (K == Kind::Ptr && As<Pointer>(A[2])) {
-        Require(M->CanHold(*As<Pointer>(A[2])), "cyclic buffer pointer ownership");
-        M->Fields.insert_or_assign(Offset, A[2]);
-    }
-    std::erase_if(M->Fields, [&](const auto& Entry) {
-        if (Entry.first == Offset && K == Kind::Ptr && As<Pointer>(A[2])) return false;
-        return Entry.first < size_t(Offset)+Width && Offset < Entry.first+sizeof(void*);
-    });
-    std::memcpy(M->Bytes.data()+Offset, S.Data, Width);
-    return {};
-}
-
 // Libffi invokes this entry synchronously. Exceptions must never cross the native ABI.
 class Callback final : public Pointer {
 public:
-    Callback(NativeObjectType& T, Factory& F, const std::vector<Value>& Args)
-        : Pointer(T, nullptr, {}), Objects(F), Thread(GetCurrentThreadId()) {
-        Require(Args.size() >= 2 && Args[0].GetType() == ValueType::Object &&
-                Args[0].AsObject()->HasFlag(Object::Flag::ScriptFunction), "Callback expects a Feather function");
-        Target = Args[0];
+    bool IsCallback() const override { return true; }
+    const std::string Signature;
+    Callback(NativeObjectType& T, Factory& F, Value Function, const std::string& Abi)
+        : Pointer(T, nullptr, {}), Signature(Abi), Objects(F), Thread(GetCurrentThreadId()), Target(std::move(Function)) {
         SetGcVisibleMember("target", Target);
-        for (size_t I = 1; I < Args.size(); ++I) {
-            auto* D = As<Descriptor>(Args[I]);
-            Require(D && !D->Signature.ByRef && D->Signature.Base != Kind::Utf8 &&
-                    D->Signature.Base != Kind::Utf16 && D->Signature.Base != Kind::Buffer,
-                    "callback expects scalar or pointer descriptors");
-            if (I == 1) Result = D->Signature;
-            else {
-                Require(D->Signature.Base != Kind::Void, "void callback argument");
-                Params.push_back(D->Signature);
-                Types.push_back(D->Signature.Abi());
-            }
+        auto Typespec = Foreign::CallbackAbi(Abi);
+        Result.Base = Foreign::Lookup(Typespec.Result)->Base;
+        for (std::string_view P : Typespec.Parameters) {
+            bool Ref = P.starts_with("byref ");
+            if (Ref) P.remove_prefix(6);
+            Params.push_back(Spec{Foreign::Lookup(P)->Base, Ref});
+            Types.push_back(Params.back().Abi());
         }
         Require(ffi_prep_cif(&Cif, FFI_DEFAULT_ABI, static_cast<unsigned>(Types.size()),
                              Result.Abi(), Types.data()) == FFI_OK, "invalid callback signature");
@@ -287,14 +133,33 @@ private:
         if (GetCurrentThreadId() != C.Thread) C.WrongThread = true;
         else try {
             std::vector<Value> Arguments;
+            struct Cell { Kind Base; Value Slot; Scalar Output; };
+            std::map<void*, Cell> Cells;
+            std::shared_ptr<bool> Lifetime;
             for (size_t I = 0; I < C.Params.size(); ++I) {
+                auto& P = C.Params[I];
+                void* Source = P.ByRef ? *static_cast<void**>(Raw[I]) : Raw[I];
+                Require(Source != nullptr, "null callback reference");
                 Scalar S;
-                std::memcpy(S.Data, Raw[I], C.Types[I]->size);
-                Arguments.push_back(ReadScalar(S, C.Params[I].Base, C.Objects, {}));
+                std::memcpy(S.Data, Source, Spec{P.Base}.Abi()->size);
+                auto Input = ReadScalar(S, P.Base, C.Objects, {});
+                if (P.Base == Kind::U8) Input = Value::Number(S.Get<uint8_t>());
+                if (P.ByRef) {
+                    auto [It, Inserted] = Cells.try_emplace(Source, Cell{P.Base, Input, {}});
+                    Require(It->second.Base == P.Base, "conflicting callback reference types");
+                    if (!Lifetime) Lifetime = std::make_shared<bool>(true);
+                    Input = Value::FromObject(std::make_shared<LocalReference>(Lifetime, It->second.Slot));
+                }
+                Arguments.push_back(std::move(Input));
             }
             auto V = C.Objects.GetVm().Call(C.Target, std::move(Arguments));
             if (V.IsError()) C.Failure = V;
-            else if (C.Result.Base != Kind::Void) WriteScalar(Return, C.Result.Base, V);
+            else {
+                for (auto& [Addr, Cell] : Cells) WriteScalar(Cell.Output, Cell.Base, Cell.Slot);
+                if (C.Result.Base != Kind::Void) WriteScalar(Return, C.Result.Base, V);
+                for (auto& [Addr, Cell] : Cells)
+                    std::memcpy(Addr, Cell.Output.Data, Spec{Cell.Base}.Abi()->size);
+            }
         } catch (const std::exception& E) {
             try { C.Failure = Value::Error(E.what()); } catch (...) {}
         } catch (...) {}
@@ -346,7 +211,7 @@ public:
                 Require(S.Base != Kind::Void, "void parameter in FFI signature");
                 Params.push_back(S);
                 Types.push_back(S.Abi());
-                NeedsAuxiliary |= S.ByRef || S.Base == Kind::Buffer ||
+                NeedsAuxiliary |= !S.CallbackType.empty() || S.ByRef || S.Base == Kind::Buffer ||
                                   S.Base == Kind::Utf8 || S.Base == Kind::Utf16;
             }
         }
@@ -386,7 +251,7 @@ private:
         }
         std::vector<Slot> Slots(Args.size());
         std::vector<void*> Addresses(Args.size());
-        std::unordered_map<Ref*, size_t> Refs;
+        std::unordered_map<Value*, size_t> Refs;
         std::unordered_map<ScriptObject*, size_t> Buffers;
         for (size_t I = 0; I < Args.size(); ++I) {
             auto& Slot = Slots[I];
@@ -394,12 +259,17 @@ private:
             const auto& V = Args[I];
             if (V.IsError()) return V;
             Addresses[I] = Slot.Argument.Data;
-            if (S.ByRef) {
+            if (!S.CallbackType.empty()) {
+                auto Entry = Foreign::CallbackAddress(Objects.GetVm(), V, S.CallbackType);
+                if (Entry.IsError()) return Entry;
+                Slot.Argument.Put(As<Pointer>(Entry)->Address);
+            } else if (S.ByRef) {
                 auto* R = As<Ref>(V);
-                Require(R, "ByRef parameter requires ffi.Ref");
-                auto [It, Fresh] = Refs.emplace(R, I);
+                auto* Cell = R ? &R->Val : LocalReference::Resolve(V);
+                Require(Cell, "ByRef parameter requires a reference");
+                auto [It, Fresh] = Refs.emplace(Cell, I);
                 Require(Params[It->second].Base == S.Base, "aliased Ref has conflicting types");
-                if (Fresh) WriteScalar(Slot.Pointee, S.Base, R->Val);
+                if (Fresh) WriteScalar(Slot.Pointee, S.Base, *Cell);
                 Slot.Argument.Put(&Slots[It->second].Pointee.Data[0]);
             } else if (S.Base == Kind::Buffer) {
                 Require(V.IsScriptObject() && V.AsScriptObject()->IsArray(), "Param requires a byte array");
@@ -427,9 +297,9 @@ private:
         ffi_call(&Cif, FFI_FN(Entry), Output.Data, Addresses.data());
         for (auto [R, Index] : Refs) {
             const auto& Data = Slots[Index].Pointee;
-            if (Params[Index].Base == Kind::Ptr && As<Pointer>(R->Val) &&
-                As<Pointer>(R->Val)->Address == Data.Get<void*>()) continue;
-            R->Val = ReadScalar(Data, Params[Index].Base, Objects, Library);
+            if (Params[Index].Base == Kind::Ptr && As<Pointer>(*R) &&
+                As<Pointer>(*R)->Address == Data.Get<void*>()) continue;
+            *R = ReadScalar(Data, Params[Index].Base, Objects, Library);
         }
         for (auto [Array, Index] : Buffers) {
             const auto& Bytes = Slots[Index].Bytes;
@@ -449,57 +319,18 @@ private:
     ffi_cif Cif{};
 };
 
-Value Create(const NativeModuleContext& Context) {
-    NativeModuleBuilder Module(Context.Machine, ModuleId, "ffi");
-    auto& F = Context.Machine.CreateNativeObjectType<Factory>();
-    const std::pair<const char*, Kind> Scalars[] = {
-        {"Int8",Kind::I8}, {"UInt8",Kind::U8}, {"Int16",Kind::I16}, {"UInt16",Kind::U16},
-        {"Int32",Kind::I32}, {"UInt32",Kind::U32}, {"Float32",Kind::F32},
-        {"Float64",Kind::F64}, {"Pointer",Kind::Ptr}, {"IntPtr",Kind::Word}
-    };
+}
+namespace Feather::Foreign::Detail {
+Factory& GetFactory(Vm& Machine) {
+    if (auto* Type = Machine.FindNativeObjectType({ModuleId, "ForeignObject"}))
+        return dynamic_cast<Factory&>(*Type);
+    return Machine.CreateNativeObjectType<Factory>();
+}
+void AddDynamicBindings(NativeModuleBuilder& Module, Factory& F) {
     for (auto [Name, K] : Scalars) {
         Module.AddValue(std::string(Name) + "ByVal", F.Make<Descriptor>(Spec{K}));
         Module.AddValue(std::string(Name) + "ByRef", F.Make<Descriptor>(Spec{K, true}));
     }
-    Module.AddFunction("Buffer", [&F](const auto& A) {
-        Require(A.size() == 1 && A[0].IsNumeric(), "Buffer expects a byte count");
-        return F.Make<Memory>(Integer<uint32_t>(A[0].AsNumber()));
-    });
-    Module.AddFunction("Ptr", [&F](const auto& A) {
-        Require(A.size() == 1 || A.size() == 2, "Ptr expects a ByteBuffer and optional byte offset, or a callback");
-        if (As<Callback>(A[0])) {
-            Require(A.size() == 1, "Ptr does not accept an offset for a callback");
-            return A[0];
-        }
-        auto* Data = ByteBufferData(A[0]);
-        Require(Data, "Ptr expects a ByteBuffer or callback");
-        size_t Offset = 0;
-        if (A.size() == 2) {
-            Require(A[1].IsNumeric(), "Ptr expects an integer byte offset");
-            double N = A[1].AsNumber();
-            Require(std::trunc(N) == N && N >= 0 && N <= Data->size(), "Ptr byte offset outside buffer range");
-            Offset = static_cast<size_t>(N);
-        }
-        auto V = F.Make<Pointer>(const_cast<char*>(Data->data()) + Offset, std::shared_ptr<void>{});
-        auto* P = As<Pointer>(V);
-        P->Owner = A[0];
-        return V;
-    });
-    Module.AddFunction("SamePtr", [](const auto& A) {
-        Require(A.size() == 2, "SamePtr expects two pointers or nulls");
-        return Value::Bool(PointerAddress(A[0]) == PointerAddress(A[1]));
-    });
-    Module.AddFunction("Callback", [&F](const auto& A) { return F.Make<Callback>(F, A); });
-    auto StructId = ModuleId;
-    StructId.Bytes.back() ^= 1;
-    NativeModuleBuilder Struct(Context.Machine, StructId, "ffi.Struct");
-    for (auto [Name, K] : Scalars) {
-        for (bool Write : {false, true})
-            Struct.AddFunction(std::string(Write ? "Set" : "Get") + Name, [&F, K, Write](const auto& A) {
-                return Field(F, K, Write, A);
-            });
-    }
-    Module.AddValue("Struct", Struct.Build());
     Module.AddValue("Void", F.Make<Descriptor>(Spec{Kind::Void}));
     Module.AddValue("Str", F.Make<Strings>(F));
     Module.AddFunction("Bind", [&F](const auto& Args) {
@@ -508,7 +339,9 @@ Value Create(const NativeModuleContext& Context) {
     });
     Module.AddFunction("Ref", [&F](const auto& Args) {
         Require(Args.size() == 1, "ffi.Ref expects one initial value");
-        return F.Make<Ref>(Args[0]);
+        auto Result = F.Make<Ref>(Args[0]);
+        As<Ref>(Result)->Assign(Args[0]);
+        return Result;
     });
     Module.AddFunction("Param", [&F](const auto& Args) {
         Require(Args.size() == 1 && Args[0].IsNumeric(), "ffi.Param expects a byte count");
@@ -516,10 +349,70 @@ Value Create(const NativeModuleContext& Context) {
         Require(Size > 0, "ffi.Param requires a positive byte count");
         return F.Make<Descriptor>(Spec{Kind::Buffer, false, Size});
     });
+}
+}
+namespace Feather::Foreign {
+using namespace Detail;
+Value Utilities(Vm& Machine) {
+    NativeModuleBuilder Module(Machine, ModuleId, "ffi");
+    auto& F = GetFactory(Machine);
+    AddInteropUtilities(Module, F);
+    AddDynamicBindings(Module, F);
     return Module.Build();
 }
+bool MatchesCallback(const Value& Input, std::string_view Signature) {
+    auto* Entry = As<Callback>(Input);
+    return Entry && Entry->Signature == Signature;
 }
-extern "C" FEATHER_NATIVE_EXPORT const Feather::NativeModuleDescriptor* FeatherNativeModule() {
-    static const Feather::NativeModuleDescriptor Descriptor{ModuleId, "ffi", &Create};
-    return &Descriptor;
+Value CallbackAddress(Vm& Machine, const Value& Input, std::string_view Signature) {
+    if (Input.IsError() || MatchesCallback(Input, Signature)) return Input;
+    auto* Function = Input.GetType() == ValueType::Object ? FunctionObject::FromObject(Input.AsObject()) : nullptr;
+    if (!Function) return Value::Error("expected a Feather function matching " + std::string(Signature));
+    try {
+        auto& F = GetFactory(Machine);
+        auto Key = std::string(Signature);
+        if (auto Group = F.Callbacks.find(Function); Group != F.Callbacks.end())
+            if (auto It = Group->second.find(Key); It != Group->second.end()) return It->second.Get();
+        if (!Function->GetOwner()->Accepts(CallbackScript(Key), Input))
+            return Value::Error("callback function signature mismatch: " + Key);
+        auto Entry = F.Make<Callback>(F, Input, Key);
+        F.Callbacks[Function].emplace(std::move(Key), Machine.AddToRoot(Entry));
+        return Entry;
+    } catch (const std::exception& E) { return Value::Error(E.what()); }
+}
+bool IsPointer(const Value& Input) { return Input.GetType() == ValueType::Null || As<Pointer>(Input); }
+
+Value Bind(Vm& Machine, const std::string& Signature) {
+    auto& F = GetFactory(Machine);
+    using Cache = std::unordered_map<std::string, Value>;
+    auto& State = Machine.ModuleState(ModuleId);
+    if (!State.has_value()) State.emplace<Cache>();
+    auto& Bindings = std::any_cast<Cache&>(State);
+    if (auto It = Bindings.find(Signature); It != Bindings.end()) return It->second;
+    try {
+        std::vector<Value> Args;
+        size_t Start = 0;
+        while (Start <= Signature.size()) {
+            auto End = Signature.find('\0', Start);
+            auto Part = std::string_view(Signature).substr(Start, End - Start);
+            if (Args.size() < 2) Args.push_back(Value::String(std::string(Part)));
+            else if (IsCallback(Part)) {
+                Require(Args.size() > 2, "unsupported callback return type");
+                CallbackAbi(Part);
+                Args.push_back(F.Make<Descriptor>(Spec{Kind::Ptr, false, 0, std::string(Part)}));
+            } else {
+                bool ByRef = Part.starts_with("byref ");
+                if (ByRef) Part.remove_prefix(6);
+                auto* Type = Lookup(Part);
+                Require(Type && !(ByRef && Type->Script == "string"), "invalid foreign ABI type");
+                Args.push_back(F.Make<Descriptor>(Spec{Type->Base, ByRef}));
+            }
+            if (End == std::string::npos) break;
+            Start = End + 1;
+        }
+        auto Function = F.Make<Bound>(F, Args);
+        Bindings.emplace(Signature, Function);
+        return Function;
+    } catch (const std::exception& E) { return Value::Error(E.what()); }
+}
 }

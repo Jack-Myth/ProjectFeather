@@ -1,0 +1,33 @@
+var combat = import("./oop-base");
+export class Boss extend combat.Enemy {
+    override def Hit(n: number): number {
+        this.hp = this.hp - n - n;
+        return this.hp;
+    }
+}
+class DerivedLookup extend combat.Lookup {
+    override def meta:index(key: string): number { return this.stored + 1; }
+}
+def main() {
+    var entry: combat.Lookup = DerivedLookup();
+    entry.label = "changed";
+    if (entry["label"] != "changed") { return byte(-1); }
+    var assigned = entry.missing = 6;
+    if (assigned != 6) { return byte(-1); }
+    var key = "missing";
+    if ((entry[key] as number) != 7) { return byte(-1); }
+    var n: number = entry.missing;
+    if (n != 7) { return byte(-1); }
+    if (entry(2) != 8) { return byte(-1); }
+
+    var boss = Boss();
+    var method = combat.Enemy.Hit;
+    var target: combat.Damageable = boss;
+    if (combat.Apply(target) != 14) { return byte(-1); }
+    if (method.Invoke(boss, 2) != 10) { return byte(-1); }
+    if (boss.Remaining() != 10) { return byte(-1); }
+    if (Boss.Count() != 7) { return byte(-1); }
+    var other = combat.Enemy();
+    if (other.Hit(1) != 19) { return byte(-1); }
+    return true;
+}

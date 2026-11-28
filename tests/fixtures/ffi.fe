@@ -1,23 +1,51 @@
+declare def GetCurrentProcessId(): uint32 from "kernel32.dll" as GetCurrentPID;
+declare def Update(byref first: uint32, byref second: uint32): int32 from "./ffi-fixture.dll";
+declare def GetCurrentProcess(): pointer from "kernel32.dll";
+declare def GetExitCodeProcess(process: pointer, byref code: uint32): int32 from "kernel32.dll";
+declare def Strings(a: utf8z, b: utf16z): int32 from "./ffi-fixture.dll";
+declare def Unused(): void from "never-loaded.dll";
+
+declare def EnumSystemLocalesEx(callback: LocaleProc, flags: uint32, data: intptr, reserved: pointer): int32 from "kernel32.dll" as Enumerate;
+declare def LocaleProc(pointer, uint32, intptr): int32;
+declare def IntProc(int32): int32;
+declare def SameIntProc(value: int32): int32;
+declare def FloatProc(float32): float32;
+declare def RefProc(byref int32, byref int32): int32;
+declare def InvokeCallback(cb: IntProc, worker: int32): int32 from "./ffi-fixture.dll";
+declare def InvokeNested(cb: IntProc, depth: int32): int32 from "./ffi-fixture.dll";
+declare def InvokeFloat(cb: FloatProc): float32 from "./ffi-fixture.dll";
+declare def InvokeReference(cb: RefProc): int32 from "./ffi-fixture.dll";
+declare def SaveCallback(cb: IntProc): void from "./ffi-fixture.dll";
+declare def RunSaved(): int32 from "./ffi-fixture.dll";
+
 var ffi = import("ffi");
 var lib = "./ffi-fixture.dll";
 
 var text = import("text");
 var count = 0;
-def StopHere(locale, flags, data) {
+def StopHere(locale: pointer, flags: number, data: number): number {
     count = count + 1;
     return 0;
 }
-def Negative(n) { return 0 - n; }
-def WrongReturn(n) { return "wrong type"; }
+def Negative(n: number): number { return 0 - n; }
+def OutsideRange(n: number): number { return 4294967296; }
+def Change(byref a: number, byref b: number): number { a = a + 1; return b; }
 def CheckMemory() {
     var S = ffi.Struct;
-    var buf = ffi.Buffer(16);
+    var buf: ByteBuffer = ByteBuffer(16);
+    if (get_type(buf) != "ByteBuffer") { return badBufferType; }
+    if (buf.Length != 16) { return badLength; }
+    if (buf.Get(15) != byte(0)) { return badAllocation; }
+    var encoded = text.Encode("a", text.UTF8);
+    S.SetUInt8(encoded, 0, 98);
+    if (encoded.ToString() != "b") { return badEncodedWrite; }
+    if (text.Decode(encoded, text.UTF8) != "b") { return distinctBufferTypes; }
     S.SetUInt32(buf, 1, 4294967295);
     if (S.GetUInt32(buf, 1) != 4294967295) { return badUnaligned; }
     if (get_type(S.SetUInt32(buf, 13, 1)) != "Error") { return badBounds; }
     if (get_type(S.SetUInt32(buf, 1, -1)) != "Error") { return badSign; }
     if (get_type(S.SetPointer(buf, 0, ffi.Ptr(buf))) != "Error") { return badCycle; }
-    var carrier = ffi.Buffer(8);
+    var carrier = ByteBuffer(8);
     S.SetPointer(carrier, 0, ffi.Ptr(buf));
     if (get_type(S.SetPointer(buf, 0, ffi.Ptr(carrier))) != "Error") { return indirectCycle; }
     S.SetPointer(carrier, 0, ffi.Ptr(text.EncodeZ("雪😀", text.UTF16LE)));
@@ -35,7 +63,7 @@ def CheckMemory() {
     if (get_type(ffi.Ptr(buf, 17)) != "Error") { return badLargeOffset; }
     if (get_type(ffi.Ptr(buf, 0.5)) != "Error") { return badFractionalOffset; }
     if (get_type(ffi.Ptr(buf, "1")) != "Error") { return badOffsetType; }
-    var empty = ffi.Buffer(0);
+    var empty = ByteBuffer(0);
     if (ffi.SamePtr(ffi.Ptr(empty), ffi.Ptr(empty, 0)) != true) { return badEmptyBase; }
     if (length(S.GetPointer(carrier, 0)) != 3) { return lostOwner; }
     S.SetPointer(carrier, 0, null);
@@ -44,30 +72,38 @@ def CheckMemory() {
     if (text.DecodeZ(z, text.UTF16LE) != "雪😀") { return badUtf16; }
     if (get_type(text.DecodeZ(text.Encode("abc", text.UTF8), text.UTF8)) != "Error") { return badTerminator; }
     if (text.Decode(text.Encode("雪😀", text.UTF8), text.UTF8) != "雪😀") { return badUtf8; }
-    var bad = ffi.Buffer(2);
+    var bad = ByteBuffer(2);
     S.SetUInt16(bad, 0, 55296);
     if (get_type(text.Decode(bad, text.UTF16LE)) != "Error") { return badSurrogate; }
-    var enumerate = ffi.Bind("kernel32.dll", "EnumSystemLocalesEx", ffi.Int32ByVal, ffi.PointerByVal, ffi.UInt32ByVal, ffi.IntPtrByVal, ffi.PointerByVal);
-    var callback = ffi.Callback(StopHere, ffi.Int32ByVal, ffi.PointerByVal, ffi.UInt32ByVal, ffi.IntPtrByVal);
-    if (enumerate(callback, 0, 0, null) == 0) { return badEnum; }
+    if (Enumerate(StopHere, 0, 0, null) == 0) { return badEnum; }
     if (count != 1) { return badCallbackCount; }
-    if (callback.LastError != null) { return enumCallbackFailed; }
-    var invoke = ffi.Bind(lib, "InvokeCallback", ffi.Int32ByVal, ffi.PointerByVal, ffi.Int32ByVal);
-    var cb = ffi.Callback(Negative, ffi.Int32ByVal, ffi.Int32ByVal);
-    if (ffi.SamePtr(cb, ffi.Ptr(cb)) != true) { return badCallbackAddress; }
-    if (get_type(ffi.Ptr(cb, 0)) != "Error") { return badCallbackOffset; }
-    if (invoke(cb, 0) != -4) { return signedResult; }
-    if (invoke(cb, 1) != 0) { return foreignThreadEntered; }
+    var cb = Negative as IntProc;
+    if (ffi.SamePtr(cb, Negative as SameIntProc) != true) { return badCallbackAddress; }
+    if (ffi.SamePtr(cb, Negative as FloatProc)) { return badAbiIdentity; }
+    if (InvokeFloat(Negative) != -2.5) { return badFloatCallback; }
+    if (InvokeReference(Change) != 11) { return badReferenceCallback; }
+    SaveCallback(Negative);
+    if (RunSaved() != -7) { return expiredCallback; }
+    if (InvokeCallback(Negative, 0) != -4) { return signedResult; }
+    if (InvokeCallback(cb, 1) != 0) { return foreignThreadEntered; }
     if (get_type(cb.LastError) != "Error") { return missingThreadError; }
     if (cb.LastError != null) { return staleError; }
-    cb = ffi.Callback(WrongReturn, ffi.Int32ByVal, ffi.Int32ByVal);
-    if (invoke(cb, 0) != 0) { return invalidResult; }
-    if (get_type(cb.LastError) != "Error") { return missingCallbackError; }
+    if (InvokeCallback(OutsideRange, 0) != 0) { return invalidResult; }
+    if (get_type((OutsideRange as IntProc).LastError) != "Error") { return missingCallbackError; }
 }
-var nestedBinding = null;
-var nestedCallback = null;
-def RepeatNative(n) { return nestedBinding(nestedCallback, n); }
+def RepeatNative(n: number): number { return InvokeNested(RepeatNative, n); }
+def ForwardUpdate(byref a: number, byref b: number) {
+    return Update(byref a, byref b);
+}
 def main() {
+    var n = 7;
+    if (ForwardUpdate(byref n, byref n) != 10) { return wrongAlias; }
+    if (n != 10) { return wrongWriteback; }
+    if (GetCurrentPID() < 1) { return wrongPid; }
+    var handle: pointer = GetCurrentProcess();
+    if (GetExitCodeProcess(handle, byref n) != 1) { return wrongHandle; }
+    if (n != 259) { return wrongExitCode; }
+    if (Strings("雪😀", "雪😀") != 1) { return wrongEncoding; }
     var checked = CheckMemory();
     if (checked != null) { return checked; }
     var pid = ffi.Bind("kernel32.dll", "GetCurrentProcessId", ffi.UInt32ByVal);
@@ -86,12 +122,7 @@ def main() {
         ffi.Int32ByVal, ffi.Int32ByVal, ffi.Int32ByVal, ffi.Int32ByVal,
         ffi.Int32ByVal, ffi.Int32ByVal, ffi.Int32ByVal, ffi.Int32ByVal);
     if (sumNine(1, 2, 3, 4, 5, 6, 7, 8, 9) != 45) { return badHeapFallback; }
-    nestedBinding = ffi.Bind(lib, "InvokeNested", ffi.Int32ByVal, ffi.PointerByVal, ffi.Int32ByVal);
-    nestedCallback = ffi.Callback(RepeatNative, ffi.Int32ByVal, ffi.Int32ByVal);
-    if (nestedBinding(nestedCallback, 4) != 60) { return badNestedBinding; }
-    if (nestedCallback.LastError != null) { return badNestedCallback; }
-    nestedCallback = null;
-    nestedBinding = null;
+    if (InvokeNested(RepeatNative, 4) != 60) { return badNestedBinding; }
     var update = ffi.Bind(lib, "Update", ffi.Int32ByVal, ffi.UInt32ByRef, ffi.UInt32ByRef);
     var r = ffi.Ref(7);
     if (update(r, r) != 10) { return badAlias; }

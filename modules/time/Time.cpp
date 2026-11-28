@@ -19,11 +19,10 @@ double Duration(const Value& Input, const char* Call) {
     return Input.AsNumber();
 }
 
-class Clock final : public NativeObject {
+class Clock final {
 public:
-    Clock(NativeObjectType& Type, std::shared_ptr<TimeHost> Host)
-        : NativeObject(Type), Host(std::move(Host)) { Reset(); }
-    ObjectType GetObjectType() const override { return ObjectType::Host; }
+    explicit Clock(std::shared_ptr<TimeHost> Host)
+        : Host(std::move(Host)) { Reset(); }
     double Tick() {
         auto Now = Host->Monotonic();
         auto Result = std::max(0.0, Now - Last);
@@ -35,25 +34,6 @@ private:
     std::shared_ptr<TimeHost> Host;
     double Last = 0;
 };
-
-class ClockType final : public NativeObjectType {
-public:
-    ClockType(Vm& Machine, std::shared_ptr<TimeHost> Host)
-        : NativeObjectType(Machine, TimeModuleGuid, "Clock"), Host(std::move(Host)) {}
-    std::shared_ptr<Clock> Create() { return CreateObject<Clock>(Host); }
-
-private:
-    std::shared_ptr<TimeHost> Host;
-};
-
-Clock& ClockArgument(const Value& Input, const ClockType& ExpectedType) {
-    if (Input.GetType() != ValueType::Object || Input.IsScriptObject())
-        throw std::invalid_argument("expected Clock");
-    auto* Result = dynamic_cast<Clock*>(Input.AsObject());
-    if (!Result || Result->GetNativeObjectType() != &ExpectedType)
-        throw std::invalid_argument("expected Clock from this time module");
-    return *Result;
-}
 
 class SystemTimeHost final : public TimeHost {
 public:
@@ -83,44 +63,41 @@ std::shared_ptr<TimeHost> CreateSystemTimeHost() {
 TimeLibrary::TimeLibrary(Vm& Machine)
     : TimeLibrary(Machine, CreateSystemTimeHost()) {}
 
-TimeLibrary::TimeLibrary(Vm& Machine, std::shared_ptr<TimeHost> InputHost)
-    : Host(std::move(InputHost)) {
-    if (!Host) throw std::invalid_argument("time requires a host clock");
-    auto& Clocks = Machine.CreateNativeObjectType<ClockType>(Host);
-    NativeModuleBuilder Module(Machine, TimeModuleGuid, "time");
+void ExportTime(NativeRegistry& Registry) {
+    using Type = NativeValueType;
+    auto Clocks = Registry.Class<Clock>("Clock");
+    Clocks.Method<&Clock::Tick>("Tick");
+    Clocks.Method<&Clock::Reset>("Reset");
+    auto HostFor = [](NativeCallFrame& Frame) {
+        return std::any_cast<std::shared_ptr<TimeHost>>(Frame.Machine().ModuleState(TimeModuleGuid));
+    };
+    Registry.Function("Monotonic", {Type::Number, {}}, [HostFor](NativeCallFrame& Frame) {
+        return Value::Number(HostFor(Frame)->Monotonic());
+    });
+    Registry.Function("UnixTime", {Type::Number, {}}, [HostFor](NativeCallFrame& Frame) {
+        return Value::Number(HostFor(Frame)->UnixTime());
+    });
+    Registry.Function("Sleep", {Type::Void, {{"seconds", Type::Number}}}, [HostFor](NativeCallFrame& Frame) {
+        auto Host = HostFor(Frame);
+        return Frame.Machine().Idle(Duration(Frame.Argument(0), "Sleep"), [Host] { return Host->Monotonic(); },
+            [Host](double Seconds) { Host->Sleep(Seconds); });
+    });
+    Registry.Function("SleepUntil", {Type::Void, {{"deadline", Type::Number}}}, [HostFor](NativeCallFrame& Frame) {
+        auto Host = HostFor(Frame);
+        return Frame.Machine().Idle(std::max(0.0, Duration(Frame.Argument(0), "SleepUntil") - Host->Monotonic()),
+            [Host] { return Host->Monotonic(); }, [Host](double Seconds) { Host->Sleep(Seconds); });
+    });
+    Registry.Function("CreateClock", {Clocks.Key.Id, {}}, [Key = Clocks.Key, HostFor](NativeCallFrame& Frame) {
+        return Key.In(Frame.Machine()).New(HostFor(Frame));
+    });
+}
 
-    Module.AddFunction("Monotonic", [Clock = Host](const std::vector<Value>& A) {
-        if (!A.empty()) return Value::Error("Monotonic expects no arguments");
-        return Value::Number(Clock->Monotonic());
-    });
-    Module.AddFunction("UnixTime", [Clock = Host](const std::vector<Value>& A) {
-        if (!A.empty()) return Value::Error("UnixTime expects no arguments");
-        return Value::Number(Clock->UnixTime());
-    });
-    Module.AddFunction("Sleep", [Clock = Host, &Machine](const std::vector<Value>& A) {
-        if (A.size() != 1) return Value::Error("Sleep expects one duration in seconds");
-        return Machine.Idle(Duration(A[0], "Sleep"), [Clock] { return Clock->Monotonic(); },
-            [Clock](double Seconds) { Clock->Sleep(Seconds); });
-    });
-    Module.AddFunction("SleepUntil", [Clock = Host, &Machine](const std::vector<Value>& A) {
-        if (A.size() != 1) return Value::Error("SleepUntil expects one monotonic deadline");
-        return Machine.Idle(std::max(0.0, Duration(A[0], "SleepUntil") - Clock->Monotonic()),
-            [Clock] { return Clock->Monotonic(); }, [Clock](double Seconds) { Clock->Sleep(Seconds); });
-    });
-    Module.AddFunction("CreateClock", [&Clocks](const std::vector<Value>& A) {
-        if (!A.empty()) return Value::Error("CreateClock expects no arguments");
-        return Value::FromObject(Clocks.Create());
-    });
-    Module.AddFunction("Tick", [&Clocks](const std::vector<Value>& A) {
-        if (A.size() != 1) return Value::Error("Tick expects one Clock");
-        return Value::Number(ClockArgument(A[0], Clocks).Tick());
-    });
-    Module.AddFunction("Reset", [&Clocks](const std::vector<Value>& A) {
-        if (A.size() != 1) return Value::Error("Reset expects one Clock");
-        ClockArgument(A[0], Clocks).Reset();
-        return Value{};
-    });
-    ModuleObject = Module.Build();
+TimeLibrary::TimeLibrary(Vm& Machine, std::shared_ptr<TimeHost> Host) {
+    if (!Host) throw std::invalid_argument("time requires a host clock");
+    NativeRegistry Registry(TimeModuleGuid, "time");
+    ExportTime(Registry);
+    ModuleObject = Registry.Install(Machine);
+    Machine.ModuleState(TimeModuleGuid) = std::move(Host);
 }
 
 TimeLibrary::~TimeLibrary() = default;

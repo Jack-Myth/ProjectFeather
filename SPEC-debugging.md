@@ -84,7 +84,7 @@ Error 断点是一个会话级策略，不占用 `breakpointId`，也不伪装�
 
 - `Debugger.getStackTrace` 返回从栈顶开始的 frame。每个 frame 包含本次暂停内有效的 `frameId`、`functionId`、`functionName`、`pc` 和可用源码位置。缺少 v3 `.fbs` 调试名时，显示名回退为 `<function #N>`。
 - `Debugger.getVariables` 参数为 `frameId` 和 `scope`；scope 可为 `locals`、`stack` 或 `globals`。
-- `Debugger.getProperties` 参数为本次暂停返回的 `objectId`。ScriptObject 返回原始成员和 `[[MetaObject]]`；Error 返回 `message`；普通 NativeObject 只返回显式登记的 GC 可见成员。
+- `Debugger.getProperties` 参数为本次暂停返回的 `objectId`。ScriptObject 返回原始成员；Error 返回 `message`；普通 NativeObject 只返回显式登记的 GC 可见成员。
 - `Debugger.evaluate` 参数为 `frameId` 和非空字符串 `expression`，返回普通值摘要。表达式采用 Feather 表达式语法，可读取该帧当前词法范围内的具名局部变量和所属模块 globals；缺少局部符号时只能通过 globals 求值。求值发生在暂停 VM 线程上，使用同一 VM 的对象和函数身份。
 - `Debugger.setVariable` 使用非空字符串 `expression` 计算新值。scope 变量要求 `frameId`、`scope`（`locals`、`stack` 或 `globals`）和 `name`；对象属性要求 `objectId` 和 `name`。局部变量只允许写当前词法范围内的具名变量或无符号帧的 `$N`，stack 使用 `$N`，global 可创建或覆盖当前帧所属模块的名字；对象属性必须是当前可枚举且名字无歧义的可写属性。返回写入后的值摘要。
 

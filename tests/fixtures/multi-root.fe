@@ -19,9 +19,14 @@ def main() {
     if (get_type(import("math")) != "Error") { return 1 + "bare import used entry directory"; }
     if (get_type(Console) != "Error") { return 1 + "unexpected global Console"; }
     if (stdio.Console.PrintLine("stdio ready") != null) { return 1 + "native stdio"; }
-    var clock = time.CreateClock();
+    var clock: time.Clock = time.CreateClock();
+    var opaque: dynamic = clock;
+    var checked = opaque as time.Clock;
+    var reset = time.Clock.Reset;
+    reset.Invoke(checked);
+    if (get_type(clock) != "Clock") { return 1 + "native class identity"; }
     if (time.Sleep(0) != null) { return 1 + "native sleep"; }
-    var delta = time.Tick(clock);
+    var delta = clock.Tick();
     if (get_type(delta) != "number") { return 1 + "native clock"; }
     if (delta < 0) { return 1 + "negative clock delta"; }
 }

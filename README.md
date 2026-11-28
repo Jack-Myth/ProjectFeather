@@ -12,7 +12,7 @@ meson compile -C build/debug
 meson test -C build/debug --print-errorlogs
 ```
 
-配置时可用 `-Drender2d=disabled`、`-Dnetwork=false` 或 `-Ddebugger=false` 裁剪对应功能。
+配置时可用 `-Dffi=disabled`、`-Drender2d=disabled`、`-Dnetwork=false` 或 `-Ddebugger=false` 裁剪对应功能。
 
 Windows Release 脚本会启用三级优化、LTO 与 `NDEBUG`，并在构建后运行测试。默认使用构建工具的并行度，传入 `-Jobs 1` 可限制构建和测试的并行度。可加 `-WithoutDebugger`，此时产物位于 `build/release-nodebug/`。
 

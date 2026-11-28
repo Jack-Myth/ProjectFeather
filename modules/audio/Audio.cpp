@@ -13,8 +13,6 @@
 
 namespace {
 using namespace Feather;
-constexpr NativeModuleGuid Guid{{0x47, 0xf1, 0x5c, 0xe1, 0xa3, 0x72, 0x45, 0x4b,
-                                 0xa1, 0xe7, 0xd8, 0x68, 0xd4, 0xfb, 0x93, 0x24}};
 constexpr std::size_t MaxAudioBytes = 128 * 1024 * 1024;
 
 class AudioFailure : public std::runtime_error {
@@ -112,33 +110,33 @@ std::optional<Event> FindEvent(const Value& Key) {
     return std::nullopt;
 }
 
-class Sound final : public NativeObject, public std::enable_shared_from_this<Sound> {
+class Sound final {
 public:
-    Sound(NativeObjectType& Type, Clip Input) : NativeObject(Type), Samples(std::move(Input)) {}
-    ObjectType GetObjectType() const override { return ObjectType::Host; }
-    Value GetMember(const Value& Key) override {
+    Sound(Vm& Owner, Clip Input) : Owner(Owner), Samples(std::move(Input)) {}
+    std::weak_ptr<NativeObject> Self;
+    Value GetMember(const Value& Key) {
         if (auto Which = FindEvent(Key)) return Callbacks[static_cast<std::size_t>(*Which)];
         if (Key.GetType() == ValueType::String && Key.AsString() == "Duration" && !Closed)
             return Value::Number(Samples.Duration());
         return Value::Error("unknown or unavailable audio member");
     }
-    Value SetMember(const Value& Key, const Value& Input) override {
+    Value SetMember(const Value& Key, const Value& Input) {
         auto Which = FindEvent(Key);
         if (!Which || Closed) return Value::Error("audio member is not writable");
         if (Input.GetType() != ValueType::Null && !Machine().IsCallable(Input))
             return Value::Error("audio delegate must be callable or null");
         const auto Index = static_cast<std::size_t>(*Which);
-        if (Input.GetType() == ValueType::Null) RemoveGcVisibleMember(EventNames[Index]);
-        else SetGcVisibleMember(EventNames[Index], Input);
+        if (Input.GetType() == ValueType::Null) Self.lock()->RemoveGcVisibleMember(EventNames[Index]);
+        else Self.lock()->SetGcVisibleMember(EventNames[Index], Input);
         Callbacks[Index] = Input;
         return Input;
     }
 
     Value Play() {
         if (Playing) return Value::Bool(true);
-        auto Hook = Machine().RegisterIdleHook([Weak = weak_from_this()](double) {
+        auto Hook = Machine().RegisterIdleHook([this, Weak = Self](double) {
             auto Handle = Weak.lock();
-            return Handle ? Handle->Poll() : Value::Bool(false);
+            return Handle ? Poll() : Value::Bool(false);
         });
         if (!Output) {
             auto New = std::make_unique<Device>(Samples.Spec);
@@ -190,7 +188,7 @@ public:
     Value Close() {
         Reset(0);
         for (std::size_t Index = 0; Index < EventNames.size(); ++Index) {
-            RemoveGcVisibleMember(EventNames[Index]);
+            Self.lock()->RemoveGcVisibleMember(EventNames[Index]);
             Callbacks[Index] = {};
         }
         std::vector<std::uint8_t>().swap(Samples.Samples);
@@ -200,7 +198,8 @@ public:
     bool IsClosed() const { return Closed; }
 
 private:
-    Vm& Machine() { return GetNativeObjectType()->GetVm(); }
+    Vm& Owner;
+    Vm& Machine() { return Owner; }
     void Queue(SDL_AudioStream* Stream, std::size_t Frame) {
         const auto Start = Frame * Samples.FrameBytes();
         const auto Count = static_cast<int>(Samples.Samples.size() - Start);
@@ -217,7 +216,7 @@ private:
     Value Notify(Event Which) {
         const auto Callback = Callbacks[static_cast<std::size_t>(Which)];
         if (Callback.GetType() != ValueType::Null) {
-            auto Result = Machine().Call(Callback, {Value::FromObject(shared_from_this())});
+            auto Result = Machine().Call(Callback, {Value::FromObject(Self.lock())});
             if (Result.IsError()) return Result;
         }
         return Value::Bool(true);
@@ -250,80 +249,48 @@ private:
     bool Closed = false;
 };
 
-class SoundType final : public NativeObjectType {
-public:
-    SoundType(Vm& Machine, NativeModuleGuid Id, std::string Name)
-        : NativeObjectType(Machine, Id, std::move(Name)) {}
-    Value Open(const std::string& Path) { return Value::FromObject(CreateObject<Sound>(LoadClip(Path))); }
-};
-class Function final : public NativeObject {
-public:
-    using Body = std::function<Value(const std::vector<Value>&)>;
-    Function(NativeObjectType& Type, Body Action) : NativeObject(Type), Action(std::move(Action)) {}
-    ObjectType GetObjectType() const override { return ObjectType::Host; }
-    bool IsCallable() const override { return true; }
-    Value Call(const std::vector<Value>& Arguments) override {
-        try { return Action(Arguments); }
-        catch (const AudioFailure& Failure) { return Value::Error(Failure.what()); }
-    }
-private:
-    Body Action;
-};
-class Module final : public NativeObject {
-public:
-    explicit Module(NativeObjectType& Type) : NativeObject(Type) {}
-    ObjectType GetObjectType() const override { return ObjectType::Host; }
-    Value GetMember(const Value& Key) override {
-        if (Key.GetType() == ValueType::String) {
-            auto It = Members.find(Key.AsString());
-            if (It != Members.end()) return It->second;
-        }
-        return Value::Error("unknown audio function");
-    }
-    std::unordered_map<std::string, Value> Members;
-};
-Sound* GetSound(const Value& Input, const SoundType& Type) {
-    if (Input.GetType() != ValueType::Object || Input.IsScriptObject()) return nullptr;
-    auto* Host = Input.AsNativeObject().get();
-    return Host->GetNativeObjectType() == &Type ? static_cast<Sound*>(Host) : nullptr;
+constexpr NativeModuleGuid AudioGuid{{0x47, 0xf1, 0x5c, 0xe1, 0xa3, 0x72, 0x45, 0x4b,
+                                     0xa1, 0xe7, 0xd8, 0x68, 0xd4, 0xfb, 0x93, 0x24}};
 }
-Value Create(const NativeModuleContext& Context) {
-    auto& Vm = Context.Machine;
-    auto& Sounds = Vm.CreateNativeObjectType<SoundType>(Guid, "Sound");
-    auto& ModuleType = Vm.CreateNativeObjectType<NativeSingletonType>(Guid, "Module");
-    auto Library = ModuleType.Create<Module>();
-    auto Add = [&](const char* Name, Function::Body Action) {
-        auto& Type = Vm.CreateNativeObjectType<NativeSingletonType>(Guid, Name);
-        Library->Members.emplace(Name, Value::FromObject(Type.Create<Function>(std::move(Action))));
+
+extern "C" FEATHER_NATIVE_EXPORT void FeatherExportTypesV2(Feather::NativeRegistry& Module) {
+    using Type = Feather::NativeValueType;
+    auto Sounds = Module.Class<Sound>("Sound");
+    auto Key = Sounds.Key;
+    Sounds.Property("Duration", Type::Number, [](Sound& S) { return S.GetMember(Value::String("Duration")); });
+    auto EventProperty = [&](const char* Name) {
+        auto Key = Value::String(Name);
+        Sounds.Property(Name, Type::Dynamic, [Key](Sound& S) { return S.GetMember(Key); },
+            [Key](Sound& S, const Value& V) { return S.SetMember(Key, V); });
     };
-    Add("Open", [&Sounds](const auto& Args) {
-        if (Args.size() != 1 || Args[0].GetType() != ValueType::String)
-            return Value::Error("audio.Open expects a path string");
-        return Sounds.Open(Args[0].AsString());
+    for (auto Name : EventNames) EventProperty(Name);
+    EventProperty("onPlay");
+    EventProperty("OnStopped");
+    Module.Function("Open", {Key.Id, {{"path", Type::String}}}, [Key](NativeCallFrame& Frame) {
+        auto& Class = Key.In(Frame.Machine());
+        auto V = Class.New(Frame.Machine(), LoadClip(Frame.Argument(0).AsString()));
+        Class.Get(V).Self = V.AsNativeObject();
+        return V;
     });
-    auto Command = [&](const char* Name, Value (Sound::*Action)()) {
-        Add(Name, [&Sounds, Action](const auto& Args) {
-            if (Args.size() != 1) return Value::Error("audio command expects one sound");
-            auto* Handle = GetSound(Args[0], Sounds);
-            if (!Handle || Handle->IsClosed()) return Value::Error("invalid or closed audio sound");
-            return (Handle->*Action)();
+    auto Command = [&](std::string Name, Value (Sound::*Action)()) {
+        Sounds.Method(Name, {Type::Bool, {}}, [Action, Key](NativeCallFrame& Frame) {
+            auto& Handle = Key.In(Frame.Machine()).Get(Frame.Receiver());
+            if (Handle.IsClosed()) return Value::Error("closed audio sound");
+            return (Handle.*Action)();
         });
     };
     Command("Play", &Sound::Play);
     Command("Pause", &Sound::Pause);
     Command("Stop", &Sound::Stop);
     Command("Close", &Sound::Close);
-    Add("Seek", [&Sounds](const auto& Args) {
-        if (Args.size() != 2 || !Args[1].IsNumeric()) return Value::Error("audio.Seek expects a sound and seconds");
-        auto* Handle = GetSound(Args[0], Sounds);
-        if (!Handle || Handle->IsClosed()) return Value::Error("invalid or closed audio sound");
-        return Handle->Seek(Args[1].AsNumber());
+    Sounds.Method("Seek", {Type::Bool, {{"seconds", Type::Number}}}, [Key](NativeCallFrame& Frame) {
+        auto& Handle = Key.In(Frame.Machine()).Get(Frame.Receiver());
+        if (Handle.IsClosed()) return Value::Error("closed audio sound");
+        return Handle.Seek(Frame.Argument(0).AsNumber());
     });
-    return Value::FromObject(Library);
-}
 }
 
-extern "C" FEATHER_NATIVE_EXPORT const Feather::NativeModuleDescriptor* FeatherNativeModule() {
-    static const Feather::NativeModuleDescriptor Descriptor{Guid, "audio", &Create};
+extern "C" FEATHER_NATIVE_EXPORT const Feather::NativeModuleDescriptor* FeatherNativeModuleV2() {
+    static const Feather::NativeModuleDescriptor Descriptor{AudioGuid, "audio", nullptr};
     return &Descriptor;
 }

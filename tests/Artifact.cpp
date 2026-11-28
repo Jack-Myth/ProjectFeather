@@ -59,14 +59,6 @@ void CheckOptimizedInstructions() {
     const auto Different = Loaded.Functions.at("different");
     Check(!Machine.Run(Different, {Value::Byte(3), Value::Number(3)}).AsBool(), "NotEqual numeric promotion");
     Check(Machine.Run(Different, {Value::String("3"), Value::Number(3)}).AsBool(), "NotEqual mixed types");
-    Source.Program->InstructionVersion = 5;
-    Reject([&] { Source.Program->Validate(); }, "NotEqual accepted under ISA 5");
-    auto Legacy = Compile("def id(x) { return x; }");
-    Legacy.Program->InstructionVersion = 5;
-    auto LoadedLegacy = DeserializeProgram(SerializeProgram(Legacy));
-    AttachSymbols(LoadedLegacy, SerializeSymbols(Legacy));
-    Vm LegacyVm(LoadedLegacy.Program);
-    Check(LegacyVm.Run(LoadedLegacy.Functions.at("id"), {Value::Byte(7)}).AsByte() == 7, "ISA 5 round trip");
     auto Update = Loaded.Functions.at("update");
     Check(Machine.Run(Loaded.Functions.at("doubled"), {Value::Number(1.25)}).AsNumber() == 2.5,
           "aliased number operands changed");
@@ -82,7 +74,7 @@ void CheckOptimizedInstructions() {
     Item->SetRaw(Value::String("value"), Value::Byte(5));
     Check(Machine.Run(Loaded.Functions.at("score"), {Value::FromScript(Item)}).AsNumber() == 17,
           "constant field or arithmetic changed");
-    for (auto Version : {2, 3, 4}) {
+    for (auto Version : {2, 3, 4, 5, 6}) {
         auto Old = Bytes;
         Old.at(10) = static_cast<std::uint8_t>(Version);
         Reject([&] { DeserializeProgram(Old); }, "obsolete instruction version accepted");
@@ -110,7 +102,7 @@ int main() {
         Check(Unused.StartPc == Unused.EndPc, "scope dropped at the next instruction must have an empty debug range");
         auto Source = Compile("var base = 2; def score(x = 3) { return base + x; }");
         auto Bytes = SerializeProgram(Source);
-        Check(Bytes.size() > 16 && Bytes[8] == 6 && Bytes[9] == 0,
+        Check(Bytes.size() > 16 && Bytes[8] == 8 && Bytes[9] == 0,
               "unexpected current bytecode version");
         Check(Bytes == SerializeProgram(Source), "artifact is not deterministic");
         const auto Cached = SerializeProgram(Source, 4096, 42);
@@ -134,7 +126,7 @@ int main() {
         auto ExportLoad = DeserializeProgram(ExportBytes);
         Check(ExportLoad.Exports.size() == 2 && ExportLoad.Exports[0] == "base" &&
               ExportLoad.Exports[1] == "score" && SerializeProgram(ExportLoad) == ExportBytes,
-              "v4 export metadata did not round-trip deterministically");
+              "export metadata did not round-trip deterministically");
 
         auto Repeated = Compile("var g = 1; def a() { g = g + byte(1); } def b() { g = g + byte(1); }");
         std::size_t Names = 0, BytesOfOne = 0, NumbersOfOne = 0;
@@ -156,9 +148,9 @@ int main() {
         auto Corrupt = Bytes;
         Corrupt[0] ^= 1;
         Reject([&] { (void)DeserializeProgram(Corrupt); }, "bad magic accepted");
-        Corrupt = Bytes; Corrupt[8] = 5;
+        Corrupt = Bytes; Corrupt[8] = 7;
         Reject([&] { (void)DeserializeProgram(Corrupt); }, "unsupported format accepted");
-        Corrupt = Bytes; Corrupt[10] = 255;
+        Corrupt = Bytes; Corrupt[10] = 7;
         Reject([&] { (void)DeserializeProgram(Corrupt); }, "unsupported ISA accepted");
         Corrupt = Bytes; Corrupt[12] ^= 1;
         Reject([&] { (void)DeserializeProgram(Corrupt); }, "bad length accepted");

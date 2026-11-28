@@ -27,7 +27,7 @@ ModuleLoader::ModuleLoader(Vm& Machine, const std::filesystem::path& EntryPath,
     : Machine(Machine), RootPath(std::filesystem::canonical(EntryPath)),
       RootDirectory(RootPath.parent_path()), Kind(Kind), Native(Native),
       EntryProgram(EntryProgram), ObjectLimit(ObjectLimit) {
-    Machine.SetModulePaths({PathText(Native.DefaultSearchPath())});
+    Machine.SetModulePaths({PathText(DefaultModulePath())});
 }
 
 void ModuleLoader::InstallRootImport() { InstallModuleImport({}); }

@@ -6,6 +6,14 @@
 namespace Feather {
 inline std::size_t OperandWidth(Op Instruction) {
     switch (Instruction) {
+    case Op::FfiBind:
+#ifdef FEATHER_ENABLE_FFI
+        return 4;
+#else
+        throw std::invalid_argument("FFI is disabled in this build");
+#endif
+    case Op::LocalRef: case Op::ReadRef: case Op::WriteRef:
+    case Op::ForeignFunction: case Op::ClassValue: case Op::GetCallField: case Op::RequireType: case Op::MethodRef: case Op::NewInstance: case Op::ResolveMethod: case Op::CheckType:
     case Op::Const: case Op::GetLocal: case Op::GetGlobal:
     case Op::AddToLocal: case Op::AddConstToLocal:
     case Op::AddConst: case Op::SubConst: case Op::MulConst: case Op::GetField:

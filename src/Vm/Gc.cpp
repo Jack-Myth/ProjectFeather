@@ -64,7 +64,6 @@ std::size_t Vm::CollectGarbageImpl() {
             if (SeenNative.insert(Native.get()).second) NativeWork.push_back(Native);
         }
     };
-    MarkScript(RootMetaObject);
     for (const auto& Entry : ConstantValues) MarkValue(Entry);
     for (const auto& [_, Entry] : Globals) MarkValue(Entry);
     for (const auto& [_, Instance] : LoadedModules) {
@@ -89,7 +88,7 @@ std::size_t Vm::CollectGarbageImpl() {
     while (!ScriptWork.empty() || !NativeWork.empty()) {
         while (!ScriptWork.empty()) {
             auto Script = ScriptWork.back(); ScriptWork.pop_back();
-            if (Script->MetaObject) MarkScript(Script->MetaObject);
+            for (const auto& Entry : Script->Slots) MarkValue(Entry);
             for (const auto& [_, Entry] : Script->Members) MarkValue(Entry);
             for (const auto& Entry : Script->GetArrayElements()) MarkValue(Entry);
         }
@@ -117,10 +116,15 @@ GcStatistics Vm::GetGcStatistics() const {
     for (const auto& Script : ScriptHeap) {
         if (Script->Elements)
             Result.EstimatedScriptBytes += sizeof(*Script->Elements) + Script->Elements->capacity() * sizeof(Value);
-        Result.ScriptMemberCount += Script->Members.size();
-        Result.EstimatedScriptBytes += Script->Members.bucket_count() * sizeof(void*);
-        for (const auto& [Key, _] : Script->Members)
-            Result.EstimatedScriptBytes += sizeof(Key) + sizeof(Value) + 2 * sizeof(void*) + Key.Text.capacity();
+        if (Script->Shape) {
+            Result.ScriptMemberCount += Script->Slots.size();
+            Result.EstimatedScriptBytes += Script->Slots.capacity() * sizeof(Value);
+        } else {
+            Result.ScriptMemberCount += Script->Members.size();
+            Result.EstimatedScriptBytes += Script->Members.bucket_count() * sizeof(void*);
+            for (const auto& [Key, _] : Script->Members)
+                Result.EstimatedScriptBytes += sizeof(Key) + sizeof(Value) + 2 * sizeof(void*) + Key.Text.capacity();
+        }
     }
     Result.CollectionCount = CollectionCount;
     Result.TotalAllocatedScriptObjects = TotalAllocatedScriptObjects;

@@ -3,6 +3,7 @@
 #include <Feather/Runtime.hpp>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -19,6 +20,9 @@ struct FEATHER_API CompiledProgram {
     std::unordered_map<std::string, std::uint32_t> Functions;
     std::vector<std::string> Exports;
     bool UsesQuickOperators = false;
+    // Populated when reading a native declaration unit, never needed to execute bytecode.
+    bool NativeDeclaration = false;
+    std::unordered_map<std::string, std::string> NativeValueTypes;
 
     // Bind functions and run top-level statements after the host registers native globals.
     // Repeating this call repeats top-level side effects.
@@ -28,7 +32,10 @@ struct FEATHER_API CompiledProgram {
 };
 
 // Compile a complete UTF-8 source unit. Throws std::runtime_error on a source error.
-FEATHER_API CompiledProgram Compile(std::string_view Source);
+using DeclarationResolver = std::function<std::optional<CompiledProgram>(std::string_view)>;
+FEATHER_API CompiledProgram Compile(std::string_view Source, const DeclarationResolver& Resolve = {});
+
+FEATHER_API CompiledProgram CompileNativeDeclarations(std::string_view Source);
 
 // SourceBytes is cache metadata. Omit it for canonical module and symbol identity.
 FEATHER_API std::vector<std::uint8_t> SerializeProgram(const CompiledProgram& Input,

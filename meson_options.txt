@@ -17,3 +17,6 @@ option('network', type : 'boolean', value : true,
 
 option('audio', type : 'boolean', value : true,
   description : 'Build the WAV and Ogg Opus playback module')
+
+option('ffi', type : 'feature', value : 'auto',
+  description : 'Enable foreign function declarations and FFI utilities on Windows x64')

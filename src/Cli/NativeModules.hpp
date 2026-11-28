@@ -20,9 +20,11 @@ public:
     std::optional<Value> Resolve(Vm& Machine, std::string_view Name,
                                  const std::vector<std::filesystem::path>& Paths,
                                  NativeModuleHost* Host = nullptr);
+    static std::optional<std::string> Export(std::string_view Name, const std::filesystem::path& Library);
+    static std::filesystem::path LibraryPath(const std::filesystem::path& Directory, std::string_view Name);
     NativeModules Fork() const { return NativeModules(Input, Output); }
     void ReleaseRoots() noexcept;
-    std::filesystem::path DefaultSearchPath() const;
+
 
 private:
     struct Loaded {

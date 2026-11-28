@@ -1,6 +1,13 @@
+#ifdef FEATHER_ENABLE_FFI
+#include "../ForeignRuntime.hpp"
+#include "../ForeignAbi.hpp"
+#endif
+#include <Feather/NativeClass.hpp>
+#include <Feather/ByteBuffer.hpp>
 #include <Feather/Runtime.hpp>
 #include <Feather/Utf8.hpp>
 #include "Internal.hpp"
+#include "LocalReference.hpp"
 #include "Optimize.hpp"
 
 #include <algorithm>
@@ -90,6 +97,22 @@ struct ActiveRunGuard {
 // Core builtin type identities belong to this VM.
 constexpr NativeModuleGuid CoreBuiltinsGuid{{0x46,0x65,0x61,0x74,0x68,0x65,0x72,0x00,
                                              0xb1,0x17,0x49,0x81,0x96,0x27,0xa5,0x01}};
+class ByteBufferConstructor final : public NativeObject {
+public:
+    ByteBufferConstructor(NativeObjectType& Type, Vm& Machine) : NativeObject(Type), Buffers(Machine) {}
+    ObjectType GetObjectType() const override { return ObjectType::Host; }
+    bool IsCallable() const override { return true; }
+    Value Call(const std::vector<Value>& Args) override {
+        if (Args.size() != 1 || !Args[0].IsNumeric()) return Value::Error("ByteBuffer expects a byte count");
+        double Size = Args[0].AsNumber();
+        if (!(Size >= 0 && Size <= UINT32_MAX && std::trunc(Size) == Size))
+            return Value::Error("ByteBuffer length must be a non-negative integer");
+        return Buffers.Create(std::string(static_cast<size_t>(Size), '\0'));
+    }
+private:
+    ByteBufferLibrary Buffers;
+};
+
 class ArrayFunction final : public NativeObject {
 public:
     ArrayFunction(NativeObjectType& Type, Vm& Machine) : NativeObject(Type), Machine(Machine) {}
@@ -101,6 +124,44 @@ public:
     }
 private:
     Vm& Machine;
+};
+
+class MethodReference final : public NativeObject {
+public:
+    explicit MethodReference(Value Function) : Function(std::move(Function)) {}
+    ObjectType GetObjectType() const override { return ObjectType::Host; }
+    Value GetMember(const Value& Key) override {
+        if (Key.GetType() == ValueType::String && Key.AsString() == "Invoke") return Function;
+        return Value::Error("member method requires Invoke");
+    }
+private:
+    Value Function;
+};
+
+class ScriptClassValue final : public NativeObject {
+public:
+    ScriptClassValue(NativeObjectType& Type, std::shared_ptr<Module> Owner, std::uint32_t Index, const std::vector<Value>& Constants)
+        : NativeObject(Type), Owner(std::move(Owner)), Index(Index) {
+        const auto& Class = this->Owner->Classes[Index];
+        for (const auto& [Name, Id] : Class.StaticMethods) Members.emplace(Name, Constants[Id]);
+        for (const auto& [Name, Id] : Class.MethodReferences)
+            Members.emplace(Name, Value::FromObject(std::make_shared<MethodReference>(Constants[Id])));
+    }
+    ObjectType GetObjectType() const override { return ObjectType::Host; }
+    bool IsCallable() const override { return !Owner->Classes[Index].Interface; }
+    Value Call(const std::vector<Value>& Args) override {
+        if (!Args.empty() || !IsCallable()) return Value::Error("invalid class construction");
+        return Value::FromScript(GetNativeObjectType()->GetVm().CreateInstance(Owner, Index));
+    }
+    Value GetMember(const Value& Key) override {
+        if (Key.GetType() == ValueType::String)
+            if (auto It = Members.find(Key.AsString()); It != Members.end()) return It->second;
+        return Value::Error("unknown class member");
+    }
+private:
+    std::shared_ptr<Module> Owner;
+    std::uint32_t Index;
+    std::unordered_map<std::string, Value> Members;
 };
 
 class GetTypeFunction final : public NativeObject {
@@ -120,10 +181,15 @@ public:
         case ValueType::Object:
             switch (Input.GetObjectType()) {
             case ObjectType::Script:
+                if (auto* Owner = Input.AsScriptObject()->GetClassModule())
+                    return Value::String(Owner->Classes[Input.AsScriptObject()->GetClassIndex()].Name);
                 return Value::String(Input.AsScriptObject()->IsArray() ? "Array" : "ScriptObject");
             case ObjectType::Function: return Value::String("Function");
             case ObjectType::Error: return Value::String("Error");
-            case ObjectType::Host: return Value::String("NativeObject");
+            case ObjectType::Host:
+                if (ByteBufferData(Input)) return Value::String("ByteBuffer");
+                if (auto* Type = Input.AsNativeObject()->GetInstanceClass()) return Value::String(Type->GetId().Name);
+                return Value::String("NativeObject");
             }
         }
         return Value::Error("unrecognized value type");
@@ -185,7 +251,9 @@ public:
         if (!std::isfinite(Index) || Index < 0 || std::trunc(Index) != Index ||
             Index >= static_cast<double>(Values.size()))
             return Value::Error("function argument index out of range");
-        return Values[static_cast<std::size_t>(Index)];
+        const auto& Argument = Values[static_cast<std::size_t>(Index)];
+        if (auto* Slot = LocalReference::Resolve(Argument)) return *Slot;
+        return Argument;
     }
 private:
     ExecutionState* const& Execution;
@@ -218,21 +286,40 @@ private:
     Vm& Machine;
 };
 
-class SetMetaObjectFunction final : public NativeObject {
+class BoundFunction final : public NativeObject {
 public:
-    SetMetaObjectFunction(NativeObjectType& Type, Vm& Machine) : NativeObject(Type), Machine(Machine) {}
+    BoundFunction(NativeObjectType& Type, Value Function, Value Receiver, Value Context)
+        : NativeObject(Type), Function(std::move(Function)), Receiver(std::move(Receiver)), Context(std::move(Context)) {
+        SetGcVisibleMember("function", this->Function);
+        SetGcVisibleMember("receiver", this->Receiver);
+        SetGcVisibleMember("context", this->Context);
+    }
     ObjectType GetObjectType() const override { return ObjectType::Host; }
     bool IsCallable() const override { return true; }
-    Value Call(const std::vector<Value>& Arguments) override {
-        if (Arguments.size() != 2 || !Arguments[0].IsScriptObject() || !Arguments[1].IsScriptObject() ||
-            Arguments[0].AsScriptObject()->IsArray() || Arguments[1].AsScriptObject()->IsArray())
-            return Value::Error("SetMetaObject expects two script objects");
-        try { Machine.SetMetaObject(Arguments[0].AsScriptObject(), Arguments[1].AsScriptObject()); }
-        catch (const std::invalid_argument& Failure) { return Value::Error(Failure.what()); }
-        return Arguments[0];
+    Value Expand(std::vector<Value>& Args) const {
+        if (Context.GetType() != ValueType::Null) Args.insert(Args.begin(), Context);
+        Args.insert(Args.begin(), Receiver);
+        return Function;
+    }
+    Value Call(const std::vector<Value>& Args) override {
+        auto Expanded = Args;
+        auto Target = Expand(Expanded);
+        return GetNativeObjectType()->GetVm().Call(std::move(Target), std::move(Expanded));
     }
 private:
-    Vm& Machine;
+    Value Function, Receiver, Context;
+};
+
+class BindFunction final : public NativeObject {
+public:
+    explicit BindFunction(NativeObjectType& Type) : NativeObject(Type) {}
+    ObjectType GetObjectType() const override { return ObjectType::Host; }
+    bool IsCallable() const override { return true; }
+    Value Call(const std::vector<Value>& Args) override {
+        if (Args.size() != 3 || !GetNativeObjectType()->GetVm().IsCallable(Args[0]))
+            return Value::Error("Bind expects a callable, receiver and context");
+        return Value::FromObject(std::make_shared<BoundFunction>(*GetNativeObjectType(), Args[0], Args[1], Args[2]));
+    }
 };
 
 class RawSetFunction final : public NativeObject {
@@ -250,10 +337,10 @@ public:
 class VmModule final : public NativeObject {
 public:
     VmModule(NativeObjectType& Type, Value SetPaths, Value GetPaths,
-             Value GetArgc, Value GetArgv, Value Invoke, Value SetMeta, Value RawSet)
+             Value GetArgc, Value GetArgv, Value Invoke, Value Bind, Value RawSet)
         : NativeObject(Type), SetPaths(std::move(SetPaths)), GetPaths(std::move(GetPaths)),
           GetArgc(std::move(GetArgc)), GetArgv(std::move(GetArgv)),
-          Invoke(std::move(Invoke)), SetMeta(std::move(SetMeta)), RawSet(std::move(RawSet)) {}
+          Invoke(std::move(Invoke)), Bind(std::move(Bind)), RawSet(std::move(RawSet)) {}
     ObjectType GetObjectType() const override { return ObjectType::Host; }
     Value GetMember(const Value& Key) override {
         if (Key.GetType() == ValueType::String) {
@@ -262,7 +349,7 @@ public:
             if (Key.AsString() == "GetArgumentCount") return GetArgc;
             if (Key.AsString() == "GetArgument") return GetArgv;
             if (Key.AsString() == "Invoke") return Invoke;
-            if (Key.AsString() == "SetMetaObject") return SetMeta;
+            if (Key.AsString() == "Bind") return Bind;
             if (Key.AsString() == "RawSet") return RawSet;
         }
         return Value::Error("unknown vm module member");
@@ -274,23 +361,11 @@ private:
     Value GetArgc;
     Value GetArgv;
     Value Invoke;
-    Value SetMeta;
+    Value Bind;
     Value RawSet;
 };
 
-bool Equal(const Value& Left, const Value& Right) {
-    if (Left.IsNumeric() && Right.IsNumeric()) return Left.AsNumber() == Right.AsNumber();
-    if (Left.GetType() != Right.GetType()) return false;
-    switch (Left.GetType()) {
-    case ValueType::Null: return true;
-    case ValueType::Bool: return Left.AsBool() == Right.AsBool();
-    case ValueType::Number: return Left.AsNumber() == Right.AsNumber();
-    case ValueType::Byte: return Left.AsByte() == Right.AsByte();
-    case ValueType::String: return Left.AsString() == Right.AsString();
-    case ValueType::Object: return Left.AsObject() == Right.AsObject();
-    }
-    return false;
-}
+bool Equal(const Value& Left, const Value& Right) { return Left.Equals(Right); }
 std::uint32_t ReadU32(const std::vector<std::uint8_t>& Code, std::size_t& Pc) {
     const auto At = Pc;
     const auto Result = std::uint32_t(Code[At]) |
@@ -507,13 +582,19 @@ std::vector<DebugProperty> VmDebugContext::GetProperties(const Value& Input) con
                 Result.push_back({Value::Number(static_cast<double>(I)), Elements[I]});
             return Result;
         }
-        Result.reserve(Script->Members.size() + (Script->MetaObject ? 1 : 0));
-        for (const auto& [Key, Data] : Script->Members) {
-            auto PublicKey = Key.Type == ValueType::String ? Value::String(Key.Text) : Value::Number(Key.Number);
-            Result.push_back({std::move(PublicKey), Data});
+        if (Script->Shape) {
+            Result.reserve(Script->Shape->FieldSlots.size());
+            for (const auto& [Key, Slot] : Script->Shape->FieldSlots) {
+                auto PublicKey = Key.Type == ValueType::String ? Value::String(Key.Text) : Value::Number(Key.Number);
+                Result.push_back({std::move(PublicKey), Script->Slots[Slot]});
+            }
+        } else {
+            Result.reserve(Script->Members.size());
+            for (const auto& [Key, Data] : Script->Members) {
+                auto PublicKey = Key.Type == ValueType::String ? Value::String(Key.Text) : Value::Number(Key.Number);
+                Result.push_back({std::move(PublicKey), Data});
+            }
         }
-        if (Script->MetaObject)
-            Result.push_back({Value::String("[[MetaObject]]"), Value::FromScript(Script->MetaObject)});
         return Result;
     }
     const auto& Native = Input.AsNativeObject();
@@ -541,7 +622,8 @@ void VmDebugContext::SetLocal(std::size_t FrameId, std::size_t Slot, Value Input
     if (Slot >= Frame.Locals.size()) throw std::out_of_range("debug local slot out of range");
     if (Slot < Frame.ArgumentCount && Frame.Arguments.empty())
         Frame.Arguments.assign(Frame.Locals.begin(), Frame.Locals.begin() + Frame.ArgumentCount);
-    Frame.Locals[Slot] = std::move(Input);
+    if (auto* Referent = LocalReference::Resolve(Frame.Locals[Slot])) *Referent = std::move(Input);
+    else Frame.Locals[Slot] = std::move(Input);
 }
 
 void VmDebugContext::SetStack(std::size_t FrameId, std::size_t Slot, Value Input) const {
@@ -583,11 +665,12 @@ Vm::Vm(std::shared_ptr<Module> Input, std::size_t MaxScriptObjects,
        std::size_t MaxInstructionsPerInvocation)
     : ScriptObjectLimit(MaxScriptObjects), InstructionLimit(MaxInstructionsPerInvocation) {
     if (!Input) throw std::invalid_argument("null module");
-    if (ScriptObjectLimit == 0) throw std::invalid_argument("ScriptObject limit must include RootMetaObject");
+    if (ScriptObjectLimit == 0) throw std::invalid_argument("ScriptObject limit must be positive");
     if (InstructionLimit == 0) throw std::invalid_argument("instruction limit must be positive");
     Input->Validate();
     SourceProgram = Input;
-    RootMetaObject = AllocateScriptObject(nullptr);
+    Shapes.push_back(std::make_unique<ObjectShape>());
+    RootShape = Shapes.front().get();
     UpdateCollectionThresholds();
     auto& Type = CreateNativeObjectType<NativeSingletonType>(CoreBuiltinsGuid, "get_type");
     BuiltinGetType = Value::FromObject(Type.Create<GetTypeFunction>());
@@ -595,6 +678,9 @@ Vm::Vm(std::shared_ptr<Module> Input, std::size_t MaxScriptObjects,
     auto& ArrayType = CreateNativeObjectType<NativeSingletonType>(CoreBuiltinsGuid, "array");
     BuiltinArray = Value::FromObject(ArrayType.Create<ArrayFunction>(*this));
     Globals.emplace("array", BuiltinArray);
+    auto& BufferType = CreateNativeObjectType<NativeSingletonType>(CoreBuiltinsGuid, "ByteBuffer");
+    BuiltinByteBuffer = Value::FromObject(BufferType.Create<ByteBufferConstructor>(*this));
+    Globals.emplace("ByteBuffer", BuiltinByteBuffer);
     auto& SetPathsType = CreateNativeObjectType<NativeSingletonType>(CoreBuiltinsGuid, "SetModulePaths");
     auto& GetPathsType = CreateNativeObjectType<NativeSingletonType>(CoreBuiltinsGuid, "GetModulePaths");
     auto SetPaths = Value::FromObject(SetPathsType.Create<ModulePathsFunction>(*this, true));
@@ -605,13 +691,13 @@ Vm::Vm(std::shared_ptr<Module> Input, std::size_t MaxScriptObjects,
     auto GetArgv = Value::FromObject(ArgvType.Create<FunctionArgumentsFunction>(ActiveExecution, false));
     auto& InvokeType = CreateNativeObjectType<NativeSingletonType>(CoreBuiltinsGuid, "Invoke");
     auto Invoke = Value::FromObject(InvokeType.Create<InvokeFunction>(*this));
-    auto& SetMetaType = CreateNativeObjectType<NativeSingletonType>(CoreBuiltinsGuid, "SetMetaObject");
-    auto SetMeta = Value::FromObject(SetMetaType.Create<SetMetaObjectFunction>(*this));
+    auto& BindType = CreateNativeObjectType<NativeSingletonType>(CoreBuiltinsGuid, "Bind");
+    auto Bind = Value::FromObject(BindType.Create<BindFunction>());
     auto& RawSetType = CreateNativeObjectType<NativeSingletonType>(CoreBuiltinsGuid, "RawSet");
     auto& VmModuleType = CreateNativeObjectType<NativeSingletonType>(CoreBuiltinsGuid, "vm");
     BuiltinVmModule = Value::FromObject(VmModuleType.Create<VmModule>(
         std::move(SetPaths), std::move(GetPaths),
-        std::move(GetArgc), std::move(GetArgv), std::move(Invoke), std::move(SetMeta),
+        std::move(GetArgc), std::move(GetArgv), std::move(Invoke), std::move(Bind),
         Value::FromObject(RawSetType.Create<RawSetFunction>())));
     // Freeze the mutable builder's module before any execution.
     Program = std::make_shared<Module>(*Input);
@@ -642,6 +728,7 @@ void Vm::LoadModule(std::string Id, std::shared_ptr<Module> Source,
     auto Instance = std::make_shared<ModuleInstance>();
     Instance->Globals.emplace("get_type", BuiltinGetType);
     Instance->Globals.emplace("array", BuiltinArray);
+    Instance->Globals.emplace("ByteBuffer", BuiltinByteBuffer);
     Instance->Id = Id;
     Instance->Source = Source;
     if (!Identity.empty())
@@ -698,10 +785,10 @@ std::string Vm::GetActiveModuleId() const {
     return Found->second->Id;
 }
 
-ScriptObject* Vm::AllocateScriptObject(ScriptObject* MetaObject) {
+ScriptObject* Vm::AllocateScriptObject() {
     MaybeCollectGarbage();
     if (ScriptHeap.size() >= ScriptObjectLimit) throw std::bad_alloc();
-    auto NewObject = std::unique_ptr<ScriptObject>(new ScriptObject(this, MetaObject));
+    auto NewObject = std::unique_ptr<ScriptObject>(new ScriptObject(this));
     auto* Result = NewObject.get();
     ScriptHeap.push_back(std::move(NewObject));
     try { ScriptObjects.insert(Result); }
@@ -711,22 +798,35 @@ ScriptObject* Vm::AllocateScriptObject(ScriptObject* MetaObject) {
         CollectionPending = true;
     return Result;
 }
-ScriptObject* Vm::CreateScriptObject() { return AllocateScriptObject(RootMetaObject); }
+ScriptObject* Vm::CreateScriptObject() { return AllocateScriptObject(); }
+ScriptObject* Vm::CreateInstance(const std::shared_ptr<Module>& Owner, std::uint32_t Index) {
+    if ((Owner != Program && !ModuleByProgram.contains(Owner.get())) || Index >= Owner->Classes.size() ||
+        Owner->Classes[Index].Interface || !Owner->Classes[Index].ImportAlias.empty()) throw std::invalid_argument("invalid class construction");
+    const auto& Fields = Owner->Classes[Index].Fields;
+    auto& Shape = ClassShapes[{Owner, Index}];
+    if (!Shape) {
+        auto Layout = std::make_unique<ObjectShape>();
+        for (std::uint32_t I = 0; I < Fields.size(); ++I)
+            Layout->FieldSlots.emplace(ScriptObject::Key{ValueType::String, Fields[I].Name, 0}, I);
+        Shape = std::move(Layout);
+    }
+    auto* Instance = AllocateScriptObject();
+    Instance->Shape = Shape.get();
+    Instance->Slots.reserve(Fields.size());
+    for (const auto& F : Fields) Instance->Slots.push_back(F.Default);
+    Instance->ClassModule = Owner;
+    Instance->ClassIndex = Index;
+    return Instance;
+}
 ScriptObject* Vm::CreateArray() {
     auto Elements = std::make_unique<std::vector<Value>>();
-    auto* Result = AllocateScriptObject(nullptr);
+    auto* Result = AllocateScriptObject();
+    Result->Shape = nullptr;
     Result->Elements = std::move(Elements);
     return Result;
 }
-ScriptObject* Vm::CreateMetaObject() { return CreateScriptObject(); }
 bool Vm::OwnsScript(ScriptObject* Input) const {
     return ScriptObjects.contains(Input);
-}
-void Vm::SetMetaObject(ScriptObject* Target, ScriptObject* MetaObject) {
-    if (!Target || !MetaObject || Target == RootMetaObject ||
-        !OwnsScript(Target) || !OwnsScript(MetaObject))
-        throw std::invalid_argument("invalid MetaObject replacement");
-    Target->MetaObject = MetaObject;
 }
 Value Vm::GetGlobal(const std::string& Name) const {
     ValidateUtf8(Name); // Validate the host-supplied UTF-8 key.
@@ -852,20 +952,18 @@ ScriptFunctionAddress Vm::GetFunctionAddress(const Value& Input) const {
     return Address;
 }
 
+const Value* Vm::FindScriptMethod(const ScriptObject& Object, const std::string& Name) const {
+    auto* Owner = Object.GetClassModule();
+    if (!Owner) return nullptr;
+    const auto& Methods = Owner->Classes[Object.GetClassIndex()].Methods;
+    auto It = Methods.find(Name);
+    if (It == Methods.end()) return nullptr;
+    const auto& Constants = Owner == Program.get() ? ConstantValues : ModuleByProgram.at(Owner)->ConstantValues;
+    return &Constants[It->second];
+}
 bool Vm::IsCallable(const Value& Input) const {
-    Value Target = Input;
-    for (unsigned Depth = 0; Depth < 64; ++Depth) {
-        if (Target.GetType() != ValueType::Object) return false;
-        if (Target.IsScriptObject()) {
-            auto* Meta = Target.AsScriptObject()->GetMetaObject();
-            auto Method = Meta ? Meta->FindMetaMethod("__call") : std::nullopt;
-            if (!Method) return false;
-            Target = *Method;
-        } else {
-            return Target.AsNativeObject()->IsCallable();
-        }
-    }
-    return false;
+    if (Input.IsScriptObject()) return FindScriptMethod(*Input.AsScriptObject(), "meta:call") != nullptr;
+    return Input.GetType() == ValueType::Object && !Input.IsScriptObject() && Input.AsNativeObject()->IsCallable();
 }
 Value Vm::Call(Value Target, std::vector<Value> Arguments) {
     if (ActiveRuns >= 64) throw std::runtime_error("VM reentrant call depth exceeded");
@@ -875,16 +973,19 @@ Value Vm::Call(Value Target, std::vector<Value> Arguments) {
     for (unsigned Depth = 0; Depth < 64; ++Depth) {
         if (Target.GetType() != ValueType::Object) return Value::Error("value is not callable");
         if (Target.IsScriptObject()) {
-            auto* Meta = Target.AsScriptObject()->GetMetaObject();
-            auto Method = Meta ? Meta->FindMetaMethod("__call") : std::nullopt;
-            if (!Method) return Value::Error("__call is missing");
+            auto* Fn = FindScriptMethod(*Target.AsScriptObject(), "meta:call");
+            if (!Fn) return Value::Error("value is not callable");
             Arguments.insert(Arguments.begin(), Target);
-            Target = *Method;
-            Roots.push_back(AddToRoot(Target));
-            continue;
+            Target = *Fn;
         }
         auto* Native = Target.AsNativeObject().get();
         if (!Native->IsCallable()) return Value::Error("value is not callable");
+        if (auto* Bound = dynamic_cast<BoundFunction*>(Native)) {
+            Target = Bound->Expand(Arguments);
+            Roots.push_back(AddToRoot(Target));
+            for (const auto& A : Arguments) Roots.push_back(AddToRoot(A));
+            continue;
+        }
         if (dynamic_cast<InvokeFunction*>(Native)) {
             if (Depth == 63) return Value::Error("Invoke forwarding limit exceeded");
             if (auto Failure = InvokeFunction::Expand(Arguments, Target, Arguments); Failure.IsError())
@@ -903,7 +1004,7 @@ Value Vm::Call(Value Target, std::vector<Value> Arguments) {
         auto Result = Native->Call(Arguments);
         return Result;
     }
-    return Value::Error("MetaObject call cycle");
+    return Value::Error("Invoke forwarding limit exceeded");
 }
 
 Value Vm::RunModule(std::string_view Id, std::uint32_t FunctionConstant,
@@ -1035,6 +1136,11 @@ std::optional<SourceLocation> Vm::GetErrorLocation(const Value& Input) const {
 #define FEATHER_VM_NOINLINE
 #endif
 
+std::size_t FieldCacheIndex(const Object* Function, std::size_t Pc) noexcept {
+    const auto Address = reinterpret_cast<std::uintptr_t>(Function);
+    return ((Address >> 4) ^ (Pc * static_cast<std::size_t>(0x9e3779b9u))) & 1023u;
+}
+
 FEATHER_VM_NOINLINE bool Vm::TryLoadLocalField(Frame& Current, Op Instruction, const Value& Receiver,
                                               const std::vector<Value>& Constants, std::size_t& FaultPc) {
     if (DebugController || !Receiver.IsScriptObject() || Current.Stack.size() > MaxOperandStackSize - 2)
@@ -1044,17 +1150,41 @@ FEATHER_VM_NOINLINE bool Vm::TryLoadLocalField(Frame& Current, Op Instruction, c
         if (Instruction != ReadLocalField) return false;
         return TryCallArrayMethod(Current, *Object, Constants, FaultPc);
     }
-    auto Resume = Current.Pc + 1;
-    const auto& Key = Constants[ReadU32(Current.Function->GetBody().Code, Resume)];
     if (Instruction == PrepareLocalField) {
+        auto Resume = Current.Pc + 1;
+        const auto& Key = Constants[ReadU32(Current.Function->GetBody().Code, Resume)];
         // Keep the original receiver and key rooted across arbitrary RHS calls.
         Current.Stack.push_back(Receiver);
         Current.Stack.push_back(Key);
-    } else {
-        const auto Found = Object->Members.find(std::string_view(Key.AsString()));
-        if (Found == Object->Members.end() || Found->second.IsError()) return false;
-        Current.Stack.push_back(Found->second);
+        Current.Pc = Resume;
+        return true;
     }
+    if (Object->Shape) {
+        auto& Entry = FieldCaches[FieldCacheIndex(Current.Function.get(), Current.Pc)];
+        if (Entry.Function == Current.Function.get() && Entry.Pc == Current.Pc &&
+            Entry.Shape == Object->Shape) {
+            const auto& Found = Object->Slots[Entry.Slot];
+            if (Found.IsError()) return false;
+            Current.Stack.push_back(Found);
+            Current.Pc += 5;
+            return true;
+        }
+        auto Resume = Current.Pc + 1;
+        const auto& Key = Constants[ReadU32(Current.Function->GetBody().Code, Resume)];
+        const auto Found = Object->Shape->FieldSlots.find(std::string_view(Key.AsString()));
+        if (Found == Object->Shape->FieldSlots.end()) return false;
+        const auto& Result = Object->Slots[Found->second];
+        if (Result.IsError()) return false;
+        Entry = {Current.Function.get(), Current.Pc, Object->Shape, Found->second};
+        Current.Stack.push_back(Result);
+        Current.Pc = Resume;
+        return true;
+    }
+    auto Resume = Current.Pc + 1;
+    const auto& Key = Constants[ReadU32(Current.Function->GetBody().Code, Resume)];
+    const auto Found = Object->Members.find(std::string_view(Key.AsString()));
+    if (Found == Object->Members.end() || Found->second.IsError()) return false;
+    Current.Stack.push_back(Found->second);
     Current.Pc = Resume;
     return true;
 }
@@ -1155,10 +1285,23 @@ FEATHER_VM_NOINLINE bool Vm::TryStoreLocalMember(Frame& Current) {
     if (DebugController || !Receiver.IsScriptObject() || Input.IsError())
         return false;
     auto* Object = Receiver.AsScriptObject();
+    if (Object->GetClassModule()) return false;
     if (Object->IsArray()) {
         const auto Index = Object->GetArrayIndex(Key);
         if (!Index) return false;
         (*Object->Elements)[*Index] = Input;
+    } else if (Object->Shape) {
+        auto& Entry = FieldCaches[FieldCacheIndex(Current.Function.get(), Current.Pc)];
+        if (Entry.Function == Current.Function.get() && Entry.Pc == Current.Pc &&
+            Entry.Shape == Object->Shape) {
+            Object->Slots[Entry.Slot] = Input;
+        } else {
+            if (Key.GetType() != ValueType::String) return false;
+            auto Found = Object->Shape->FieldSlots.find(std::string_view(Key.AsString()));
+            if (Found == Object->Shape->FieldSlots.end()) return false;
+            Entry = {Current.Function.get(), Current.Pc, Object->Shape, Found->second};
+            Object->Slots[Found->second] = Input;
+        }
     } else {
         if (Key.GetType() != ValueType::String) return false;
         auto Found = Object->Members.find(std::string_view(Key.AsString()));
@@ -1318,27 +1461,28 @@ Value Vm::Execute(ExecutionState& Execution) {
                 ReachDebugError(Execution, Current.Stack.back(), *DebugOrigin, InstructionStart);
         };
         auto DispatchCall = [&](auto&& Self, Value Target, std::vector<Value>&& Args,
-                                unsigned Depth, bool MetaCall) -> void {
+                                unsigned Depth) -> void {
             if (Depth >= 64) {
-                Push(Value::Error("MetaObject call cycle"), DebugErrorOrigin::Operation); return;
+                Push(Value::Error("Invoke forwarding limit exceeded"), DebugErrorOrigin::Operation); return;
             }
             if (Target.GetType() != ValueType::Object) {
-                Push(Value::Error(MetaCall ? "metafunction is not callable" : "value is not callable"),
+                Push(Value::Error("value is not callable"),
                      DebugErrorOrigin::Operation); return;
             }
             if (Target.IsScriptObject()) {
-                auto* Script = Target.AsScriptObject();
-                auto Meta = Script->GetMetaObject();
-                auto Method = Meta ? Meta->FindMetaMethod("__call") : std::nullopt;
-                if (!Method) { Push(Value::Error("__call is missing"), DebugErrorOrigin::Operation); return; }
+                auto* Fn = FindScriptMethod(*Target.AsScriptObject(), "meta:call");
+                if (!Fn) { Push(Value::Error("value is not callable"), DebugErrorOrigin::Operation); return; }
                 Args.insert(Args.begin(), Target);
-                Self(Self, *Method, std::move(Args), Depth + 1, true);
-                return;
+                Target = *Fn;
             }
             auto* Native = Target.AsNativeObject().get();
             if (!Native->IsCallable()) {
-                Push(Value::Error(MetaCall ? "metafunction is not callable" : "value is not callable"),
+                Push(Value::Error("value is not callable"),
                      DebugErrorOrigin::Operation); return;
+            }
+            if (auto* Bound = dynamic_cast<BoundFunction*>(Native)) {
+                auto Function = Bound->Expand(Args);
+                Self(Self, std::move(Function), std::move(Args), Depth + 1); return;
             }
             if (dynamic_cast<InvokeFunction*>(Native)) {
                 if (Depth == 63) {
@@ -1349,7 +1493,7 @@ Value Vm::Execute(ExecutionState& Execution) {
                     Push(std::move(Failure), DebugErrorOrigin::FunctionReturn);
                     return;
                 }
-                Self(Self, std::move(Target), std::move(Args), Depth + 1, false);
+                Self(Self, std::move(Target), std::move(Args), Depth + 1);
             } else if (Native->HasFlag(Object::Flag::ScriptFunction)) {
                 auto Function = std::static_pointer_cast<FunctionObject>(Target.AsNativeObject());
                 if (Function->GetOwner() != Program &&
@@ -1427,6 +1571,19 @@ Value Vm::Execute(ExecutionState& Execution) {
             }
             break;
         }
+        case Op::LocalRef: {
+            auto Slot = ReadU32(Code, Current.Pc);
+            if (!Current.ReferenceLifetime) Current.ReferenceLifetime = std::make_shared<bool>(true);
+            Push(Value::FromObject(std::make_shared<LocalReference>(Current.ReferenceLifetime, Current.Locals[Slot])));
+            break;
+        }
+        case Op::ReadRef: case Op::WriteRef: {
+            auto* Slot = LocalReference::Resolve(Current.Locals[ReadU32(Code, Current.Pc)]);
+            if (!Slot) throw std::runtime_error("byref requires a live local variable");
+            if (Instruction == Op::ReadRef) Push(*Slot);
+            else *Slot = Current.Stack.back();
+            break;
+        }
         case Op::GetLocal: {
             const auto& Local = Current.Locals[ReadU32(Code, Current.Pc)];
             // Numbers never need Error tracking.
@@ -1457,7 +1614,28 @@ Value Vm::Execute(ExecutionState& Execution) {
         }
         case Op::SetGlobal: {
             auto Id = ReadU32(Code, Current.Pc);
-            FrameGlobals[FrameOwner->Constants[Id].Text] = Current.Stack.back(); break;
+            const auto& Name = FrameOwner->Constants[Id].Text;
+            const auto& Value = Current.Stack.back();
+            if (!FrameOwner->Classes.empty() && Value.GetType() == ValueType::Object && !Value.IsScriptObject()) {
+                auto* Namespace = dynamic_cast<ModuleNamespace*>(Value.AsObject());
+                if (Namespace) {
+                    auto Found = LoadedModules.find(Namespace->GetModuleId());
+                    if (Found == LoadedModules.end()) throw std::runtime_error("module namespace belongs to another VM");
+                    const auto& Dependency = *Found->second;
+                    std::optional<std::uint64_t> Fingerprint;
+                    for (const auto& Type : FrameOwner->Classes) {
+                        if (Type.ImportAlias != Name) continue;
+                        if (!Fingerprint && Dependency.Identity) Fingerprint = Module::Fingerprint(*Dependency.Identity);
+                        if (!Fingerprint || Type.ImportFingerprint != *Fingerprint)
+                            throw std::runtime_error("module changed since compilation: " + Dependency.Id);
+                        const auto& Classes = Dependency.Program->Classes;
+                        auto It = std::find_if(Classes.begin(), Classes.end(), [&](const auto& T){ return T.Name == Type.ImportName; });
+                        if (It == Classes.end()) throw std::runtime_error("missing imported class " + Type.ImportName);
+                        FrameOwner->LinkedTypes[Type.Name] = {Dependency.Program, static_cast<std::uint32_t>(It - Classes.begin())};
+                    }
+                }
+            }
+            FrameGlobals[Name] = Value; break;
         }
         case Op::AddToLocal: case Op::AddConstToLocal: {
             const auto Slots = ReadU32(Code, Current.Pc);
@@ -1607,16 +1785,42 @@ Value Vm::Execute(ExecutionState& Execution) {
             CallArguments.resize(Count);
             for (std::size_t I = Count; I > 0; --I) CallArguments[I - 1] = Pop();
             Value Target = Pop();
-            DispatchCall(DispatchCall, std::move(Target), std::move(CallArguments), 0, false);
+            DispatchCall(DispatchCall, std::move(Target), std::move(CallArguments), 0);
             CallArguments.clear();
 
             break;
         }
+        case Op::FfiBind:
+#ifdef FEATHER_ENABLE_FFI
+            Push(Foreign::Bind(*this, FrameConstants[ReadU32(Code, Current.Pc)].AsString()));
+            break;
+#else
+            throw std::runtime_error("FFI is disabled in this build");
+#endif
+        case Op::RequireType: {
+            const auto& Expected = FrameConstants[ReadU32(Code, Current.Pc)].AsString();
+            auto& Input = Current.Stack.back();
+#ifdef FEATHER_ENABLE_FFI
+            if (Foreign::IsCallback(Expected)) {
+                Input = Foreign::CallbackAddress(*this, Input, Expected);
+                if (!Input.IsError()) break;
+            }
+#endif
+            if (Current.Function->GetOwner()->Accepts(Expected, Input)) break;
+            if (!Input.IsError()) Input = Value::Error("expected " + Expected);
+        }
+        [[fallthrough]];
         case Op::Return: {
             auto Result = Pop();
             if (Result.IsError())
                 ReachDebugError(Execution, Result, DebugErrorOrigin::FunctionReturn, InstructionStart);
+            bool Setter = Current.IndexSetter;
             Frames.Leave();
+            if (Setter) {
+                auto& Stack = Frames.back().Stack;
+                if (!Result.IsError()) Result = std::move(Stack.back());
+                Stack.pop_back();
+            }
             if (Frames.empty()) {
                 if (ActiveRuns == 1) {
                     FaultLocation.reset(); FaultException = {}; FaultObject = nullptr;
@@ -1639,17 +1843,96 @@ Value Vm::Execute(ExecutionState& Execution) {
             Caller.Stack.push_back(std::move(Result));
             break;
         }
+        case Op::NewInstance: {
+            auto Id = ReadU32(Code, Current.Pc);
+            const auto& Owner = Current.Function->GetOwner();
+            Push(Value::FromScript(CreateInstance(Owner, Id)));
+            break;
+        }
+        case Op::ForeignFunction: {
+            auto Ref = ReadU32(Code, Current.Pc);
+            const auto& Type = FrameOwner->Classes[Ref >> 16];
+            auto It = FrameOwner->LinkedTypes.find(Type.Name);
+            auto Owner = It == FrameOwner->LinkedTypes.end() ? nullptr : It->second.first.lock();
+            auto Module = Owner ? ModuleByProgram.find(Owner.get()) : ModuleByProgram.end();
+            auto Id = Ref & 0xffff;
+            if (Module == ModuleByProgram.end() || Id >= Module->second->ConstantValues.size() ||
+                Owner->Constants[Id].Type != Constant::Kind::Function)
+                Push(Value::Error("unresolved imported method"));
+            else Push(Module->second->ConstantValues[Id]);
+            break;
+        }
+        case Op::ClassValue: {
+            auto Id = ReadU32(Code, Current.Pc);
+            auto& Type = *BuiltinVmModule.AsNativeObject()->GetNativeObjectType();
+            Push(Value::FromObject(std::make_shared<ScriptClassValue>(Type, Current.Function->GetOwner(), Id, FrameConstants)));
+            break;
+        }
+        case Op::MethodRef:
+            Push(Value::FromObject(std::make_shared<MethodReference>(FrameConstants[ReadU32(Code, Current.Pc)])));
+            break;
+        case Op::ResolveMethod: {
+            const auto& Name = FrameConstants[ReadU32(Code, Current.Pc)].AsString();
+            auto Receiver = Pop();
+            Value Target = Value::Error("invalid method receiver");
+            if (Receiver.IsScriptObject()) {
+                auto* Object = Receiver.AsScriptObject();
+                if (auto* Owner = Object->GetClassModule()) {
+                    const auto& Methods = Owner->Classes[Object->ClassIndex].Methods;
+                    if (auto It = Methods.find(Name); It != Methods.end()) {
+                        const auto& Values = Owner == Program.get() ? ConstantValues : ModuleByProgram.at(Owner)->ConstantValues;
+                        Target = Values[It->second];
+                    }
+                }
+            }
+            if (Receiver.GetType() == ValueType::Object && !Receiver.IsScriptObject())
+                if (auto* Type = Receiver.AsNativeObject()->GetInstanceClass()) Target = Type->FindMethod(Name);
+            Push(std::move(Target)); Push(std::move(Receiver));
+            break;
+        }
+        case Op::CheckType: {
+            const auto& Name = FrameConstants[ReadU32(Code, Current.Pc)].AsString();
+            auto Input = Pop();
+#ifdef FEATHER_ENABLE_FFI
+            if (Foreign::IsCallback(Name)) {
+                Push(Foreign::CallbackAddress(*this, Input, Name), DebugErrorOrigin::Operation);
+                break;
+            }
+#endif
+            bool Matches = Current.Function->GetOwner()->Accepts(Name, Input);
+            Push(Matches ? Input : Value::Error("expected " + Name), DebugErrorOrigin::Operation);
+            break;
+        }
         case Op::NewObject:
             Push(Value::FromScript(CreateScriptObject()));
             break;
-        case Op::GetMember: case Op::GetField: {
-            auto Key = Instruction == Op::GetField ? FrameConstants[ReadU32(Code, Current.Pc)] : Pop();
+        case Op::GetMember: case Op::GetField: case Op::GetCallField: {
+            auto Key = Instruction == Op::GetMember ? Pop() : FrameConstants[ReadU32(Code, Current.Pc)];
             auto Target = Pop();
             if (Target.GetType() != ValueType::Object) {
                 Push(Value::Error("value has no members"), DebugErrorOrigin::Operation); break;
             }
             if (Target.IsScriptObject()) {
                 auto* Script = Target.AsScriptObject();
+                if (auto* Owner = Script->GetClassModule()) {
+                    if (Key.GetType() == ValueType::String) {
+                        const auto& Name = Key.AsString();
+                        const auto& Layout = Owner->Classes[Script->GetClassIndex()];
+                        if (Layout.Methods.contains(Name) || Layout.StaticMethods.contains(Name)) {
+                            auto* Method = FindScriptMethod(*Script, Name);
+                            if (Method && Instruction == Op::GetCallField && !Name.starts_with("meta:")) {
+                                auto& Type = *BuiltinVmModule.AsNativeObject()->GetNativeObjectType();
+                                Push(Value::FromObject(std::make_shared<BoundFunction>(Type, *Method, Target, Value{})));
+                            } else Push(Value::Error("method requires a method call"), DebugErrorOrigin::Operation);
+                            break;
+                        }
+                        if (auto Field = Script->GetRaw(Key)) { Push(*Field, DebugErrorOrigin::Operation); break; }
+                    }
+                    if (auto* Fn = FindScriptMethod(*Script, "meta:index"))
+                        DispatchCall(DispatchCall, *Fn, {Target, Key}, 0);
+                    else Push(Value::Error("member does not exist"), DebugErrorOrigin::Operation);
+                    break;
+                }
                 if ((Key.GetType() != ValueType::String && !Key.IsNumeric()) ||
                     (Key.GetType() == ValueType::Number && std::isnan(Key.AsNumber()))) {
                     Push(Value::Error("invalid ScriptObject key"), DebugErrorOrigin::Operation); break;
@@ -1660,12 +1943,12 @@ Value Vm::Execute(ExecutionState& Execution) {
                     Push(Value::Error("invalid array index or member"), DebugErrorOrigin::Operation);
                     break;
                 }
-                auto Meta = Script->GetMetaObject();
-                auto Method = Meta ? Meta->FindMetaMethod("__index") : std::nullopt;
-                if (!Method) {
-                    Push(Value::Error("member does not exist"), DebugErrorOrigin::Operation); break;
-                }
-                DispatchCall(DispatchCall, *Method, {Target, Key}, 0, true);
+                Push(Value::Error("member does not exist"), DebugErrorOrigin::Operation);
+            } else if (Instruction == Op::GetCallField && Target.AsNativeObject()->GetInstanceClass() &&
+                       Target.AsNativeObject()->GetInstanceClass()->HasMethod(Key.AsString())) {
+                auto Method = Target.AsNativeObject()->GetInstanceClass()->FindMethod(Key.AsString());
+                auto& Type = *BuiltinVmModule.AsNativeObject()->GetNativeObjectType();
+                Push(Value::FromObject(std::make_shared<BoundFunction>(Type, std::move(Method), Target, Value{})));
             } else {
                 Push(Target.AsNativeObject()->GetMember(Key), DebugErrorOrigin::Operation);
             }
@@ -1693,10 +1976,22 @@ Value Vm::Execute(ExecutionState& Execution) {
             }
             if (Target.IsScriptObject()) {
                 auto* Script = Target.AsScriptObject();
-                if (auto Hook = Script->FindSetIndex(Key))
-                    DispatchCall(DispatchCall, *Hook, {Target, Key, Input}, 0, true);
-                else
-                    Push(Script->SetRaw(Key, Input), DebugErrorOrigin::Operation);
+                auto Result = Script->SetRaw(Key, Input);
+                if (Result.IsError() && Script->GetClassModule()) {
+                    if (auto* Fn = FindScriptMethod(*Script, "meta:index_set")) {
+                        const auto& Layout = Script->GetClassModule()->Classes[Script->GetClassIndex()];
+                        bool Known = Key.GetType() == ValueType::String &&
+                            (Script->GetRaw(Key).has_value() || Layout.Methods.contains(Key.AsString()) ||
+                             Layout.StaticMethods.contains(Key.AsString()));
+                        if (!Known) {
+                            Current.Stack.push_back(Input);
+                            PushFrame(std::static_pointer_cast<FunctionObject>(Fn->AsNativeObject()), {Target, Key, Input});
+                            Frames.back().IndexSetter = true;
+                            break;
+                        }
+                    }
+                }
+                Push(std::move(Result), DebugErrorOrigin::Operation);
             } else {
                 Push(Target.AsNativeObject()->SetMember(Key, Input), DebugErrorOrigin::Operation);
             }

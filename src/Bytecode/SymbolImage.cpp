@@ -14,12 +14,6 @@ constexpr std::uint32_t MaxFunctions = 65'536;
 
 [[noreturn]] void Invalid(const char* Message) { throw std::invalid_argument(Message); }
 
-std::uint64_t Fingerprint(std::span<const std::uint8_t> Bytes) {
-    std::uint64_t Hash = 14'695'981'039'346'656'037ull;
-    for (auto Byte : Bytes) { Hash ^= Byte; Hash *= 1'099'511'628'211ull; }
-    return Hash;
-}
-
 std::uint32_t Checksum(std::span<const std::uint8_t> Bytes) {
     std::uint32_t Crc = 0xffff'ffffu;
     for (auto Byte : Bytes) {
@@ -117,10 +111,10 @@ std::vector<std::uint8_t> SerializeSymbols(const CompiledProgram& Input,
     Writer Output(MaxBytes);
     Output.MagicBytes();
     Output.U16(FormatVersion);
-    Output.U16(Input.Program->InstructionVersion);
+    Output.U16(Module::CurrentInstructionVersion);
     Output.U32(0); // Payload size, including the final checksum.
     Output.U32(Narrow(ProgramBytes.size()));
-    Output.U64(Fingerprint(ProgramBytes));
+    Output.U64(Module::Fingerprint(ProgramBytes));
     Output.U32(Narrow(Functions.size()));
     for (auto Index : Functions) {
         const auto& Function = *Input.Program->Constants[Index].Function;
@@ -158,11 +152,11 @@ void AttachSymbols(CompiledProgram& Input, std::span<const std::uint8_t> Bytes,
     Reader Source(Payload);
     for (auto Byte : Magic) if (Source.U8() != Byte) Invalid("invalid symbol magic");
     if (Source.U16() != FormatVersion) Invalid("unsupported symbol format version");
-    if (!Input.Program || Source.U16() != Input.Program->InstructionVersion)
+    if (!Input.Program || Source.U16() != Module::CurrentInstructionVersion)
         Invalid("symbol instruction version does not match bytecode");
     if (Source.U32() != Bytes.size() - 16) Invalid("invalid symbol payload size");
     auto ProgramBytes = SerializeProgram(Input);
-    if (Source.U32() != ProgramBytes.size() || Source.U64() != Fingerprint(ProgramBytes))
+    if (Source.U32() != ProgramBytes.size() || Source.U64() != Module::Fingerprint(ProgramBytes))
         Invalid("symbols do not match bytecode");
     auto Indices = FunctionIndices(*Input.Program);
     if (Source.U32() != Indices.size()) Invalid("symbol function count mismatch");

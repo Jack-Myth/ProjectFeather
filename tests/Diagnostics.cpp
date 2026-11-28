@@ -175,6 +175,7 @@ int main() {
         auto Allocation = Compile("def main() { var x = object(); return x; }");
         Vm AllocationVm(Allocation.Program, 1);
         Allocation.Initialize(AllocationVm);
+        auto Occupied = AllocationVm.AddToRoot(Value::FromScript(AllocationVm.CreateScriptObject()));
         try { (void)AllocationVm.Run(Allocation.Functions.at("main"));
               throw std::runtime_error("allocation limit did not propagate"); }
         catch (const std::bad_alloc&) {}

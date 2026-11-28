@@ -1,0 +1,16 @@
+export interface Damageable { def Hit(n: number): number; }
+export class Enemy implement Damageable {
+    var hp: number = 20;
+    def Hit(n: number): number { this.hp = this.hp - n; return this.hp; }
+    def Remaining(): number { return this.hp; }
+    static def Count(): number { return 7; }
+}
+export def Apply(target: Damageable): number { return target.Hit(3); }
+
+export class Lookup {
+    var label: string = "field";
+    var stored: number;
+    def meta:index(key: string): number { return this.stored; }
+    def meta:index_set(key: string, value: number): void { this.stored = value; }
+    def meta:call(delta: number): number { return this.stored + delta; }
+}

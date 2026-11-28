@@ -48,6 +48,10 @@ int main(int Argc, char** Argv) {
                            std::numeric_limits<double>::quiet_NaN()})
             Reject([&] { (void)Value::Byte(Bad); }, "invalid native byte accepted");
         Reject([] { (void)Value::Number(1).AsByte(); }, "AsByte accepted number");
+        Check(Evaluate("ByteBuffer(3).Get(2)").AsByte() == 0, "new buffer was not zero filled");
+        Check(Evaluate("ByteBuffer(0).Length").AsNumber() == 0, "empty buffer length");
+        Check(Evaluate("ByteBuffer(-1)").IsError(), "negative buffer length accepted");
+        Check(Evaluate("get_type(ByteBuffer(2))").AsString() == "ByteBuffer", "buffer identity");
         Check(Evaluate("byte(0)").AsByte() == 0, "zero conversion");
         Check(Evaluate("byte(255)").AsByte() == 255, "255 conversion");
         Check(Evaluate("byte(byte(128))").AsByte() == 128, "idempotent conversion");

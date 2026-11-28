@@ -32,7 +32,7 @@ std::optional<std::size_t> MemberStore(const Code& Bytes, std::size_t Pc) {
         switch (OpCode) {
         case Op::GetLocal: case Op::GetGlobal: case Op::Const: case Op::Null:
         case Op::True: case Op::False: case Op::NewObject: ++Values; break;
-        case Op::GetField: case Op::AddConst: case Op::SubConst: case Op::MulConst:
+        case Op::GetCallField: case Op::GetField: case Op::AddConst: case Op::SubConst: case Op::MulConst:
         case Op::Negate: case Op::ToByte: case Op::SetLocal: case Op::SetGlobal:
             if (Values < 1) return {};
             break;
@@ -116,7 +116,7 @@ SlotPlan OptimizeFunction(FunctionPrototype& Body, const Module& Program) {
     for (std::size_t Pc = 0; Pc < Bytes.size();) {
         const auto Instruction = At(Bytes, Pc);
         // Inspect the original destinations before slot and return-store fusion.
-        if (Instruction == Op::SetLocal || Instruction == Op::StoreLocal)
+        if (Instruction == Op::SetLocal || Instruction == Op::StoreLocal || Instruction == Op::LocalRef)
             Plan.WritesParameters |= Operand(Bytes, Pc) < Body.ParameterCount;
         if (Instruction == Op::AddToLocal || Instruction == Op::AddConstToLocal)
             Plan.WritesParameters |= (Operand(Bytes, Pc) & 0xffff) < Body.ParameterCount;
@@ -136,7 +136,7 @@ SlotPlan OptimizeFunction(FunctionPrototype& Body, const Module& Program) {
         if (Instruction == Op::GetLocal && Bytes.size() - Pc > LoadSize) {
             const auto Next = Pc + LoadSize;
             const auto Entry = std::upper_bound(Targets.begin(), Targets.end(), Pc);
-            if (At(Bytes, Next) == Op::GetField && (Entry == Targets.end() || *Entry > Next)) {
+            if ((At(Bytes, Next) == Op::GetField || At(Bytes, Next) == Op::GetCallField) && (Entry == Targets.end() || *Entry > Next)) {
                 Bytes[Pc] = static_cast<std::uint8_t>(ReadLocalField);
                 LoadStart = Pc = Next + LoadSize;
                 continue;

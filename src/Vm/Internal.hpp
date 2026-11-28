@@ -6,6 +6,15 @@
 
 namespace Feather {
 
+struct ObjectShape {
+    static constexpr std::size_t MaxFields = 64;
+    static constexpr std::size_t MaxTransitions = 32;
+    static constexpr std::size_t MaxVmShapes = 65536;
+
+    std::unordered_map<ScriptObject::Key, std::uint32_t, ScriptObject::KeyHash, std::equal_to<>> FieldSlots;
+    std::unordered_map<ScriptObject::Key, ObjectShape*, ScriptObject::KeyHash, std::equal_to<>> Transitions;
+};
+
 class FunctionObject : public NativeObject {
 public:
     FunctionObject(std::shared_ptr<Module> Owner, std::shared_ptr<FunctionPrototype> Body, bool WritesParameters)
@@ -54,6 +63,8 @@ private:
 };
 
 struct Frame {
+    bool IndexSetter = false;
+    std::shared_ptr<bool> ReferenceLifetime;
     std::shared_ptr<FunctionObject> Function;
     ModuleInstance* Instance = nullptr;
     std::size_t Pc = 0;
@@ -96,6 +107,8 @@ public:
     }
 
     void Leave() {
+        Top->IndexSetter = false;
+        Top->ReferenceLifetime.reset();
         constexpr std::size_t RetainedDepths = 16;
         constexpr std::size_t MaximumRetainedSlots = 4096;
         if (Depth <= RetainedDepths && Top->Stack.capacity() + Top->Locals.capacity() +

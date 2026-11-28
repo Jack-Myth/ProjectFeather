@@ -19,20 +19,20 @@ def Exercise(path) {
     sound.OnStoped = delegate.Create(Record, receiver, "S");
     sound.OnFinished = delegate.Create(Record, receiver, "F");
     if (get_type(sound.OnPlay = 42) != "Error") { return byte(-1); }
-    if (audio.Play(sound) != true) { return byte(-1); }
-    if (audio.Pause(sound) != true) { return byte(-1); }
+    if (sound.Play() != true) { return byte(-1); }
+    if (sound.Pause() != true) { return byte(-1); }
     time.Sleep(0.2);
     if (receiver.Events != "PA") { return byte(-1); }
-    if (audio.Seek(sound, sound.Duration / 2) != true) { return byte(-1); }
-    if (audio.Play(sound) != true) { return byte(-1); }
-    if (audio.Stop(sound) != true) { return byte(-1); }
-    if (get_type(audio.Seek(sound, sound.Duration + 1)) != "Error") { return byte(-1); }
-    if (audio.Play(sound) != true) { return byte(-1); }
+    if (sound.Seek(sound.Duration / 2) != true) { return byte(-1); }
+    if (sound.Play() != true) { return byte(-1); }
+    if (sound.Stop() != true) { return byte(-1); }
+    if (get_type(sound.Seek(sound.Duration + 1)) != "Error") { return byte(-1); }
+    if (sound.Play() != true) { return byte(-1); }
     var result = time.Sleep(0.4);
     if (get_type(result) == "Error") { return result; }
     if (receiver.Events != "PAPSPF") { return byte(-1); }
-    if (audio.Close(sound) != true) { return byte(-1); }
-    if (get_type(audio.Play(sound)) != "Error") { return byte(-1); }
+    if (sound.Close() != true) { return byte(-1); }
+    if (get_type(sound.Play()) != "Error") { return byte(-1); }
     stdio.Console.PrintLine("PASS " + path);
     return true;
 }

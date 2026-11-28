@@ -58,13 +58,14 @@ std::string FromUtf16(std::string_view Bytes) {
     }
     return Out;
 }
-Value Create(const NativeModuleContext& context) {
-    NativeModuleBuilder Module(context.Machine, Guid, "text");
-    ByteBufferLibrary Buffers(context.Machine);
-    Module.AddValue("UTF8", Value::String("UTF-8"));
-    Module.AddValue("UTF16LE", Value::String("UTF-16LE"));
+void ExportText(NativeRegistry& Module) {
+    using T = NativeValueType;
+    Module.Constant("UTF8", T::String, Value::String("UTF-8"));
+    Module.Constant("UTF16LE", T::String, Value::String("UTF-16LE"));
     for (bool Z : {false, true}) {
-        Module.AddFunction(Z ? "EncodeZ" : "Encode", [Buffers, Z](const auto& A) {
+        Module.Function(Z ? "EncodeZ" : "Encode", {T::Buffer, {{"text", T::String}, {"encoding", T::String}}}, [Z](NativeCallFrame& Frame) {
+            auto A = Frame.Arguments();
+            ByteBufferLibrary Buffers(Frame.Machine());
             if (A.size() != 2 || A[0].GetType() != ValueType::String)
                 return Value::Error("Encode expects a string and encoding");
             bool Wide = IsWide(A[1]);
@@ -74,7 +75,8 @@ Value Create(const NativeModuleContext& context) {
             if (Z) Bytes.append(Wide ? 2 : 1, '\0');
             return Buffers.Create(std::move(Bytes));
         });
-        Module.AddFunction(Z ? "DecodeZ" : "Decode", [Z](const auto& A) {
+        Module.Function(Z ? "DecodeZ" : "Decode", {T::String, {{"buffer", T::Buffer}, {"encoding", T::String}}}, [Z](NativeCallFrame& Frame) {
+            auto A = Frame.Arguments();
             if (A.size() != 2) return Value::Error("Decode expects a ByteBuffer and encoding");
             auto* Data = ByteBufferData(A[0]);
             if (!Data) return Value::Error("Decode expects a ByteBuffer");
@@ -89,11 +91,13 @@ Value Create(const NativeModuleContext& context) {
             return Value::String(Wide ? FromUtf16(Bytes) : std::string(Bytes));
         });
     }
-    Module.AddFunction("Length", [](const std::vector<Value>& a) {
+    Module.Function("Length", {T::Number, {{"text", T::String}}}, [](NativeCallFrame& Frame) {
+        auto a = Frame.Arguments();
         if (a.size() != 1 || a[0].GetType() != ValueType::String) return Value::Error("text.Length expects string");
         return Value::Number(static_cast<double>(Offsets(a[0].AsString()).size() - 1));
     });
-    Module.AddFunction("Slice", [](const std::vector<Value>& a) {
+    Module.Function("Slice", {T::String, {{"text", T::String}, {"start", T::Number}, {"count", T::Number}}}, [](NativeCallFrame& Frame) {
+        auto a = Frame.Arguments();
         if (a.size() != 3 || a[0].GetType() != ValueType::String || !a[1].IsNumeric() || !a[2].IsNumeric())
             return Value::Error("text.Slice expects string, start, count");
         auto offsets = Offsets(a[0].AsString());
@@ -106,7 +110,8 @@ Value Create(const NativeModuleContext& context) {
         return Value::String(a[0].AsString().substr(offsets[first], offsets[last] - offsets[first]));
     });
     for (bool after : {false, true}) {
-        Module.AddFunction(after ? "After" : "Before", [after](const std::vector<Value>& a) {
+        Module.Function(after ? "After" : "Before", {T::String, {{"text", T::String}, {"delimiter", T::String}}}, [after](NativeCallFrame& Frame) {
+            auto a = Frame.Arguments();
             if (a.size() != 2 || a[0].GetType() != ValueType::String || a[1].GetType() != ValueType::String || a[1].AsString().empty())
                 return Value::Error("text.Before/After expects string and nonempty delimiter");
             const auto& value = a[0].AsString(); const auto& delimiter = a[1].AsString();
@@ -115,10 +120,12 @@ Value Create(const NativeModuleContext& context) {
             return Value::String(after ? value.substr(at + delimiter.size()) : value.substr(0, at));
         });
     }
-    return Module.Build();
+
 }
 }
-extern "C" FEATHER_NATIVE_EXPORT const Feather::NativeModuleDescriptor* FeatherNativeModule() {
-    static const Feather::NativeModuleDescriptor descriptor{Guid, "text", &Create};
+extern "C" FEATHER_NATIVE_EXPORT const Feather::NativeModuleDescriptor* FeatherNativeModuleV2() {
+    static const Feather::NativeModuleDescriptor descriptor{Guid, "text", nullptr};
     return &descriptor;
 }
+
+extern "C" FEATHER_NATIVE_EXPORT void FeatherExportTypesV2(Feather::NativeRegistry& Registry) { ExportText(Registry); }

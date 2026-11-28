@@ -48,11 +48,11 @@ CLI 按列表顺序搜索裸名 Native 模块，再按同样顺序搜索 Feather
 
 VM 在装载函数时分析字节码中的形参写入。只读形参直接作为原始实参视图，实参数量单独记录；可能写形参或收到额外实参的调用保留副本。调试器改写只读形参前也会保存原值。
 
-索引必须是范围内的整数，接受 number 和 byte。参数错误、索引越界或宿主在没有活动脚本帧时调用，均返回 Error。嵌套函数读取自己的实参。通过 `__call` 等元方法调用时，VM 注入的接收对象也是实参。匿名函数按普通函数规则接收实参。
+索引必须是范围内的整数，接受 number 和 byte。参数错误、索引越界或宿主在没有活动脚本帧时调用，均返回 Error。嵌套函数读取自己的实参。实例方法帧的第一个实参为接收者。匿名函数按普通函数规则接收实参。
 
 ### 用数组传递实参
 
-`vm.Invoke(fn, args)` 读取 `array()` 的元素，按索引顺序作为实参调用 `fn`，并返回调用结果。空数组对应零个实参。它接受 Feather 函数、Native 函数及具有 `__call` 的对象。调用沿用普通的默认形参、实参读取和 Error 规则。目标不可调用或第二个参数不是数组时，返回 Error。
+`vm.Invoke(fn, args)` 读取 `array()` 的元素，按索引顺序作为实参调用 `fn`，并返回调用结果。空数组对应零个实参。它接受 Feather 函数、Native 函数及显式绑定的委托。调用沿用普通的默认形参、实参读取和 Error 规则。目标不可调用或第二个参数不是数组时，返回 Error。
 
 ```feather
 var vm = import("vm");
@@ -68,9 +68,9 @@ def Forward(fn) {
 }
 ```
 
-`vm.SetMetaObject(object, meta)` 为普通脚本对象设置元对象并返回该对象。元对象可定义 `__call`、缺失字段读取钩子 `__index` 和缺失字段写入钩子 `__set_index(self, key, value)`。赋值表达式返回写入钩子的结果。
+`vm.Bind(fn, receiver, context)` 显式创建持有接收者的可调用委托，供 `delegate.Create` 使用。
 
-`vm.RawSet(object, key, value)` 直接写入普通脚本对象的成员或数组的已有元素，返回写入值或 Error。写入钩子可用它保存字段，避免再次调用自身。Native 对象通过各自的 `SetMember` 接口写入。
+`vm.RawSet(object, key, value)` 直接写入普通脚本对象的成员或数组的已有元素，返回写入值或 Error。类字段遵循声明类型。Native 对象通过各自的 `SetMember` 接口写入。
 
 ## delegate
 
@@ -120,7 +120,7 @@ Native 根对象建议实现 `GetObjectType() == ObjectType::Host`、只读 `Get
 
 ### 动态库入口
 
-文件名只解决定位，还需要统一的入口。每个库导出固定符号 `FeatherNativeModule`，其开发期接口见 `include/Feather/NativeModule.hpp`：
+文件名只解决定位，还需要统一的入口。每个库导出固定符号 `FeatherNativeModuleV2`，其开发期接口见 `include/Feather/NativeModule.hpp`：
 
 ```cpp
 struct NativeModuleContext {
@@ -134,34 +134,38 @@ struct NativeModuleDescriptor {
     const char* Name;               // 例如 "stdio"
     Value (*Create)(const NativeModuleContext&);
 };
-extern "C" const NativeModuleDescriptor* FeatherNativeModule();
+extern "C" const NativeModuleDescriptor* FeatherNativeModuleV2();
 ```
 
-宿主打开文件后只查找该符号，核对非零 GUID、声明名与请求的裸名相同，再调用 `Create`；同一宿主已装入的另一个模块若使用相同 GUID，也会被拒绝。GUID 是模块作者维护的稳定身份，同一模块的各个 `NativeObjectType` 都使用它，类型身份由 GUID 与类型名共同组成；模块改名或文件换路径不应顺便更换 GUID。`stdio` 从上下文取得输入/输出流；缺失服务时返回明确错误。描述符通过校验后，宿主在调用 `Create` 前保留库句柄，因为创建过程可能已向 VM 注册类型或回调。只有成功返回的 Host 对象才会进入名称缓存。额外的宿主服务以后扩展上下文版本，模块不得自行假定所有宿主都允许文件 IO。
+宿主打开文件后先查找该符号，核对非零 GUID、声明名与请求的裸名相同，再注册导出并执行可选的初始化；同一宿主已装入的另一个模块若使用相同 GUID，也会被拒绝。GUID 是模块作者维护的稳定身份，同一模块的各个 `NativeObjectType` 都使用它，类型身份由 GUID 与类型名共同组成；模块改名或文件换路径不应顺便更换 GUID。`stdio` 从上下文取得输入/输出流；缺失服务时返回明确错误。描述符通过校验后，宿主在调用 `Create` 前保留库句柄，因为创建过程可能已向 VM 注册类型或回调。只有成功返回的 Host 对象才会进入名称缓存。额外的宿主服务以后扩展上下文版本，模块不得自行假定所有宿主都允许文件 IO。
 
 Native 模块和宿主通过 Meson 的静态 runtime 构建，需使用同一工具链、C++ 运行时和 Feather 头文件。`extern "C"` 只固定导出符号名。入口样例见 [StdIoModule.cpp](modules/stdio/StdIoModule.cpp)，模块构建定义见 [modules/meson.build](modules/meson.build)。
 
 Windows 构建与发行包把 SDL3 动态库放在 `modules/`，供同目录的 `audio.felib.dll` 和 `render2d.felib.dll` 共用。
 
-各 Native 模块的实现和私有头文件放在 `modules/<模块名>/`。宿主通过通用加载接口传入服务，`stdio` 的流实现位于 `modules/stdio/StdIo.hpp`。不可变二进制缓冲区属于运行时，模块通过 `<Feather/ByteBuffer.hpp>` 使用它。网络收发、字节码和 VM 间消息都可以独立于 `stdio` 使用缓冲区。
+各 Native 模块的实现和私有头文件放在 `modules/<模块名>/`。宿主通过通用加载接口传入服务，`stdio` 的流实现位于 `modules/stdio/StdIo.hpp`。固定长度的缓冲区属于运行时，模块通过 `<Feather/ByteBuffer.hpp>` 使用它。网络收发、字节码和 VM 间消息都可以独立于 `stdio` 使用缓冲区。
 
-### 从 C++ 模块导出函数
+### 原生类及其声明
 
-在模块的 `Create` 中用当前 VM 和描述符中的 GUID 构造 `NativeModuleBuilder`。下面以一个固定 GUID 为 `MathGuid` 的模块为例。
+模块在导出入口一次性注册原生类、成员和可调用的 C++ 实现。类的身份由模块 GUID 和类名确定。下面的 Counter 是可默认构造的普通 C++ 类型。
 
 ```cpp
-Value Create(const NativeModuleContext& Context) {
-    NativeModuleBuilder Module(Context.Machine, MathGuid, "mathx");
-    Module.AddFunction("Abs", [](const std::vector<Value>& Args) {
-        if (Args.size() != 1 || !Args[0].IsNumeric())
-            return Value::Error("mathx.Abs expects one number");
-        return Value::Number(std::abs(Args[0].AsNumber()));
+extern "C" FEATHER_NATIVE_EXPORT void FeatherExportTypesV2(Feather::NativeRegistry& Registry) {
+    auto Counters = Registry.Class<Counter>("Counter");
+    Counters.Method<&Counter::Reset>("Reset");
+    Registry.Function("CreateCounter", {Counters.Key.Id, {}}, [Key = Counters.Key](NativeCallFrame& Frame) {
+        return Key.In(Frame.Machine()).New();
     });
-    return Module.Build();
 }
 ```
 
-脚本通过 `import("mathx").Abs(-3)` 调用。模块根对象占用类型名 `Module`，每个函数以导出名注册为同一 GUID 下的单例类型，自定义类型和各导出名须互不重复。回调可以捕获宿主状态，其生命周期须覆盖函数的使用期。捕获脚本对象时需要显式持有 GC 根。回调返回的 `Value` 原样交给脚本，普通 C++ 标准异常转换成 Feather 错误值，`IdleCallbackFault` 继续向 VM 传播。带状态的对象可照常通过 `NativeObjectType` 创建，见 `modules/time/Time.cpp`。
+`Method<&T::F>` 从成员函数指针推导类型，接受参数名列表或显式的 `NativeSignature`。低层入口接受签名及 `Value(NativeCallFrame&)` 回调。签名包含返回类型、固定形参（可带字面量默认值）和一个可选的同类型尾参。回调期间 `Receiver()` 单独提供接收者，`Arguments()` 保留实际传入的参数，`ArgumentOrDefault(i)` 可以读取默认值。调用结束后帧和参数视图失效。长期持有脚本值须使用 VM 根句柄或登记为 GC 可见成员。
+
+`stdio.Console` 和 `stdio.IO` 在导出入口中用 `Registry.Class` 注册，静态方法用 `StaticMethod` 绑定。生成声明只需要类名和方法签名。运行时的 `Create` 为当前 VM 设置输入输出流，方法在被调用时通过栈帧取得这些流。模块级常量由 `Registry.Constant` 导出。
+
+Meson 调用 `feather export-native <模块名> <动态库> <输出.fdecl>` 生成声明并安装到原生库旁。编译器优先读取 .fdecl，缺失时可以加载本机可执行的模块，调用导出入口后直接读取注册表。导出阶段无需 VM，也不会创建原生类的实例、调用已绑定的方法或执行模块的 Create。加载动态库本身仍会执行平台的静态初始化。
+
+运行时首次导入模块时，加载器调用同一个导出入口，把注册好的绑定安装到当前 VM，然后执行可选的 `Create(Context)`。模块根对象由注册表生成。需要每个 VM 独立持有资源的模块可以在 Create 中通过 `Context.Machine.ModuleState(ModuleGuid)` 保存状态，成功时返回空值，失败时返回错误。无需初始化的模块可以将描述符中的 Create 设为 nullptr。可分别参见 time 和 audio 模块。
 
 构建时使用 `shared_module`，目标名取 `mathx.felib`，设置空前缀和 `NativeModuleSuffix`，安装位置为 `get_option('bindir') / 'modules'`。发行包使用 `scripts/collect-dist.ps1` 中的模块清单，随 Feather 分发时也要加入该清单。
 
@@ -200,7 +204,7 @@ worker 启动时继承创建线程的模块搜索路径，并可导入 `audio` �
 
 ### VM 间消息参数
 
-宿主在源 VM 所属线程调用 `SerializeArguments(args)` 获取二进制归档，再把字节交给目标线程。目标线程调用 `DeserializeArguments(bytes)`，按类型标签和原顺序重建实参。脚本对象和数组在目标 VM 中分配，对象编号保留重复引用、循环引用和自定义 MetaObject。返回的脚本对象遵循现有 `RootHandle` 规则。
+宿主在源 VM 所属线程调用 `SerializeArguments(args)` 获取二进制归档，再把字节交给目标线程。目标线程调用 `DeserializeArguments(bytes)`，按类型标签和原顺序重建实参。脚本对象和数组在目标 VM 中分配，对象编号保留重复引用、循环引用和具名类实例的类型。返回的脚本对象遵循现有 `RootHandle` 规则。
 
 当前归档支持 null、布尔、byte、number、字符串、脚本对象、数组和 `ByteBuffer`。`ByteBuffer` 记录原生类型 ID 和字节内容。函数及其他原生对象会被拒绝。归档用于运行时消息，格式当前没有长期兼容承诺。
 
@@ -259,8 +263,8 @@ GUID 下唯一。
 | `time.Sleep(seconds)` | 在当前 VM 线程进入协作式 idle；成功返回 `null`。`0` 是有效时长。 |
 | `time.SleepUntil(deadline)` | 阻塞到单调时钟到达 deadline；deadline 已过则给一次零时间 idle 机会。 |
 | `time.CreateClock()` | 创建一个 `Clock` NativeObject，并以当前单调时间为基准。 |
-| `time.Tick(clock)` | 返回距该 Clock 上次创建、重置或 Tick 经过的秒数，并更新基准。 |
-| `time.Reset(clock)` | 把 Clock 基准重置到当前单调时间，返回 `null`。 |
+| `clock.Tick()` | 返回距该 Clock 上次创建、重置或 Tick 经过的秒数，并更新基准。 |
+| `clock.Reset()` | 把 Clock 基准重置到当前单调时间，返回 `null`。 |
 
 `Sleep` 和 `SleepUntil` 会派发已注册的 VM idle 服务（如 network 接收回调），不创建线程，也不自动处理窗口事件。需要在等待期间响应窗口
 事件时应使用 `render2d.WaitEvent`；帧率、固定时间步、最大 delta、FPS 统计和任务调度
@@ -300,7 +304,7 @@ GUID 下唯一。
 | Close(socket) | 关闭并注销接收回调，重复调用安全。 |
 | LocalAddress(socket) / PeerAddress(socket) | 返回 {Address, Port}；PeerAddress 仅限已连接 TCP。 |
 | Resolve(host, family = "ipv4") | 显式同步系统地址解析，返回该地址族的首个数值 IP。可能阻塞，不在游戏关键循环内调用。 |
-| Buffer(...parts) | 拼接 byte、string 或 ByteBuffer，得到不可变 ByteBuffer；无参数得到空缓冲区。 |
+| Buffer(...parts) | 拼接 byte、string 或 ByteBuffer，得到固定长度的 ByteBuffer；无参数得到空缓冲区。 |
 
 Send/SendTo 接受 byte、string（原始 UTF-8 字节）或现有 ByteBuffer；缓冲区的 Length/Get/ToString 与 stdio 相同，可在两模块间直接传递。普通收发和 Bind/Connect 只接受数值 IP，不隐式解析域名。IPv6 暂不支持带 scope ID 的地址。
 
@@ -319,7 +323,7 @@ OnReceive 启用期间，Receive/ReceiveFrom 返回 Error，避免竞争读取�
 
 每次网络 idle 服务最多派发一个事件，在 socket 间轮转。VM 每次 idle 最多调用 256 次服务并遵守单调截止时间。Sleep(0) 只有一个服务调用机会，不保证调用所有模块，也不保证数据已经到达。无事件时 VM 真实等待最多 5 ms 后重新检查，不忙轮询；回调耗时计入 sleep，已运行的回调不能被时间预算抢占。嵌套 sleep 只等待、不递归派发。回调中的长计算或阻塞 Native 调用仍可能造成超时。
 
-回调保存在 socket 的 GC 可见成员中，派发时还临时固定回调和事件。模块只弱引用已订阅 socket；脚本或宿主必须保留 socket 的引用，丢弃最后引用将关闭它。回调注册不使 socket 永久存活。Feather 无词法闭包，可用全局函数或带 __call 的对象保存状态。
+回调保存在 socket 的 GC 可见成员中，派发时还临时固定回调和事件。模块只弱引用已订阅 socket；脚本或宿主必须保留 socket 的引用，丢弃最后引用将关闭它。回调注册不使 socket 永久存活。Feather 无词法闭包，可用全局函数或显式创建的 delegate 保存状态。
 
 ### 生命周期、权限和边界
 
@@ -347,11 +351,11 @@ Socket 和 idle 注册属于进程内资源，由模块负责关闭和释放；�
 | 接口 | 行为 |
 |---|---|
 | `audio.Open(path)` | 打开声音，返回声音对象。它的只读属性 `Duration` 以秒计。 |
-| `audio.Play(sound)` | 播放或从暂停处恢复。自然播完后再次播放会从头开始。 |
-| `audio.Pause(sound)` | 暂停并保留当前播放位置。 |
-| `audio.Seek(sound, seconds)` | 跳到指定秒数，保留正在播放或暂停状态。 |
-| `audio.Stop(sound)` | 停止并将位置重置为开头。 |
-| `audio.Close(sound)` | 释放音频数据、设备和回调。 |
+| `sound.Play()` | 播放或从暂停处恢复。自然播完后再次播放会从头开始。 |
+| `sound.Pause()` | 暂停并保留当前播放位置。 |
+| `sound.Seek(seconds)` | 跳到指定秒数，保留正在播放或暂停状态。 |
+| `sound.Stop()` | 停止并将位置重置为开头。 |
+| `sound.Close()` | 释放音频数据、设备和回调。 |
 
 把可调用值赋给声音对象的 `OnPlay`、`OnPaused`、`OnStoped` 或 `OnFinished`。每个回调接收声音对象作为一个实参。赋值 `null` 可清除回调。兼容拼写为 `onPlay` 和 `OnStopped`。显式播放、暂停和停止在状态改变时同步通知。自然结束通过 VM 空闲服务通知，脚本可用 `time.Sleep` 派发。保留声音对象即可保持播放和回调有效。
 
@@ -369,10 +373,10 @@ def main() {
     var sound = audio.Open("music.opus");
     if (get_type(sound) == "Error") { return sound; }
     sound.OnFinished = delegate.Create(Finished, "播放结束");
-    var result = audio.Play(sound);
+    var result = sound.Play();
     if (get_type(result) == "Error") { return result; }
     time.Sleep(sound.Duration + 0.2);
-    return audio.Close(sound);
+    return sound.Close();
 }
 ```
 
@@ -397,7 +401,7 @@ def main() {
 - `DrawTexture(context, texture, x, y, width, height, r, g, b, a)`。
 - `DrawText(context, font, text, x, y, size, r, g, b, a)`。首版不承诺复杂文字塑形；具体字形缓存属于 backend。
 - `EndRender(context)`：提交并显示当前帧。
-- `PollEvent(context)`、`WaitEvent(context, timeoutMilliseconds)`：分别非阻塞和限时等待一个窗口事件；无事件返回 `null`。事件是普通 Feather 对象，至少包含字符串 `Type`，坐标事件还包含映射到逻辑渲染分辨率的 `X`、`Y`，键盘事件可包含 `Key`。
+- `PollEvent(context)` 与 `WaitEvent(context, timeoutMilliseconds)` 返回 `EventBase`，无事件或等待超时时返回 `null`。根据 `event.Type` 判断后，用 `var mouse = event as r.MouseEvent;` 读取具体字段（`r` 为模块别名）。`PointerDown/PointerUp/PointerMove` 返回 `MouseEvent`；`KeyDown/KeyUp` 返回带 `Key` 的 `KeyEvent`；下文列出的尺寸和显示状态事件返回带 `Metrics: WindowMetrics` 的 `WindowEvent`。其余通知返回仅含 `Type` 的 `EventBase`。
 - `IsOpen(context)`：窗口未关闭时返回 `true`。
 
 所有绘制坐标均使用 `RenderWidth` x `RenderHeight` 的逻辑像素空间，窗口大小只决定显示缩放。绘制覆盖顺序就是调用顺序。首版不提供自定义 QuadShader、DrawQuad、旋转、裁剪、render target、混合状态或任意底层 uniform；需要时在保持后端无关的前提下另行扩展。
@@ -453,6 +457,19 @@ render.SetViewport(context,
 
 这些接口只增加 render2d 包装层能力，不修改原有函数签名、VM/语言语义或磁盘格式。后端 C++ 协议的新增虚函数有默认不支持错误，原有测试后端可不实现；提供这些新功能的后端需实现相应方法。
 
+## 外部函数声明（Windows x64）
+
+```feather
+export declare def GetCurrentProcessId(): uint32 from "kernel32.dll" as GetCurrentPID;
+declare def GetExitCodeProcess(process: pointer, byref code: uint32): int32 from "kernel32.dll";
+```
+
+模块顶层可以声明固定参数的外部函数。函数名指定 DLL 导出符号；可选的 `as` 指定 Feather 中的名称。函数可用 `export` 导出。编译器与编辑器使用源码声明，VM 首次调用时按平台默认调用约定绑定并缓存。相对 DLL 路径相对进程工作目录。
+
+ABI 整数类型包括 int8、uint8、int16、uint16、int32、uint32，以及 intptr（按有符号指针宽度传递，数值须处于脚本安全整数范围），与 float32、float64 一样，在脚本侧使用 number。传给整数参数的值必须为范围内的整数。pointer 接受指针或 null；utf8z、utf16z 接受 string 输入，编码缓冲区存活至本次调用结束。void 仅用于返回值。调用带 byref 的参数时写 `GetExitCodeProcess(handle, byref code)`。实参必须为可写局部变量，同一调用中两次引用同一变量共享存储，且须采用相同 ABI 类型。
+
+Meson 的 `-Dffi=disabled` 同时移除外部函数运行时、libffi 依赖及 ffi 工具。关闭版编译器拒绝外部声明，VM 在校验阶段拒绝含 FFI 指令的 .fbc。默认 `auto` 在 Windows x64 启用，也可显式指定 `-Dffi=enabled`。Feather 原生模块由独立的加载器管理，嵌入宿主可继续提供自己注册的类型和函数。
+
 ## ffi（Windows x64）
 
 `import("ffi")` 加载外部函数绑定模块。调用 `ffi.Bind(库名, 导出名, 返回描述符, 参数描述符...)` 时解析导出并准备固定参数签名。成功时返回可调用对象，失败时返回 Feather Error。裸 DLL 名使用 Windows 默认安全搜索目录；带目录的相对路径按进程工作目录解析。绑定持有 DLL 句柄。
@@ -479,18 +496,27 @@ def main() {
 
 ### 原生缓冲区与回调（Windows x64）
 
-`ffi.Buffer(n)` 创建固定 n 字节的清零可写缓冲区（Length 为字节数）。`ffi.Ptr(buffer, byteOffset = 0)` 返回持有缓冲区的不透明地址。现有只读 ByteBuffer 也可取地址，但只能交给只读原生参数。DLL 保存地址时，脚本须保持相应对象存活直到 DLL 释放或注销该地址。
+`ByteBuffer(n)` 创建固定长度的可写字节缓冲区，内容初始为零。长度以字节计。文件读取、网络和文本编码使用同一种缓冲区。`ffi.Ptr(buffer, byteOffset = 0)` 返回持有缓冲区的不透明指针。如果外部函数保存地址，脚本应保留该指针或缓冲区，直到外部代码停止使用。
 
 偏移以字节计，须为 0 到缓冲区长度之间的整数。等于长度时得到尾后指针，仅供比较或作为区间终点。偏移指针持有整个缓冲区。`ffi.Ptr(callback)` 返回回调自身，回调不接受偏移参数。
 
 `ffi.SamePtr(a, b)` 比较两个原生地址，返回布尔值。两侧均可传入 FFI 指针、回调或 null，其他类型返回 Error。
 
-`ffi.Struct.SetUInt32(buf, byteOffset, value)` 等按本机字节序写入，返回 null；`GetUInt32(buf, byteOffset)` 读取。类型后缀为 Int8、UInt8、Int16、UInt16、Int32、UInt32、Float32、Float64、IntPtr、Pointer。支持未对齐字段，参数、数值范围和访问越界错误返回 Error。只有 ffi.Buffer 可写。IntPtr 来回转换的整数限于 ±(2^53−1)，完整的地址和值应按 Pointer 原样传递。
+`ffi.Struct.SetUInt32(buf, byteOffset, value)` 等按本机字节序写入，返回 null；`GetUInt32(buf, byteOffset)` 读取。类型后缀为 Int8、UInt8、Int16、UInt16、Int32、UInt32、Float32、Float64、IntPtr、Pointer。支持未对齐字段，参数、数值范围和访问越界错误返回 Error。所有 ByteBuffer 均可写。IntPtr 来回转换的整数限于 ±(2^53−1)，完整的地址和值应按 Pointer 原样传递。
 
 SetPointer 接受 null、FFI 指针或回调，并持有目标。脚本覆盖字段或其部分字节后，解除原字段对目标的持有。循环缓冲区引用返回 Error。GetPointer 读取通过 SetPointer 存入且仍然匹配的地址时保留其所有者；原生函数写入的新地址按外部借用指针处理，其有效期由该函数决定。
 
-`ffi.Callback(scriptFunction, returnType, argType...)` 创建可传入 PointerByVal 或 SetPointer 的回调。支持按值标量、指针和 Void 返回，在创建线程上同步进入 VM。应将回调保留到原生代码完成注销并结束最后一次调用。脚本错误、返回类型不匹配或外线程调用时返回零值，读取 `callback.LastError` 取得并清除错误。回调收到的外部指针遵循原生 API 的借用期限。
+无 `from` 的 `declare def` 在模块内声明原生回调签名。调用方直接传入签名匹配的 Feather 函数。需要写入结构体时，用 `函数 as 回调类型` 取得同一个原生入口，例如 `ffi.Struct.SetPointer(wc, 8, WndProc as WindowProc)`。
+
+```feather
+declare def LocaleProc(pointer, uint32, intptr): int32;
+declare def EnumSystemLocalesEx(callback: LocaleProc, flags: uint32, data: intptr, reserved: pointer): int32 from "kernel32.dll";
+def Visit(locale: pointer, flags: number, data: number): number { return 0; }
+def main() { return EnumSystemLocalesEx(Visit, 0, 0, null); }
+```
+
+编译器按 Feather 参数类型、引用模式和返回类型检查目标函数。每个 VM 在首次转换时按目标函数和完整 ABI 签名缓存入口，直到 VM 销毁。相同 ABI 的声明共享入口。宿主销毁 VM 前应结束原生侧回调。支持 Windows x64 默认调用约定、数值和指针参数（含 byref）、数值、指针或 void 返回。外线程调用、脚本错误和数值转换错误返回 ABI 零值；读取 `(Visit as LocaleProc).LastError` 取出并清除错误。
 
 ### text 二进制编解码
 
-`text.Encode(string, encoding)` 返回只读 ByteBuffer，`text.Decode(buffer, encoding)` 解码整个缓冲区，保留内嵌 NUL。`text.UTF8` 和 `text.UTF16LE` 均按指定编码直接转换，不额外添加 BOM。EncodeZ 拒绝内嵌 NUL 并追加一个零码元，DecodeZ 在边界内按码元寻找终止符。非法编码序列、缺失终止符均返回 Error。
+`text.Encode(string, encoding)` 返回ByteBuffer，`text.Decode(buffer, encoding)` 解码整个缓冲区，保留内嵌 NUL。`text.UTF8` 和 `text.UTF16LE` 均按指定编码直接转换，不额外添加 BOM。EncodeZ 拒绝内嵌 NUL 并追加一个零码元，DecodeZ 在边界内按码元寻找终止符。非法编码序列、缺失终止符均返回 Error。

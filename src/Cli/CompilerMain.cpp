@@ -55,7 +55,7 @@ int main(int ArgCount, char** Arguments) {
     std::vector<std::uint8_t> Symbols;
     try {
         auto Source = Feather::Cli::ReadSource(SourcePath);
-        auto Program = Feather::Compile(Source);
+        auto Program = Feather::Cli::CompileSourceFile(SourcePath, Source);
         Bytes = Feather::SerializeProgram(Program, Feather::Cli::MaxFileBytes, Source.size());
         if (HasSymbols) Symbols = Feather::SerializeSymbols(Program);
     } catch (const std::exception& Failure) {

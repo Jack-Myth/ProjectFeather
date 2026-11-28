@@ -3,14 +3,18 @@
 
 namespace {
 Feather::Value Create(const Feather::NativeModuleContext& Context) {
-    Feather::TimeLibrary Library(Context.Machine);
-    return Library.GetModule();
+    Context.Machine.ModuleState(Feather::TimeModuleGuid) = Feather::CreateSystemTimeHost();
+    return {};
 }
 }
 
-extern "C" FEATHER_NATIVE_EXPORT const Feather::NativeModuleDescriptor* FeatherNativeModule() {
+extern "C" FEATHER_NATIVE_EXPORT const Feather::NativeModuleDescriptor* FeatherNativeModuleV2() {
     static const Feather::NativeModuleDescriptor Descriptor{
         Feather::TimeModuleGuid,
         "time", &Create};
     return &Descriptor;
+}
+
+extern "C" FEATHER_NATIVE_EXPORT void FeatherExportTypesV2(Feather::NativeRegistry& Registry) {
+    Feather::ExportTime(Registry);
 }

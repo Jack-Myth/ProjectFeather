@@ -124,6 +124,10 @@ public:
     virtual std::shared_ptr<Render2DContext> Create(const Render2DConfig& Config) = 0;
 };
 
+class NativeRegistry;
+void ExportRender2D(NativeRegistry&);
+void InitRender2D(Vm&, std::shared_ptr<Render2DHost> Host);
+
 class Render2DLibrary final {
 public:
     Render2DLibrary(Vm& Machine, std::shared_ptr<Render2DHost> Host);
@@ -134,7 +138,6 @@ public:
     Value GetModule() const;
 
 private:
-    std::shared_ptr<void> Shared;
     std::shared_ptr<NativeObject> ModuleObject;
 };
 

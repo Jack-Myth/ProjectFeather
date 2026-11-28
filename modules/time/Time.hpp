@@ -6,9 +6,11 @@
 
 namespace Feather {
 
+class NativeRegistry;
 inline constexpr NativeModuleGuid TimeModuleGuid{{
     0x71, 0x9d, 0x3a, 0xe4, 0x68, 0xb2, 0x44, 0x19,
     0xa6, 0x5f, 0x8c, 0x20, 0xd7, 0x33, 0x91, 0x4b}};
+void ExportTime(NativeRegistry& Registry);
 
 class TimeHost {
 public:
@@ -32,7 +34,6 @@ public:
     Value GetModule() const;
 
 private:
-    std::shared_ptr<TimeHost> Host;
     Value ModuleObject;
 };
 

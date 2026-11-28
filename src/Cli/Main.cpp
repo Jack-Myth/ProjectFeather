@@ -1,4 +1,5 @@
 #include "Support.hpp"
+#include "NativeModules.hpp"
 #ifdef FEATHER_CLI_DEBUGGER
 #include "DebugHost.hpp"
 #endif
@@ -26,6 +27,18 @@ int main(int ArgCount, char** Arguments) {
         std::string_view(Arguments[4]) == "--wait-debugger";
 #endif
 #endif
+    if (ArgCount == 5 && std::filesystem::path(Arguments[1]) == "export-native") {
+        try {
+            auto Text = Feather::Cli::NativeModules::Export(Feather::Cli::PathText(Arguments[2]), Arguments[3]);
+            if (!Text) throw std::runtime_error("module has no native type export");
+            Feather::CompileNativeDeclarations(*Text);
+            Feather::Cli::WriteFile(Arguments[4], {reinterpret_cast<const std::uint8_t*>(Text->data()), Text->size()});
+            return 0;
+        } catch (const std::exception& Failure) {
+            std::cerr << "export-native: " << Failure.what() << '\n';
+            return 1;
+        }
+    }
     const bool RunCommand = ArgCount == 3 && IsRun;
 #ifdef FEATHER_CLI_DEBUGGER
     const bool DebugCommand = IsDebug && HasListen &&
@@ -34,7 +47,7 @@ int main(int ArgCount, char** Arguments) {
     constexpr bool DebugCommand = false;
 #endif
     if (!RunCommand && !DebugCommand) {
-        std::cerr << "usage: feather run <program.fe|program.fbc>\n";
+        std::cerr << "usage: feather run <program.fe|program.fbc>\n       feather export-native <module> <library> <output.fdecl>\n";
 #ifdef FEATHER_CLI_DEBUGGER
         std::cerr << "       feather debug --listen <host:port> [--wait-debugger] <source.fe>\n";
 #endif
@@ -51,7 +64,7 @@ int main(int ArgCount, char** Arguments) {
             Feather::Cli::ModuleFileKind::Source;
         auto Program = Kind == Feather::Cli::ModuleFileKind::Bytecode ?
             Feather::DeserializeProgram(Feather::Cli::ReadFile(ProgramPath)) :
-            (DebugCommand ? Feather::Compile(Feather::Cli::ReadSource(ProgramPath)) :
+            (DebugCommand ? Feather::Cli::CompileSourceFile(ProgramPath) :
                             Feather::Cli::LoadSourceProgram(ProgramPath));
 #ifdef FEATHER_CLI_DEBUGGER
         if (DebugCommand)

@@ -12,7 +12,7 @@ namespace Feather {
 namespace {
 
 constexpr std::uint8_t Magic[8] = {'F', 'T', 'H', 'R', 'B', 'C', 0, 0};
-constexpr std::uint16_t FormatVersion = 6;
+constexpr std::uint16_t FormatVersion = 8;
 constexpr std::size_t HeaderSize = 16;
 constexpr std::uint32_t MaxEntries = 65'536;
 
@@ -161,7 +161,7 @@ std::vector<std::uint8_t> SerializeProgram(const CompiledProgram& Input, std::si
     Writer Output(MaxBytes);
     Output.Raw(Magic);
     Output.U16(FormatVersion);
-    Output.U16(Input.Program->InstructionVersion);
+    Output.U16(Module::CurrentInstructionVersion);
     Output.U32(0);
     Output.U64(SourceBytes.value_or(std::numeric_limits<std::uint64_t>::max()));
     Output.U32(static_cast<std::uint32_t>(Input.Program->Constants.size()));
@@ -180,6 +180,9 @@ std::vector<std::uint8_t> SerializeProgram(const CompiledProgram& Input, std::si
             Output.U32(static_cast<std::uint32_t>(Item.Function->Defaults.size()));
             for (const auto& Default : Item.Function->Defaults) WriteDefault(Output, Default);
             Output.Blob(Item.Function->Code);
+            Output.U32(static_cast<std::uint32_t>(Item.Function->ParameterTypes.size()));
+            for (const auto& T : Item.Function->ParameterTypes) Output.String(T);
+            Output.String(Item.Function->ReturnType); Output.String(Item.Function->RestType);
             break;
         }
     }
@@ -197,6 +200,23 @@ std::vector<std::uint8_t> SerializeProgram(const CompiledProgram& Input, std::si
     std::sort(Exports.begin(), Exports.end());
     Output.U32(static_cast<std::uint32_t>(Exports.size()));
     for (const auto& Name : Exports) Output.String(Name);
+    Output.U32(static_cast<std::uint32_t>(Input.Program->Classes.size()));
+    for (const auto& Type : Input.Program->Classes) {
+        Output.String(Type.Name);
+        Output.U8(Type.Interface);
+        Output.U8(Type.NativeModule.has_value());
+        if (Type.NativeModule) Output.Raw(Type.NativeModule->Bytes);
+        Output.String(Type.ImportAlias); Output.String(Type.ImportName); Output.U64(Type.ImportFingerprint);
+        Output.String(Type.DefinitionPath); Output.String(Type.DefinitionName);
+        Output.U32(static_cast<std::uint32_t>(Type.Supertypes.size()));
+        for (const auto& Name : Type.Supertypes) Output.String(Name);
+        Output.U32(static_cast<std::uint32_t>(Type.Fields.size()));
+        for (const auto& F : Type.Fields) { Output.String(F.Name); Output.String(F.Type); WriteDefault(Output, F.Default); }
+        for (const auto* Table : {&Type.Methods, &Type.StaticMethods, &Type.MethodReferences}) {
+            Output.U32(static_cast<std::uint32_t>(Table->size()));
+            for (const auto& [Name, Function] : *Table) { Output.String(Name); Output.U32(Function); }
+        }
+    }
     auto PayloadSize = Output.Size() - HeaderSize;
     if (PayloadSize > std::numeric_limits<std::uint32_t>::max()) Invalid("bytecode artifact too large");
     Output.PatchU32(12, static_cast<std::uint32_t>(PayloadSize));
@@ -210,8 +230,7 @@ CompiledProgram DeserializeProgram(std::span<const std::uint8_t> Bytes, std::siz
     Reader Input(Bytes);
     for (auto Byte : Magic) if (Input.U8() != Byte) Invalid("invalid bytecode magic");
     if (Input.U16() != FormatVersion) Invalid("unsupported bytecode format version");
-    const auto InstructionVersion = Input.U16();
-    if (InstructionVersion != 5 && InstructionVersion != Module::CurrentInstructionVersion)
+    if (Input.U16() != Module::CurrentInstructionVersion)
         Invalid("unsupported instruction version");
     if (Bytes.size() < HeaderSize || Input.U32() != Bytes.size() - HeaderSize)
         Invalid("invalid bytecode payload size");
@@ -220,7 +239,6 @@ CompiledProgram DeserializeProgram(std::span<const std::uint8_t> Bytes, std::siz
         Invalid("source size differs from bytecode cache");
     CompiledProgram Result;
     Result.Program = std::make_shared<Module>();
-    Result.Program->InstructionVersion = InstructionVersion;
     auto ConstantCount = Input.U32();
     if (ConstantCount > MaxEntries) Invalid("too many bytecode constants");
     Result.Program->Constants.reserve(ConstantCount);
@@ -244,6 +262,10 @@ CompiledProgram DeserializeProgram(std::span<const std::uint8_t> Bytes, std::siz
             auto Code = Input.Blob();
             if (Code.empty() || Code.size() > 1'048'576) Invalid("invalid bytecode code size");
             Function->Code.assign(Code.begin(), Code.end());
+            auto N = Input.U32();
+            if (N != 0 && N != Function->ParameterCount) Invalid("invalid parameter type count");
+            while (N--) Function->ParameterTypes.push_back(Input.String());
+            Function->ReturnType = Input.String(); Function->RestType = Input.String();
             Result.Program->AddFunction(std::move(Function));
             break;
         }
@@ -268,8 +290,37 @@ CompiledProgram DeserializeProgram(std::span<const std::uint8_t> Bytes, std::siz
     for (std::uint32_t I = 0; I < Count; ++I) Result.Exports.push_back(Input.String());
     if (!std::is_sorted(Result.Exports.begin(), Result.Exports.end()))
         Invalid("unsorted exports");
+    auto CountEntries = [&]() { auto N = Input.U32(); if (N > MaxEntries) Invalid("oversized class table"); return N; };
+    auto Types = CountEntries();
+    while (Types--) {
+        auto& Type = Result.Program->Classes.emplace_back();
+        Type.Name = Input.String();
+        auto Kind = Input.U8();
+        if (Kind > 1) Invalid("invalid type kind");
+        Type.Interface = Kind != 0;
+        auto Native = Input.U8();
+        if (Native > 1) Invalid("invalid native type flag");
+        if (Native) { auto& Id = Type.NativeModule.emplace(); for (auto& B : Id.Bytes) B = Input.U8(); }
+        Type.ImportAlias = Input.String(); Type.ImportName = Input.String(); Type.ImportFingerprint = Input.U64();
+        Type.DefinitionPath = Input.String(); Type.DefinitionName = Input.String();
+        for (auto N = CountEntries(); N; --N) Type.Supertypes.push_back(Input.String());
+        for (auto N = CountEntries(); N; --N) {
+            auto Name = Input.String();
+            auto FieldType = Input.String();
+            auto Default = ReadDefault(Input);
+            if (!Default) Invalid("missing field default");
+            Type.Fields.push_back({std::move(Name), std::move(FieldType), std::move(*Default)});
+        }
+        for (auto* Table : {&Type.Methods, &Type.StaticMethods, &Type.MethodReferences}) {
+            for (auto N = CountEntries(); N; --N) {
+                auto Name = Input.String();
+                if (!Table->emplace(std::move(Name), Input.U32()).second) Invalid("duplicate method");
+            }
+        }
+    }
     if (!Input.Done()) Invalid("trailing bytecode data");
     ValidateProgram(Result);
+    if (!Result.Program->Classes.empty()) Result.Program->SourceIdentity = Module::Fingerprint(SerializeProgram(Result, MaxBytes));
     return Result;
 }
 

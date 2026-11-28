@@ -2,26 +2,31 @@
 param(
     [string]$BuildDirectory,
     [switch]$WithoutDebugger,
+    [switch]$WithoutFfi,
     [ValidateRange(0, 1024)]
     [int]$Jobs = 0
 )
 
 $ErrorActionPreference = 'Stop'
+$SourceDirectory = (Get-Item -LiteralPath $PSScriptRoot).Parent.FullName
 if ([string]::IsNullOrWhiteSpace($BuildDirectory)) {
     $Configuration = if ($WithoutDebugger) { 'release-nodebug' } else { 'release' }
+    if ($WithoutFfi) { $Configuration += '-noffi' }
     $BuildDirectory = Join-Path $PSScriptRoot "..\build\$Configuration"
 }
-$ResolvedBuildDirectory = [System.IO.Path]::GetFullPath($BuildDirectory)
+$ResolvedBuildDirectory = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($BuildDirectory)
 $CoreData = Join-Path $ResolvedBuildDirectory 'meson-private\coredata.dat'
 $DebuggerOption = if ($WithoutDebugger) { 'false' } else { 'true' }
 $SetupArguments = @(
-    'setup', $ResolvedBuildDirectory,
+    'setup', $ResolvedBuildDirectory, $SourceDirectory,
     '--buildtype=release',
     '-Doptimization=3',
     '-Db_lto=true',
     '-Db_ndebug=true',
     "-Ddebugger=$DebuggerOption"
 )
+
+$SetupArguments += if ($WithoutFfi) { '-Dffi=disabled' } else { '-Dffi=auto' }
 
 if (Test-Path -LiteralPath $CoreData) {
     $SetupArguments += '--reconfigure'

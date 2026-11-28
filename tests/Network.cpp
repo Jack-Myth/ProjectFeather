@@ -86,7 +86,7 @@ int main() {
                 time.Sleep(0.005);
                 depth = depth - 1;
             }
-            def callable(self, e) { count = count + self.amount; last = e; }
+            def callable(e) { count = count + 7; last = e; }
             def bad(e) { return missingReceiverResult; }
             def infinite(e) { while (true) {} }
             def tick() { return time.Sleep(0.02); }
@@ -181,16 +181,12 @@ int main() {
               Machine.GetGlobal("maxDepth").AsNumber() == 1, "replacement/unregistration failed");
         Check(Good(Net, "ReceiveFrom", {V}).GetType() == ValueType::Null, "unregistration did not release low-level receive");
 
-        auto Callable = Machine.CreateScriptObject();
-        auto Meta = Machine.CreateMetaObject();
-        Meta->SetRaw(S("__call"), Machine.GetGlobal("callable"));
-        Machine.SetMetaObject(Callable, Meta); Callable->SetRaw(S("amount"), N(7));
-        Good(Net, "OnReceive", {V, Value::FromScript(Callable)});
-        Machine.CollectGarbage(); // Only the receiver's GC-visible field retains this callable graph.
+        Good(Net, "OnReceive", {V, Machine.GetGlobal("callable")});
+        Machine.CollectGarbage();
         BeforeCount = Machine.GetGlobal("count").AsNumber();
         Good(Net, "SendTo", {U, Value::Byte(255), S("127.0.0.1"), VP});
         Tick();
-        Check(Machine.GetGlobal("count").AsNumber() == BeforeCount + 7, "callback GC root/metacall lost");
+        Check(Machine.GetGlobal("count").AsNumber() == BeforeCount + 7, "callback lost after collection");
         Good(Net, "OnReceive", {V, Machine.GetGlobal("bad")});
         Good(Net, "SendTo", {U, S("bad"), S("127.0.0.1"), VP});
         Check(Machine.Run(Program.Functions.at("tick")).IsError(), "callback Error swallowed by Sleep");

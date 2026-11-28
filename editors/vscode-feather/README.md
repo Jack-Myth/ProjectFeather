@@ -1,8 +1,12 @@
 # Feather Debug for VS Code
 
-当前版本：**0.3.1**。
+当前版本：**0.4.5**。
 
 这是 Project Feather 的实验版 VS Code 语言与调试扩展。它为 `.fe` 文件提供语法高亮、括号与注释编辑配置，以及关键字、常用语句片段和当前文件声明的基础补全。扩展也在 VS Code extension host 内完成 DAP 与 Feather 调试协议的转换，并通过一条 `Content-Length` framing 的全双工 TCP 连接直接访问解释器；不需要额外的 DAP 中继进程。
+
+## 类型提示
+
+输入点号可补全实例字段、继承方法、类上的静态方法和未绑定方法引用。方法引用通过 `Invoke` 接收实例。悬停显示声明，调用时显示参数签名。启用 VS Code 的 `editor.inlayHints.enabled` 可在推断出类型的变量旁显示类型。相对路径导入会读取对应的 `.fe` 源文件，包括编辑器中尚未保存的修改。
 
 ## 匿名函数
 
@@ -17,13 +21,15 @@ var answer = @{ return add(41); };
 
 ## 本地安装
 
-仓库中已生成可安装的 `feather-debug-0.3.1.vsix`，可在 VS Code 中执行 **Extensions: Install from VSIX...**，或运行：
+仓库中已生成可安装的 `feather-debug-0.4.5.vsix`，可在 VS Code 中执行 **Extensions: Install from VSIX...**，或运行：
 
 ```powershell
-code --install-extension editors\vscode-feather\feather-debug-0.3.1.vsix
+code --install-extension editors\vscode-feather\feather-debug-0.4.5.vsix
 ```
 
 开发时也可以用 VS Code 打开本目录后按 F5 启动 Extension Development Host。
+
+Native module completions use the generated `.fdecl` files. Set `feather.modulePath` to the runtime modules directory for a custom build.
 
 ## Launch
 

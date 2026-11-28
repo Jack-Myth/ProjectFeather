@@ -24,33 +24,6 @@ std::uint32_t Function(std::shared_ptr<Module> Program, Builder Code,
     Body->Defaults.resize(Parameters);
     return Program->AddFunction(Body);
 }
-class IndexNative final : public NativeObject {
-public:
-    explicit IndexNative(Value Result) : Result(std::move(Result)) {}
-    ObjectType GetObjectType() const override { return ObjectType::Host; }
-    bool IsCallable() const override { return true; }
-    Value Call(const std::vector<Value>& Arguments) override {
-        ++Calls;
-        Check(Arguments.size() == 2, "__index argument count");
-        Check(Arguments[0].AsObject()->GetObjectType() == ObjectType::Script,
-              "__index self");
-        return Result;
-    }
-    int Calls = 0;
-private:
-    Value Result;
-};
-class CallNative final : public NativeObject {
-public:
-    ObjectType GetObjectType() const override { return ObjectType::Host; }
-    bool IsCallable() const override { return true; }
-    Value Call(const std::vector<Value>& Arguments) override {
-        Check(Arguments.size() == 2, "__call arguments");
-        Check(Arguments[0].AsObject()->GetObjectType() == ObjectType::Script,
-              "__call self");
-        return Arguments[1];
-    }
-};
 class MemberNative final : public NativeObject {
 public:
     ObjectType GetObjectType() const override { return ObjectType::Host; }
@@ -93,79 +66,6 @@ void MemberInstructions() {
     ObjectValue->SetRaw(Value::String("present"), Value{});
     Check(ObjectValue->GetRaw(Value::String("present")).has_value(), "null is present member");
 }
-void Metafunctions() {
-    auto Program = std::make_shared<Module>();
-    auto Missing = Program->AddString("missing");
-    auto Eight = Program->AddNumber(8);
-    Builder Read;
-    Read.EmitU32(Op::GetLocal, 0); Read.EmitU32(Op::Const, Missing);
-    Read.Emit(Op::GetMember); Read.Emit(Op::Return);
-    auto ReadId = Function(Program, std::move(Read), 1);
-    Builder Invoke;
-    Invoke.Emit(Op::NewObject); Invoke.EmitU32(Op::Const, Eight);
-    Invoke.EmitU16(Op::Call, 1); Invoke.Emit(Op::Return);
-    auto InvokeId = Function(Program, std::move(Invoke));
-    Builder IndexBody;
-    IndexBody.EmitU32(Op::GetLocal, 1); IndexBody.Emit(Op::Return);
-    auto ScriptIndexId = Function(Program, std::move(IndexBody), 2);
-    Builder Expose;
-    Expose.EmitU32(Op::Const, ScriptIndexId); Expose.Emit(Op::Return);
-    auto ExposeId = Function(Program, std::move(Expose));
-    Vm Machine(Program);
-    auto Root = Machine.GetRootMetaObject();
-    auto First = std::make_shared<IndexNative>(Value::Number(11));
-    Root->SetRaw(Value::String("__index"), Value::FromObject(First));
-    auto ObjectValue = Machine.CreateScriptObject();
-    Check(Machine.Run(ReadId, {Value::FromScript(ObjectValue)}).AsNumber() == 11,
-          "shared RootMetaObject index");
-    auto Second = std::make_shared<IndexNative>(Value::Number(12));
-    Root->SetRaw(Value::String("__index"), Value::FromObject(Second));
-    Check(Machine.Run(ReadId, {Value::FromScript(ObjectValue)}).AsNumber() == 12,
-          "RootMetaObject mutation affects existing object");
-    auto PresentNull = Machine.CreateScriptObject();
-    PresentNull->SetRaw(Value::String("missing"), Value{});
-    auto BeforeNull = Second->Calls;
-    Check(Machine.Run(ReadId, {Value::FromScript(PresentNull)}).GetType() == ValueType::Null,
-          "present null bypasses __index");
-    Check(Second->Calls == BeforeNull, "__index called for present null");
-    auto OriginalError = Value::FromObject(std::make_shared<ErrorObject>("original"));
-    Root->SetRaw(Value::String("__index"),
-                 Value::FromObject(std::make_shared<IndexNative>(OriginalError)));
-    auto ErrorResult = Machine.Run(ReadId, {Value::FromScript(ObjectValue)});
-    Check(IsError(ErrorResult) && ErrorResult.AsObject() == OriginalError.AsObject(),
-          "__index Error result must be returned unchanged");
-    Root->SetRaw(Value::String("__index"), Machine.Run(ExposeId));
-    Check(Machine.Run(ReadId, {Value::FromScript(ObjectValue)}).AsString() == "missing",
-          "script __index runs in a VM frame");
-    auto Nan = Value::Number(std::numeric_limits<double>::quiet_NaN());
-    Builder NaNRead; NaNRead.EmitU32(Op::GetLocal, 0);
-    NaNRead.EmitU32(Op::Const, Program->AddNumber(Nan.AsNumber()));
-    NaNRead.Emit(Op::GetMember); NaNRead.Emit(Op::Return);
-    auto NaNId = Function(Program, std::move(NaNRead), 1);
-    Vm WithNaN(Program);
-    WithNaN.GetRootMetaObject()->SetRaw(Value::String("__index"), Value::FromObject(Second));
-    auto Before = Second->Calls;
-    Check(IsError(WithNaN.Run(NaNId, {Value::FromScript(WithNaN.CreateScriptObject())})),
-          "NaN read Error");
-    Check(Second->Calls == Before, "NaN must not call __index");
-
-    Root->SetRaw(Value::String("__call"), Value::FromObject(std::make_shared<CallNative>()));
-    Check(Machine.Run(InvokeId).AsNumber() == 8, "__call receives self and args");
-    Root->SetRaw(Value::String("__call"), Machine.Run(ExposeId));
-    Check(Machine.Run(InvokeId).AsNumber() == 8, "script __call runs in VM frame");
-    Root->SetRaw(Value::String("__call"), Value::Number(1));
-    Check(IsError(Machine.Run(InvokeId)), "invalid __call returns Error");
-
-    auto Custom = Machine.CreateMetaObject();
-    Custom->SetRaw(Value::String("__index"), Value::FromObject(First));
-    Machine.SetMetaObject(ObjectValue, Custom);
-    Check(Machine.Run(ReadId, {Value::FromScript(ObjectValue)}).AsNumber() == 11,
-          "replaced MetaObject");
-    Vm NoIndex(Program);
-    auto NoIndexObject = NoIndex.CreateScriptObject();
-    Check(IsError(NoIndex.Run(ReadId, {Value::FromScript(NoIndexObject)})),
-          "missing __index returns Error");
-}
 void NativeAndErrorMembers() {
     auto Program = std::make_shared<Module>();
     auto Key = Program->AddString("saved");
@@ -192,11 +92,65 @@ void NativeAndErrorMembers() {
     Check(Messages.Run(MessageId, {Value::FromObject(std::make_shared<ErrorObject>("oops"))}).AsString() == "oops",
           "Error.message member");
 }
+void ShapeAndDictionaryFallback() {
+    auto Program = std::make_shared<Module>();
+    auto KeyA = Program->AddString("a");
+    auto KeyB = Program->AddString("b");
+    Builder ReadA;
+    ReadA.EmitU32(Op::GetLocal, 0);
+    ReadA.EmitU32(Op::GetField, KeyA);
+    ReadA.Emit(Op::Return);
+    auto ReadAId = Function(Program, std::move(ReadA), 1);
+
+    Builder WriteA;
+    WriteA.EmitU32(Op::GetLocal, 0);
+    WriteA.EmitU32(Op::GetField, KeyA);
+    WriteA.Emit(Op::Pop);
+    WriteA.EmitU32(Op::GetLocal, 0);
+    WriteA.EmitU32(Op::Const, KeyA);
+    WriteA.EmitU32(Op::GetLocal, 1);
+    WriteA.Emit(Op::SetMember);
+    WriteA.Emit(Op::Return);
+    auto WriteAId = Function(Program, std::move(WriteA), 2);
+
+    Vm Machine(Program);
+    auto* First = Machine.CreateScriptObject();
+    First->SetRaw(Value::String("a"), Value::Number(10));
+    First->SetRaw(Value::String("b"), Value::Number(20));
+
+    // Different insertion order produces a distinct shape at the same PC.
+    auto* Second = Machine.CreateScriptObject();
+    Second->SetRaw(Value::String("b"), Value::Number(30));
+    Second->SetRaw(Value::String("a"), Value::Number(40));
+
+    Check(Machine.Run(ReadAId, {Value::FromScript(First)}).AsNumber() == 10, "IC read first shape");
+    Check(Machine.Run(ReadAId, {Value::FromScript(First)}).AsNumber() == 10, "IC hit first shape");
+    Check(Machine.Run(ReadAId, {Value::FromScript(Second)}).AsNumber() == 40, "IC miss to second shape");
+    Check(Machine.Run(WriteAId, {Value::FromScript(First), Value::Number(11)}).AsNumber() == 11,
+          "IC write first shape");
+    Check(Machine.Run(WriteAId, {Value::FromScript(Second), Value::Number(41)}).AsNumber() == 41,
+          "IC write second shape");
+    Check(First->GetRaw(Value::String("a"))->AsNumber() == 11, "first shape updated");
+    Check(Second->GetRaw(Value::String("a"))->AsNumber() == 41, "second shape updated");
+
+    // Exceed MaxFields (64) to trigger dictionary mode fallback.
+    auto* Large = Machine.CreateScriptObject();
+    for (int I = 0; I < 80; ++I) {
+        Large->SetRaw(Value::String("f" + std::to_string(I)), Value::Number(I));
+    }
+    Large->SetRaw(Value::String("a"), Value::Number(99));
+    Check(Machine.Run(ReadAId, {Value::FromScript(Large)}).AsNumber() == 99, "dictionary fallback read");
+    Check(Machine.Run(WriteAId, {Value::FromScript(Large), Value::Number(100)}).AsNumber() == 100,
+          "dictionary fallback write");
+    Check(Large->GetRaw(Value::String("f79"))->AsNumber() == 79, "dictionary mode retained all fields");
+    Check(Large->GetRaw(Value::String("a"))->AsNumber() == 100, "dictionary mode updated field");
+    (void)KeyB;
+}
 } // namespace
 
 int main() {
     try {
-        MemberInstructions(); Metafunctions(); NativeAndErrorMembers();
+        MemberInstructions(); NativeAndErrorMembers(); ShapeAndDictionaryFallback();
         std::cout << "M2 tests passed\n";
         return 0;
     } catch (const std::exception& Failure) {

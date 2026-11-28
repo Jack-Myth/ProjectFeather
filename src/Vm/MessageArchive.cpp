@@ -1,14 +1,17 @@
+#include <algorithm>
+#include <unordered_set>
 #include <Feather/BinaryArchive.hpp>
 #include <Feather/ByteBuffer.hpp>
+#include "Internal.hpp"
 
 namespace Feather {
 namespace {
 
-constexpr std::uint32_t MessageFormat = 0x314d5446; // FTM1
+constexpr std::uint32_t MessageFormat = 0x324d5446; // FTM2
 
 enum class Tag : std::uint8_t {
     Null = 0, Bool = 1, Byte = 2, Number = 3, String = 4,
-    Reference = 5, RootMeta = 6, Object = 7, Array = 8, Native = 9,
+    Reference, Object, Array, Native, Instance,
 };
 
 } // namespace
@@ -22,7 +25,7 @@ public:
         for (std::size_t I = 0; I < Objects.size(); ++I) {
             if (!Objects[I].IsScriptObject()) continue;
             const auto* Object = Objects[I].AsScriptObject();
-            if (Object->MetaObject) Track(Source, Value::FromScript(Object->MetaObject));
+            for (const auto& Data : Object->Slots) Track(Source, Data);
             for (const auto& [_, Data] : Object->Members) Track(Source, Data);
             for (const auto& Element : Object->GetArrayElements()) Track(Source, Element);
         }
@@ -31,16 +34,22 @@ public:
         Archive.Access(Format);
         WriteCount(Arguments.size());
         WriteCount(Objects.size());
-        for (const auto& Object : Objects) WriteDeclaration(Object);
+        for (const auto& Object : Objects) WriteDeclaration(Source, Object);
         for (const auto& Argument : Arguments) WriteValue(Source, Argument);
         for (const auto& Item : Objects) {
             if (!Item.IsScriptObject()) continue;
             const auto* Object = Item.AsScriptObject();
-            WriteValue(Source, Object->MetaObject ? Value::FromScript(Object->MetaObject) : Value{});
             if (Object->IsArray()) {
                 const auto Elements = Object->GetArrayElements();
                 WriteCount(Elements.size());
                 for (const auto& Element : Elements) WriteValue(Source, Element);
+            } else if (Object->Shape) {
+                WriteCount(Object->Shape->FieldSlots.size());
+                for (const auto& [Key, Slot] : Object->Shape->FieldSlots) {
+                    WriteValue(Source, Key.Type == ValueType::String ? Value::String(Key.Text)
+                                                                   : Value::Number(Key.Number));
+                    WriteValue(Source, Object->Slots[Slot]);
+                }
             } else {
                 WriteCount(Object->Members.size());
                 for (const auto& [Key, Data] : Object->Members) {
@@ -75,19 +84,20 @@ public:
         for (const auto& Item : Objects) {
             if (!Item.IsScriptObject()) continue;
             auto* Object = Item.AsScriptObject();
-            auto Meta = ReadValue(Target);
-            if (Meta.IsScriptObject()) Object->MetaObject = Meta.AsScriptObject();
-            else if (Meta.GetType() == ValueType::Null) Object->MetaObject = nullptr;
-            else throw std::invalid_argument("invalid message MetaObject");
             const auto Count = ReadCount();
+            if (Object->GetClassModule() && Count != Object->GetClassModule()->Classes[Object->ClassIndex].Fields.size())
+                throw std::invalid_argument("message class field count mismatch");
             if (Object->IsArray()) {
                 for (std::uint32_t I = 0; I < Count; ++I) Object->AppendArray(ReadValue(Target));
             } else {
+                std::unordered_set<std::string> ClassFields;
                 for (std::uint32_t I = 0; I < Count; ++I) {
-                    auto Key = ScriptObject::ConvertKey(ReadValue(Target));
-                    if (!Key || Object->Members.contains(*Key))
+                    auto Key = ReadValue(Target);
+                    bool Duplicate = Object->GetClassModule()
+                        ? Key.GetType() != ValueType::String || !ClassFields.insert(Key.AsString()).second
+                        : Object->GetRaw(Key).has_value();
+                    if (Duplicate || Object->SetRaw(Key, ReadValue(Target)).IsError())
                         throw std::invalid_argument("invalid or duplicate message object key");
-                    Object->Members.emplace(std::move(*Key), ReadValue(Target));
                 }
             }
         }
@@ -99,19 +109,39 @@ private:
     void Track(const Vm& Source, const Value& Input) {
         if (Input.GetType() != ValueType::Object) return;
         Source.ValidateOwnedValue(Input);
-        if (Input.AsObject() == Source.GetRootMetaObject() || Ids.contains(Input.AsObject())) return;
+        if (Ids.contains(Input.AsObject())) return;
         Ids.emplace(Input.AsObject(), CheckedCount(Objects.size()));
         Objects.push_back(Input);
     }
 
-    void WriteDeclaration(const Value& Input) {
+    void WriteDeclaration(const Vm& Source, const Value& Input) {
         if (Input.IsScriptObject()) {
+            auto* Object = Input.AsScriptObject();
+            if (auto Owner = Object->GetClassModule()) {
+                WriteTag(Tag::Instance);
+                std::string ModuleId;
+                std::string_view Identity;
+                if (Owner != Source.Program.get()) {
+                    const auto& Module = *Source.ModuleByProgram.at(Owner);
+                    if (!Module.Identity) throw std::invalid_argument("missing class module identity");
+                    ModuleId = Module.Id;
+                    Identity = {reinterpret_cast<const char*>(Module.Identity->data()), Module.Identity->size()};
+                }
+                if (ModuleId.empty()) {
+                    if (!Owner->SourceIdentity) throw std::invalid_argument("missing entry class identity");
+                    auto Id = *Owner->SourceIdentity; Archive.Access(Id);
+                } else { std::uint64_t Empty = 0; Archive.Access(Empty); }
+                Archive.WriteBytes(ModuleId);
+                Archive.WriteBytes(Identity);
+                Archive.WriteBytes(Owner->Classes[Object->GetClassIndex()].Name);
+                return;
+            }
             WriteTag(Input.AsScriptObject()->IsArray() ? Tag::Array : Tag::Object);
             return;
         }
         const auto* Buffer = ByteBufferData(Input);
         const auto& Native = Input.AsNativeObject();
-        if (!Buffer || !Native->GcVisibleMembers.empty())
+        if (!Buffer || static_cast<ByteBufferView*>(Native.get())->PointerFields || !Native->GcVisibleMembers.empty())
             throw std::invalid_argument("object type is not supported by message archives");
         const auto& Id = Native->GetNativeObjectType()->GetId();
         WriteTag(Tag::Native);
@@ -122,6 +152,25 @@ private:
 
     Value ReadDeclaration(Vm& Target) {
         switch (ReadTag()) {
+        case Tag::Instance: {
+            std::string ModuleId, Identity, Name;
+            std::uint64_t EntryIdentity = 0; Archive.Access(EntryIdentity);
+            Archive.Access(ModuleId); Archive.Access(Identity); Archive.Access(Name);
+            auto Owner = Target.Program;
+            if (!ModuleId.empty()) {
+                auto It = Target.LoadedModules.find(ModuleId);
+                if (It == Target.LoadedModules.end() || !It->second->Identity ||
+                    Identity.size() != It->second->Identity->size() ||
+                    !std::equal(Identity.begin(), Identity.end(), It->second->Identity->begin(),
+                        [](char A, std::uint8_t B) { return static_cast<std::uint8_t>(A) == B; }))
+                    throw std::invalid_argument("class module identity mismatch");
+                Owner = It->second->Program;
+            } else if (!Identity.empty() || Owner->SourceIdentity != EntryIdentity) throw std::invalid_argument("entry class identity mismatch");
+            auto It = std::find_if(Owner->Classes.begin(), Owner->Classes.end(),
+                [&](const auto& C) { return C.Name == Name && !C.Interface; });
+            if (It == Owner->Classes.end()) throw std::invalid_argument("unknown message class");
+            return Value::FromScript(Target.CreateInstance(Owner, static_cast<std::uint32_t>(It - Owner->Classes.begin())));
+        }
         case Tag::Object: return Value::FromScript(Target.CreateScriptObject());
         case Tag::Array: return Value::FromScript(Target.CreateArray());
         case Tag::Native: {
@@ -155,14 +204,10 @@ private:
         }
         case ValueType::String:
             WriteTag(Tag::String); Archive.WriteBytes(Input.AsString()); break;
-        case ValueType::Object:
-            if (Input.AsObject() == Source.GetRootMetaObject()) {
-                WriteTag(Tag::RootMeta);
-            } else {
-                WriteTag(Tag::Reference);
-                auto Id = Ids.at(Input.AsObject()); Archive.Access(Id);
-            }
-            break;
+        case ValueType::Object: {
+            WriteTag(Tag::Reference);
+            auto Id = Ids.at(Input.AsObject()); Archive.Access(Id); break;
+        }
         }
     }
 
@@ -181,7 +226,6 @@ private:
         case Tag::String: {
             std::string Data; Archive.Access(Data); return Value::String(std::move(Data));
         }
-        case Tag::RootMeta: return Value::FromScript(Target.GetRootMetaObject());
         case Tag::Reference: {
             std::uint32_t Id = 0;
             Archive.Access(Id);

@@ -2,37 +2,65 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { completionModel, documentSymbols, maskCommentsAndStrings } = require('../src/completion');
+const fs = require('node:fs');
+const path = require('node:path');
+const { KEYWORDS, BUILTINS, SNIPPETS } = require('../src/completion');
+const { indexSource, insight } = require('../src/types');
 
-test('completion model contains Feather keywords, builtins, and snippets', () => {
-  const model = completionModel('');
-  assert.ok(model.keywords.some(item => item.name === 'export'));
-  assert.ok(model.keywords.some(item => item.name === 'break'));
-  assert.ok(model.keywords.some(item => item.name === 'continue'));
-  assert.ok(model.builtins.some(item => item.name === 'import'));
-  assert.ok(model.snippets.some(item => item.name === 'def' && item.insertText.includes('${1:FunctionName}')));
+function cursor(text) {
+  const offset = text.indexOf('|');
+  return insight(indexSource(text.replace('|', '')), offset);
+}
+function names(info) { return info.complete().symbols.map(s => s.name); }
+
+test('language vocabulary and snippets', () => {
+  for (const keyword of ['export', 'class', 'extend', 'implement', 'override', 'static', 'as'])
+    assert.ok(KEYWORDS.some(([name]) => name === keyword));
+  assert.ok(BUILTINS.some(([name]) => name === 'import'));
+  for (const name of ['def', 'class', 'interface', 'lambda', 'lambda0'])
+    assert.ok(SNIPPETS.some(([key]) => key === name));
 });
-
-test('document symbols include variables, functions, and parameters once', () => {
-  const symbols = documentSymbols(`
-    export var base = 2;
-    def sum(value, fallback = null) { var result = value; return result; }
-    var base = 3;
-  `);
-  assert.deepEqual(symbols.map(symbol => symbol.name), ['base', 'result', 'sum', 'value', 'fallback']);
-  assert.equal(symbols.find(symbol => symbol.name === 'sum').kind, 'function');
+test('variables, function and lambda parameters follow lexical scope', () => {
+  const info = cursor('var global = 2; def f(other) {} var fn = @(x = byte(1), y = "),") { var local = 4; | var later = 2; };');
+  assert.deepEqual(names(info).sort(), ['f', 'fn', 'global', 'local', 'x', 'y']);
 });
-
-test('declarations in comments and strings are ignored', () => {
-  const source = '// var hidden = 1;\nvar visible = "羽毛 def fake()"; // def hiddenToo()';
-  assert.deepEqual(documentSymbols(source).map(symbol => symbol.name), ['visible']);
-  const masked = maskCommentsAndStrings(source);
-  assert.equal(masked.split('\n')[0].trim(), '');
+test('comments and strings do not declare symbols', () => {
+  assert.deepEqual(names(cursor('// var ignored = 1;\nvar text = "def fake()"; |')), ['text']);
+  assert.ok(cursor('// boss.|').hidden);
+  assert.ok(cursor('var s = "boss.|";').hidden);
 });
-
-test('anonymous functions have snippets and contribute parameter names', () => {
-  const model = completionModel('var f = @(x = byte(1), y = "),") { return x; }; var g = @{};');
-  assert.ok(model.snippets.some(item => item.name === 'lambda' && item.insertText.startsWith('@(')));
-  assert.ok(model.snippets.some(item => item.name === 'lambda0' && item.insertText.startsWith('@{')));
-  assert.deepEqual(model.symbols.map(item => item.name), ['f', 'g', 'x', 'y']);
+test('instance, class, and dynamic have different completions', () => {
+  const base = 'class Map { var length: number; static def Empty(): Map {} def Size(): number {} } ';
+  assert.deepEqual(names(cursor(base + 'var m = Map(); m.|')), ['length', 'Size']);
+  assert.deepEqual(names(cursor(base + 'Map.|')), ['Empty', 'Size']);
+  assert.deepEqual(names(cursor(base + 'var m: dynamic = Map(); m.|')), []);
+  assert.deepEqual(names(cursor(base + 'var m: dynamic = Map(); (m as Map).|')), ['length', 'Size']);
+  assert.deepEqual(names(cursor(base + 'Map.Empty().|')), ['length', 'Size']);
+});
+test('signatures retain parameter types and default expressions', () => {
+  const source = 'class C { def Hit(n: number, b: byte = byte(1)): bool {} } var hit = C.Hit; ';
+  const info = cursor(source + 'hit.Invoke(C(), |');
+  const { fn, active } = info.signature();
+  assert.equal(info.label(fn), 'def Invoke(this: C, n: number, b: byte = byte(1)): bool');
+  assert.equal(active, 1);
+  assert.deepEqual(names(cursor(source + 'hit.|')), ['Invoke']);
+});
+test('type annotations and hover', () => {
+  const source = 'interface I { def Hit(x: number): bool; } class Enemy implement I { def Hit(x: number): bool {} } ';
+  assert.ok(names(cursor(source + 'var e: |')).includes('I'));
+  const hover = cursor(source + 'var e = Enemy(); e.H|it(1);');
+  assert.equal(hover.label(hover.hover()), 'def Hit(x: number): bool');
+  const local = cursor(source + 'var |e = Enemy();');
+  assert.equal(local.label(local.hover()), 'e: Enemy');
+});
+test('source imports expose exported declarations and transitive inherited members', () => {
+  const fixture = name => fs.readFileSync(path.resolve(__dirname, '../../../tests/fixtures', name + '.fe'), 'utf8');
+  const modules = new Map(['oop-base', 'oop-main', 'oop-leaf'].map(name => ['./' + name, indexSource(fixture(name))]));
+  const leaf = modules.get('./oop-leaf');
+  const at = text => insight(leaf, leaf.source.indexOf(text) + text.length, (_, name) => modules.get(name));
+  assert.deepEqual(names(at('if (boss.')).sort(), ['Hit', 'Remaining', 'hp']);
+  assert.deepEqual(names(at('method.')), ['Invoke']);
+  assert.deepEqual(names(at('if (combat.')).sort(), ['Apply', 'Damageable', 'Enemy', 'Lookup']);
+  const middle = modules.get('./oop-main');
+  assert.deepEqual(names(insight(middle, middle.source.indexOf('this.') + 5, (_, n) => modules.get(n))).sort(), ['Hit', 'Remaining', 'hp']);
 });

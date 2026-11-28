@@ -1,7 +1,10 @@
 'use strict';
 
 const KEYWORDS = [
-  ['def', 'Declare a top-level function'],
+  ['declare', 'Declare a foreign function'],
+  ['from', 'Specify a foreign library'],
+  ['byref', 'Declare a reference parameter or pass a writable local by reference'],
+  ['def', 'Declare a function or method'],
   ['var', 'Declare a variable'],
   ['export', 'Export a top-level declaration'],
   ['return', 'Return from a function'],
@@ -9,6 +12,16 @@ const KEYWORDS = [
   ['else', 'Alternative branch'],
   ['while', 'Loop while a condition is true'],
   ['break', 'Exit the nearest loop'],
+  ['type', 'Declare a compile-time type alias'],
+  ['class', 'Declare a class'],
+  ['interface', 'Declare a method contract'],
+  ['extend', 'Specify the parent class'],
+  ['implement', 'List implemented interfaces'],
+  ['override', 'Override an inherited instance method'],
+  ['static', 'Declare a class method'],
+  ['dynamic', 'Hold a value that requires an explicit cast'],
+  ['as', 'Check a runtime type'],
+  ['this', 'Current method receiver'],
   ['continue', 'Continue the nearest loop'],
   ['null', 'Null value'],
   ['true', 'Boolean true'],
@@ -18,12 +31,15 @@ const KEYWORDS = [
 const BUILTINS = [
   ['array', 'Create an empty array'],
   ['get_type', 'Get the type of a value'],
+  ['ByteBuffer', 'Allocate a fixed-size, zero-filled byte buffer'],
   ['byte', 'Convert an integer in [0, 255] to an unsigned byte'],
   ['import', 'Import a host or Feather module'],
   ['object', 'Create a new object']
 ];
 
 const SNIPPETS = [
+  ['class', 'class ${1:Name} {\n\t${0}\n}', 'Class declaration'],
+  ['interface', 'interface ${1:Name} {\n\t${0}\n}', 'Interface declaration'],
   ['lambda', '@(${1:arg}) {\n\t${0}\n}', 'Anonymous function'],
   ['lambda0', '@{\n\t${0}\n}', 'Zero-parameter anonymous function'],
   ['def', 'def ${1:FunctionName}(${2}) {\n\t${0}\n}', 'Function declaration'],
@@ -33,64 +49,4 @@ const SNIPPETS = [
   ['import', 'import("${1:module}")', 'Import a module']
 ];
 
-function maskCommentsAndStrings(source) {
-  let output = '';
-  let string = false;
-  let comment = false;
-  let escaped = false;
-  for (let index = 0; index < source.length; ++index) {
-    const character = source[index];
-    if (comment) {
-      if (character === '\n') { comment = false; output += '\n'; }
-      else output += ' ';
-      continue;
-    }
-    if (string) {
-      if (character === '\n') { string = false; escaped = false; output += '\n'; continue; }
-      if (!escaped && character === '"') string = false;
-      escaped = !escaped && character === '\\';
-      if (character !== '\\') escaped = false;
-      output += ' ';
-      continue;
-    }
-    if (character === '"') { string = true; output += ' '; continue; }
-    if (character === '/' && source[index + 1] === '/') {
-      comment = true;
-      output += ' ';
-      continue;
-    }
-    output += character;
-  }
-  return output;
-}
-
-function documentSymbols(source) {
-  const clean = maskCommentsAndStrings(source);
-  const symbols = [];
-  const seen = new Set();
-  const add = (name, kind, detail) => {
-    if (!seen.has(name)) { seen.add(name); symbols.push({ name, kind, detail }); }
-  };
-  for (const match of clean.matchAll(/\bvar\s+([A-Za-z_][A-Za-z0-9_]*)/g))
-    add(match[1], 'variable', 'Feather variable');
-  // byte(...) defaults can contain parentheses inside the parameter list.
-  for (const match of clean.matchAll(/(?:\bdef\s+([A-Za-z_][A-Za-z0-9_]*)|@)\s*\(((?:[^()]|\([^()]*\))*)\)/g)) {
-    if (match[1]) add(match[1], 'function', 'Feather function');
-    for (const parameter of match[2].split(',')) {
-      const name = /^\s*([A-Za-z_][A-Za-z0-9_]*)/.exec(parameter);
-      if (name) add(name[1], 'variable', 'Feather parameter');
-    }
-  }
-  return symbols;
-}
-
-function completionModel(source) {
-  return {
-    keywords: KEYWORDS.map(([name, detail]) => ({ name, detail })),
-    builtins: BUILTINS.map(([name, detail]) => ({ name, detail })),
-    snippets: SNIPPETS.map(([name, insertText, detail]) => ({ name, insertText, detail })),
-    symbols: documentSymbols(source)
-  };
-}
-
-module.exports = { completionModel, documentSymbols, maskCommentsAndStrings };
+module.exports = { KEYWORDS, BUILTINS, SNIPPETS };

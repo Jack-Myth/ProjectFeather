@@ -108,13 +108,25 @@ endif
 TextNativeModule = shared_module('text.felib', 'text/TextModule.cpp',
   dependencies : FeatherDependency, name_prefix : '', name_suffix : NativeModuleSuffix,
   install : true, install_dir : get_option('bindir') / 'modules')
-if host_machine.system() == 'windows' and host_machine.cpu_family() == 'x86_64'
-  FfiDependency = dependency('libffi', static : true,
-    default_options : ['default_library=static', 'tests=false'], allow_fallback : true)
-  FfiNativeModule = shared_module('ffi.felib', 'ffi/Ffi.cpp',
-    name_prefix : '', name_suffix : NativeModuleSuffix,
-    dependencies : [FeatherDependency, FfiDependency],
-    install : true, install_dir : get_option('bindir') / 'modules')
+if FfiEnabled
   install_data('ffi/THIRD-PARTY.txt', rename : 'ffi-licenses.txt',
     install_dir : get_option('bindir') / 'modules')
 endif
+
+DeclaredModules = [['time', TimeNativeModule], ['stdio', StdioNativeModule], ['threads', ThreadsNativeModule], ['text', TextNativeModule]]
+if get_option('network')
+  DeclaredModules += [['network', NetworkNativeModule]]
+endif
+if not Render2DOption.disabled() and Render2DModuleAvailable
+  DeclaredModules += [['render2d', Render2DNativeModule]]
+endif
+if AudioEnabled
+  DeclaredModules += [['audio', AudioNativeModule]]
+endif
+NativeDeclarationFiles = []
+foreach Entry : DeclaredModules
+  NativeDeclarationFiles += custom_target(Entry[0] + '-declarations', input : Entry[1], output : Entry[0] + '.fdecl',
+    command : [FeatherCli, 'export-native', Entry[0], '@INPUT@', '@OUTPUT@'],
+    depends : SdlRuntimeDependencies, build_by_default : true, install : true,
+    install_dir : get_option('bindir') / 'modules')
+endforeach

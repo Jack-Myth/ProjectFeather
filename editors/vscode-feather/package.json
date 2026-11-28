@@ -2,7 +2,7 @@
   "name": "feather-debug",
   "displayName": "Feather Debug",
   "description": "Language and debugging support for Project Feather",
-  "version": "0.3.1",
+  "version": "0.4.7",
   "publisher": "project-feather",
   "license": "UNLICENSED",
   "engines": {
@@ -18,6 +18,12 @@
     "onLanguage:feather"
   ],
   "contributes": {
+    "configuration": {
+      "title": "Feather",
+      "properties": {
+        "feather.modulePath": { "type": "string", "default": "", "description": "Directory containing native module declarations (.fdecl). Relative paths resolve against the workspace." }
+      }
+    },
     "languages": [
       {
         "id": "feather",
