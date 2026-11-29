@@ -1,7 +1,7 @@
-var audio = import("audio");
-var delegate = import("delegate");
-var time = import("time");
-var stdio = import("stdio");
+import audio;
+import delegate;
+import time;
+import stdio;
 
 def Record(self, event, sound) {
     if (sound != self.Sound) { return byte(-1); }
@@ -10,7 +10,6 @@ def Record(self, event, sound) {
 
 def Exercise(path) {
     var sound = audio.Open(path);
-    if (get_type(sound) == "Error") { return sound; }
     var receiver = object();
     receiver.Sound = sound;
     receiver.Events = "";
@@ -36,8 +35,7 @@ def Exercise(path) {
         if (caught == false) { return byte(-1); }
     }
     if (sound.Play() != true) { return byte(-1); }
-    var result = time.Sleep(0.4);
-    if (get_type(result) == "Error") { return result; }
+    time.Sleep(0.4);
     if (receiver.Events != "PAPSPF") { return byte(-1); }
     if (sound.Close() != true) { return byte(-1); }
     {
@@ -50,7 +48,6 @@ def Exercise(path) {
 }
 
 def main() {
-    var result = Exercise("audio-test.wav");
-    if (get_type(result) == "Error") { return result; }
+    Exercise("audio-test.wav");
     return Exercise("audio-test.opus");
 }

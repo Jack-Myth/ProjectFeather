@@ -102,7 +102,7 @@ int main() {
         Check(Unused.StartPc == Unused.EndPc, "scope dropped at the next instruction must have an empty debug range");
         auto Source = Compile("var base = 2; def score(x = 3) { return base + x; }");
         auto Bytes = SerializeProgram(Source);
-        Check(Bytes.size() > 16 && Bytes[8] == 8 && Bytes[9] == 0,
+        Check(Bytes.size() > 16 && Bytes[8] == 9 && Bytes[9] == 0,
               "unexpected current bytecode version");
         Check(Bytes == SerializeProgram(Source), "artifact is not deterministic");
         auto V8 = Bytes;
@@ -110,6 +110,8 @@ int main() {
         auto Legacy = DeserializeProgram(V8);
         Check(SerializeProgram(Legacy) == V8, "v8 module identity changed");
         AttachSymbols(Legacy, SerializeSymbols(Legacy));
+        auto Imported = SerializeProgram(Compile("import math;"));
+        Check(Imported[10] == 8, "module import should use ordinary call instructions");
         auto Direct = SerializeProgram(Compile("def call(x) { return x.Method(); }"));
         Direct[10] = 8;
         Reject([&] { DeserializeProgram(Direct); }, "v9 field call accepted in v8 bytecode");
@@ -156,7 +158,7 @@ int main() {
         auto Corrupt = Bytes;
         Corrupt[0] ^= 1;
         Reject([&] { (void)DeserializeProgram(Corrupt); }, "bad magic accepted");
-        Corrupt = Bytes; Corrupt[8] = 7;
+        Corrupt = Bytes; Corrupt[8] = 8;
         Reject([&] { (void)DeserializeProgram(Corrupt); }, "unsupported format accepted");
         Corrupt = Bytes; Corrupt[10] = 7;
         Reject([&] { (void)DeserializeProgram(Corrupt); }, "unsupported ISA accepted");

@@ -16,7 +16,7 @@ function names(info) { return info.complete().symbols.map(s => s.name); }
 test('language vocabulary and snippets', () => {
   for (const keyword of ['export', 'class', 'extend', 'implement', 'override', 'static', 'as'])
     assert.ok(KEYWORDS.some(([name]) => name === keyword));
-  assert.ok(BUILTINS.some(([name]) => name === 'import'));
+  assert.ok(KEYWORDS.some(([name]) => name === 'import'));
   for (const name of ['def', 'class', 'interface', 'lambda', 'lambda0'])
     assert.ok(SNIPPETS.some(([key]) => key === name));
 });

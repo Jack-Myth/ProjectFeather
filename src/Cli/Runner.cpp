@@ -41,7 +41,7 @@ int RunProgram(const CompiledProgram& Program, const std::filesystem::path& Entr
     auto Loader = std::make_shared<ModuleLoader>(Machine, EntryPath, Kind, Native,
                                                  &Program, MaxCliScriptObjects);
     NativeExecutionGuard Guard{*Loader, Native};
-    Loader->InstallRootImport();
+    Loader->InstallImport();
     try {
         CheckResult(Program.Initialize(Machine), "initializer failed", Machine);
         if (auto Main = Program.Functions.find("main"); Main != Program.Functions.end()) {

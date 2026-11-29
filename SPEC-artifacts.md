@@ -6,7 +6,7 @@
 
 当前加载器仅接受 v7。
 
-`import("name")` 仅作为普通全局调用保存于函数代码中；本格式不记录或打包它指向的依赖。宿主提供的导入契约见 [SPEC-modules.md](SPEC-modules.md#导入)。
+顶层 `import name;` 编译到模块初始化器中。字节码保留模块标识，宿主在初始化时解析并加载依赖。
 
 所有整数和 IEEE 754 binary64 数值均按小端编码。字符串是 `u32` 字节长度加原始 UTF-8 字节，不含终止符；代码是 `u32` 字节长度加原始指令字节。读取方必须验证 UTF-8、长度和完整消费，不接受尾随数据。
 
@@ -15,8 +15,8 @@
 | 字段 | 编码 | 含义 |
 |---|---|---|
 | magic | 8 bytes | `46 54 48 52 42 43 00 00`（`FTHRBC` 加两个零字节） |
-| format version | u16 | 8 |
-| instruction version | u16 | 使用直接调用指令时写入 9，其余程序沿用 8。版本 9 的 PrepareCallField 和 CallField 在实参求值期间保存调用目标及接收者。 |
+| format version | u16 | 9 |
+| instruction version | u16 | 取程序所需的最高版本。基础指令为 8，直接成员调用为 9，异常处理为 10。 |
 | payload size | u32 | 后续负载的精确字节数 |
 | source size | u64 | 源文件字节数，计入 payload size；无源文件大小信息时为 UINT64_MAX |
 | constant count | u32 | 常量条数，最多 65536 |

@@ -22,6 +22,19 @@ private:
     Value Result;
 };
 
+class EditErrorStack final : public VmDebugController {
+public:
+    void OnSafePoint(const VmDebugContext&) override {}
+    void OnExecutionFinished(bool) override {}
+    void OnError(const VmDebugContext& Context, const Value& Error, DebugErrorOrigin) override {
+        const auto Slot = Context.GetFrame(0).Stack.size() - 1;
+        try { Context.SetStack(0, Slot, Error); }
+        catch (const std::invalid_argument&) { RejectedFailure = true; }
+        Context.SetStack(0, Slot, Value::Number(7));
+    }
+    bool RejectedFailure = false;
+};
+
 class ThrowCall final : public NativeObject {
 public:
     ObjectType GetObjectType() const override { return ObjectType::Host; }
@@ -67,6 +80,12 @@ int main() {
         Check(Origin && Origin->ByteOffset == Text.find(" + ") + 1 &&
               Origin->Line == 2 && Origin->Column == 12,
               "cross-function Error lost its operator location");
+
+        auto Editor = std::make_shared<EditErrorStack>();
+        Machine.SetDebugController(Editor);
+        Check(Machine.Run(Source.Functions.at("main")).IsError() && Editor->RejectedFailure,
+              "editing the debugger stack changed the pending exception");
+        Machine.SetDebugController({});
 
         auto Loaded = DeserializeProgram(SerializeProgram(Source));
         Vm LoadedMachine(Loaded.Program);
@@ -122,7 +141,7 @@ int main() {
               "damaged symbols mutated the program");
 
         constexpr std::string_view NativeText = "def main() { return fail(); } def okay() { return 1; }";
-        auto NativeProgram = Compile(NativeText);
+        auto NativeProgram = Compile(NativeText, {}, {{"fail", "()->dynamic"}});
         Vm NativeVm(NativeProgram.Program);
         NativeVm.RegisterNativeFunction("fail", std::make_shared<ThrowCall>());
         NativeProgram.Initialize(NativeVm);
@@ -150,7 +169,7 @@ int main() {
         constexpr std::string_view NestedText =
             "def inner() {\n  while (true) { }\n}\n"
             "def main() { return trigger(); }\n";
-        auto Nested = Compile(NestedText);
+        auto Nested = Compile(NestedText, {}, {{"trigger", "()->dynamic"}});
         for (bool Replace : {false, true}) {
             Vm NestedVm(Nested.Program, 100, 20);
             auto Native = std::make_shared<NestedFaultCall>(
@@ -182,9 +201,9 @@ int main() {
         Check(AllocationVm.GetFaultLocation().has_value(),
               "allocation fault did not retain its opcode location");
 
-        auto Shared = Value::FromObject(std::make_shared<ErrorObject>("host failure"));
-        auto First = Compile("def main() {\n  return fail();\n}\n");
-        auto Second = Compile("\n\ndef main() {\n  return fail();\n}\n");
+        auto Shared = Value::Error("host failure");
+        auto First = Compile("def main() {\n  return fail();\n}\n", {}, {{"fail", "()->dynamic"}});
+        auto Second = Compile("\n\ndef main() {\n  return fail();\n}\n", {}, {{"fail", "()->dynamic"}});
         Vm FirstVm(First.Program), SecondVm(Second.Program);
         auto Native = std::make_shared<SharedErrorCall>(Shared);
         FirstVm.RegisterNativeFunction("fail", Native);

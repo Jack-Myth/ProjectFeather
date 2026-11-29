@@ -1,17 +1,17 @@
-var network = import("network");
-var time = import("time");
-var pending = null;
+import network;
+import time;
+var pending: ByteBuffer = null;
 var done = false;
-var failure = null;
+var failure: dynamic = null;
 def Echo(event) {
     if (event.Kind == "data") { pending = event.Data; }
-    else { done = true; failure = connectionEnded; }
+    else { done = true; throw Error("connectionEnded"); }
 }
 def Received(event) {
     if (event.Kind == "data") {
         if (event.Data.Get(0) != 255) { failure = byte(-1); }
     }
-    else { failure = connectionEnded; }
+    else { throw Error("connectionEnded"); }
     done = true;
 }
 def main() {
@@ -22,7 +22,7 @@ def main() {
     if (network.Connect(client, "127.0.0.1", network.LocalAddress(listener).Port) == false) {
         network.Poll(client, false, true, 1000);
         if (network.FinishConnect(client) != true) {
-            network.Close(client); network.Close(listener); return connectFailed;
+            network.Close(client); network.Close(listener); throw Error("connectFailed");
         }
     }
     network.Poll(listener, true, false, 1000);
@@ -38,7 +38,7 @@ def main() {
             if (network.Send(server, pending) == 1) { pending = null; }
         }
         attempts = attempts + 1;
-        if (attempts == 100) { failure = timedOut; break; }
+        if (attempts == 100) { throw Error("timedOut"); break; }
     }
     network.Close(client); network.Close(server); network.Close(listener);
     return failure;

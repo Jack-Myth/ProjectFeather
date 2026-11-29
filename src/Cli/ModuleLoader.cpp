@@ -30,8 +30,6 @@ ModuleLoader::ModuleLoader(Vm& Machine, const std::filesystem::path& EntryPath,
     Machine.SetModulePaths({PathText(DefaultModulePath())});
 }
 
-void ModuleLoader::InstallRootImport() { InstallModuleImport({}); }
-
 void ModuleLoader::RunWorker(std::vector<std::string> Paths, NativeModuleGuid Owner,
                              void* State, const WorkerMain& Main) const {
     if (!EntryProgram) throw std::logic_error("host has no entry program for a worker VM");
@@ -44,7 +42,7 @@ void ModuleLoader::RunWorker(std::vector<std::string> Paths, NativeModuleGuid Ow
     Loader->WorkerState = State;
     Loader->EntryInitialized = false;
     WorkerVm.SetModulePaths(std::move(Paths));
-    Loader->InstallRootImport();
+    Loader->InstallImport();
     Main(*Loader);
     Loader->FinishNativeModules();
 }
@@ -111,15 +109,16 @@ std::vector<std::string> ModuleLoader::LoadedFiles() const {
     return Result;
 }
 
-void ModuleLoader::InstallModuleImport(std::string_view Id) {
+void ModuleLoader::InstallImport() {
     auto Self = shared_from_this();
-    RegisterModuleImport(Machine, Id,
+    RegisterModuleImport(Machine,
         [Self](std::string_view Caller, std::string_view Specifier) {
             return Self->Resolve(Caller, Specifier);
         });
 }
 
 Value ModuleLoader::Resolve(std::string_view Caller, std::string_view Specifier) {
+    if (Specifier == "vm") return Machine.GetVmModule();
     if (!Specifier.starts_with("./") && !Specifier.starts_with("../")) {
         if (!BareName(Specifier)) return Value::Error("invalid module name: " + std::string(Specifier));
         std::vector<std::filesystem::path> Paths;
@@ -183,7 +182,6 @@ Value ModuleLoader::LoadFile(const std::filesystem::path& Candidate, bool Initia
     auto [Found, Inserted] = Cache.emplace(Id, std::move(Program));
     (void)Inserted;
     PathsById.emplace(Id, Path);
-    InstallModuleImport(Id);
     if (!Initialize) return Machine.GetModuleNamespace(Id);
     auto Result = Machine.InitializeModule(Id, Found->second.Initializer);
     return Result.IsError() ? Result : Machine.GetModuleNamespace(Id);

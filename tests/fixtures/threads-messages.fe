@@ -1,5 +1,5 @@
-var threads = import("threads");
-var jobs = import("./threads-jobs.fe");
+import threads;
+import jobs from "./threads-jobs.fe";
 var steps = 0;
 export var replies = 0;
 

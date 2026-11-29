@@ -1,3 +1,4 @@
+#include <Feather/Import.hpp>
 #include <Feather/Compiler.hpp>
 
 #include <iostream>
@@ -45,7 +46,7 @@ public:
     Value GetMember(const Value& Key) override {
         if (Key.GetType() == ValueType::String && Key.AsString() == "value")
             return Value::Number(17);
-        return Value::FromObject(std::make_shared<ErrorObject>("unknown host member"));
+        return Value::Error("unknown host member");
     }
 };
 }
@@ -65,7 +66,8 @@ int main() {
             def literal() { return "//"; }
             def callHost() { return hostEcho("called"); }
             def readHost() { return hostObject.value; }
-        )");
+            import hostObject;
+        )", {}, {{"hostEcho", "(string)->string"}});
         Vm Machine(Compiled.Program);
         std::vector<Event> Events;
         for (const auto* Name : {"__quick_operator_right_angle_bucket", "__quick_operator_hash",
@@ -73,7 +75,7 @@ int main() {
             Machine.RegisterNativeFunction(Name,
                 std::make_shared<CaptureCall>(Name, Events));
         Machine.RegisterNativeFunction("hostEcho", std::make_shared<EchoCall>());
-        Machine.SetGlobal("hostObject", Value::FromObject(std::make_shared<HostData>()));
+        RegisterModuleImport(Machine, [](std::string_view, std::string_view) { return Value::FromObject(std::make_shared<HostData>()); });
         Compiled.Initialize(Machine);
         Check(Events == std::vector<Event>{
             {"__quick_operator_right_angle_bucket", "你好，我是XXX"},

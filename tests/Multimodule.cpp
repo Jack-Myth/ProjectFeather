@@ -17,7 +17,7 @@ void Check(bool Good, const char* Message) {
 
 int main() {
     try {
-        auto Root = Compile("var math = import(\"math\"); def main() { return math.sum(7); } "
+        auto Root = Compile("import math; def main() { return math.sum(7); } "
                             "def fault() { return math.bad(); }");
         auto Math = Compile(
             "export var base = 6; var hidden = 99; "
@@ -27,7 +27,7 @@ int main() {
             "export def bad() { return 1 + \"x\"; }");
         auto Other = Compile("export var base = 40; export def sum(x) { return base + x; }");
         auto Consumer = Compile(
-            "var math = import(\"math\"); var base = 100; "
+            "import math; var base = 100; "
             "export def share() { return math.read(math.make()) + base; }");
         Vm Machine(Root.Program);
         Math.LoadInto(Machine, "math");
@@ -40,21 +40,17 @@ int main() {
               throw std::runtime_error("duplicate ID accepted a different program"); }
         catch (const std::invalid_argument&) {}
 
-        RegisterModuleImport(Machine, {}, [&](std::string_view Caller,
-                                               std::string_view Specifier) -> Value {
-            Check(Caller.empty() && Specifier == "math", "root import context changed");
+        std::vector<std::string> Callers;
+        RegisterModuleImport(Machine, [&](std::string_view Caller, std::string_view Specifier) -> Value {
+            Callers.emplace_back(Caller);
+            Check(Specifier == "math", "import specifier changed");
             Check(!Math.InitializeModule(Machine, "math").IsError(), "math initializer failed");
-            return Machine.GetModuleNamespace("math");
-        });
-        RegisterModuleImport(Machine, "consumer", [&](std::string_view Caller,
-                                                         std::string_view Specifier) -> Value {
-            Check(Caller == "consumer" && Specifier == "math", "module import context changed");
-            Check(!Math.InitializeModule(Machine, "math").IsError(), "repeated math import failed");
             return Machine.GetModuleNamespace("math");
         });
         Check(!Root.Initialize(Machine).IsError(), "root initializer failed");
         Check(!Consumer.InitializeModule(Machine, "consumer").IsError(),
               "consumer initializer failed");
+        Check(Callers == std::vector<std::string>{"", "consumer"}, "incorrect import caller IDs");
         Check(!Other.InitializeModule(Machine, "other").IsError(), "other initializer failed");
         Check(Machine.Run(Root.Functions.at("main")).AsNumber() == 13,
               "cross-module function used the caller's globals or constants");
@@ -84,17 +80,14 @@ int main() {
               Machine.GetModuleGlobal("math", "base").AsNumber() == 8,
               "repeated initialization reran top-level side effects");
 
-        auto A = Compile("var b = import(\"B\"); export def x() { return 1; }");
-        auto B = Compile("var a = import(\"A\"); export def y() { return 2; }");
+        auto A = Compile("import b from \"B\"; export def x() { return 1; }");
+        auto B = Compile("import a from \"A\"; export def y() { return 2; }");
         Vm Cyclic(A.Program);
         A.LoadInto(Cyclic, "A"); B.LoadInto(Cyclic, "B");
-        RegisterModuleImport(Cyclic, "A", [&](std::string_view, std::string_view) -> Value {
-            (void)B.InitializeModule(Cyclic, "B");
-            return Cyclic.GetModuleNamespace("B");
-        });
-        RegisterModuleImport(Cyclic, "B", [&](std::string_view, std::string_view) -> Value {
-            (void)A.InitializeModule(Cyclic, "A");
-            return Cyclic.GetModuleNamespace("A");
+        RegisterModuleImport(Cyclic, [&](std::string_view, std::string_view Specifier) -> Value {
+            const auto& Target = Specifier == "B" ? B : A;
+            (void)Target.InitializeModule(Cyclic, Specifier);
+            return Cyclic.GetModuleNamespace(Specifier);
         });
         try { (void)A.InitializeModule(Cyclic, "A");
               throw std::runtime_error("initialization cycle was accepted"); }

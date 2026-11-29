@@ -1,3 +1,4 @@
+#include <Feather/Import.hpp>
 #include "Network.hpp"
 #include "../modules/time/Time.hpp"
 #include <Feather/ByteBuffer.hpp>
@@ -69,7 +70,8 @@ public:
 int main() {
     try {
         auto Program = Compile(R"(
-            var count = 0; var last = null; var depth = 0; var maxDepth = 0;
+            import network; import time;
+            var count = 0; var last: dynamic = null; var depth = 0; var maxDepth = 0;
             def echo(e) {
                 count = count + 1; last = e;
                 if (e.Kind == "data") { return network.Send(e.Socket, e.Data); }
@@ -87,7 +89,7 @@ int main() {
                 depth = depth - 1;
             }
             def callable(e) { count = count + 7; last = e; }
-            def bad(e) { return missingReceiverResult; }
+            def bad(e) { throw Error("receiver failed"); }
             def infinite(e) { while (true) {} }
             def tick() { return time.Sleep(0.02); }
             def zero() { return time.Sleep(0); }
@@ -96,8 +98,9 @@ int main() {
         NetworkLibrary Library(Machine);
         auto Net = Library.GetModule();
         TimeLibrary Time(Machine);
-        Machine.SetGlobal("network", Net);
-        Machine.SetGlobal("time", Time.GetModule());
+        RegisterModuleImport(Machine, [&](std::string_view, std::string_view Name) {
+            return Name == "network" ? Net : Time.GetModule();
+        });
         Program.Initialize(Machine);
         auto Tick = [&] {
             auto Result = Machine.Run(Program.Functions.at("tick"));
@@ -220,8 +223,9 @@ int main() {
         NetworkLibrary BudgetNetwork(BudgetMachine);
         TimeLibrary BudgetTime(BudgetMachine);
         auto BudgetNet = BudgetNetwork.GetModule();
-        BudgetMachine.SetGlobal("network", BudgetNet);
-        BudgetMachine.SetGlobal("time", BudgetTime.GetModule());
+        RegisterModuleImport(BudgetMachine, [&](std::string_view, std::string_view Name) {
+            return Name == "network" ? BudgetNet : BudgetTime.GetModule();
+        });
         Program.Initialize(BudgetMachine);
         auto BudgetReceiver = Good(BudgetNet, "CreateUdp");
         auto BudgetSender = Good(BudgetNet, "CreateUdp");

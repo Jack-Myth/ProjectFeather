@@ -16,7 +16,7 @@ public:
                  ModuleFileKind Kind, NativeModules& Native,
                  const CompiledProgram* EntryProgram = nullptr,
                  std::size_t ObjectLimit = std::numeric_limits<std::size_t>::max());
-    void InstallRootImport();
+    void InstallImport();
     void FinishNativeModules();
     void StopNativeModules() noexcept;
     std::vector<std::string> LoadedFiles() const;
@@ -25,7 +25,6 @@ private:
     Value Resolve(std::string_view Caller, std::string_view Specifier);
     Value LoadFile(const std::filesystem::path& Path, bool Initialize = true);
     Value LoadFunctionModule(const ScriptFunctionAddress& Address);
-    void InstallModuleImport(std::string_view Id);
     void RunWorker(std::vector<std::string> Paths, NativeModuleGuid Owner,
                    void* State, const WorkerMain& Main) const override;
     void* GetWorkerState(NativeModuleGuid Owner) const noexcept override;

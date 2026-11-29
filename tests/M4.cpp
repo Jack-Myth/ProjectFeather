@@ -1,3 +1,4 @@
+#include <Feather/Import.hpp>
 #include <Feather/Compiler.hpp>
 
 #include <iostream>
@@ -90,7 +91,7 @@ int main() {
                 return item;
             }
             def choose(x) { if (x < 2) { return 11; } else { return 22; } }
-            def implicit() { var unused; }
+            def implicit() { var unused: number; }
             var answer = compute(4);
         )");
         Vm Machine(Compiled.Program);
@@ -106,7 +107,9 @@ int main() {
               "implicit return");
 
         auto Arguments = Compile(R"(
-            def probe(a = 10) {
+            import vm;
+            var target = get_type;
+            def probe(a: dynamic = 10, extra: dynamic = null) {
                 var argc = vm.GetArgumentCount;
                 var argv = vm.GetArgument;
                 if (argc() == 0) { return a; }
@@ -171,7 +174,7 @@ int main() {
         )");
         Vm ArgsVm(Arguments.Program);
         const auto VmModule = ArgsVm.GetVmModule();
-        ArgsVm.SetGlobal("vm", VmModule);
+        RegisterModuleImport(ArgsVm, [&](std::string_view, std::string_view) { return ArgsVm.GetVmModule(); });
         Arguments.Initialize(ArgsVm);
         Check(ArgsVm.Run(Arguments.Functions.at("nested")).AsNumber() == 30,
               "script argument count, values and frame isolation");
@@ -235,7 +238,7 @@ int main() {
                 }
                 if (target.Add(3 + 4) != true) { return false; }
                 if (target[0] != 7) { return false; }
-                var native = update_array();
+                var native = new_array();
                 if (native.Length != 2) { return false; }
                 if (native.RemoveAt(0) != true) { return false; }
                 if (native.Add(30) != true) { return false; }
@@ -265,18 +268,20 @@ int main() {
                 if (native[1] != 40) { return false; }
                 return native.Length == 2;
             }
-        )");
+        )", {}, {{"new_array", "()->Array"}, {"update_array", "(Array)->Array"}});
         Vm ArrayVm(ArrayProgram.Program);
+        ArrayVm.RegisterNativeFunction("new_array", std::make_shared<UpdateArrayNative>(ArrayVm));
         ArrayVm.RegisterNativeFunction("update_array", std::make_shared<UpdateArrayNative>(ArrayVm));
         ArrayProgram.Initialize(ArrayVm);
         Check(ArrayVm.Run(ArrayProgram.Functions.at("exercise")).AsBool(), "native array round trip");
 
         auto InvokeProgram = Compile(R"(
+            import vm;
             var invoke = vm.Invoke;
-            def inspect(a = 10) {
+            def inspect(a: dynamic = 10) {
                 if (vm.GetArgumentCount() == 0) { return a; }
                 if (invoke(vm.GetArgumentCount, array()) != 3) { return false; }
-                if (a != null) { return false; }
+                if (get_type(a) != "null") { return false; }
                 if (vm.GetArgument(1) != 7) { return false; }
                 return vm.GetArgument(2);
             }
@@ -321,9 +326,9 @@ int main() {
                 }
                 return forward(80) == 42;
             }
-        )");
+        )", {}, {{"double", "(number)->number"}});
         Vm InvokeVm(InvokeProgram.Program);
-        InvokeVm.SetGlobal("vm", InvokeVm.GetVmModule());
+        RegisterModuleImport(InvokeVm, [&](std::string_view, std::string_view) { return InvokeVm.GetVmModule(); });
         InvokeVm.RegisterNativeFunction("double", std::make_shared<DoubleNative>());
         InvokeProgram.Initialize(InvokeVm);
         Check(InvokeVm.Run(InvokeProgram.Functions.at("exercise")).AsBool(),
@@ -344,7 +349,7 @@ int main() {
         Check(Recursive.Run(Recursion.Functions.at("fact"), {Value::Number(5)}).AsNumber() == 120,
               "recursive call");
 
-        auto HostCall = Compile("def apply(x) { return double(x); }");
+        auto HostCall = Compile("def apply(x) { return double(x); }", {}, {{"double", "(number)->number"}});
         Vm Hosted(HostCall.Program);
         Hosted.RegisterNativeFunction("double", std::make_shared<DoubleNative>());
         HostCall.Initialize(Hosted);

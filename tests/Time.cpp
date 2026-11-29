@@ -88,7 +88,7 @@ int main() {
         Check(Rejected, "missing runtime method bindings were accepted");
         auto Resolve = [&](std::string_view) -> std::optional<CompiledProgram> { return Decl; };
         auto User = Compile(R"(
-            var p = import("probe");
+            import p from "probe";
             def Sum(c: p.Counter): number {
                 var method = p.Counter.Sum;
                 return c.Sum() + method.Invoke(c, 1, 2, 3) + c.Add(4);
@@ -104,9 +104,9 @@ int main() {
             Check(V.Run(P.Functions.at("Sum"), {Value::Number(1)}).IsError(), "wrong native class accepted");
         }
         for (auto Source : {
-            "var p = import(\"probe\"); def F(c: p.Counter) { c.Sum(1, true); }",
-            "var p = import(\"probe\"); def F(c: p.Counter) { c.Add(); }",
-            "var p = import(\"probe\"); var c = p.Counter();"
+            "import p from \"probe\"; def F(c: p.Counter) { c.Sum(1, true); }",
+            "import p from \"probe\"; def F(c: p.Counter) { c.Add(); }",
+            "import p from \"probe\"; var c = p.Counter();"
         }) {
             bool Failed = false;
             try { Compile(Source, Resolve); } catch (const std::exception&) { Failed = true; }

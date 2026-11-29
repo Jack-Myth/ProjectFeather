@@ -16,7 +16,7 @@ int main() {
                 static def Start(): number { return 42; }
             }
             class Boss extend Enemy {
-                override def Hit(n: number): number { this.health = this.health - n - n; return this.health; }
+                override def Hit(n) { this.health = this.health - n - n; return this.health; }
             }
             def Apply(target: Damageable): number { return target.Hit(3); }
             def Make() { return Boss(); }
@@ -95,12 +95,12 @@ int main() {
             type Transform = (number) -> number;
             type Write = (byref output: number) -> void;
             class Slot { var fn: Transform; }
-            def Twice(x: number): number { return x + x; }
+            def Twice(x: number) { return x + x; }
             def Run(f: Transform, x: number): number { return f(x); }
             def Make(): Transform { return Twice; }
             def Increment(byref n: number): void { n = n + 1; }
             def main() {
-                var f = Twice;
+                var f: Transform = @(x) { return x + x; };
                 var holder = Slot();
                 holder.fn = Make();
                 var apply: Apply = Run;
@@ -117,6 +117,12 @@ int main() {
                 throw std::runtime_error("function type or alias mismatch");
         }
         for (auto Bad : {
+            "def First(x:number):string { return Later(x); } def Later(x:number) { return x + x; }",
+            "def Bad():string { return Later(); } def Later() { return 12; }",
+            "def F(x=12) { return x; } def Bad(){F(true);}",
+            "var unknown = null;",
+            "class Unknown { var field; }",
+            "type F=(number)->string; var cb:F=@(x){return x;};",
             "type F=number; def main(){return F;}",
 #ifdef FEATHER_ENABLE_FFI
             "declare def C(int32):int32; declare def Bind(C):void from \"x.dll\"; def F(n:string):number{return 0;} def main(){Bind(F);}",

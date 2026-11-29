@@ -1,5 +1,5 @@
-var middle = import("./oop-main");
-var combat = import("./oop-base");
+import middle from "./oop-main";
+import combat from "./oop-base";
 class FinalBoss extend middle.Boss {}
 def main() {
     var boss = FinalBoss();

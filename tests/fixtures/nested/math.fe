@@ -1,2 +1,2 @@
-var util = import("../util");
+import util from "../util";
 export def Sum(x) { return util.answer + x; }

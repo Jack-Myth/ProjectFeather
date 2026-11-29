@@ -41,7 +41,7 @@ int main() {
         Machine.Idle(0.01, Clock, Wait);
         Check(Nested == 1 && Now >= Before + 0.02, "nested idle recursed or lost duration");
         NestedHook.reset();
-        auto Failure = Value::FromObject(std::make_shared<ErrorObject>("callback error"));
+        auto Failure = Value::Error("callback error");
         auto Bad = Machine.RegisterIdleHook([&](double) { return Failure; });
         Check(Machine.Idle(1, Clock, Wait).AsObject() == Failure.AsObject(), "idle Error identity lost");
         Bad.reset();

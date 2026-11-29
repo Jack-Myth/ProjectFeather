@@ -1,6 +1,17 @@
 def Raise(err: Error): number { throw err; }
 
+def Checked(value: dynamic): number { return value as number; }
+def MissingReturn(): number {}
+def ErrorValue(): Error { return Error("ordinary value"); }
+
 def main() {
+    var value = ErrorValue();
+    if (value.message != "ordinary value") { throw Error("unexpected Error value"); }
+    if (Checked(3) != 3) { throw Error("checked return lost its value"); }
+    var rejected = 0;
+    try { Checked("3"); } catch (err) { rejected = rejected + 1; }
+    try { MissingReturn(); } catch (err) { rejected = rejected + 1; }
+    if (rejected != 2) { throw Error("missing runtime return check"); }
     var original = Error("broken");
     var result = 7;
     try {

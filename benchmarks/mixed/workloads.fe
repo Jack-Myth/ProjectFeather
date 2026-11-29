@@ -1,5 +1,5 @@
-var io = import("stdio");
-var time = import("time");
+import io from "stdio";
+import time;
 
 def Buffer() {
     var values = array();

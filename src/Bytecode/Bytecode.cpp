@@ -172,11 +172,13 @@ void VerifyFunction(const Module& Program, const FunctionPrototype& Function) {
     std::vector<std::uint32_t> Pending;
     Heights[0] = 0;
     Pending.push_back(0);
-    for (const auto& Region : Instructions) {
-        if (Region.Code != Op::Try) continue;
-        auto Target = static_cast<std::int64_t>(Region.End) + std::bit_cast<std::int32_t>(Region.Operand);
-        if (Target <= static_cast<std::int64_t>(Region.End) || Target >= static_cast<std::int64_t>(Code.size()) ||
-            !IsInstruction(static_cast<std::size_t>(Target))) Invalid("invalid catch target");
+    // Validate all encoded destinations, including those unreachable from entry.
+    for (const auto& Branch : Instructions) {
+        if (Branch.Code != Op::Jump && Branch.Code != Op::JumpIf && Branch.Code != Op::Try) continue;
+        auto Target = static_cast<std::int64_t>(Branch.End) + std::bit_cast<std::int32_t>(Branch.Operand);
+        if (!IsInstruction(static_cast<std::size_t>(Target))) Invalid("invalid jump target");
+        if (Branch.Code != Op::Try) continue;
+        if (Target <= static_cast<std::int64_t>(Branch.End)) Invalid("invalid catch target");
         const auto Index = Indices[static_cast<std::size_t>(Target)];
         if (Heights[Index] < 0) {
             Heights[Index] = 1;
@@ -193,9 +195,7 @@ void VerifyFunction(const Module& Program, const FunctionPrototype& Function) {
         if (Current.Code == Op::Return && Height != 1) Invalid("Return requires exactly one value");
         int NextHeight = Height - Current.Consumes + Current.Produces;
         if (NextHeight > static_cast<int>(MaxStack)) Invalid("bytecode stack limit exceeded");
-        auto Enqueue = [&](std::size_t Target) {
-            if (!IsInstruction(Target)) Invalid("jump or fallthrough is not an instruction");
-            auto Next = Indices[Target];
+        auto Enqueue = [&](std::uint32_t Next) {
             if (Heights[Next] >= 0 && Heights[Next] != NextHeight) Invalid("stack height mismatch");
             if (Heights[Next] < 0) { Heights[Next] = NextHeight; Pending.push_back(Next); }
         };
@@ -204,17 +204,12 @@ void VerifyFunction(const Module& Program, const FunctionPrototype& Function) {
         if (Current.Code == Op::Jump || Current.Code == Op::JumpIf) {
             auto Offset = std::bit_cast<std::int32_t>(Current.Operand);
             auto Target = static_cast<std::int64_t>(Current.End) + Offset;
-            if (Target < 0 || Target >= static_cast<std::int64_t>(Code.size())) Invalid("jump target outside function");
-            Enqueue(static_cast<std::size_t>(Target));
+            Enqueue(Indices[static_cast<std::size_t>(Target)]);
         }
-        if (Current.Code != Op::Jump) Enqueue(Current.End);
-    }
-    // Reject even unreachable malformed jump targets: a module is valid as a whole.
-    for (const auto& Current : Instructions) {
-        if (Current.Code != Op::Jump && Current.Code != Op::JumpIf && Current.Code != Op::Try) continue;
-        auto Target = static_cast<std::int64_t>(Current.End) + std::bit_cast<std::int32_t>(Current.Operand);
-        if (Target < 0 || Target >= static_cast<std::int64_t>(Code.size()) ||
-            !IsInstruction(static_cast<std::size_t>(Target))) Invalid("invalid jump target");
+        if (Current.Code != Op::Jump) {
+            if (Index + 1 == Instructions.size()) Invalid("fallthrough outside function");
+            Enqueue(Index + 1);
+        }
     }
 }
 } // namespace
@@ -254,6 +249,7 @@ bool Module::Accepts(std::string_view Type, const Value& Input) const {
     if (Type == "dynamic" || Type.empty()) return true;
     if (Type == "Error") return Input.GetType() == ValueType::Object && Input.GetObjectType() == ObjectType::Error;
     if (Type == "number") return Input.GetType() == ValueType::Number;
+    if (Type == "Array") return Input.IsScriptObject() && Input.AsScriptObject()->IsArray();
     if (Type == "ByteBuffer") return Input.GetType() == ValueType::Null || ByteBufferData(Input);
     if (Type == "byte") return Input.GetType() == ValueType::Byte;
     if (Type == "bool") return Input.GetType() == ValueType::Bool;

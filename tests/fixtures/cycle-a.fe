@@ -1,2 +1,2 @@
-var b = import("./cycle-b");
+import b from "./cycle-b";
 export var value = 1;

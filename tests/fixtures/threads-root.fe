@@ -1,6 +1,7 @@
-var threads = import("threads");
-var jobs = import("./threads-jobs.fe");
-var messages = import("./threads-messages.fe");
+import stdio;
+import threads;
+import jobs from "./threads-jobs.fe";
+import messages from "./threads-messages.fe";
 var phase = 0;
 
 def RootInit(context) {
@@ -15,7 +16,7 @@ def FailInit(context) {
 def AfterMain() {
     if (phase != 1) { return byte(-1); }
     if (messages.replies != 2) { return byte(-1); }
-    import("stdio").Console.PrintLine("thread messages dispatched");
+    stdio.Console.PrintLine("thread messages dispatched");
 }
 
 def CheckPump() {

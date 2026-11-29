@@ -207,7 +207,19 @@ struct DebugTarget::Impl final {
         Source += ") { return (";
         Source += Expression;
         Source += "); }";
-        Plan->Compiled = Compile(Source);
+        GlobalDeclarations Globals;
+        for (const auto& [Name, Data] : Context.GetGlobals(FrameId)) {
+            if (Expression.find(Name) == std::string_view::npos || SeenNames.contains(Name) ||
+                Name == "#" || Name == "import" || Name == "get_type" || Name == "ByteBuffer" || Name == "array") continue;
+            switch (Data.GetType()) {
+            case ValueType::Number: Globals[Name] = "number"; break;
+            case ValueType::Bool: Globals[Name] = "bool"; break;
+            case ValueType::String: Globals[Name] = "string"; break;
+            case ValueType::Byte: Globals[Name] = "byte"; break;
+            default: Globals[Name] = "dynamic"; break;
+            }
+        }
+        Plan->Compiled = Compile(Source, {}, Globals);
         return Plan;
     }
 

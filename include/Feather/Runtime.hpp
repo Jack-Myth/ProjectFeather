@@ -115,6 +115,8 @@ private:
     } Data;
 };
 
+using ModuleImportCallback = std::function<Value(std::string_view CallerModuleId, std::string_view Specifier)>;
+
 class FEATHER_API Object {
 public:
     enum class Flag : std::uint8_t { ScriptFunction = 1u << 0 };
@@ -593,6 +595,7 @@ private:
     std::array<FieldCacheEntry, 1024> FieldCaches{};
     std::vector<std::unique_ptr<ScriptObject>> ScriptHeap;
     std::unordered_set<ScriptObject*> ScriptObjects;
+    Value BuiltinImport;
     Value BuiltinGetType;
     const Value* FindScriptMethod(const ScriptObject& Object, const std::string& Name) const;
     Value BuiltinArray;
@@ -617,6 +620,8 @@ private:
     std::shared_ptr<int> Lifetime = std::make_shared<int>(0);
     std::uint64_t NextRootToken = 1;
     std::uint32_t ActiveRuns = 0;
+    friend FEATHER_API void RegisterModuleImport(Vm&, ModuleImportCallback);
+    std::shared_ptr<ModuleImportCallback> ImportCallback;
     std::uint32_t ActiveNativeCalls = 0;
     std::uint32_t DebugCallbackSuppression = 0;
     ExecutionState* ActiveExecution = nullptr;

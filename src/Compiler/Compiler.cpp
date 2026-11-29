@@ -24,7 +24,7 @@ namespace {
 enum class TokenKind {
     End, Name, Number, String, Def, Var, Export, Return, If, Else, While, Break,
     Class, Interface, Extend, Implement, Static, Override, Colon, As, Dynamic, This,
-    Try, Catch, Throw, Declare, ByRef, Continue, Null,
+    Import, Try, Catch, Throw, Declare, ByRef, Continue, Null,
     True, False, Byte, Object, LeftParen, RightParen, LeftBrace, RightBrace,
     LeftBracket, RightBracket, Comma, Dot, Semicolon, Assign, Equal, NotEqual,
     Arrow, TypeAlias, Less, Plus, Minus, Star, Slash, QuickHash, QuickDollar,
@@ -108,7 +108,7 @@ public:
                     {"static", TokenKind::Static}, {"override", TokenKind::Override}, {"as", TokenKind::As},
                     {"type", TokenKind::TypeAlias}, {"declare", TokenKind::Declare}, {"byref", TokenKind::ByRef},
                     {"def", TokenKind::Def}, {"var", TokenKind::Var},
-                    {"export", TokenKind::Export}, {"return", TokenKind::Return},
+                    {"import", TokenKind::Import}, {"export", TokenKind::Export}, {"return", TokenKind::Return},
                     {"try", TokenKind::Try}, {"catch", TokenKind::Catch}, {"throw", TokenKind::Throw},
                     {"if", TokenKind::If}, {"else", TokenKind::Else}, {"while", TokenKind::While},
                     {"break", TokenKind::Break}, {"continue", TokenKind::Continue},
@@ -208,7 +208,7 @@ private:
 };
 
 struct FunctionAst;
-enum class NodeKind { AnonymousFunction, Literal, Name, Byte, Object, Member, Call, Construct, VirtualCall, Cast, ForeignFunction, FunctionRef, MethodRef, Unary, Binary, Assign,
+enum class NodeKind { Import, AnonymousFunction, Literal, Name, Byte, Object, Member, Call, Construct, VirtualCall, Cast, ForeignFunction, FunctionRef, MethodRef, Unary, Binary, Assign,
     Try, Throw, MakeError, Var, Return, If, While, Break, Continue, Block, Expression };
 struct Node {
     NodeKind Kind;
@@ -299,7 +299,25 @@ public:
         std::unordered_set<std::string> Declared;
         while (!Check(TokenKind::End)) {
             bool Exported = Match(TokenKind::Export);
-            if (Match(TokenKind::TypeAlias)) {
+            if (Match(TokenKind::Import)) {
+                const auto At = Previous();
+                if (Exported) Fail(At, "cannot export an import binding");
+                auto Alias = Expect(TokenKind::Name, "expected module identifier");
+                if (!Declared.insert(Alias.Text).second) Fail(Alias, "duplicate global declaration");
+                auto Path = Alias;
+                if (!Check(TokenKind::Semicolon)) {
+                    if (Expect(TokenKind::Name, "expected from or ';'").Text != "from") Fail(Previous(), "expected from");
+                    Path = Expect(TokenKind::String, "expected literal module specifier");
+                }
+                if (Path.Text.empty() || Path.Text.find('\0') != std::string::npos) Fail(Path, "invalid module specifier");
+                Expect(TokenKind::Semicolon, "expected ';'");
+                auto Binding = Make(NodeKind::Var, Alias);
+                Binding->Name = Alias.Text;
+                auto Import = Make(NodeKind::Import, At);
+                Import->Name = Path.Text;
+                Binding->Children.push_back(std::move(Import));
+                Result.Statements.push_back(std::move(Binding));
+            } else if (Match(TokenKind::TypeAlias)) {
                 if (Exported) Fail(Previous(), "type aliases are local to the module");
                 auto Name = Expect(TokenKind::Name, "expected alias name");
                 if (!Declared.insert(Name.Text).second || Name.Text == "number" || Name.Text == "bool" ||
@@ -554,7 +572,19 @@ private:
             Result.Parameters.push_back(Parameter.Text);
             Result.ParameterTypes.push_back(Match(TokenKind::Colon) ? TypeName() : std::string{});
             if (Ref && (Result.ParameterTypes.back().empty() || Check(TokenKind::Assign))) Fail(Parameter, "byref requires an explicit type and no default");
-            if (Match(TokenKind::Assign)) { SawDefault = true; Result.Defaults.push_back(ParseLiteral()); }
+            if (Match(TokenKind::Assign)) {
+                SawDefault = true;
+                Result.Defaults.push_back(ParseLiteral());
+                if (Result.ParameterTypes.back().empty()) {
+                    switch (Result.Defaults.back()->GetType()) {
+                    case ValueType::Number: Result.ParameterTypes.back() = "number"; break;
+                    case ValueType::Byte: Result.ParameterTypes.back() = "byte"; break;
+                    case ValueType::Bool: Result.ParameterTypes.back() = "bool"; break;
+                    case ValueType::String: Result.ParameterTypes.back() = "string"; break;
+                    default: break;
+                    }
+                }
+            }
             else { if (SawDefault) Fail(Parameter, "required parameter after default"); Result.Defaults.push_back(std::nullopt); }
         } while (Match(TokenKind::Comma));
         Expect(TokenKind::RightParen, "expected ')'");
@@ -833,8 +863,17 @@ public:
         }
         for (const auto& Statement : Function.Body->Children) EmitStatement(*Statement, false);
         BreakableGuard Synthetic(CurrentBreakable, false);
-        Emit(Op::Null);
-        if (!ReturnType.empty()) EmitU32(Op::RequireType, StringConstant(ReturnType));
+        EmitReturn(nullptr);
+    }
+    void EmitReturn(const Node* Expression) {
+        if (Expression) EmitExpression(*Expression);
+        else Emit(Op::Null);
+        if (!ReturnType.empty() && ReturnType != "dynamic") {
+            const bool CheckedCast = Expression && Expression->Kind == NodeKind::Cast && Expression->Type == ReturnType;
+            const bool KnownLiteral = (!Expression || Expression->Kind == NodeKind::Literal) &&
+                Program.Accepts(ReturnType, Expression ? Expression->Literal : Value{});
+            if (!CheckedCast && !KnownLiteral) EmitU32(Op::RequireType, StringConstant(ReturnType));
+        }
         Emit(Op::Return);
     }
     void EmitInitializer(const ProgramAst& Ast,
@@ -1010,10 +1049,8 @@ private:
             break;
         }
         case NodeKind::Return:
-            if (Statement.Children.empty()) Emit(Op::Null);
-            else EmitExpression(*Statement.Children[0]);
-            if (!ReturnType.empty()) EmitU32(Op::RequireType, StringConstant(ReturnType));
-            Emit(Op::Return); break;
+            EmitReturn(Statement.Children.empty() ? nullptr : Statement.Children[0].get());
+            break;
         case NodeKind::Expression: {
             const auto& Expression = *Statement.Children[0];
             if (EmitLocalAddition(Expression)) break;
@@ -1093,6 +1130,11 @@ private:
         SourceGuard Source(CurrentAt, Expression.At);
         switch (Expression.Kind) {
         case NodeKind::MakeError: EmitExpression(*Expression.Children[1]); Emit(Op::MakeError); break;
+        case NodeKind::Import:
+            EmitU32(Op::GetGlobal, StringConstant("#"));
+            EmitU32(Op::Const, StringConstant(Expression.Name));
+            EmitU16(Op::Call, 1);
+            break;
         case NodeKind::Construct: EmitU32(Op::NewInstance, Expression.Index); break;
         case NodeKind::Cast:
             EmitExpression(*Expression.Children[0]); EmitU32(Op::CheckType, StringConstant(Expression.Type)); break;
@@ -1241,7 +1283,7 @@ private:
 
 } // namespace
 
-static CompiledProgram CompileUnit(std::string_view Source, const DeclarationResolver& Resolve, std::optional<NativeModuleGuid> Native) {
+static CompiledProgram CompileUnit(std::string_view Source, const DeclarationResolver& Resolve, std::optional<NativeModuleGuid> Native, const GlobalDeclarations& HostGlobals) {
     auto Tokens = Lexer(Source).Scan();
     // A script may provide its own shortcut handlers. Only unresolved handlers
     // require host injection; preserve the existing CLI rejection otherwise.
@@ -1281,9 +1323,9 @@ static CompiledProgram CompileUnit(std::string_view Source, const DeclarationRes
     auto Initializer = std::make_shared<FunctionPrototype>();
     Result.Initializer = Result.Program->AddFunction(Initializer);
     ConstantIndices Indices;
-    ClassAnalysis Analyzer(Ast, *Result.Program);
+    ClassAnalysis Analyzer(Ast, *Result.Program, Native.has_value());
     if (Resolve) Analyzer.Import(Resolve);
-    Analyzer.Run(Indices);
+    Analyzer.Run(Indices, HostGlobals);
     for (const auto& Function : Ast.Functions) {
         auto Prototype = Result.Program->Constants[Result.Functions.at(Function.Name)].Function;
         Emitter::CompileFunction(*Result.Program, Indices, Function, *Prototype);
@@ -1302,8 +1344,8 @@ static CompiledProgram CompileUnit(std::string_view Source, const DeclarationRes
     return Result;
 }
 
-CompiledProgram Compile(std::string_view Source, const DeclarationResolver& Resolve) {
-    return CompileUnit(Source, Resolve, {});
+CompiledProgram Compile(std::string_view Source, const DeclarationResolver& Resolve, const GlobalDeclarations& HostGlobals) {
+    return CompileUnit(Source, Resolve, {}, HostGlobals);
 }
 CompiledProgram CompileNativeDeclarations(std::string_view Source) {
     constexpr std::string_view Prefix = "// Feather native ";
@@ -1316,6 +1358,6 @@ CompiledProgram CompileNativeDeclarations(std::string_view Source) {
         auto End = std::from_chars(Begin, Begin + 2, Guid.Bytes[I], 16);
         if (End.ec != std::errc{} || End.ptr != Begin + 2) throw std::invalid_argument("invalid native module GUID");
     }
-    return CompileUnit(Source, {}, Guid);
+    return CompileUnit(Source, {}, Guid, {});
 }
 } // namespace Feather

@@ -4,20 +4,24 @@
 
 ## 导入
 
-`import` 是宿主注册的普通函数，VM 不自行读取文件或加载动态库。唯一适配器为：
+Feather 在顶层解析 `import Name;` 或 `import Alias from "specifier";`。宿主在编译时可通过 `DeclarationResolver` 提供模块声明，初始化时由以下接口提供实际的模块值。
 
 ```cpp
 using ModuleImportCallback = std::function<Value(
     std::string_view CallerModuleId, std::string_view Specifier)>;
-void RegisterModuleImport(Vm& Machine, std::string_view ModuleId,
-                          ModuleImportCallback Callback);
+void RegisterModuleImport(Vm& Machine, ModuleImportCallback Callback);
 ```
 
-空 ModuleId 指根模块。回调收到实际调用方模块 ID 和不透明的 specifier，负责解析、缓存、初始化及返回模块值。参数必须是单个字符串，否则返回 Error；空回调被拒绝。允许返回基础值、宿主对象及同一 VM 的脚本对象/函数；回调提供者负责保证脚本值属于调用方 VM，需要时可调用 `Vm::ValidateOwnedValue`。
+顶层导入声明通过普通调用指令执行当前模块的内部函数 `#`。该名称无法作为源码标识符使用。每个 VM 注册一次回调，入口模块和后来加载的模块共用它。回调收到调用方模块 ID（入口为空）和源码里的模块标识，由宿主解析并返回模块值。VM 检查返回对象的归属。注册空回调会抛出异常，执行导入时缺少回调会产生 Feather Error。
 
 需要隔离 VM 时，宿主可在此回调中返回 NativeObject 代理，自行定义跨 VM 参数与结果的复制规则。`tests/Import.cpp` 保留代理及跨 VM 拒绝测试。每个 VM 分别注册自己的回调；捕获对象必须覆盖回调的使用期。
 
-适配器使用 NativeSingletonType 注册模块导入函数，其生命周期由 VM 管理。
+嵌入宿主也可以在编译时声明全局变量与函数。例如：
+```cpp
+GlobalDeclarations globals{{"Scale", "(number)->number"}, {"Count", "number"}};
+auto program = Compile("def main(): number { return Scale(Count); }", {}, globals);
+```
+编译时检查调用参数及返回类型。宿主在执行初始化器或入口之前，通过 VM 的全局注册接口绑定相应的值和实现。
 
 ### 独立运行程序的文件解析器
 
@@ -25,14 +29,14 @@ void RegisterModuleImport(Vm& Machine, std::string_view ModuleId,
 
 解析器先把存在的文件规范化为绝对路径用于本次进程内定位，再以入口文件所在目录为内容根，生成以 `./` 或 `../` 开头的相对模块 ID；无法相对表示时使用完整绝对路径（含 Windows 盘符或 UNC 共享名）。路径使用 UTF-8 和 `/` 分隔符。worker 以相同的入口目录还原这些 ID。重复导入同一路径只调用幂等的模块初始化，不重跑顶层语句；初始化循环由 VM 拒绝。源码运行遇到 `.fe` 时，若同目录同名 `.fbc` 的修改时间不早于源码，且编译时记录的源文件字节数与当前文件相同，则优先读取并验证该缓存；缓存缺失、较旧、不可读或无效时编译 `.fe`。字节码运行只读取、反序列化 `.fbc`；`featherc` 仍逐文件编译，不打包依赖。文件读取、路径选择和标准库对象均在 CLI 宿主层，嵌入式宿主可选择完全不同的解析规则。CLI 不自动读取依赖模块的 `.fbs`。
 
-`RegisterModuleImport` 将裸名 `vm` 解析为当前 VM 的内建模块，提供模块搜索路径、实参访问等接口。其他裸名从可执行文件旁的 `modules/` 搜索：先找平台 Native 动态库，再找 `.fe`（源码运行）或 `.fbc`（字节码运行）文件模块。`import("stdio")` 返回含 `Console`、`IO` 成员的 Native 对象；库命名与入口见下文。当前 CLI 默认只有这一条搜索目录，可通过下述接口替换。
+CLI 将裸名 `vm` 解析为当前 VM 的内建模块，提供模块搜索路径、实参访问等接口。其他裸名从可执行文件旁的 `modules/` 搜索：先找平台 Native 动态库，再找 `.fe`（源码运行）或 `.fbc`（字节码运行）文件模块。`import stdio;` 返回含 `Console`、`IO` 成员的 Native 对象；库命名与入口见下文。当前 CLI 默认只有这一条搜索目录，可通过下述接口替换。
 
 ### 模块搜索路径
 
 路径列表使用 `array()` 创建的数组，每项为非空路径字符串。
 
 ```feather
-var vm = import("vm");
+import vm;
 var paths = vm.GetModulePaths();
 paths.Add("./game_modules");
 vm.SetModulePaths(paths);
@@ -55,7 +59,7 @@ VM 在装载函数时分析字节码中的形参写入。只读形参直接作�
 `vm.Invoke(fn, args)` 读取 `array()` 的元素，按索引顺序作为实参调用 `fn`，并返回调用结果。空数组对应零个实参。它接受 Feather 函数、Native 函数及显式绑定的委托。调用沿用普通的默认形参、实参读取和 Error 规则。目标不可调用或第二个参数不是数组时，返回 Error。
 
 ```feather
-var vm = import("vm");
+import vm;
 
 def Forward(fn) {
     var args = array();
@@ -77,7 +81,7 @@ def Forward(fn) {
 `delegate.Create(fn, self, context = null)` 返回可调用对象。每次调用先传入绑定的 `self`，随后传入非空的 `context`（若有），最后按顺序追加调用时提供的实参，并返回 `fn` 的结果。
 
 ```feather
-var delegate = import("delegate");
+import delegate;
 def Report(self, context, sound) {
     return self.Name + context;
 }
@@ -88,7 +92,7 @@ var listener = delegate.Create(Report, owner, ": finished");
 
 ## 文件模块
 
-一台 `Vm` 可装入多个宿主提供的 Feather 字节码模块。一个模块对应一个源码文件或一份 `.fbc`；文件读取、标识解析、依赖缓存和调用 `LoadInto` 的时机由宿主决定。`import(specifier)` 仍是普通全局函数调用，编译器和 VM 不解析路径、访问文件系统或生成依赖图。
+一台 `Vm` 可装入多个宿主提供的 Feather 字节码模块。一个模块对应一个源码文件或一份 `.fbc`；文件读取、标识解析、依赖缓存和调用 `LoadInto` 的时机由宿主决定。编译器将导入声明写入初始化器，VM 执行时调用宿主的加载器。
 
 ### 模块身份与装载
 
@@ -185,7 +189,7 @@ Meson 调用 `feather export-native <模块名> <动态库> <输出.fdecl>` 生�
 
 ## threads
 
-`threads` 是独立的 Native 模块。CLI 通过普通模块搜索路径加载 `threads.felib.dll`（Linux 为 `.so`，macOS 为 `.dylib`）。脚本使用 `import("threads")`。每个 worker 在自己的系统线程和 VM 中执行。运行线程模块的嵌入式宿主需要通过 `NativeModuleContext::Host` 提供 worker VM、脚本调用和关闭回调。
+`threads` 是独立的 Native 模块。CLI 通过普通模块搜索路径加载 `threads.felib.dll`（Linux 为 `.so`，macOS 为 `.dylib`）。脚本使用 `import threads;`。每个 worker 在自己的系统线程和 VM 中执行。运行线程模块的嵌入式宿主需要通过 `NativeModuleContext::Host` 提供 worker VM、脚本调用和关闭回调。
 
 | 函数 | 行为 |
 |---|---|
@@ -210,11 +214,11 @@ worker 启动时继承创建线程的模块搜索路径，并可导入 `audio` �
 
 ## stdio
 
-`stdio` 是独立的 Native 模块。VM 不自行打开文件，也不创建标准输入输出对象。独立解释器从可执行文件旁的 `modules/` 装载 `stdio.felib.dll`（Linux 为 `.so`），脚本通过 `import("stdio")` 取得根对象。嵌入式宿主可构造 `StdIoLibrary(vm, input, output)`，调用 `GetModule()` 并把返回值接入自己的 `import` 回调；根对象、Console/IO、文件句柄都是 `NativeObject`。传入的输入输出流须比这些对象及使用它们的 VM 活得更久。
+`stdio` 是独立的 Native 模块。VM 不自行打开文件，也不创建标准输入输出对象。独立解释器从可执行文件旁的 `modules/` 装载 `stdio.felib.dll`（Linux 为 `.so`），脚本通过 `import stdio;` 取得根对象。嵌入式宿主可构造 `StdIoLibrary(vm, input, output)`，调用 `GetModule()` 并把返回值接入自己的 `import` 回调；根对象、Console/IO、文件句柄都是 `NativeObject`。传入的输入输出流须比这些对象及使用它们的 VM 活得更久。
 
 独立运行程序 `feather` 与 `feathervm` 给模块创建入口提供进程的 `std::cin` 和 `std::cout`。`featherc` 只编译源码，不装载本模块。`GetModule()` 返回一个只读根对象，其 `Console` 与 `IO` 成员分别是控制台和文件对象。本模块不会覆盖已有的 `import`，也不会注入 `Console` 或 `IO` 全局名。
 
-脚本应在顶层写 `var stdio = import("stdio");`。顶层 `var` 存入当前文件模块的私有全局表，函数内可按该模块的全局名访问 `stdio`；这里不依赖闭包。函数外导入必须在调用函数之前执行，独立运行程序的初始化流程满足这一顺序。
+脚本应在顶层写 `import stdio;`。导入绑定存入当前文件模块的私有全局表，函数内可按该模块的全局名访问 `stdio`；这里不依赖闭包。函数外导入必须在调用函数之前执行，独立运行程序的初始化流程满足这一顺序。
 
 ### Console
 
@@ -250,7 +254,7 @@ byte 控制台输出为十进制 0～255，不作为字符打印。IO 的整数�
 ## time
 
 `time` 是独立 Native 模块。VM 正常执行不主动等待；显式 idle 支持协作式等待；脚本通过
-`var time = import("time");` 显式取得模块。模块使用固定 GUID，Native 类型名在该
+`import time;` 显式取得模块。模块使用固定 GUID，Native 类型名在该
 GUID 下唯一。
 
 所有时长和时间点均使用 `number` 表示秒，可包含小数。要求时长和 deadline 为有限
@@ -272,7 +276,7 @@ GUID 下唯一。
 
 ## text
 
-`import("text")` 提供按 Unicode 码点处理 UTF-8 字符串的接口。
+`import text;` 提供按 Unicode 码点处理 UTF-8 字符串的接口。
 
 - `Length(value)` 返回码点数。
 - `Slice(value, start, count)` 按零基码点索引截取。起点和长度须为非负整数，越界返回 Error。
@@ -280,7 +284,7 @@ GUID 下唯一。
 
 ## network
 
-`import("network")` 获取可选 Native 模块。Windows 使用 Winsock 2.2，Linux/macOS 使用 POSIX socket，共享脚本 API。所有 socket 始终非阻塞，不启动后台线程。模块仅提供 TCP/UDP；不提供消息分帧、HTTP、TLS 或可靠 UDP。
+`import network;` 获取可选 Native 模块。Windows 使用 Winsock 2.2，Linux/macOS 使用 POSIX socket，共享脚本 API。所有 socket 始终非阻塞，不启动后台线程。模块仅提供 TCP/UDP；不提供消息分帧、HTTP、TLS 或可靠 UDP。
 
 ### 接口
 
@@ -346,7 +350,7 @@ Socket 和 idle 注册属于进程内资源，由模块负责关闭和释放；�
 
 ## audio
 
-`import("audio")` 使用 SDL3 在默认设备上播放 WAV 和 Ogg Opus。构建默认包含该模块，可通过 `-Daudio=false` 禁用。路径为 UTF-8。打开时解码整个文件，输入和解码后的音频分别限制为 128 MiB。
+`import audio;` 使用 SDL3 在默认设备上播放 WAV 和 Ogg Opus。构建默认包含该模块，可通过 `-Daudio=false` 禁用。路径为 UTF-8。打开时解码整个文件，输入和解码后的音频分别限制为 128 MiB。
 
 | 接口 | 行为 |
 |---|---|
@@ -360,10 +364,10 @@ Socket 和 idle 注册属于进程内资源，由模块负责关闭和释放；�
 把可调用值赋给声音对象的 `OnPlay`、`OnPaused`、`OnStoped` 或 `OnFinished`。每个回调接收声音对象作为一个实参。赋值 `null` 可清除回调。兼容拼写为 `onPlay` 和 `OnStopped`。显式播放、暂停和停止在状态改变时同步通知。自然结束通过 VM 空闲服务通知，脚本可用 `time.Sleep` 派发。保留声音对象即可保持播放和回调有效。
 
 ```feather
-var audio = import("audio");
-var delegate = import("delegate");
-var time = import("time");
-var stdio = import("stdio");
+import audio;
+import delegate;
+import time;
+import stdio;
 
 def Finished(self, sound) {
     stdio.Console.PrintLine(self);
@@ -384,7 +388,7 @@ def main() {
 
 ### 边界
 
-`render2d` 是独立的可选 Native 模块，全部实现收在 `modules/render2d/`，不属于 VM core，也不向 Feather 的安装头文件暴露渲染接口。脚本通过 `import("render2d")` 显式取得它。模块提供命令式的二维绘制能力，不保存场景树，也不理解背景、立绘、对话框或存档槽位。剧情框架在 Feather 中保存这些状态，并在每帧重新发出绘制命令。
+`render2d` 是独立的可选 Native 模块，全部实现收在 `modules/render2d/`，不属于 VM core，也不向 Feather 的安装头文件暴露渲染接口。脚本通过 `import render2d;` 显式取得它。模块提供命令式的二维绘制能力，不保存场景树，也不理解背景、立绘、对话框或存档槽位。剧情框架在 Feather 中保存这些状态，并在每帧重新发出绘制命令。
 
 标准实现以 SDL3 管理窗口和事件，以 bgfx 提交图形命令。SDL 指针、bgfx handle、View、pipeline、framebuffer 及具体 Vulkan、Direct3D、Metal、OpenGL 对象均不进入脚本接口。
 
@@ -472,10 +476,10 @@ Meson 的 `-Dffi=disabled` 同时移除外部函数运行时、libffi 依赖及 
 
 ## ffi（Windows x64）
 
-`import("ffi")` 加载外部函数绑定模块。调用 `ffi.Bind(库名, 导出名, 返回描述符, 参数描述符...)` 时解析导出并准备固定参数签名。成功时返回可调用对象，失败时返回 Feather Error。裸 DLL 名使用 Windows 默认安全搜索目录；带目录的相对路径按进程工作目录解析。绑定持有 DLL 句柄。
+`import ffi;` 加载外部函数绑定模块。调用 `ffi.Bind(库名, 导出名, 返回描述符, 参数描述符...)` 时解析导出并准备固定参数签名。成功时返回可调用对象，失败时返回 Feather Error。裸 DLL 名使用 Windows 默认安全搜索目录；带目录的相对路径按进程工作目录解析。绑定持有 DLL 句柄。
 
 ```feather
-var ffi = import("ffi");
+import ffi;
 var len = ffi.Bind("kernel32.dll", "lstrlenW", ffi.Int32ByVal, ffi.Str.UTF16);
 var getExitCode = ffi.Bind("kernel32.dll", "GetExitCodeProcess",
     ffi.Int32ByVal, ffi.PointerByVal, ffi.UInt32ByRef);

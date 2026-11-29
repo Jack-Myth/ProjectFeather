@@ -62,10 +62,10 @@ int main() {
             "var position = stdio.IO.Tell(f); "
             "stdio.IO.CloseFile(f); "
             "return data.Get(2) + position; } "
-            "var stdio = import(\"stdio\");");
+            "import stdio;", {}, {{"testPath", "string"}});
         Vm Machine(Program.Program);
         StdIoLibrary ScriptLibrary(Machine, Input, Output);
-        RegisterModuleImport(Machine, "", [&ScriptLibrary](std::string_view, std::string_view Specifier) {
+        RegisterModuleImport(Machine, [&ScriptLibrary](std::string_view, std::string_view Specifier) {
             return Specifier == "stdio" ? ScriptLibrary.GetModule() : Value{};
         });
         auto Path = std::filesystem::temp_directory_path() / "feather-stdio-test.bin";

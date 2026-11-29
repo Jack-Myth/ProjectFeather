@@ -1,3 +1,4 @@
+#include <Feather/Import.hpp>
 #include <Feather/ByteBuffer.hpp>
 #include <Feather/Compiler.hpp>
 #include <Feather/NativeModule.hpp>
@@ -19,13 +20,14 @@ public:
     bool IsCallable() const override { return true; }
     Value Call(const std::vector<Value>& Arguments) override {
         if (Arguments.size() != 1 || Arguments[0].GetType() != ValueType::Number)
-            return Value::FromObject(std::make_shared<ErrorObject>("expected one number"));
+            return Value::Error("expected one number");
         return Value::Number(Arguments[0].AsNumber() * 2);
     }
 };
 
 void CheckReentrantArguments() {
     auto Program = Compile(R"(
+        import host;
         def inner(x) { get_type(x); return x; }
         def outer() { return host.reenter(3, 19, null, "retained"); }
     )");
@@ -39,7 +41,8 @@ void CheckReentrantArguments() {
               "nested native call overwrote outer arguments");
         return Args[1];
     });
-    Machine.SetGlobal("host", Host.Build());
+    auto Api = Host.Build();
+    RegisterModuleImport(Machine, [&](std::string_view, std::string_view) { return Api; });
     Program.Initialize(Machine);
     Check(Machine.Run(Program.Functions.at("outer")).AsNumber() == 19, "reentrant return");
 }

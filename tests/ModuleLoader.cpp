@@ -11,13 +11,13 @@ using namespace Feather;
 int main(int ArgumentCount, char** Arguments) {
     try {
         if (ArgumentCount != 2) throw std::runtime_error("missing entry path");
-        auto Program = Compile("var helper = import(\"./helper.fe\");");
+        auto Program = Compile("import helper from \"./helper.fe\";");
         Feather::Cli::NativeModules Native(std::cin, std::cout);
         Vm Machine(Program.Program);
         auto Loader = std::make_shared<Feather::Cli::ModuleLoader>(
             Machine, std::filesystem::path(Arguments[1]),
             Feather::Cli::ModuleFileKind::Source, Native);
-        Loader->InstallRootImport();
+        Loader->InstallImport();
         auto Result = Program.Initialize(Machine);
         if (Result.IsError()) throw std::runtime_error("module import failed");
         auto Files = Loader->LoadedFiles();

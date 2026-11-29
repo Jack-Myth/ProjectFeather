@@ -44,7 +44,7 @@ test('providers use unsaved module declarations and invalidate changed documents
   assert.ok(hints.some(h => h.label === ': Damageable.Hit'));
 
   base.text = 'export declare def GetExitCodeProcess(process: pointer, byref code: uint32): int32 from "kernel32.dll" as ReadCode;';
-  leaf.text = 'var api = import("./oop-base"); var result = api.ReadCode(null, byref code);';
+  leaf.text = 'import api from "./oop-base"; var result = api.ReadCode(null, byref code);';
   base.version++;
   leaf.version++;
   const foreign = api.provideSignatureHelp(leaf, after('api.ReadCode(null,'));
@@ -78,11 +78,11 @@ test('providers use unsaved module declarations and invalidate changed documents
     fs.writeFileSync(path.join(declarations, 'audio.fdecl'),
       'export class Sound { def Seek(seconds: number): bool {} }\nexport def Open(path: string): Sound {}');
     vscode.workspace.getConfiguration = () => ({ get: () => declarations });
-    leaf.text = 'var stdio = import("stdio"); stdio.Console.PrintLine("hello");';
+    leaf.text = 'import stdio; stdio.Console.PrintLine("hello");';
     leaf.version++;
     assert.ok(api.provideCompletionItems(leaf, after('stdio.Console.')).some(item => item.label === 'PrintLine'));
     assert.equal(api.provideSignatureHelp(leaf, after('PrintLine(')).signatures[0].label, 'static def PrintLine(value: dynamic): void');
-    leaf.text = 'var a = import("audio"); var s = a.Open("test.wav"); s.Seek(1);';
+    leaf.text = 'import a from "audio"; var s = a.Open("test.wav"); s.Seek(1);';
     leaf.version++;
     assert.ok(api.provideCompletionItems(leaf, after('s.')).some(item => item.label === 'Seek'));
     assert.equal(api.provideSignatureHelp(leaf, after('s.Seek(')).signatures[0].label, 'def Seek(seconds: number): bool');

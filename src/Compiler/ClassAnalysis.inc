@@ -14,17 +14,30 @@ class ClassAnalysis {
         std::map<std::string, std::string> Fields;
     };
     using Scope = std::unordered_map<std::string, std::string>;
+    bool NativeDeclarations;
     ProgramAst& Ast;
     Module& Program;
     std::map<std::string, Type> Types;
     std::unordered_map<std::string, FunctionAst*> Functions;
     std::map<std::string, FunctionAst> ImportedFunctions;
     Scope Globals, ImportedValues;
-    std::unordered_set<std::string> ModuleAliases, PublicTypes, TypeAliases;
+    std::unordered_set<std::string> PublicTypes, TypeAliases;
     std::vector<Scope> Scopes;
     std::string ReturnType;
+    // A body with a complete parameter list can determine its own result.
+    struct ReturnInference {
+        std::optional<std::string> Type;
+        bool Ambiguous = false;
+    };
+    ReturnInference* Inferred = nullptr;
+    std::unordered_set<FunctionAst*> AnalyzedFunctions;
     std::size_t Depth = 0;
-    std::vector<std::pair<std::uint32_t, FunctionAst>> Wrappers;
+    struct MethodWrapper {
+        std::uint32_t Id;
+        FunctionAst Body;
+        const FunctionAst* Method;
+    };
+    std::vector<MethodWrapper> Wrappers;
 
     static std::string LiteralType(const Value& Input) {
         switch (Input.GetType()) {
@@ -93,7 +106,7 @@ class ClassAnalysis {
         Return->Children.push_back(std::move(Call));
         Wrapper.Body->Children.push_back(std::move(Return));
         auto Index = Prototype();
-        Wrappers.emplace_back(Index, std::move(Wrapper));
+        Wrappers.push_back({Index, std::move(Wrapper), &Method});
         return Index;
     }
     void Build(Type& T) {
@@ -144,7 +157,9 @@ class ClassAnalysis {
                 if (F->Type == "byte") Default = Value::Byte(0);
                 if (F->Type == "string") Default = Value::String("");
             }
-            auto Name = F->Type.empty() ? (Default.GetType() == ValueType::Null ? "dynamic" : LiteralType(Default)) : F->Type;
+            if (F->Type.empty() && Default.GetType() == ValueType::Null)
+                Fail(F->At, "cannot infer field type for " + F->Name);
+            auto Name = F->Type.empty() ? LiteralType(Default) : F->Type;
             if (!F->Children.empty() && Name != "dynamic" && Name != LiteralType(Default) && !(Default.GetType() == ValueType::Null && (Types.contains(Name) || Name == "ByteBuffer")))
                 Fail(F->At, "field initializer type mismatch");
             T.Fields.emplace(F->Name, Name);
@@ -170,6 +185,13 @@ class ClassAnalysis {
             if (T.Fields.contains(M.Name)) Fail(M.At, "method conflicts with field");
             auto Base = T.Methods.find(M.Name);
             if (M.Override != (Base != T.Methods.end())) Fail(M.At, "invalid or missing override");
+            if (Base != T.Methods.end()) {
+                const auto& Contract = *Base->second.Ast;
+                if (M.ReturnType.empty()) M.ReturnType = Contract.ReturnType;
+                if (M.ParameterTypes.size() == Contract.ParameterTypes.size())
+                    for (std::size_t I = 0; I < M.ParameterTypes.size(); ++I)
+                        if (M.ParameterTypes[I].empty()) M.ParameterTypes[I] = Contract.ParameterTypes[I];
+            }
             if (Base != T.Methods.end() && (Base->second.Ast->Static || !SameSignature(*Base->second.Ast, M)))
                 Fail(M.At, "override signature mismatch");
             if (std::find(M.Parameters.begin(), M.Parameters.end(), "this") != M.Parameters.end())
@@ -211,24 +233,31 @@ class ClassAnalysis {
     void Check(const Token& At, const std::string& Expected, const std::string& Actual) {
         if (!Assignable(Expected, Actual)) Fail(At, "expected " + Expected + ", got " + Actual);
     }
-    std::string Lookup(const std::string& Name) const {
+    std::string Lookup(const std::string& Name) {
         for (auto S = Scopes.rbegin(); S != Scopes.rend(); ++S)
             if (auto It = S->find(Name); It != S->end()) return It->second;
         if (auto It = Globals.find(Name); It != Globals.end()) return It->second;
         if (Types.contains(Name)) return "#" + Name;
-        if (auto It = Functions.find(Name); It != Functions.end()) return Signature(*It->second);
+        if (auto It = Functions.find(Name); It != Functions.end()) {
+            auto& Function = *It->second;
+            if (Function.ReturnType.empty() && std::none_of(Function.ParameterTypes.begin(), Function.ParameterTypes.end(),
+                [](const auto& P) { return P.empty(); })) AnalyzeNamed(Function);
+            return Signature(Function);
+        }
         return {};
     }
     static std::string Signature(const FunctionAst& F) {
-        if (!Typed(F) || !F.RestType.empty()) return {};
+        if (F.ReturnType.empty() || !F.RestType.empty() ||
+            std::any_of(F.ParameterTypes.begin(), F.ParameterTypes.end(), [](const auto& P){ return P.empty(); }))
+            return {};
         FunctionType Type;
         for (std::size_t I = 0; I < F.Parameters.size(); ++I) {
-            auto P = F.ParameterTypes[I].empty() ? "dynamic" : F.ParameterTypes[I];
+            auto& P = F.ParameterTypes[I];
             bool Ref = F.ReferenceParameters.contains(F.Parameters[I]) ||
                 (I < F.AbiParameters.size() && F.AbiParameters[I].starts_with("byref "));
             Type.Parameters.push_back(Ref ? "byref " + P : P);
         }
-        Type.Result = F.ReturnType.empty() ? "dynamic" : F.ReturnType;
+        Type.Result = F.ReturnType;
         return Type.Text();
     }
     std::string CallSignature(Node& Call, const std::string& Name) {
@@ -256,7 +285,7 @@ class ClassAnalysis {
         if (Foreign::IsCallback(Name) || Name == "pointer") return;
 #endif
         if (Name.empty() || Name == "dynamic" || Name == "number" || Name == "byte" ||
-            Name == "Error" || Name == "string" || Name == "ByteBuffer" || Name == "bool" || Types.contains(Name) || (AllowVoid && Name == "void")) return;
+            Name == "Error" || Name == "Array" || Name == "string" || Name == "ByteBuffer" || Name == "bool" || Types.contains(Name) || (AllowVoid && Name == "void")) return;
         Fail(At, "unknown type " + Name);
     }
     static bool Typed(const FunctionAst& F) {
@@ -280,8 +309,8 @@ class ClassAnalysis {
                     Fail(Arg.At, "byref requires a variable of type " + Method.ParameterTypes[I]);
                 Arg.CheckedRef = true;
             }
-            auto Actual = Analyze(Arg);
             auto& Expected = I < Method.Parameters.size() ? Method.ParameterTypes[I] : Method.RestType;
+            auto Actual = AnalyzeAs(Arg, Expected);
             bool WidensByte = Method.NativeParameters && !Arg.ByRef && Expected == "number" && Actual == "byte";
             if (!WidensByte && !(Actual == "null" && (Abi == "utf8z" || Abi == "utf16z")))
                 Check(Arg.At, Expected, Actual);
@@ -313,6 +342,21 @@ class ClassAnalysis {
         for (std::size_t I = 1; I < N.Children.size(); ++I) Analyze(*N.Children[I]);
         return {};
     }
+    std::string AnalyzeAs(Node& N, const std::string& Expected) {
+        if (N.Kind == NodeKind::AnonymousFunction && Expected.starts_with("(")) {
+            auto Contract = FunctionType::Parse(Expected);
+            auto& F = *N.Function;
+            if (F.Parameters.size() != Contract.Parameters.size()) Fail(N.At, "callback parameter count mismatch");
+            for (std::size_t I = 0; I < F.Parameters.size(); ++I) {
+                const auto& P = Contract.Parameters[I];
+                if (P.starts_with("byref ") != F.ReferenceParameters.contains(F.Parameters[I]))
+                    Fail(N.At, "callback byref parameter mismatch");
+                if (F.ParameterTypes[I].empty()) F.ParameterTypes[I] = P.starts_with("byref ") ? P.substr(6) : P;
+            }
+            if (F.ReturnType.empty()) F.ReturnType = Contract.Result;
+        }
+        return Analyze(N);
+    }
     std::string Analyze(Node& N, bool Writing = false) {
         DepthGuard Guard(Depth, N.At);
         if (N.Kind == NodeKind::Literal) return LiteralType(N.Literal);
@@ -320,7 +364,16 @@ class ClassAnalysis {
             if (N.Name == "this" && Lookup("this").empty()) Fail(N.At, "this requires an instance method");
             if (TypeAliases.contains(N.Name) && !std::any_of(Scopes.begin(), Scopes.end(), [&](const auto& S) { return S.contains(N.Name); }))
                 Fail(N.At, "type alias used as a value: " + N.Name);
-            return Lookup(N.Name);
+            auto Type = Lookup(N.Name);
+            if (!Type.empty() || Globals.contains(N.Name) || Functions.contains(N.Name) ||
+                std::any_of(Scopes.begin(), Scopes.end(), [&](const auto& S){ return S.contains(N.Name); }))
+                return Type;
+            if (N.Name == "array" || N.Name == "get_type" || N.Name == "ByteBuffer" || N.Name == "Error")
+                return Type;
+            if (N.Name == "__quick_operator_hash" || N.Name == "__quick_operator_dollar" ||
+                N.Name == "__quick_operator_ampersand" || N.Name == "__quick_operator_right_angle_bucket")
+                return "(string)->void";
+            Fail(N.At, "undeclared name: " + N.Name);
         }
         if (N.Kind == NodeKind::Cast) {
             if (N.Type == "dynamic") Fail(N.At, "as requires a concrete type or interface");
@@ -335,7 +388,9 @@ class ClassAnalysis {
             if (N.Name == "this" || N.Name == "dynamic" || Types.contains(N.Name)) Fail(N.At, "reserved variable name");
             ValidateType(N.At, N.Type);
             std::string Actual;
-            if (!N.Children.empty()) Actual = Analyze(*N.Children[0]);
+            if (!N.Children.empty()) Actual = AnalyzeAs(*N.Children[0], N.Type);
+            if (N.Type.empty() && (N.Children.empty() || Actual == "null"))
+                Fail(N.At, "cannot infer variable type for " + N.Name);
             if (!N.Type.empty() && N.Children.empty() && N.Type != "dynamic" && !Types.contains(N.Type)) {
                 auto Init = Make(NodeKind::Literal, N.At);
                 if (N.Type == "bool") Init->Literal = Value::Bool(false);
@@ -346,7 +401,7 @@ class ClassAnalysis {
                 Actual = N.Type;
                 N.Children.push_back(std::move(Init));
             }
-            if (Scopes.empty() && ModuleAliases.contains(N.Name)) Actual = "module:" + N.Name;
+            if (!N.Children.empty() && N.Children[0]->Kind == NodeKind::Import) Actual = "module:" + N.Name;
             Check(N.At, N.Type, Actual);
             if (!N.Children.empty() && !N.Type.empty() && N.Type != "dynamic" &&
                 (Actual.empty() || (N.Type.starts_with("callback(") && N.Type != Actual)))
@@ -373,7 +428,13 @@ class ClassAnalysis {
             return {};
         }
         if (N.Kind == NodeKind::Return) {
-            Check(N.At, ReturnType, N.Children.empty() ? "void" : Analyze(*N.Children[0]));
+            auto Actual = N.Children.empty() ? std::string("void") : AnalyzeAs(*N.Children[0], ReturnType);
+            Check(N.At, ReturnType, Actual);
+            if (Inferred) {
+                if (Actual.empty() || Actual == "null") Inferred->Ambiguous = true;
+                else if (!Inferred->Type) Inferred->Type = Actual;
+                else if (!SameType(*Inferred->Type, Actual)) Inferred->Ambiguous = true;
+            }
             return {};
         }
         if (N.Kind == NodeKind::Assign) {
@@ -381,7 +442,7 @@ class ClassAnalysis {
             auto Target = Analyze(Left, true);
             if ((Left.Kind != NodeKind::Name && Left.Kind != NodeKind::Member) || Left.Name == "this" || Target.starts_with("#") || Target.starts_with("module:"))
                 Fail(Left.At, "invalid assignment target");
-            auto Value = Analyze(*N.Children[1]);
+            auto Value = AnalyzeAs(*N.Children[1], Target);
             Check(N.At, Target, Value);
             if ((Value.empty() || (Target.starts_with("callback(") && Value != Target)) && !Target.empty() && Target != "dynamic" && !Target.starts_with("&"))
                 N.Children[1]->RequiredType = Target;
@@ -391,9 +452,6 @@ class ClassAnalysis {
         if (Call && N.Children[0]->Kind == NodeKind::Name) {
             auto& Name = N.Children[0]->Name;
             auto Target = Lookup(Name);
-            if (Name == "import" && N.Children.size() == 2 && N.Children[1]->Kind != NodeKind::Literal) {
-                Analyze(*N.Children[1]); return "dynamic";
-            }
             if (Target.starts_with("#")) {
                 auto& T = Types.at(Target.substr(1));
                 if (T.Ast->NativeModule || T.Ast->Interface || N.Children.size() != 1) Fail(N.At, "invalid constructor call");
@@ -530,6 +588,7 @@ class ClassAnalysis {
             if (Target.starts_with("callback(")) Fail(N.At, "native callback addresses can only be called by native code");
             if (Target.starts_with("(")) return CallSignature(N, Target);
             if (Target == "dynamic" || Target.starts_with("&")) Fail(N.At, "explicit cast or Invoke required");
+            if (!Target.empty()) Fail(N.At, "value is not callable");
             for (std::size_t I = 1; I < N.Children.size(); ++I) Analyze(*N.Children[I]);
             return {};
         }
@@ -546,14 +605,34 @@ class ClassAnalysis {
             auto Right = N.Children.size() == 2 ? Analyze(*N.Children[1]) : Left;
             if (Left == "dynamic" || Right == "dynamic") Fail(N.At, "cast dynamic before applying an operator");
             if (N.Operator == TokenKind::Equal || N.Operator == TokenKind::NotEqual || N.Operator == TokenKind::Less) return "bool";
-            if (Left == "number" && Right == "number") return "number";
+            if ((Left == "number" || Left == "byte") && (Right == "number" || Right == "byte")) return "number";
             if (N.Operator == TokenKind::Plus && Left == "string" && Right == "string") return "string";
             return {};
         }
         for (auto& Child : N.Children) Analyze(*Child);
         return N.Kind == NodeKind::Byte ? "byte" : "";
     }
+    static bool EndsInReturn(const Node& N) {
+        if (N.Kind == NodeKind::Return || N.Kind == NodeKind::Throw) return true;
+        if (N.Kind == NodeKind::Block) return !N.Children.empty() && EndsInReturn(*N.Children.back());
+        if (N.Kind == NodeKind::If) return N.Children.size() == 3 && EndsInReturn(*N.Children[1]) && EndsInReturn(*N.Children[2]);
+        if (N.Kind == NodeKind::Try) return EndsInReturn(*N.Children[0]) && EndsInReturn(*N.Children[1]);
+        return false;
+    }
+    void AnalyzeNamed(FunctionAst& F) {
+        if (!AnalyzedFunctions.insert(&F).second) return;
+        auto SavedScopes = std::exchange(Scopes, {});
+        auto SavedReturn = std::move(ReturnType);
+        Body(F);
+        ReturnType = std::move(SavedReturn);
+        Scopes = std::move(SavedScopes);
+    }
     void Body(FunctionAst& F) {
+        ReturnInference Result;
+        auto* Enclosing = Inferred;
+        Inferred = !NativeDeclarations && F.ReturnType.empty() &&
+            std::all_of(F.ParameterTypes.begin(), F.ParameterTypes.end(), [](const auto& P){ return !P.empty(); })
+            ? &Result : nullptr;
         ValidateType(F.At, F.ReturnType, true);
         ValidateType(F.At, F.RestType);
         for (std::size_t I = 0; I < F.ParameterTypes.size(); ++I) {
@@ -565,20 +644,20 @@ class ClassAnalysis {
         for (std::size_t I = 0; I < F.Parameters.size(); ++I) Scopes.back()[F.Parameters[I]] = F.ParameterTypes[I];
         Analyze(*F.Body);
         Scopes.pop_back();
+        if (Inferred && !Result.Ambiguous && Result.Type && EndsInReturn(*F.Body))
+            F.ReturnType = *Result.Type;
+        Inferred = Enclosing;
     }
 public:
-    ClassAnalysis(ProgramAst& Ast, Module& Program) : Ast(Ast), Program(Program) {}
+    ClassAnalysis(ProgramAst& Ast, Module& Program, bool NativeDeclarations)
+        : NativeDeclarations(NativeDeclarations), Ast(Ast), Program(Program) {}
     void Import(const DeclarationResolver& Resolve) {
         for (auto& S : Ast.Statements) {
             if (S->Kind != NodeKind::Var || S->Children.empty()) continue;
-            const auto& Call = *S->Children[0];
-            if (Call.Kind != NodeKind::Call || Call.Children.size() != 2 ||
-                Call.Children[0]->Kind != NodeKind::Name || Call.Children[0]->Name != "import") continue;
-            const auto& Path = *Call.Children[1];
-            if (Path.Kind != NodeKind::Literal || Path.Literal.GetType() != ValueType::String) continue;
-            auto Dependency = Resolve(Path.Literal.AsString());
+            const auto& Import = *S->Children[0];
+            if (Import.Kind != NodeKind::Import) continue;
+            auto Dependency = Resolve(Import.Name);
             if (!Dependency) continue;
-            ModuleAliases.insert(S->Name);
             auto Fingerprint = Module::Fingerprint(SerializeProgram(*Dependency));
             const auto& Module = *Dependency->Program;
             auto Qualify = [&](const std::string& Name) {
@@ -620,7 +699,7 @@ public:
                 C.At = S->At; C.At.Text = S->Name + "." + T.Name; C.Interface = T.Interface;
                 C.NativeModule = T.NativeModule;
                 C.Alias = S->Name; C.ImportedName = T.Name; C.Fingerprint = Fingerprint;
-                auto Origin = FileModulePath::FromUtf8(Path.Literal.AsString());
+                auto Origin = FileModulePath::FromUtf8(Import.Name);
                 if (!T.NativeModule && !T.DefinitionPath.empty()) Origin = Origin.parent_path() / FileModulePath::FromUtf8(T.DefinitionPath);
                 if (Origin.extension() == ".fe" || Origin.extension() == ".fbc") Origin.replace_extension();
                 C.DefinitionPath = FileModulePath::ToUtf8(Origin.lexically_normal());
@@ -654,7 +733,7 @@ public:
             }
         }
     }
-    void Run(ConstantIndices& Indices) {
+    void Run(ConstantIndices& Indices, const GlobalDeclarations& HostGlobals) {
         for (const auto& Name : Ast.QualifiedTypeReferences)
             if (!PublicTypes.contains(Name.Text)) Fail(Name, "type is not exported: " + Name.Text);
         for (auto& C : Ast.Classes) {
@@ -663,7 +742,7 @@ public:
             Program.Classes.push_back({C.At.Text, C.Interface});
         }
         for (auto& C : Ast.Classes) {
-            if (C.At.Text == "Error" || C.At.Text == "ByteBuffer" || C.At.Text == "this" || C.At.Text == "pointer" || C.At.Text == "dynamic" || C.At.Text == "number" ||
+            if (C.At.Text == "Array" || C.At.Text == "Error" || C.At.Text == "ByteBuffer" || C.At.Text == "this" || C.At.Text == "pointer" || C.At.Text == "dynamic" || C.At.Text == "number" ||
                 C.At.Text == "string" || C.At.Text == "bool" || C.At.Text == "void") Fail(C.At, "reserved type name");
             for (auto& F : C.Fields) ValidateType(F->At, F->Type);
             for (auto& M : C.Methods) {
@@ -675,10 +754,27 @@ public:
             ValidateType(Name, Type, true);
             TypeAliases.insert(Name.Text);
         }
+        for (const auto& [Name, Type] : HostGlobals) {
+            Token At{TokenKind::Name, Name, 0, 1, 1};
+            if (Name.empty() || Type.empty()) Fail(At, "empty host global declaration");
+            auto Tokens = Lexer(Name).Scan();
+            if (Tokens.size() != 2 || Tokens[0].Kind != TokenKind::Name || Tokens[0].Text != Name)
+                Fail(At, "invalid host global name: " + Name);
+            ValidateType(At, Type);
+            if (Type.starts_with("(") && FunctionType::Parse(Type).Text() != Type)
+                Fail(At, "invalid host function signature: " + Type);
+            if (Types.contains(Name) || TypeAliases.contains(Name) ||
+                std::any_of(Ast.Functions.begin(), Ast.Functions.end(), [&](const auto& F){ return F.Name == Name; }) ||
+                std::any_of(Ast.Statements.begin(), Ast.Statements.end(), [&](const auto& S){ return S->Kind == NodeKind::Var && S->Name == Name; }))
+                Fail(At, "host global conflicts with declaration: " + Name);
+            Globals.emplace(Name, Type);
+        }
         for (auto& [_, T] : Types) Build(T);
         for (auto& F : Ast.Functions) Functions[F.Name] = &F;
+        for (auto& S : Ast.Statements)
+            if (S->Kind == NodeKind::Var) Globals.emplace(S->Name, S->Type);
         for (auto& S : Ast.Statements) Analyze(*S);
-        for (auto& F : Ast.Functions) Body(F);
+        for (auto& F : Ast.Functions) AnalyzeNamed(F);
         for (auto& C : Ast.Classes) {
             if (C.Interface) continue;
             for (auto& M : C.Methods) {
@@ -700,7 +796,9 @@ public:
                 Emitter::CompileFunction(Program, Indices, M, *Program.Constants[Id].Function);
             }
         }
-        for (auto& [Id, Wrapper] : Wrappers)
+        for (auto& [Id, Wrapper, Method] : Wrappers) {
+            Wrapper.ReturnType = Method->ReturnType;
             Emitter::CompileFunction(Program, Indices, Wrapper, *Program.Constants[Id].Function);
+        }
     }
 };

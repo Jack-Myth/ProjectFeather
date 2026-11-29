@@ -1,8 +1,10 @@
-var vm = import("vm");
+import otherVm from "vm";
+import stdio;
+import vm;
 var count = 0;
 var code = @(context) { count = count + 1; context.value = context.value + 1; return context.value; };
 def main() {
-    if (vm != import("vm")) { return byte(-1); }
+    if (vm != otherVm) { return byte(-1); }
     if (get_type(code) != "Function") { return byte(-1); }
     {
         var caught = false;
@@ -18,11 +20,7 @@ def main() {
     var paths = array();
     if (vm.SetModulePaths(paths) != true) { return byte(-1); }
     if (vm.GetModulePaths().Length != 0) { return byte(-1); }
-    {
-        var caught = false;
-        try { import("stdio"); } catch (err) { caught = true; }
-        if (caught == false) { return byte(-1); }
-    }
+
     if (get_type(paths) != "Array") { return byte(-1); }
     {
         var caught = false;
@@ -85,7 +83,6 @@ def main() {
     }
     if (vm.GetModulePaths().Length != 0) { return byte(-1); }
     if (vm.SetModulePaths(defaults) != true) { return byte(-1); }
-    var stdio = import("stdio");
     if (get_type(stdio) != "NativeObject") { return byte(-1); }
     if (count != 0) { return byte(-1); }
     var state = object(); state.value = 40;

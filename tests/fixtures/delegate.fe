@@ -1,5 +1,5 @@
-var delegate = import("delegate");
-var vm = import("vm");
+import delegate;
+import vm;
 
 def Validate(self, context = null) {
     if (self.Name != "receiver") { return false; }

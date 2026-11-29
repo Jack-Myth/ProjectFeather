@@ -110,7 +110,7 @@ int main() {
         auto Decl = CompileNativeDeclarations(Registry.Declaration().Describe());
         auto Resolve = [&](std::string_view) -> std::optional<CompiledProgram> { return Decl; };
         auto Program = Compile(R"(
-            var r = import("render2d");
+            import r from "render2d";
             def mouseX(e: r.EventBase): number {
                 var mouse = e as r.MouseEvent;
                 return mouse.X;
@@ -121,7 +121,7 @@ int main() {
             }
         )", Resolve);
         bool RejectedBaseField = false;
-        try { Compile("var r = import(\"render2d\"); def bad(c: r.RenderContext) { return r.PollEvent(c).X; }", Resolve); }
+        try { Compile("import r from \"render2d\"; def bad(c: r.RenderContext) { return r.PollEvent(c).X; }", Resolve); }
         catch (const std::exception&) { RejectedBaseField = true; }
         Check(RejectedBaseField, "base event exposed a mouse-only field");
         Vm Machine(Program.Program);

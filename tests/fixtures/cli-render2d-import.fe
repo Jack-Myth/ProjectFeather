@@ -1,4 +1,4 @@
-var render2d = import("render2d");
+import render2d;
 
 def main() {
     if (get_type(render2d.IsOpen) != "NativeObject") { return byte(-1); }

@@ -38,7 +38,7 @@ meson test -C build/release --benchmark --verbose runtime
 把以下内容保存为 UTF-8 的 `hello.fe`。
 
 ```feather
-var stdio = import("stdio");
+import stdio;
 
 def main() {
     stdio.Console.PrintLine("Hello, Feather!");

@@ -20,11 +20,10 @@ public:
     bool IsCallable() const override { return true; }
     Value Call(const std::vector<Value>& Arguments) override {
         if (Arguments.size() != 1 || Arguments[0].GetType() != ValueType::Number)
-            return Value::FromObject(std::make_shared<ErrorObject>("proxy expects one number"));
+            return Value::Error("proxy expects one number");
         auto Result = Child->Run(Entry, Arguments);
         if (Result.GetType() == ValueType::Object)
-            return Value::FromObject(std::make_shared<ErrorObject>(
-                "proxy cannot transfer child VM objects"));
+            return Value::Error("proxy cannot transfer child VM objects");
         return Result;
     }
 private:
@@ -40,7 +39,7 @@ public:
     Value GetMember(const Value& Key) override {
         if (Key.GetType() == ValueType::String && Key.AsString() == "multiply")
             return Value::FromObject(Multiply);
-        return Value::FromObject(std::make_shared<ErrorObject>("unknown export"));
+        return Value::Error("unknown export");
     }
 private:
     std::shared_ptr<FunctionProxy> Multiply;
@@ -64,6 +63,21 @@ private:
 
 int main() {
     try {
+        GlobalDeclarations Globals{{"scale", "(number)->number"}, {"factor", "number"}};
+        auto Declared = Compile("def main(): number { return scale(factor); }", {}, Globals);
+        for (auto Program : {Declared, DeserializeProgram(SerializeProgram(Declared))}) {
+            Vm Machine(Program.Program);
+            Machine.SetGlobal("factor", Value::Number(7));
+            Machine.RegisterNativeFunction("scale", std::make_shared<ReturnValue>(Machine, Value::Number(14)));
+            Program.Initialize(Machine);
+            Check(Machine.Run(Program.Functions.at("main")).AsNumber() == 14, "declared host global failed");
+        }
+        for (auto Bad : {"def main() { scael(2); }", "def main() { scale(true); }", "def main(): string { return scale(2); }",
+                         "var factor = 4;"}) {
+            bool Rejected = false;
+            try { Compile(Bad, {}, Globals); } catch (const std::runtime_error&) { Rejected = true; }
+            Check(Rejected, "host declaration was ignored");
+        }
         auto ChildProgram = Compile("var factor = 6; def multiply(x) { return factor * x; }");
         auto Child = std::make_shared<Vm>(ChildProgram.Program);
         (void)ChildProgram.Initialize(*Child);
@@ -71,42 +85,75 @@ int main() {
             std::make_shared<FunctionProxy>(Child, ChildProgram.Functions.at("multiply")));
 
         auto ParentProgram = Compile(
-            "var math = import(\"math\"); def main() { return math.multiply(7); }");
+            "import math; def main() { return math.multiply(7); }");
         Vm Parent(ParentProgram.Program);
         int Calls = 0;
-        RegisterModuleImport(Parent, "", [&](std::string_view, std::string_view Specifier) -> Value {
+        RegisterModuleImport(Parent, [&](std::string_view, std::string_view Specifier) -> Value {
             ++Calls;
             if (Specifier == "math") return Value::FromObject(Proxy);
-            return Value::FromObject(std::make_shared<ErrorObject>("unknown module"));
+            return Value::Error("unknown module");
         });
         (void)ParentProgram.Initialize(Parent);
         Check(Calls == 1 && Parent.Run(ParentProgram.Functions.at("main")).AsNumber() == 42,
               "host Feather module proxy failed");
 
-        auto BadProgram = Compile("def bad() { return import(7); }");
-        Vm Bad(BadProgram.Program);
-        RegisterModuleImport(Bad, "", [](std::string_view, std::string_view) -> Value { return {}; });
-        (void)BadProgram.Initialize(Bad);
-        Check(Bad.Run(BadProgram.Functions.at("bad")).IsError(),
-              "invalid import argument did not return Error");
+        for (auto Bad : {"var f = import;", "var m = import(7);", "import X from spec;", "import X; import X;", "def #() {}", "Import(\"chosen\");"}) {
+            bool Rejected = false;
+            try { Compile(Bad); } catch (const std::runtime_error&) { Rejected = true; }
+            Check(Rejected, "invalid import compiled");
+        }
+        auto Custom = Compile("import OtherVm from \"vm\"; import regular; def Import(x: number): number { return x + 1; } def direct(): number { return Import(41); }");
+        Vm CustomVm(Custom.Program);
+        Check(CustomVm.GetGlobal("#").AsNativeObject()->IsCallable(), "missing internal import function");
+        std::vector<std::string> Paths;
+        RegisterModuleImport(CustomVm, [&](std::string_view, std::string_view Path) {
+            Paths.emplace_back(Path);
+            return Value::Number(1);
+        });
+        Check(!Custom.Initialize(CustomVm).IsError() && Paths == std::vector<std::string>{"vm", "regular"} &&
+              CustomVm.GetGlobal("OtherVm").AsNumber() == 1 && CustomVm.GetGlobal("regular").AsNumber() == 1, "host import policy or source order changed");
 
-        auto ForeignProgram = Compile("def probe() { return import(\"other\"); }");
+        auto DirectResult = CustomVm.Run(Custom.Functions.at("direct"));
+        Check(DirectResult.AsNumber() == 42 && Paths.size() == 2, "user-defined Import collided with module import");
+        auto Exports = Compile("export def twice(x: number): number { return x + x; }");
+        int Resolutions = 0;
+        auto Resolve = [&](std::string_view Path) -> std::optional<CompiledProgram> {
+            Check(Path == "host/math", "declaration resolver received the alias");
+            ++Resolutions;
+            return Exports;
+        };
+        auto Consumer = Compile("import M from \"host/math\"; def use(): number { return M.twice(3); }", Resolve);
+        Check(Resolutions == 1, "compiler did not resolve module declarations");
+        bool WrongArgument = false;
+        try { Compile("import M from \"host/math\"; def use() { return M.twice(false); }", Resolve); }
+        catch (const std::runtime_error&) { WrongArgument = true; }
+        Check(WrongArgument, "imported function signature was ignored");
+        auto Bytecode = DeserializeProgram(SerializeProgram(Consumer));
+        Vm Unbound(Bytecode.Program);
+        Check(Bytecode.Initialize(Unbound).IsError(), "import succeeded without a host implementation");
+
+        auto Missing = Compile("import App from \"missing/module\";");
+        Vm MissingVm(Missing.Program);
+        RegisterModuleImport(MissingVm, [](std::string_view Caller, std::string_view Path) {
+            Check(Caller.empty() && Path == "missing/module", "import specifier changed");
+            return Value::Error("module unavailable");
+        });
+        Check(Missing.Initialize(MissingVm).IsError(), "failed import did not stop initialization");
+        auto ForeignProgram = Compile("import other; def probe() { return other; }");
         Vm Foreign(ForeignProgram.Program);
         (void)ForeignProgram.Initialize(Foreign);
         auto ForeignScript = Foreign.CreateScriptObject();
         Vm Guarded(ForeignProgram.Program);
-        RegisterModuleImport(Guarded, "", [&](std::string_view, std::string_view) -> Value {
+        RegisterModuleImport(Guarded, [&](std::string_view, std::string_view) -> Value {
             auto Result = Value::FromScript(ForeignScript);
-            Guarded.ValidateOwnedValue(Result);
             return Result;
         });
-        (void)ForeignProgram.Initialize(Guarded);
         bool ForeignRejected = false;
         try { Guarded.ValidateOwnedValue(Foreign.GetGlobal("probe")); }
         catch (const std::invalid_argument&) { ForeignRejected = true; }
         Check(ForeignRejected, "host validation accepted a foreign function");
 
-        auto NativeProgram = Compile("def probe() { return foreign(); }");
+        auto NativeProgram = Compile("def probe() { return foreign(); }", {}, {{"foreign", "()->dynamic"}});
         Vm NativeGuarded(NativeProgram.Program);
         NativeGuarded.RegisterNativeFunction("foreign",
             std::make_shared<ReturnValue>(NativeGuarded, Value::FromScript(ForeignScript)));
@@ -115,7 +162,7 @@ int main() {
         try { (void)NativeGuarded.Run(NativeProgram.Functions.at("probe")); }
         catch (const std::invalid_argument&) { NativeReturnRejected = true; }
         Check(NativeReturnRejected, "foreign native return entered another VM");
-        try { (void)Guarded.Run(ForeignProgram.Functions.at("probe")); }
+        try { (void)ForeignProgram.Initialize(Guarded); }
         catch (const std::invalid_argument&) {
             std::cout << "Import tests passed\n";
             return 0;

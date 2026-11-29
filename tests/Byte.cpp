@@ -101,8 +101,8 @@ int main(int Argc, char** Argv) {
         Loaded.Initialize(Machine);
         Check(Machine.Run(Loaded.Functions.at("main")).AsByte() == 255, "assignment/field/index/call");
         Check(Machine.Run(Loaded.Functions.at("pass")).AsByte() == 128, "byte default round-trip");
-        auto Compact = Compile("def f(x = byte(1)) { return x; }");
-        auto Wide = Compile("def f(x = 1) { return x; }");
+        auto Compact = Compile("def f(x: dynamic = byte(1)): dynamic { return x; }");
+        auto Wide = Compile("def f(x: dynamic = 1): dynamic { return x; }");
         Check(SerializeProgram(Wide).size() == SerializeProgram(Compact).size() + 7,
               "serialized byte default is not one byte");
         auto NumberConstant = Compile("");

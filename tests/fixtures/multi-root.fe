@@ -1,10 +1,10 @@
-var math = import("./math");
-var mathAgain = import("./math.fe");
-var util = import("./util");
-var helper = import("helper");
-var stdio = import("stdio");
-var time = import("time");
-var text = import("text");
+import math from "./math";
+import mathAgain from "./math.fe";
+import util from "./util";
+import helper;
+import stdio;
+import time;
+import text;
 
 def main() {
     if (text.Length("a雪") != 2) { return 1 + "native text length"; }
@@ -20,16 +20,8 @@ def main() {
     if (math.Sum(7) != 13) { return 1 + "relative module"; }
     if (util.answer != 6) { return 1 + "module export"; }
     if (helper.Value() != 42) { return 1 + "bare module search"; }
-    {
-        var caught = false;
-        try { import("math"); } catch (err) { caught = true; }
-        if (caught == false) { return 1 + "bare import used entry directory"; }
-    }
-    {
-        var caught = false;
-        try { Console; } catch (err) { caught = true; }
-        if (caught == false) { return 1 + "unexpected global Console"; }
-    }
+
+
     if (stdio.Console.PrintLine("stdio ready") != null) { return 1 + "native stdio"; }
     var clock: time.Clock = time.CreateClock();
     var opaque: dynamic = clock;

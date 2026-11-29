@@ -1,6 +1,6 @@
 'use strict';
 
-const primitives = ['number', 'byte', 'bool', 'string', 'dynamic', 'void', 'pointer', 'ByteBuffer'];
+const primitives = ['number', 'byte', 'bool', 'string', 'dynamic', 'void', 'pointer', 'ByteBuffer', 'Array', 'Error'];
 const abiTypes = ['int8', 'uint8', 'int16', 'uint16', 'int32', 'uint32', 'float32', 'float64', 'intptr', 'pointer'];
 const identifier = /^[A-Za-z_]\w*$/;
 
@@ -67,7 +67,12 @@ function indexSource(source) {
       current = bodies.get(i) || scope(current, tokens[i].end, tokens[tokens[i].pair]?.start ?? source.length + 1);
       scopes.push(current);
     } else if (w === '}') current = current.parent || root;
-    else if (w === 'type' && current === root && identifier.test(word(i + 1) || '') && word(i + 2) === '=') {
+    else if (w === 'import' && current === root && identifier.test(word(i + 1) || '')) {
+      const binding = declare(i + 1, 'variable');
+      if (word(i + 2) === 'from') {
+        try { binding.path = JSON.parse(word(i + 3)); } catch { }
+      } else binding.path = binding.name;
+    } else if (w === 'type' && current === root && identifier.test(word(i + 1) || '') && word(i + 2) === '=') {
       const rhs = parseType(i + 3);
       if (rhs) {
         const alias = declare(i + 1, 'type');
@@ -98,9 +103,6 @@ function indexSource(source) {
         if (word(j) === ':') { const annotation = parseType(j + 1); s.type = annotation?.text; j = annotation?.end ?? j + 1; }
         if (word(j) === '=') {
           const first = j + 1;
-          if (word(first) === 'import' && word(first + 1) === '(' && word(first + 3) === ')') {
-            try { s.path = JSON.parse(word(first + 2)); } catch { }
-          }
           for (j = first; j < tokens.length && ![';', '}', 'var', 'def'].includes(word(j)); j++) {
             if (tokens[j].pair > j) j = tokens[j].pair;
           }

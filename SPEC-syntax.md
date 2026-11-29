@@ -60,13 +60,13 @@ def Example(): number {
 - 使用 `ClassName()` 创建实例。第一版提供无参构造和字面量字段初始化。基础类型字段默认分别为零、空字符串或 false，类和接口引用可以为 null。实例字段在类声明中确定。
 - 实例调用自动提供 `this`。保存方法时使用 `ClassName.Method`，通过 `ref.Invoke(receiver, ...)` 调用。引用保留虚派发。静态方法按普通函数调用。
 - 参数、字段、局部变量和返回值接受类型标注。显式标注 `dynamic` 的值使用 `as` 检查类型后才能访问成员。
-- 模块可以 `export class` 或 `export interface`。例如顶层声明 `var combat = import("./combat");` 后可以写 `class Boss extend combat.Enemy`，或在形参位置写 `target: combat.Damageable`。CLI 从相对路径读取源码或字节码声明；顶层初始化按运行时导入顺序执行。嵌入宿主可以向 `Compile` 提供声明解析器。运行时路径表达式导入的类型为 `dynamic`。
+- 模块可以 `export class` 或 `export interface`。例如顶层声明 `import combat from "./combat";` 后可以写 `class Boss extend combat.Enemy`，或在形参位置写 `target: combat.Damageable`。CLI 从相对路径读取源码或字节码声明；顶层初始化按运行时导入顺序执行。嵌入宿主可以向 `Compile` 提供声明解析器。
 
 ## 词法
 
 - 空格、制表符和换行分隔 token；词法器扫描时跳过 `//` 至行尾的注释，不存在先对整个源码删注释的独立预处理步骤。
 - 标识符：`[A-Za-z_][A-Za-z0-9_]*`；保留字为 `def var export return if else while break continue null true false object byte class interface extend implement this override static as dynamic`。
-- `import` 是普通标识符和宿主注册的全局函数名，不属于保留字；编译器不解析依赖。契约见 [SPEC-modules.md](SPEC-modules.md#导入)。
+- `import Name;` 等价于 `import Name from "Name";`。导入是顶层声明，模块路径必须是字符串字面量。别名在当前文件内可见。
 - 数字：十进制 `DIGIT+ ('.' DIGIT+)? ([eE] [+-]? DIGIT+)?`，无符号；负号为一元运算。词法阶段拒绝超出有限 double 范围的字面量。
 - 双引号字符串；支持 `\\`、`\"`、`\n`、`\r`、`\t`，其他反斜线转义报错。原始换行不得出现在字符串中；解码后的字节必须是合法 UTF-8。
 - 普通语句以及 `break`/`continue` 以分号结束；块语句、函数声明、`if`/`while` 和快捷行后不加分号。

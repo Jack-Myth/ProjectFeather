@@ -1,3 +1,4 @@
+#include <Feather/Import.hpp>
 #include <Feather/Compiler.hpp>
 #include <iostream>
 #include <stdexcept>
@@ -79,6 +80,7 @@ int main() {
         gc.Initialize(gcVm);
         Check(gcVm.Run(gc.Functions.at("main")).AsNumber() == 42, "caller roots lost during GC");
         auto argsGc = Compile(R"(
+            import vm;
             def make() {
                 var value = object(); value.answer = 42;
                 return value;
@@ -108,7 +110,7 @@ int main() {
             }
         )");
         Vm argsGcVm(argsGc.Program, 20);
-        argsGcVm.SetGlobal("vm", argsGcVm.GetVmModule());
+        RegisterModuleImport(argsGcVm, [&](std::string_view, std::string_view) { return argsGcVm.GetVmModule(); });
         argsGc.Initialize(argsGcVm);
         Check(argsGcVm.Run(argsGc.Functions.at("main")).AsNumber() == 42,
               "original arguments lost during GC or nested call");

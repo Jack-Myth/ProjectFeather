@@ -2,7 +2,8 @@
 
 const KEYWORDS = [
   ['declare', 'Declare a foreign function'],
-  ['from', 'Specify a foreign library'],
+  ['import', 'Import a module'],
+  ['from', 'Specify a module path or foreign library'],
   ['byref', 'Declare a reference parameter or pass a writable local by reference'],
   ['def', 'Declare a function or method'],
   ['var', 'Declare a variable'],
@@ -37,7 +38,6 @@ const BUILTINS = [
   ['get_type', 'Get the type of a value'],
   ['ByteBuffer', 'Allocate a fixed-size, zero-filled byte buffer'],
   ['byte', 'Convert an integer in [0, 255] to an unsigned byte'],
-  ['import', 'Import a host or Feather module'],
   ['object', 'Create a new object']
 ];
 
@@ -50,7 +50,7 @@ const SNIPPETS = [
   ['if', 'if (${1:condition}) {\n\t${0}\n}', 'If statement'],
   ['while', 'while (${1:condition}) {\n\t${0}\n}', 'While loop'],
   ['var', 'var ${1:name} = ${0:null};', 'Variable declaration'],
-  ['import', 'import("${1:module}")', 'Import a module']
+  ['import', 'import ${1:module};', 'Import a module']
 ];
 
 module.exports = { KEYWORDS, BUILTINS, SNIPPETS };

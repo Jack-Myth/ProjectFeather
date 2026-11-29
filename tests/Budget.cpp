@@ -29,7 +29,7 @@ public:
     ObjectType GetObjectType() const override { return ObjectType::Host; }
     bool IsCallable() const override { return true; }
     Value Call(const std::vector<Value>& Arguments) override {
-        if (!Arguments.empty()) return Value::FromObject(std::make_shared<ErrorObject>("no arguments expected"));
+        if (!Arguments.empty()) return Value::Error("no arguments expected");
         return Machine.Run(Entry);
     }
 private:
@@ -251,7 +251,7 @@ int main() {
 
         auto Nested = Compile(
             "def tiny() { return 1; } "
-            "def outer() { return invoke() + invoke() + invoke(); }");
+            "def outer() { return invoke() + invoke() + invoke(); }", {}, {{"invoke", "()->number"}});
         Vm Reentrant(Nested.Program, std::numeric_limits<std::size_t>::max(), 12);
         Reentrant.RegisterNativeFunction("invoke",
             std::make_shared<NestedCall>(Reentrant, Nested.Functions.at("tiny")));

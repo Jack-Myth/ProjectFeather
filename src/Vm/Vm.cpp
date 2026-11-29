@@ -164,6 +164,26 @@ private:
     std::unordered_map<std::string, Value> Members;
 };
 
+class ImportFunction final : public NativeObject {
+public:
+    ImportFunction(NativeObjectType& Type, Vm& Machine, const std::shared_ptr<ModuleImportCallback>& Resolver)
+        : NativeObject(Type), Machine(Machine), Resolver(Resolver) {}
+    ObjectType GetObjectType() const override { return ObjectType::Host; }
+    bool IsCallable() const override { return true; }
+    Value Call(const std::vector<Value>& Arguments) override {
+        if (Arguments.size() != 1 || Arguments.front().GetType() != ValueType::String)
+            return Value::Error("module import expects one module name");
+        auto Callback = Resolver;
+        if (!Callback) return Value::Error("no module import callback registered");
+        auto Result = (*Callback)(Machine.GetActiveModuleId(), Arguments.front().AsString());
+        Machine.ValidateOwnedValue(Result);
+        return Result;
+    }
+private:
+    Vm& Machine;
+    const std::shared_ptr<ModuleImportCallback>& Resolver;
+};
+
 class GetTypeFunction final : public NativeObject {
 public:
     explicit GetTypeFunction(NativeObjectType& Type) : NativeObject(Type) {}
@@ -630,6 +650,7 @@ void VmDebugContext::SetStack(std::size_t FrameId, std::size_t Slot, Value Input
     if (FrameId >= Execution->Frames.size()) throw std::out_of_range("debug frame ID out of range");
     auto& Frame = Execution->Frames[Execution->Frames.size() - 1 - FrameId];
     if (Slot >= Frame.Stack.size()) throw std::out_of_range("debug stack slot out of range");
+    if (Input.IsError()) throw std::invalid_argument("cannot assign a failed evaluation to the operand stack");
     Frame.Stack[Slot] = std::move(Input);
 }
 
@@ -672,6 +693,9 @@ Vm::Vm(std::shared_ptr<Module> Input, std::size_t MaxScriptObjects,
     Shapes.push_back(std::make_unique<ObjectShape>());
     RootShape = Shapes.front().get();
     UpdateCollectionThresholds();
+    auto& ImportType = CreateNativeObjectType<NativeSingletonType>(CoreBuiltinsGuid, "Import");
+    BuiltinImport = Value::FromObject(ImportType.Create<ImportFunction>(*this, ImportCallback));
+    Globals.emplace("#", BuiltinImport);
     auto& Type = CreateNativeObjectType<NativeSingletonType>(CoreBuiltinsGuid, "get_type");
     BuiltinGetType = Value::FromObject(Type.Create<GetTypeFunction>());
     Globals.emplace("get_type", BuiltinGetType);
@@ -726,6 +750,7 @@ void Vm::LoadModule(std::string Id, std::shared_ptr<Module> Source,
     if (LoadedModules.size() >= 65'536) throw std::invalid_argument("too many loaded modules");
     Source->Validate();
     auto Instance = std::make_shared<ModuleInstance>();
+    Instance->Globals.emplace("#", BuiltinImport);
     Instance->Globals.emplace("get_type", BuiltinGetType);
     Instance->Globals.emplace("array", BuiltinArray);
     Instance->Globals.emplace("ByteBuffer", BuiltinByteBuffer);
@@ -1224,14 +1249,12 @@ bool Vm::TryCallArrayMethod(Frame& Current, ScriptObject& Receiver,
     if (ArgumentOp == Op::GetLocal) {
         Argument = &Current.Locals[ReadU32(Code, Pc)];
         if (Argument->IsError()) return false; // Attribute the Error to its original instruction.
-    } else if (ArgumentOp == Op::Const) {
+    } else {
         const auto Index = ReadU32(Code, Pc);
         const auto Kind = Function.GetOwner()->Constants[Index].Type;
         if (Kind != Constant::Kind::Number && Kind != Constant::Kind::Byte && Kind != Constant::Kind::String)
             return false; // Buffer constants, for example, have allocation side effects.
         Argument = &Constants[Index];
-    } else {
-        return false;
     }
     if (*Operation == ScriptObject::ArrayMethod::Operation::RemoveAt && !Receiver.GetArrayIndex(*Argument))
         return false; // Generic path attaches the Error to the original call site.
@@ -1288,7 +1311,7 @@ FEATHER_VM_NOINLINE bool Vm::TryStoreLocalMember(Frame& Current) {
     const auto& Receiver = Stack[Base];
     const auto& Key = Stack[Base + 1];
     auto& Input = Stack.back();
-    if (DebugController || !Receiver.IsScriptObject() || Input.IsError())
+    if (DebugController || !Receiver.IsScriptObject())
         return false;
     auto* Object = Receiver.AsScriptObject();
     if (Object->GetClassModule()) return false;
@@ -1450,25 +1473,24 @@ Value Vm::Execute(ExecutionState& Execution) {
             Current.Stack.push_back(std::move(Input));
         };
         try {
-        auto Push = [&](Value Input, std::optional<DebugErrorOrigin> DebugOrigin = std::nullopt) {
-            CheckStackSpace();
-            if (Input.IsError()) {
-                auto* Error = dynamic_cast<ErrorObject*>(Input.AsObject());
-                if (Error) {
-                    auto Found = ErrorLocations.find(Error);
-                    if (Found == ErrorLocations.end() || Found->second.Lifetime.expired()) {
-                        if (auto Source = LocationAt(Current.Function->GetBody(), InstructionStart)) {
-                            Source->ModuleId = FaultModuleId;
-                            ErrorLocations.insert_or_assign(Error, ErrorOrigin{Input.AsNativeObject(), *Source});
-                        }
+        auto Raise = [&](Value Error, DebugErrorOrigin Origin) {
+            if (auto* Object = dynamic_cast<ErrorObject*>(Error.AsObject())) {
+                auto Found = ErrorLocations.find(Object);
+                if (Found == ErrorLocations.end() || Found->second.Lifetime.expired()) {
+                    if (auto Source = LocationAt(Current.Function->GetBody(), InstructionStart)) {
+                        Source->ModuleId = FaultModuleId;
+                        ErrorLocations.insert_or_assign(Object, ErrorOrigin{Error.AsNativeObject(), *Source});
                     }
                 }
             }
-            Current.Stack.push_back(std::move(Input));
-            if (Current.Stack.back().IsError()) {
-                ReachDebugError(Execution, Current.Stack.back(), DebugOrigin.value_or(DebugErrorOrigin::Operation), InstructionStart);
-                throw ScriptFault{Pop()};
-            }
+            // The debugger can edit visible stack slots while stopped. Keep the pending exception separately.
+            PushPrimitive(Error);
+            ReachDebugError(Execution, Current.Stack.back(), Origin, InstructionStart);
+            throw ScriptFault{std::move(Error)};
+        };
+        auto Push = [&](Value Input, DebugErrorOrigin Origin = DebugErrorOrigin::Operation) {
+            if (Input.IsError()) Raise(std::move(Input), Origin);
+            PushPrimitive(std::move(Input));
         };
         auto DispatchCall = [&](auto&& Self, Value Target, std::vector<Value>&& Args,
                                 unsigned Depth) -> void {
@@ -1518,7 +1540,7 @@ Value Vm::Execute(ExecutionState& Execution) {
         switch (Instruction) {
         case Op::Const: {
             auto Id = ReadU32(Code, Current.Pc);
-            Push(FrameConstants[Id]);
+            PushPrimitive(FrameConstants[Id]);
             break;
         }
         case Op::Null: PushPrimitive({}); break;
@@ -1596,11 +1618,7 @@ Value Vm::Execute(ExecutionState& Execution) {
         }
         case Op::GetLocal: {
             const auto& Local = Current.Locals[ReadU32(Code, Current.Pc)];
-            // Numbers never need Error tracking.
-            if (Local.GetType() == ValueType::Number && Current.Stack.size() < MaxOperandStackSize)
-                Current.Stack.push_back(Local);
-            else
-                Push(Local);
+            Push(Local);
             break;
         }
         case Op::StoreLocal: {
@@ -1772,7 +1790,7 @@ Value Vm::Execute(ExecutionState& Execution) {
             if (Error.GetType() != ValueType::Object || Error.GetObjectType() != ObjectType::Error)
                 Error = Value::Error("throw requires Error");
             Error.Raised = true;
-            Push(std::move(Error), DebugErrorOrigin::Operation);
+            Raise(std::move(Error), DebugErrorOrigin::Operation);
             break;
         }
         case Op::Jump: case Op::JumpIf: {
@@ -1831,29 +1849,28 @@ Value Vm::Execute(ExecutionState& Execution) {
 #else
             throw std::runtime_error("FFI is disabled in this build");
 #endif
-        case Op::RequireType: {
+        case Op::RequireType: case Op::CheckType: {
             const auto& Expected = FrameConstants[ReadU32(Code, Current.Pc)].AsString();
-            auto& Input = Current.Stack.back();
 #ifdef FEATHER_ENABLE_FFI
             if (Foreign::IsCallback(Expected)) {
-                Input = Foreign::CallbackAddress(*this, Input, Expected);
-                if (!Input.IsError()) break;
+                auto Input = Pop();
+                Push(Foreign::CallbackAddress(*this, Input, Expected));
+                break;
             }
 #endif
-            if (Current.Function->GetOwner()->Accepts(Expected, Input)) break;
-            if (!Input.IsError()) Input = Value::Error("expected " + Expected);
-            Push(Pop(), DebugErrorOrigin::Operation);
+            if (!FrameOwner->Accepts(Expected, Current.Stack.back())) {
+                Pop();
+                Raise(Value::Error("expected " + Expected), DebugErrorOrigin::Operation);
+            }
             break;
         }
         case Op::Return: {
             auto Result = Pop();
-            if (Result.IsError())
-                ReachDebugError(Execution, Result, DebugErrorOrigin::FunctionReturn, InstructionStart);
             bool Setter = Current.IndexSetter;
             Frames.Leave();
             if (Setter) {
                 auto& Stack = Frames.back().Stack;
-                if (!Result.IsError()) Result = std::move(Stack.back());
+                Result = std::move(Stack.back());
                 Stack.pop_back();
             }
             if (Frames.empty()) {
@@ -1919,21 +1936,8 @@ Value Vm::Execute(ExecutionState& Execution) {
             Push(std::move(Target)); Push(std::move(Receiver));
             break;
         }
-        case Op::CheckType: {
-            const auto& Name = FrameConstants[ReadU32(Code, Current.Pc)].AsString();
-            auto Input = Pop();
-#ifdef FEATHER_ENABLE_FFI
-            if (Foreign::IsCallback(Name)) {
-                Push(Foreign::CallbackAddress(*this, Input, Name), DebugErrorOrigin::Operation);
-                break;
-            }
-#endif
-            bool Matches = Current.Function->GetOwner()->Accepts(Name, Input);
-            Push(Matches ? Input : Value::Error("expected " + Name), DebugErrorOrigin::Operation);
-            break;
-        }
         case Op::NewObject:
-            Push(Value::FromScript(CreateScriptObject()));
+            PushPrimitive(Value::FromScript(CreateScriptObject()));
             break;
         case Op::GetMember: case Op::GetField: case Op::GetCallField: case Op::PrepareCallField: {
             auto Key = Instruction == Op::GetMember ? Pop() : FrameConstants[ReadU32(Code, Current.Pc)];

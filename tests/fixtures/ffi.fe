@@ -18,10 +18,10 @@ declare def InvokeReference(cb: RefProc): int32 from "./ffi-fixture.dll";
 declare def SaveCallback(cb: IntProc): void from "./ffi-fixture.dll";
 declare def RunSaved(): int32 from "./ffi-fixture.dll";
 
-var ffi = import("ffi");
+import ffi;
 var lib = "./ffi-fixture.dll";
 
-var text = import("text");
+import text;
 var count = 0;
 def StopHere(locale: pointer, flags: number, data: number): number {
     count = count + 1;
@@ -33,107 +33,107 @@ def Change(byref a: number, byref b: number): number { a = a + 1; return b; }
 def CheckMemory() {
     var S = ffi.Struct;
     var buf: ByteBuffer = ByteBuffer(16);
-    if (get_type(buf) != "ByteBuffer") { return badBufferType; }
-    if (buf.Length != 16) { return badLength; }
-    if (buf.Get(15) != byte(0)) { return badAllocation; }
+    if (get_type(buf) != "ByteBuffer") { throw Error("badBufferType"); }
+    if (buf.Length != 16) { throw Error("badLength"); }
+    if (buf.Get(15) != byte(0)) { throw Error("badAllocation"); }
     var encoded = text.Encode("a", text.UTF8);
     S.SetUInt8(encoded, 0, 98);
-    if (encoded.ToString() != "b") { return badEncodedWrite; }
-    if (text.Decode(encoded, text.UTF8) != "b") { return distinctBufferTypes; }
+    if (encoded.ToString() != "b") { throw Error("badEncodedWrite"); }
+    if (text.Decode(encoded, text.UTF8) != "b") { throw Error("distinctBufferTypes"); }
     S.SetUInt32(buf, 1, 4294967295);
-    if (S.GetUInt32(buf, 1) != 4294967295) { return badUnaligned; }
+    if (S.GetUInt32(buf, 1) != 4294967295) { throw Error("badUnaligned"); }
     {
         var caught = false;
         try { S.SetUInt32(buf, 13, 1); } catch (err) { caught = true; }
-        if (caught == false) { return badBounds; }
+        if (caught == false) { throw Error("badBounds"); }
     }
     {
         var caught = false;
         try { S.SetUInt32(buf, 1, -1); } catch (err) { caught = true; }
-        if (caught == false) { return badSign; }
+        if (caught == false) { throw Error("badSign"); }
     }
     {
         var caught = false;
         try { S.SetPointer(buf, 0, ffi.Ptr(buf)); } catch (err) { caught = true; }
-        if (caught == false) { return badCycle; }
+        if (caught == false) { throw Error("badCycle"); }
     }
     var carrier = ByteBuffer(8);
     S.SetPointer(carrier, 0, ffi.Ptr(buf));
     {
         var caught = false;
         try { S.SetPointer(buf, 0, ffi.Ptr(carrier)); } catch (err) { caught = true; }
-        if (caught == false) { return indirectCycle; }
+        if (caught == false) { throw Error("indirectCycle"); }
     }
     S.SetPointer(carrier, 0, ffi.Ptr(text.EncodeZ("雪😀", text.UTF16LE)));
     var length = ffi.Bind("kernel32.dll", "lstrlenW", ffi.Int32ByVal, ffi.PointerByVal);
     var suffix = ffi.Ptr(text.EncodeZ("abcd", text.UTF16LE), 4);
-    if (length(suffix) != 2) { return badOffsetOwner; }
-    if (ffi.SamePtr(ffi.Ptr(buf), ffi.Ptr(buf, 0)) != true) { return badBase; }
-    if (ffi.SamePtr(ffi.Ptr(buf, 3), ffi.Ptr(buf, 3)) != true) { return badEqualOffsets; }
-    if (ffi.SamePtr(ffi.Ptr(buf, 15), ffi.Ptr(buf, 16))) { return badEnd; }
-    if (ffi.SamePtr(ffi.Ptr(buf), ffi.Ptr(carrier))) { return badDistinctBuffers; }
-    if (ffi.SamePtr(null, null) != true) { return badNull; }
-    if (ffi.SamePtr(null, suffix)) { return badNullAddress; }
+    if (length(suffix) != 2) { throw Error("badOffsetOwner"); }
+    if (ffi.SamePtr(ffi.Ptr(buf), ffi.Ptr(buf, 0)) != true) { throw Error("badBase"); }
+    if (ffi.SamePtr(ffi.Ptr(buf, 3), ffi.Ptr(buf, 3)) != true) { throw Error("badEqualOffsets"); }
+    if (ffi.SamePtr(ffi.Ptr(buf, 15), ffi.Ptr(buf, 16))) { throw Error("badEnd"); }
+    if (ffi.SamePtr(ffi.Ptr(buf), ffi.Ptr(carrier))) { throw Error("badDistinctBuffers"); }
+    if (ffi.SamePtr(null, null) != true) { throw Error("badNull"); }
+    if (ffi.SamePtr(null, suffix)) { throw Error("badNullAddress"); }
     {
         var caught = false;
         try { ffi.SamePtr(buf, null); } catch (err) { caught = true; }
-        if (caught == false) { return badPointerType; }
+        if (caught == false) { throw Error("badPointerType"); }
     }
     {
         var caught = false;
         try { ffi.Ptr(buf, -1); } catch (err) { caught = true; }
-        if (caught == false) { return badNegativeOffset; }
+        if (caught == false) { throw Error("badNegativeOffset"); }
     }
     {
         var caught = false;
         try { ffi.Ptr(buf, 17); } catch (err) { caught = true; }
-        if (caught == false) { return badLargeOffset; }
+        if (caught == false) { throw Error("badLargeOffset"); }
     }
     {
         var caught = false;
         try { ffi.Ptr(buf, 0.5); } catch (err) { caught = true; }
-        if (caught == false) { return badFractionalOffset; }
+        if (caught == false) { throw Error("badFractionalOffset"); }
     }
     {
         var caught = false;
         try { ffi.Ptr(buf, "1"); } catch (err) { caught = true; }
-        if (caught == false) { return badOffsetType; }
+        if (caught == false) { throw Error("badOffsetType"); }
     }
     var empty = ByteBuffer(0);
-    if (ffi.SamePtr(ffi.Ptr(empty), ffi.Ptr(empty, 0)) != true) { return badEmptyBase; }
-    if (length(S.GetPointer(carrier, 0)) != 3) { return lostOwner; }
+    if (ffi.SamePtr(ffi.Ptr(empty), ffi.Ptr(empty, 0)) != true) { throw Error("badEmptyBase"); }
+    if (length(S.GetPointer(carrier, 0)) != 3) { throw Error("lostOwner"); }
     S.SetPointer(carrier, 0, null);
-    if (S.GetPointer(carrier, 0) != null) { return badClear; }
+    if (S.GetPointer(carrier, 0) != null) { throw Error("badClear"); }
     var z = text.EncodeZ("雪😀", text.UTF16LE);
-    if (text.DecodeZ(z, text.UTF16LE) != "雪😀") { return badUtf16; }
+    if (text.DecodeZ(z, text.UTF16LE) != "雪😀") { throw Error("badUtf16"); }
     {
         var caught = false;
         try { text.DecodeZ(text.Encode("abc", text.UTF8), text.UTF8); } catch (err) { caught = true; }
-        if (caught == false) { return badTerminator; }
+        if (caught == false) { throw Error("badTerminator"); }
     }
-    if (text.Decode(text.Encode("雪😀", text.UTF8), text.UTF8) != "雪😀") { return badUtf8; }
+    if (text.Decode(text.Encode("雪😀", text.UTF8), text.UTF8) != "雪😀") { throw Error("badUtf8"); }
     var bad = ByteBuffer(2);
     S.SetUInt16(bad, 0, 55296);
     {
         var caught = false;
         try { text.Decode(bad, text.UTF16LE); } catch (err) { caught = true; }
-        if (caught == false) { return badSurrogate; }
+        if (caught == false) { throw Error("badSurrogate"); }
     }
-    if (Enumerate(StopHere, 0, 0, null) == 0) { return badEnum; }
-    if (count != 1) { return badCallbackCount; }
+    if (Enumerate(StopHere, 0, 0, null) == 0) { throw Error("badEnum"); }
+    if (count != 1) { throw Error("badCallbackCount"); }
     var cb = Negative as IntProc;
-    if (ffi.SamePtr(cb, Negative as SameIntProc) != true) { return badCallbackAddress; }
-    if (ffi.SamePtr(cb, Negative as FloatProc)) { return badAbiIdentity; }
-    if (InvokeFloat(Negative) != -2.5) { return badFloatCallback; }
-    if (InvokeReference(Change) != 11) { return badReferenceCallback; }
+    if (ffi.SamePtr(cb, Negative as SameIntProc) != true) { throw Error("badCallbackAddress"); }
+    if (ffi.SamePtr(cb, Negative as FloatProc)) { throw Error("badAbiIdentity"); }
+    if (InvokeFloat(Negative) != -2.5) { throw Error("badFloatCallback"); }
+    if (InvokeReference(Change) != 11) { throw Error("badReferenceCallback"); }
     SaveCallback(Negative);
-    if (RunSaved() != -7) { return expiredCallback; }
-    if (InvokeCallback(Negative, 0) != -4) { return signedResult; }
-    if (InvokeCallback(cb, 1) != 0) { return foreignThreadEntered; }
-    if (get_type(cb.LastError) != "Error") { return missingThreadError; }
-    if (cb.LastError != null) { return staleError; }
-    if (InvokeCallback(OutsideRange, 0) != 0) { return invalidResult; }
-    if (get_type((OutsideRange as IntProc).LastError) != "Error") { return missingCallbackError; }
+    if (RunSaved() != -7) { throw Error("expiredCallback"); }
+    if (InvokeCallback(Negative, 0) != -4) { throw Error("signedResult"); }
+    if (InvokeCallback(cb, 1) != 0) { throw Error("foreignThreadEntered"); }
+    if (get_type(cb.LastError) != "Error") { throw Error("missingThreadError"); }
+    if (cb.LastError != null) { throw Error("staleError"); }
+    if (InvokeCallback(OutsideRange, 0) != 0) { throw Error("invalidResult"); }
+    if (get_type((OutsideRange as IntProc).LastError) != "Error") { throw Error("missingCallbackError"); }
 }
 def RepeatNative(n: number): number { return InvokeNested(RepeatNative, n); }
 def ForwardUpdate(byref a: number, byref b: number) {
@@ -141,46 +141,46 @@ def ForwardUpdate(byref a: number, byref b: number) {
 }
 def main() {
     var n = 7;
-    if (ForwardUpdate(byref n, byref n) != 10) { return wrongAlias; }
-    if (n != 10) { return wrongWriteback; }
-    if (GetCurrentPID() < 1) { return wrongPid; }
+    if (ForwardUpdate(byref n, byref n) != 10) { throw Error("wrongAlias"); }
+    if (n != 10) { throw Error("wrongWriteback"); }
+    if (GetCurrentPID() < 1) { throw Error("wrongPid"); }
     var handle: pointer = GetCurrentProcess();
-    if (GetExitCodeProcess(handle, byref n) != 1) { return wrongHandle; }
-    if (n != 259) { return wrongExitCode; }
-    if (Strings("雪😀", "雪😀") != 1) { return wrongEncoding; }
+    if (GetExitCodeProcess(handle, byref n) != 1) { throw Error("wrongHandle"); }
+    if (n != 259) { throw Error("wrongExitCode"); }
+    if (Strings("雪😀", "雪😀") != 1) { throw Error("wrongEncoding"); }
     var checked = CheckMemory();
     if (checked != null) { return checked; }
     var pid = ffi.Bind("kernel32.dll", "GetCurrentProcessId", ffi.UInt32ByVal);
-    if (get_type(pid()) != "number") { return badPid; }
+    if (get_type(pid()) != "number") { throw Error("badPid"); }
     var current = ffi.Bind("kernel32.dll", "GetCurrentProcess", ffi.PointerByVal);
     var exitCode = ffi.Bind("kernel32.dll", "GetExitCodeProcess",
         ffi.Int32ByVal, ffi.PointerByVal, ffi.UInt32ByRef);
     var code = ffi.Ref(0);
-    if (exitCode(current(), code) != 1) { return badProcessHandle; }
-    if (code.Val != 259) { return badExitCode; }
+    if (exitCode(current(), code) != 1) { throw Error("badProcessHandle"); }
+    if (code.Val != 259) { throw Error("badExitCode"); }
     var mixed = ffi.Bind(lib, "Mixed", ffi.Float64ByVal, ffi.Int8ByVal,
         ffi.Float32ByVal, ffi.Int16ByVal, ffi.Float64ByVal, ffi.UInt32ByVal);
-    if (mixed(-8, 0.5, -20, 1.25, 32) != 5.75) { return badMixed; }
+    if (mixed(-8, 0.5, -20, 1.25, 32) != 5.75) { throw Error("badMixed"); }
     {
         var caught = false;
         try { mixed(128, 0, 0, 0, 0); } catch (err) { caught = true; }
-        if (caught == false) { return badRange; }
+        if (caught == false) { throw Error("badRange"); }
     }
     var sumNine = ffi.Bind(lib, "SumNine", ffi.Int32ByVal, ffi.Int32ByVal,
         ffi.Int32ByVal, ffi.Int32ByVal, ffi.Int32ByVal, ffi.Int32ByVal,
         ffi.Int32ByVal, ffi.Int32ByVal, ffi.Int32ByVal, ffi.Int32ByVal);
-    if (sumNine(1, 2, 3, 4, 5, 6, 7, 8, 9) != 45) { return badHeapFallback; }
-    if (InvokeNested(RepeatNative, 4) != 60) { return badNestedBinding; }
+    if (sumNine(1, 2, 3, 4, 5, 6, 7, 8, 9) != 45) { throw Error("badHeapFallback"); }
+    if (InvokeNested(RepeatNative, 4) != 60) { throw Error("badNestedBinding"); }
     var update = ffi.Bind(lib, "Update", ffi.Int32ByVal, ffi.UInt32ByRef, ffi.UInt32ByRef);
     var r = ffi.Ref(7);
-    if (update(r, r) != 10) { return badAlias; }
-    if (r.Val != 10) { return badWriteback; }
+    if (update(r, r) != 10) { throw Error("badAlias"); }
+    if (r.Val != 10) { throw Error("badWriteback"); }
     r.Val = 100;
-    if (update(r, r) != 103) { return badReuse; }
+    if (update(r, r) != 103) { throw Error("badReuse"); }
     {
         var caught = false;
         try { update(1, r); } catch (err) { caught = true; }
-        if (caught == false) { return badRef; }
+        if (caught == false) { throw Error("badRef"); }
     }
     var p = ffi.Param(2);
     var fill = ffi.Bind(lib, "Fill", ffi.Void, p, p);
@@ -189,17 +189,17 @@ def main() {
     {
         var caught = false;
         try { fill(a, a); } catch (err) { caught = true; }
-        if (caught == false) { return badLength; }
+        if (caught == false) { throw Error("badLength"); }
     }
     a.Add(byte(0));
-    if (fill(a, a) != null) { return badFill; }
-    if (a[0] != byte(123)) { return badFirstByte; }
-    if (a[1] != byte(255)) { return badSecondByte; }
+    if (fill(a, a) != null) { throw Error("badFill"); }
+    if (a[0] != byte(123)) { throw Error("badFirstByte"); }
+    if (a[1] != byte(255)) { throw Error("badSecondByte"); }
     var strings = ffi.Bind(lib, "Strings", ffi.Int32ByVal, ffi.Str.UTF8, ffi.Str.UTF16);
-    if (strings("雪😀", "雪😀") != 1) { return badText; }
+    if (strings("雪😀", "雪😀") != 1) { throw Error("badText"); }
     {
         var caught = false;
         try { ffi.Bind(lib, "Missing", ffi.Void); } catch (err) { caught = true; }
-        if (caught == false) { return badSymbol; }
+        if (caught == false) { throw Error("badSymbol"); }
     }
 }

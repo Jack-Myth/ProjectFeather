@@ -372,9 +372,7 @@ C++ 宿主通过 `Value::FromObject(std::shared_ptr<NativeObject>)` 传入原生
       注册 native 后调用 `Initialize(vm)` 一次，再按 `Functions` 映射调用脚本函数。该接口仍处
       实验阶段。`SerializeProgram` / `DeserializeProgram` 处理实验版磁盘模块，
       格式及严格加载边界见 [SPEC-artifacts.md](SPEC-artifacts.md)。
-- `import` 是宿主通过 `RegisterModuleImport(vm, "", callback)` 注册的普通 native 全局函数，
-      编译器与 VM 不解析依赖或跨 VM 传递脚本对象。宿主 Feather 模块可通过
-      NativeObject 代理暴露；参数、返回值边界见 [SPEC-modules.md](SPEC-modules.md#导入)。
+- 编译器将顶层导入声明编译为对模块内部全局函数 `#` 的调用。宿主通过 `RegisterModuleImport(vm, callback)` 为每个 VM 注册一次解析函数。
 - 单 VM 多文件模块通过 `LoadModule` / `RunModule` / `InitializeModule` 维护私有全局和代码身份；
       `RegisterModuleImport` 是另一种宿主适配器，可返回同一 VM 的脚本值。VM 不读取文件，
       逻辑模块 ID、`export`、循环初始化、GC 边界见 [SPEC-modules.md](SPEC-modules.md#文件模块)。
