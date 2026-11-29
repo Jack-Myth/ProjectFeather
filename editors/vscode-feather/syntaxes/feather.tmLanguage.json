@@ -130,7 +130,7 @@
       "patterns": [
         {
           "name": "keyword.control.feather",
-          "match": "\\b(?:declare|from|byref|class|interface|extend|implement|override|static|this|dynamic|as|export|return|if|else|while|break|continue)\\b"
+          "match": "\\b(?:declare|from|byref|class|interface|extend|implement|override|static|this|dynamic|as|export|try|catch|throw|return|if|else|while|break|continue)\\b"
         },
         {
           "name": "constant.language.feather",

@@ -8,7 +8,9 @@
 namespace Feather {
 
 Value Value::Error(std::string Message) {
-    return FromObject(std::make_shared<ErrorObject>(std::move(Message)));
+    auto Result = FromObject(std::make_shared<ErrorObject>(std::move(Message)));
+    Result.Raised = true;
+    return Result;
 }
 
 Value::Value() = default;
@@ -34,6 +36,7 @@ void Value::Destroy() {
 void Value::CopyFrom(const Value& Other) {
     Type = Other.Type;
     ScriptReference = Other.ScriptReference;
+    Raised = Other.Raised;
     switch (Type) {
     case ValueType::Null: break;
     case ValueType::Bool: Data.Boolean = Other.Data.Boolean; break;
@@ -49,6 +52,7 @@ void Value::CopyFrom(const Value& Other) {
 void Value::MoveFrom(Value& Other) noexcept {
     Type = Other.Type;
     ScriptReference = Other.ScriptReference;
+    Raised = Other.Raised;
     switch (Type) {
     case ValueType::Null: break;
     case ValueType::Bool: Data.Boolean = Other.Data.Boolean; break;
@@ -66,6 +70,7 @@ void Value::MoveFrom(Value& Other) noexcept {
         }
         break;
     }
+    Other.Raised = false;
     Other.Type = ValueType::Null;
     Other.ScriptReference = false;
 }
@@ -123,7 +128,7 @@ Object* Value::AsObject() const {
 }
 ObjectType Value::GetObjectType() const { return AsObject()->GetObjectType(); }
 bool Value::IsError() const {
-    return Type == ValueType::Object && GetObjectType() == ObjectType::Error;
+    return Raised;
 }
 ScriptObject* Value::AsScriptObject() const {
     if (Type != ValueType::Object || !ScriptReference)

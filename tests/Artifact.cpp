@@ -105,6 +105,14 @@ int main() {
         Check(Bytes.size() > 16 && Bytes[8] == 8 && Bytes[9] == 0,
               "unexpected current bytecode version");
         Check(Bytes == SerializeProgram(Source), "artifact is not deterministic");
+        auto V8 = Bytes;
+        V8[10] = 8; // This particular program uses only v8 instructions.
+        auto Legacy = DeserializeProgram(V8);
+        Check(SerializeProgram(Legacy) == V8, "v8 module identity changed");
+        AttachSymbols(Legacy, SerializeSymbols(Legacy));
+        auto Direct = SerializeProgram(Compile("def call(x) { return x.Method(); }"));
+        Direct[10] = 8;
+        Reject([&] { DeserializeProgram(Direct); }, "v9 field call accepted in v8 bytecode");
         const auto Cached = SerializeProgram(Source, 4096, 42);
         auto CachedProgram = DeserializeProgram(Cached, 4096, 42);
         Check(SerializeProgram(CachedProgram) == Bytes, "source size changed program identity");

@@ -179,6 +179,12 @@ test('cli-anonymous-function', FeatherCli, args : ['run', files('fixtures/anonym
 AnonymousFunctionBytecode = custom_target('anonymous-function-bytecode', depends : NativeDeclarationFiles, input : 'fixtures/anonymous-function.fe', output : 'anonymous-function.fbc', command : [FeatherCompilerCli, '@INPUT@', '-o', '@OUTPUT@'], build_by_default : true)
 test('cli-anonymous-function-bytecode', FeatherVmCli, args : [AnonymousFunctionBytecode], depends : [StdioNativeModule, AnonymousFunctionBytecode])
 
+ExceptionSource = files('fixtures/exceptions.fe')
+test('exception-source', FeatherCli, args : ['run', ExceptionSource])
+ExceptionBytecode = custom_target('exception-bytecode', input : ExceptionSource, output : 'exceptions.fbc',
+  command : [FeatherCompilerCli, '@INPUT@', '-o', '@OUTPUT@'], build_by_default : true)
+test('exception-bytecode', FeatherVmCli, args : [ExceptionBytecode])
+
 DelegateTestSource = files('fixtures/delegate.fe')
 test('cli-delegate', FeatherCli, args : ['run', DelegateTestSource])
 DelegateTestBytecode = custom_target('delegate-test-bytecode',

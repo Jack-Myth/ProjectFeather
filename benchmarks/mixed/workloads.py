@@ -1,9 +1,6 @@
 from time import perf_counter
 
 
-class Particle:
-    __slots__ = ("x", "y", "vx", "vy")
-
 def next_value(x):
     value = x * 3 + 1
     while value > 65535:
@@ -117,7 +114,22 @@ def advance(p):
         p.vy = 0 - p.vy
 
 
-def particles():
+class Particle:
+    __slots__ = ("x", "y", "vx", "vy")
+    advance = advance
+
+
+def particle_checksum(items):
+    checksum = 0
+    i = 1
+    while i < 257:
+        p = items[i]
+        checksum = checksum + i * (p.x + 257 * p.y + 11 * p.vx + p.vy)
+        i = i + 1
+    return checksum
+
+
+def make_particles():
     items = [0]
     i = 1
     while i < 257:
@@ -128,6 +140,11 @@ def particles():
         p.vy = 2
         items.append(p)
         i = i + 1
+    return items
+
+
+def particles():
+    items = make_particles()
     frame = 0
     while frame < 256:
         i = 1
@@ -135,13 +152,19 @@ def particles():
             advance(items[i])
             i = i + 1
         frame = frame + 1
-    checksum = 0
-    i = 1
-    while i < 257:
-        p = items[i]
-        checksum = checksum + i * (p.x + 257 * p.y + 11 * p.vx + p.vy)
-        i = i + 1
-    return checksum
+    return particle_checksum(items)
+
+
+def particle_methods():
+    items = make_particles()
+    frame = 0
+    while frame < 256:
+        i = 1
+        while i < 257:
+            items[i].advance()
+            i = i + 1
+        frame = frame + 1
+    return particle_checksum(items)
 
 
 def measure(run):
@@ -154,5 +177,5 @@ def measure(run):
 
 if __name__ == "__main__":
     for _ in range(4):
-        for run in (merge_sort, edit_distance, particles):
+        for run in (merge_sort, edit_distance, particles, particle_methods):
             measure(run)

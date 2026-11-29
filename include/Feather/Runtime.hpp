@@ -102,6 +102,7 @@ private:
     void MoveFrom(Value& Other) noexcept;
     ValueType Type = ValueType::Null;
     bool ScriptReference = false;
+    bool Raised = false;
     union Storage {
         bool Boolean;
         double Numeric;
@@ -370,7 +371,8 @@ enum class Op : std::uint8_t {
     NewObject, GetMember, SetMember, Add, Sub, Mul, Div, Negate, Equal, Less,
     Jump, JumpIf, Call, Return, ToByte,
     AddToLocal, AddConstToLocal, AddConst, SubConst, MulConst, GetField, StoreLocal, NotEqual,
-    NewInstance, ResolveMethod, CheckType, MethodRef, RequireType, ClassValue, GetCallField, ForeignFunction, FfiBind, LocalRef = FfiBind + 2, ReadRef, WriteRef
+    NewInstance, ResolveMethod, CheckType, MethodRef, RequireType, ClassValue, GetCallField, ForeignFunction, FfiBind, LocalRef = FfiBind + 2, ReadRef, WriteRef,
+    PrepareCallField, CallField, Try, Throw, MakeError
 };
 
 struct FunctionPrototype {
@@ -424,7 +426,8 @@ public:
     // VM-local links are installed when the corresponding import is initialized.
     std::unordered_map<std::string, std::pair<std::weak_ptr<Module>, std::uint32_t>> LinkedTypes;
     std::vector<Constant> Constants;
-    static constexpr std::uint16_t CurrentInstructionVersion = 8;
+    static constexpr std::uint16_t CurrentInstructionVersion = 10;
+    std::uint16_t RequiredInstructionVersion() const;
     std::uint32_t AddNumber(double Input);
     std::uint32_t AddByte(double Input);
     std::uint32_t AddString(std::string Input);
@@ -559,6 +562,7 @@ private:
                                   std::uint32_t FunctionConstant,
                                   const std::vector<Value>& Arguments);
     Value Execute(ExecutionState& Execution);
+    template<bool Direct = false>
     bool TryLoadLocalField(Frame& Current, Op Instruction, const Value& Receiver,
                            const std::vector<Value>& Constants, std::size_t& FaultPc);
     bool TryCallArrayMethod(Frame& Current, ScriptObject& Receiver, const std::vector<Value>& Constants,

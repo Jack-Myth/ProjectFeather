@@ -9,7 +9,8 @@ import sys
 
 
 HERE = Path(__file__).resolve().parent
-EXPECTED = {"merge_sort": 365865366030, "edit_distance": 90, "particles": 737250846}
+EXPECTED = {"merge_sort": 365865366030, "edit_distance": 90, "particles": 737250846,
+            "particle_methods": 737250846}
 
 
 def sample(command):

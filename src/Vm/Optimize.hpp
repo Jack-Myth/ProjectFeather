@@ -11,6 +11,7 @@ constexpr auto OptimizedLocal = static_cast<Op>(0x80 | static_cast<unsigned>(Op:
 constexpr auto CallFromSlots = static_cast<Op>(0x80 | static_cast<unsigned>(Op::Call));
 constexpr auto ReturnDestination = static_cast<Op>(0x80 | static_cast<unsigned>(Op::SetLocal));
 constexpr auto ReadLocalField = static_cast<Op>(0x80 | static_cast<unsigned>(Op::GetField));
+constexpr auto ReadLocalCallField = static_cast<Op>(0x80 | static_cast<unsigned>(Op::PrepareCallField));
 constexpr auto PrepareLocalField = static_cast<Op>(0x80 | static_cast<unsigned>(Op::Const));
 constexpr auto ReadLocalIndex = static_cast<Op>(0x80 | static_cast<unsigned>(Op::GetMember));
 constexpr auto PrepareLocalIndex = static_cast<Op>(0x80 | static_cast<unsigned>(Op::NewObject));
@@ -44,6 +45,7 @@ struct SlotCall {
 };
 
 struct SlotPlan {
+    std::vector<std::pair<std::size_t, std::size_t>> Handlers;
     bool WritesParameters = false;
     std::vector<SlotBlock> Blocks;
     std::vector<NumericStep> Steps;

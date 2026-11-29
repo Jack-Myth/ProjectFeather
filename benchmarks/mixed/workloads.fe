@@ -140,6 +140,45 @@ def Advance(p) {
     }
 }
 
+class Particle {
+    var x: number;
+    var y: number;
+    var vx: number;
+    var vy: number;
+
+    def Advance() {
+        this.x = this.x + this.vx;
+        this.y = this.y + this.vy;
+        if (255 < this.x) {
+            this.x = 510 - this.x;
+            this.vx = 0 - this.vx;
+        }
+        if (this.x < 0) {
+            this.x = 0 - this.x;
+            this.vx = 0 - this.vx;
+        }
+        if (255 < this.y) {
+            this.y = 510 - this.y;
+            this.vy = 0 - this.vy;
+        }
+        if (this.y < 0) {
+            this.y = 0 - this.y;
+            this.vy = 0 - this.vy;
+        }
+    }
+}
+
+def ParticleChecksum(items) {
+    var checksum = 0;
+    var i = 1;
+    while (i < 257) {
+        var p = items[i];
+        checksum = checksum + i * (p.x + 257 * p.y + 11 * p.vx + p.vy);
+        i = i + 1;
+    }
+    return checksum;
+}
+
 def Particles() {
     var items = Buffer();
     var i = 1;
@@ -161,14 +200,31 @@ def Particles() {
         }
         frame = frame + 1;
     }
-    var checksum = 0;
-    i = 1;
+    return ParticleChecksum(items);
+}
+
+def ParticleMethods() {
+    var items = Buffer();
+    var i = 1;
     while (i < 257) {
-        var p = items[i];
-        checksum = checksum + i * (p.x + 257 * p.y + 11 * p.vx + p.vy);
+        var p = Particle();
+        p.x = i - 1;
+        p.y = 256 - i;
+        p.vx = 3;
+        p.vy = 2;
+        items.Add(p);
         i = i + 1;
     }
-    return checksum;
+    var frame = 0;
+    while (frame < 256) {
+        i = 1;
+        while (i < 257) {
+            items[i].Advance();
+            i = i + 1;
+        }
+        frame = frame + 1;
+    }
+    return ParticleChecksum(items);
 }
 
 def Measure(name, run) {
@@ -191,6 +247,7 @@ def main() {
         Measure("merge_sort", MergeSort);
         Measure("edit_distance", EditDistance);
         Measure("particles", Particles);
+        Measure("particle_methods", ParticleMethods);
         i = i + 1;
     }
 }

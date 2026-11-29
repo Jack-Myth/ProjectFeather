@@ -1,6 +1,6 @@
 # 编译产物格式
 
-## 字节码（.fbc v7）
+## 字节码（.fbc v8）
 
 `.fbc` 是单个源码文件编译结果的磁盘表示，供 `featherc` 生成，并由 `feather run` 或精简的 `feathervm` 执行。它保存代码、初始化入口、命名函数索引、快捷行需求标记和 `export` 名称表，不保存 VM 全局变量、对象堆、调用栈或依赖图。当前格式实验性，同一版本的编码必须确定性。
 
@@ -16,7 +16,7 @@
 |---|---|---|
 | magic | 8 bytes | `46 54 48 52 42 43 00 00`（`FTHRBC` 加两个零字节） |
 | format version | u16 | 8 |
-| instruction version | u16 | 8。加载器拒绝其他指令版本。 |
+| instruction version | u16 | 使用直接调用指令时写入 9，其余程序沿用 8。版本 9 的 PrepareCallField 和 CallField 在实参求值期间保存调用目标及接收者。 |
 | payload size | u32 | 后续负载的精确字节数 |
 | source size | u64 | 源文件字节数，计入 payload size；无源文件大小信息时为 UINT64_MAX |
 | constant count | u32 | 常量条数，最多 65536 |
@@ -38,7 +38,7 @@
 
 `featherc input.fe -o output.fbc [--symbols output.fbs]` 只编译和写文件，不执行顶层代码。`feather run input.fbc` 与 `feathervm input.fbc` 都加载字节码、执行初始化函数，再调用存在时的无参数 `main`；`feathervm` 是不包含调试协议、Socket transport 或源码编译器的最小字节码 CLI，也不加载 `.fbs`。独立运行程序拒绝仍需要宿主提供快捷函数的模块。脚本可自行声明同名顶层函数。
 
-`feather run input.fe` 在源码旁存在同名 `input.fbc` 且 `.fbc` 修改时间不早于 `.fe`、v7 中的源码字节数与当前文件大小一致时，优先加载并完整验证该字节码；缓存不存在、较旧、无法读取或验证失败时重新读取并编译源码。相同大小的不同内容可能命中缓存；需要确定性部署时应显式执行 `.fbc`。`feather debug` 总是编译 `.fe`，避免缓存字节码缺少内存调试表。
+`feather run input.fe` 在源码旁存在同名 `input.fbc` 且 `.fbc` 修改时间不早于 `.fe`、文件中的源码字节数与当前文件大小一致时，优先加载并完整验证该字节码；缓存不存在、较旧、无法读取或验证失败时重新读取并编译源码。相同大小的不同内容可能命中缓存；需要确定性部署时应显式执行 `.fbc`。`feather debug` 总是编译 `.fe`，避免缓存字节码缺少内存调试表。
 
 ## 符号（.fbs v3）
 
@@ -52,7 +52,7 @@
 |---|---|---|
 | magic | 8 bytes | `FTHRSY` 后接两个零字节 |
 | format version | u16 | 3 |
-| instruction version | u16 | 7，必须匹配对应的 `.fbc` 指令版本。 |
+| instruction version | u16 | 必须匹配对应的 `.fbc` 指令版本。 |
 | payload size | u32 | 从头部结束到文件末尾的精确字节数，含校验和 |
 | bytecode size | u32 | 对应 `.fbc` 的总字节数 |
 | bytecode fingerprint | u64 | 标准 v7 程序编码的 FNV-1a 64 位指纹（计算时将源码大小字段统一为 UINT64_MAX） |

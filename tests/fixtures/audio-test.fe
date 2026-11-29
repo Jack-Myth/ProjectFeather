@@ -18,7 +18,11 @@ def Exercise(path) {
     sound.OnPaused = delegate.Create(Record, receiver, "A");
     sound.OnStoped = delegate.Create(Record, receiver, "S");
     sound.OnFinished = delegate.Create(Record, receiver, "F");
-    if (get_type(sound.OnPlay = 42) != "Error") { return byte(-1); }
+    {
+        var caught = false;
+        try { sound.OnPlay = 42; } catch (err) { caught = true; }
+        if (caught == false) { return byte(-1); }
+    }
     if (sound.Play() != true) { return byte(-1); }
     if (sound.Pause() != true) { return byte(-1); }
     time.Sleep(0.2);
@@ -26,13 +30,21 @@ def Exercise(path) {
     if (sound.Seek(sound.Duration / 2) != true) { return byte(-1); }
     if (sound.Play() != true) { return byte(-1); }
     if (sound.Stop() != true) { return byte(-1); }
-    if (get_type(sound.Seek(sound.Duration + 1)) != "Error") { return byte(-1); }
+    {
+        var caught = false;
+        try { sound.Seek(sound.Duration + 1); } catch (err) { caught = true; }
+        if (caught == false) { return byte(-1); }
+    }
     if (sound.Play() != true) { return byte(-1); }
     var result = time.Sleep(0.4);
     if (get_type(result) == "Error") { return result; }
     if (receiver.Events != "PAPSPF") { return byte(-1); }
     if (sound.Close() != true) { return byte(-1); }
-    if (get_type(sound.Play()) != "Error") { return byte(-1); }
+    {
+        var caught = false;
+        try { sound.Play(); } catch (err) { caught = true; }
+        if (caught == false) { return byte(-1); }
+    }
     stdio.Console.PrintLine("PASS " + path);
     return true;
 }

@@ -161,7 +161,7 @@ std::vector<std::uint8_t> SerializeProgram(const CompiledProgram& Input, std::si
     Writer Output(MaxBytes);
     Output.Raw(Magic);
     Output.U16(FormatVersion);
-    Output.U16(Module::CurrentInstructionVersion);
+    Output.U16(Input.Program->RequiredInstructionVersion());
     Output.U32(0);
     Output.U64(SourceBytes.value_or(std::numeric_limits<std::uint64_t>::max()));
     Output.U32(static_cast<std::uint32_t>(Input.Program->Constants.size()));
@@ -230,7 +230,8 @@ CompiledProgram DeserializeProgram(std::span<const std::uint8_t> Bytes, std::siz
     Reader Input(Bytes);
     for (auto Byte : Magic) if (Input.U8() != Byte) Invalid("invalid bytecode magic");
     if (Input.U16() != FormatVersion) Invalid("unsupported bytecode format version");
-    if (Input.U16() != Module::CurrentInstructionVersion)
+    const auto InstructionVersion = Input.U16();
+    if (InstructionVersion < 8 || InstructionVersion > Module::CurrentInstructionVersion)
         Invalid("unsupported instruction version");
     if (Bytes.size() < HeaderSize || Input.U32() != Bytes.size() - HeaderSize)
         Invalid("invalid bytecode payload size");
@@ -320,6 +321,7 @@ CompiledProgram DeserializeProgram(std::span<const std::uint8_t> Bytes, std::siz
     }
     if (!Input.Done()) Invalid("trailing bytecode data");
     ValidateProgram(Result);
+    if (Result.Program->RequiredInstructionVersion() != InstructionVersion) Invalid("incorrect instruction version for bytecode");
     if (!Result.Program->Classes.empty()) Result.Program->SourceIdentity = Module::Fingerprint(SerializeProgram(Result, MaxBytes));
     return Result;
 }

@@ -115,12 +115,36 @@ int main() {
                 if (argv(0) != 20) { return false; }
                 if (probe() != 10) { return false; }
                 if (argc() != 2) { return false; }
-                if (get_type(argv(2)) != "Error") { return false; }
-                if (get_type(argv(0.5)) != "Error") { return false; }
-                if (get_type(argv(-1)) != "Error") { return false; }
-                if (get_type(argv("0")) != "Error") { return false; }
-                if (get_type(argv()) != "Error") { return false; }
-                if (get_type(argc(0)) != "Error") { return false; }
+                {
+                    var caught = false;
+                    try { argv(2); } catch (err) { caught = true; }
+                    if (caught == false) { return false; }
+                }
+                {
+                    var caught = false;
+                    try { argv(0.5); } catch (err) { caught = true; }
+                    if (caught == false) { return false; }
+                }
+                {
+                    var caught = false;
+                    try { argv(-1); } catch (err) { caught = true; }
+                    if (caught == false) { return false; }
+                }
+                {
+                    var caught = false;
+                    try { argv("0"); } catch (err) { caught = true; }
+                    if (caught == false) { return false; }
+                }
+                {
+                    var caught = false;
+                    try { argv(); } catch (err) { caught = true; }
+                    if (caught == false) { return false; }
+                }
+                {
+                    var caught = false;
+                    try { argc(0); } catch (err) { caught = true; }
+                    if (caught == false) { return false; }
+                }
                 return argv(byte(1));
             }
             def nested() {
@@ -141,7 +165,8 @@ int main() {
                 var result = call_target(a,b);
                 if (result != b) { return false; }
                 target = get_type;
-                return get_type(call_target(a,b)) == "Error";
+                try { call_target(a,b); } catch (err) { return true; }
+                return false;
             }
         )");
         Vm ArgsVm(Arguments.Program);
@@ -193,18 +218,42 @@ int main() {
                 if (target.Remove(item) != false) { return false; }
                 if (target.Add(11) != true) { return false; }
                 if (target.RemoveAt(0) != true) { return false; }
-                if (get_type(target.RemoveAt(0)) != "Error") { return false; }
-                if (get_type(target.Add()) != "Error") { return false; }
-                if (get_type(target.Add(1, 2)) != "Error") { return false; }
+                {
+                    var caught = false;
+                    try { target.RemoveAt(0); } catch (err) { caught = true; }
+                    if (caught == false) { return false; }
+                }
+                {
+                    var caught = false;
+                    try { target.Add(); } catch (err) { caught = true; }
+                    if (caught == false) { return false; }
+                }
+                {
+                    var caught = false;
+                    try { target.Add(1, 2); } catch (err) { caught = true; }
+                    if (caught == false) { return false; }
+                }
                 if (target.Add(3 + 4) != true) { return false; }
                 if (target[0] != 7) { return false; }
                 var native = update_array();
                 if (native.Length != 2) { return false; }
                 if (native.RemoveAt(0) != true) { return false; }
                 if (native.Add(30) != true) { return false; }
-                if (get_type(native.RemoveAt(2)) != "Error") { return false; }
-                if (get_type(native.Length = 1) != "Error") { return false; }
-                if (get_type(native[2] = 99) != "Error") { return false; }
+                {
+                    var caught = false;
+                    try { native.RemoveAt(2); } catch (err) { caught = true; }
+                    if (caught == false) { return false; }
+                }
+                {
+                    var caught = false;
+                    try { native.Length = 1; } catch (err) { caught = true; }
+                    if (caught == false) { return false; }
+                }
+                {
+                    var caught = false;
+                    try { native[2] = 99; } catch (err) { caught = true; }
+                    if (caught == false) { return false; }
+                }
                 var script = array();
                 script.Add(20);
                 script.Add(30);
@@ -247,13 +296,29 @@ int main() {
                 var nativeArgs = array();
                 nativeArgs.Add(21);
                 if (invoke(double, nativeArgs) != 42) { return false; }
-                if (get_type(invoke(1, args)) != "Error") { return false; }
-                if (get_type(invoke(inspect, object())) != "Error") { return false; }
-                if (get_type(invoke(inspect)) != "Error") { return false; }
+                {
+                    var caught = false;
+                    try { invoke(1, args); } catch (err) { caught = true; }
+                    if (caught == false) { return false; }
+                }
+                {
+                    var caught = false;
+                    try { invoke(inspect, object()); } catch (err) { caught = true; }
+                    if (caught == false) { return false; }
+                }
+                {
+                    var caught = false;
+                    try { invoke(inspect); } catch (err) { caught = true; }
+                    if (caught == false) { return false; }
+                }
                 var cycle = array();
                 cycle.Add(invoke);
                 cycle.Add(cycle);
-                if (get_type(invoke(invoke, cycle)) != "Error") { return false; }
+                {
+                    var caught = false;
+                    try { invoke(invoke, cycle); } catch (err) { caught = true; }
+                    if (caught == false) { return false; }
+                }
                 return forward(80) == 42;
             }
         )");

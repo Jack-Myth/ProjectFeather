@@ -192,3 +192,25 @@ items.RemoveAt(0);
 `obj.name` 和 `obj["name"]` 优先访问已声明成员。即使字段值为 null，也算命中。缺失时，读调用 index，赋值调用 index_set；二者可以独立声明。赋值表达式成功时的值为右侧值。下标也可接受元方法签名指定的其他键类型。`obj(args)` 使用 meta:call 的参数和返回类型。
 
 已知字段名沿用字段声明的类型，已知缺失名使用 index 的返回类型。运行时计算出的字符串键可能选中不同类型的字段时，读取结果按 dynamic 处理，实际写入时检查命中字段或 setter 的类型。
+
+## Exceptions
+
+```feather
+def ReadLevel(): number {
+    throw Error("level is missing");
+}
+try {
+    ReadLevel();
+} catch (err: Error) {
+    var reason: string = err.message;
+}
+```
+
+A successful expression produces its normal value. A script operation or native
+call that raises an Error stops evaluation immediately, including remaining
+arguments and pending assignments. The nearest enclosing catch runs, unwinding
+script calls as necessary. Its local variable has type Error. The annotation is
+optional. Error(message) constructs an ordinary value with a read-only string
+member `message`. Use `throw err;` to propagate the same object. Completed
+side effects remain visible. An uncaught exception reaches the embedding caller
+as a failed Value. VM instruction budgets and invalid bytecode remain host faults.

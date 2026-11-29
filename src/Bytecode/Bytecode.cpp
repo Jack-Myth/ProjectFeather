@@ -99,9 +99,9 @@ void VerifyFunction(const Module& Program, const FunctionPrototype& Function) {
         case Op::ClassValue:
             if (Current.Operand >= Program.Classes.size()) Invalid("invalid class value");
             Current.Produces = 1; break;
-        case Op::GetCallField:
+        case Op::PrepareCallField: case Op::GetCallField:
             if (Current.Operand >= Program.Constants.size() || Program.Constants[Current.Operand].Type != Constant::Kind::String) Invalid("invalid method name");
-            Current.Consumes = 1; Current.Produces = 1; break;
+            Current.Consumes = 1; Current.Produces = Current.Code == Op::PrepareCallField ? 2 : 1; break;
         case Op::NewInstance:
             if (Current.Operand >= Program.Classes.size() || Program.Classes[Current.Operand].Interface)
                 Invalid("invalid constructor type");
@@ -121,7 +121,10 @@ void VerifyFunction(const Module& Program, const FunctionPrototype& Function) {
         case Op::GetMember: case Op::Add: case Op::Sub: case Op::Mul: case Op::Div:
         case Op::NotEqual: case Op::Equal: case Op::Less: Current.Consumes = 2; Current.Produces = 1; break;
         case Op::SetMember: Current.Consumes = 3; Current.Produces = 1; break;
-        case Op::JumpIf: Current.Consumes = 1; break;
+        case Op::Try: break;
+        case Op::MakeError: Current.Consumes = Current.Produces = 1; break;
+        case Op::Throw: case Op::JumpIf: Current.Consumes = 1; break;
+        case Op::CallField: Current.Consumes = static_cast<int>(Current.Operand) + 2; Current.Produces = 1; break;
         case Op::Call: Current.Consumes = static_cast<int>(Current.Operand) + 1; Current.Produces = 1; break;
         case Op::Return: Current.Consumes = 1; break;
         case Op::Jump: break;
@@ -169,6 +172,17 @@ void VerifyFunction(const Module& Program, const FunctionPrototype& Function) {
     std::vector<std::uint32_t> Pending;
     Heights[0] = 0;
     Pending.push_back(0);
+    for (const auto& Region : Instructions) {
+        if (Region.Code != Op::Try) continue;
+        auto Target = static_cast<std::int64_t>(Region.End) + std::bit_cast<std::int32_t>(Region.Operand);
+        if (Target <= static_cast<std::int64_t>(Region.End) || Target >= static_cast<std::int64_t>(Code.size()) ||
+            !IsInstruction(static_cast<std::size_t>(Target))) Invalid("invalid catch target");
+        const auto Index = Indices[static_cast<std::size_t>(Target)];
+        if (Heights[Index] < 0) {
+            Heights[Index] = 1;
+            Pending.push_back(Index);
+        }
+    }
     for (std::size_t Cursor = 0; Cursor < Pending.size(); ++Cursor) {
         auto Index = Pending[Cursor];
         auto& Current = Instructions[Index];
@@ -185,7 +199,8 @@ void VerifyFunction(const Module& Program, const FunctionPrototype& Function) {
             if (Heights[Next] >= 0 && Heights[Next] != NextHeight) Invalid("stack height mismatch");
             if (Heights[Next] < 0) { Heights[Next] = NextHeight; Pending.push_back(Next); }
         };
-        if (Current.Code == Op::Return) continue;
+        if (Current.Code == Op::Return || Current.Code == Op::Throw) continue;
+        if (Current.Code == Op::Try && Height != 0) Invalid("try requires an empty operand stack");
         if (Current.Code == Op::Jump || Current.Code == Op::JumpIf) {
             auto Offset = std::bit_cast<std::int32_t>(Current.Operand);
             auto Target = static_cast<std::int64_t>(Current.End) + Offset;
@@ -196,7 +211,7 @@ void VerifyFunction(const Module& Program, const FunctionPrototype& Function) {
     }
     // Reject even unreachable malformed jump targets: a module is valid as a whole.
     for (const auto& Current : Instructions) {
-        if (Current.Code != Op::Jump && Current.Code != Op::JumpIf) continue;
+        if (Current.Code != Op::Jump && Current.Code != Op::JumpIf && Current.Code != Op::Try) continue;
         auto Target = static_cast<std::int64_t>(Current.End) + std::bit_cast<std::int32_t>(Current.Operand);
         if (Target < 0 || Target >= static_cast<std::int64_t>(Code.size()) ||
             !IsInstruction(static_cast<std::size_t>(Target))) Invalid("invalid jump target");
@@ -237,6 +252,7 @@ bool Module::Accepts(std::string_view Type, const Value& Input) const {
     if (Type == "pointer") return Foreign::IsPointer(Input);
 #endif
     if (Type == "dynamic" || Type.empty()) return true;
+    if (Type == "Error") return Input.GetType() == ValueType::Object && Input.GetObjectType() == ObjectType::Error;
     if (Type == "number") return Input.GetType() == ValueType::Number;
     if (Type == "ByteBuffer") return Input.GetType() == ValueType::Null || ByteBufferData(Input);
     if (Type == "byte") return Input.GetType() == ValueType::Byte;
@@ -312,6 +328,21 @@ bool Module::Accepts(std::string_view Type, const Value& Input) const {
         [&](const auto& Name) { return Identity(ActualOwner, Name) == Expected; });
 }
 
+std::uint16_t Module::RequiredInstructionVersion() const {
+    std::uint16_t Version = 8;
+    for (const auto& Item : Constants) {
+        if (Item.Type != Constant::Kind::Function) continue;
+        const auto& Code = Item.Function->Code;
+        for (std::size_t Pc = 0; Pc < Code.size();) {
+            const auto Instruction = static_cast<Op>(Code[Pc]);
+            if (Instruction == Op::Try || Instruction == Op::MakeError || Instruction == Op::Throw) return 10;
+            if (Instruction == Op::PrepareCallField || Instruction == Op::CallField) Version = 9;
+            Pc += 1 + OperandWidth(Instruction);
+        }
+    }
+    return Version;
+}
+
 void Module::Validate() const {
     if (Classes.size() > MaxConstants) Invalid("invalid class table");
     std::unordered_set<std::string> Names;
@@ -343,7 +374,7 @@ void Builder::EmitU16(Op Instruction, std::uint16_t Operand) {
 }
 void Builder::EmitU32(Op Instruction, std::uint32_t Operand) { Emit(Instruction); WriteU32(Code, Operand); }
 std::size_t Builder::EmitJump(Op Instruction) {
-    if (Instruction != Op::Jump && Instruction != Op::JumpIf) Invalid("not a jump opcode");
+    if (Instruction != Op::Jump && Instruction != Op::JumpIf && Instruction != Op::Try) Invalid("not a jump opcode");
     Emit(Instruction); auto Position = Code.size(); WriteU32(Code, 0); return Position;
 }
 void Builder::PatchJump(std::size_t OperandPosition, std::size_t Target) {

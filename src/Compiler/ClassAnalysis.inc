@@ -256,7 +256,7 @@ class ClassAnalysis {
         if (Foreign::IsCallback(Name) || Name == "pointer") return;
 #endif
         if (Name.empty() || Name == "dynamic" || Name == "number" || Name == "byte" ||
-            Name == "string" || Name == "ByteBuffer" || Name == "bool" || Types.contains(Name) || (AllowVoid && Name == "void")) return;
+            Name == "Error" || Name == "string" || Name == "ByteBuffer" || Name == "bool" || Types.contains(Name) || (AllowVoid && Name == "void")) return;
         Fail(At, "unknown type " + Name);
     }
     static bool Typed(const FunctionAst& F) {
@@ -354,6 +354,18 @@ class ClassAnalysis {
             (Scopes.empty() ? Globals : Scopes.back())[N.Name] = N.Type.empty() ? (Actual == "null" ? std::string{} : Actual) : N.Type;
             return {};
         }
+        if (N.Kind == NodeKind::Try) {
+            Analyze(*N.Children[0]);
+            Scopes.emplace_back();
+            Scopes.back()[N.Name] = "Error";
+            for (auto& Statement : N.Children[1]->Children) Analyze(*Statement);
+            Scopes.pop_back();
+            return {};
+        }
+        if (N.Kind == NodeKind::Throw) {
+            Check(N.At, "Error", Analyze(*N.Children[0]));
+            return {};
+        }
         if (N.Kind == NodeKind::Block) {
             Scopes.emplace_back();
             for (auto& S : N.Children) Analyze(*S);
@@ -390,6 +402,12 @@ class ClassAnalysis {
             }
             if (Target == "dynamic" || Target.starts_with("&")) Fail(N.At, "explicit cast or Invoke required");
             bool Shadowed = Globals.contains(Name) || std::any_of(Scopes.begin(), Scopes.end(), [&](const auto& S){ return S.contains(Name); });
+            if (!Shadowed && !Functions.contains(Name) && Name == "Error") {
+                if (N.Children.size() != 2 || N.Children[1]->ByRef) Fail(N.At, "Error expects one message");
+                Check(N.At, "string", Analyze(*N.Children[1]));
+                N.Kind = NodeKind::MakeError;
+                return "Error";
+            }
             if (!Shadowed && !Functions.contains(Name) && Name == "ByteBuffer") {
                 if (N.Children.size() != 2 || N.Children[1]->ByRef) Fail(N.At, "ByteBuffer expects one byte count");
                 auto Size = Analyze(*N.Children[1]);
@@ -429,6 +447,11 @@ class ClassAnalysis {
             bool Qualified = Owner.starts_with("#");
             auto It = Types.find(Qualified ? Owner.substr(1) : Owner);
             auto& Key = *Member->Children[1];
+            if (Owner == "Error") {
+                if (Writing || Call || Key.Kind != NodeKind::Literal || Key.Literal.GetType() != ValueType::String ||
+                    Key.Literal.AsString() != "message") Fail(Key.At, "Error exposes only its read-only message");
+                return "string";
+            }
             if (Owner == "ByteBuffer") {
                 if (Key.Kind != NodeKind::Literal || Key.Literal.GetType() != ValueType::String)
                     Fail(Key.At, "ByteBuffer member requires a name");
@@ -640,7 +663,7 @@ public:
             Program.Classes.push_back({C.At.Text, C.Interface});
         }
         for (auto& C : Ast.Classes) {
-            if (C.At.Text == "ByteBuffer" || C.At.Text == "this" || C.At.Text == "pointer" || C.At.Text == "dynamic" || C.At.Text == "number" ||
+            if (C.At.Text == "Error" || C.At.Text == "ByteBuffer" || C.At.Text == "this" || C.At.Text == "pointer" || C.At.Text == "dynamic" || C.At.Text == "number" ||
                 C.At.Text == "string" || C.At.Text == "bool" || C.At.Text == "void") Fail(C.At, "reserved type name");
             for (auto& F : C.Fields) ValidateType(F->At, F->Type);
             for (auto& M : C.Methods) {

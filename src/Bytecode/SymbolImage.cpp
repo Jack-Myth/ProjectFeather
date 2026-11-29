@@ -111,7 +111,7 @@ std::vector<std::uint8_t> SerializeSymbols(const CompiledProgram& Input,
     Writer Output(MaxBytes);
     Output.MagicBytes();
     Output.U16(FormatVersion);
-    Output.U16(Module::CurrentInstructionVersion);
+    Output.U16(Input.Program->RequiredInstructionVersion());
     Output.U32(0); // Payload size, including the final checksum.
     Output.U32(Narrow(ProgramBytes.size()));
     Output.U64(Module::Fingerprint(ProgramBytes));
@@ -152,10 +152,10 @@ void AttachSymbols(CompiledProgram& Input, std::span<const std::uint8_t> Bytes,
     Reader Source(Payload);
     for (auto Byte : Magic) if (Source.U8() != Byte) Invalid("invalid symbol magic");
     if (Source.U16() != FormatVersion) Invalid("unsupported symbol format version");
-    if (!Input.Program || Source.U16() != Module::CurrentInstructionVersion)
+    auto ProgramBytes = SerializeProgram(Input);
+    if (Source.U16() != Input.Program->RequiredInstructionVersion())
         Invalid("symbol instruction version does not match bytecode");
     if (Source.U32() != Bytes.size() - 16) Invalid("invalid symbol payload size");
-    auto ProgramBytes = SerializeProgram(Input);
     if (Source.U32() != ProgramBytes.size() || Source.U64() != Module::Fingerprint(ProgramBytes))
         Invalid("symbols do not match bytecode");
     auto Indices = FunctionIndices(*Input.Program);

@@ -7,6 +7,9 @@ const KEYWORDS = [
   ['def', 'Declare a function or method'],
   ['var', 'Declare a variable'],
   ['export', 'Export a top-level declaration'],
+  ['try', 'Run a protected block'],
+  ['catch', 'Handle an Error'],
+  ['throw', 'Raise an Error'],
   ['return', 'Return from a function'],
   ['if', 'Conditional statement'],
   ['else', 'Alternative branch'],
@@ -29,6 +32,7 @@ const KEYWORDS = [
 ];
 
 const BUILTINS = [
+  ['Error', 'Construct an Error from a message string'],
   ['array', 'Create an empty array'],
   ['get_type', 'Get the type of a value'],
   ['ByteBuffer', 'Allocate a fixed-size, zero-filled byte buffer'],

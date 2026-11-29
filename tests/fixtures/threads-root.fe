@@ -19,21 +19,33 @@ def AfterMain() {
 }
 
 def CheckPump() {
-    if (get_type(threads.Pump(1)) != "Error") { return byte(-1); }
+    {
+        var caught = false;
+        try { threads.Pump(1); } catch (err) { caught = true; }
+        if (caught == false) { return byte(-1); }
+    }
     phase = phase + 1;
 }
 
 def main() {
     var root = threads.Current();
     if (threads.Pump(1) != 0) { return byte(-1); }
-    if (get_type(threads.Pump(-1)) != "Error") { return byte(-1); }
+    {
+        var caught = false;
+        try { threads.Pump(-1); } catch (err) { caught = true; }
+        if (caught == false) { return byte(-1); }
+    }
     threads.Post(root, CheckPump);
     threads.Post(root, FailInit, null);
     threads.Post(root, CheckPump);
     if (threads.Pump(0) != 0) { return byte(-1); }
     if (threads.Pump(1) != 1) { return byte(-1); }
     if (phase != 1) { return byte(-1); }
-    if (get_type(threads.Pump(2)) != "Error") { return byte(-1); }
+    {
+        var caught = false;
+        try { threads.Pump(2); } catch (err) { caught = true; }
+        if (caught == false) { return byte(-1); }
+    }
     if (threads.Pump(2) != 1) { return byte(-1); }
     if (phase != 2) { return byte(-1); }
     phase = 0;
@@ -60,9 +72,21 @@ def main() {
     if (threads.Join(own) != true) { return byte(-1); }
     var failing = threads.Start(jobs.Init, 41);
     if (threads.Post(failing, messages.Step, 3) != true) { return byte(-1); }
-    if (get_type(threads.Join(failing)) != "Error") { return byte(-1); }
-    if (get_type(threads.Join(threads.Start(FailInit, null))) != "Error") { return byte(-1); }
-    if (get_type(threads.Post(first, messages.Step, args)) != "Error") { return byte(-1); }
+    {
+        var caught = false;
+        try { threads.Join(failing); } catch (err) { caught = true; }
+        if (caught == false) { return byte(-1); }
+    }
+    {
+        var caught = false;
+        try { threads.Join(threads.Start(FailInit, null)); } catch (err) { caught = true; }
+        if (caught == false) { return byte(-1); }
+    }
+    {
+        var caught = false;
+        try { threads.Post(first, messages.Step, args); } catch (err) { caught = true; }
+        if (caught == false) { return byte(-1); }
+    }
     if (phase != 0) { return byte(-1); }
     if (messages.replies != 0) { return byte(-1); }
     if (threads.Pump(1) != 1) { return byte(-1); }
@@ -71,7 +95,11 @@ def main() {
     if (get_type(mainId) != "number") { return byte(-1); }
     if (mainId != threads.Current()) { return byte(-1); }
     if (mainId < 1) { return byte(-1); }
-    if (get_type(threads.Join(mainId)) != "Error") { return byte(-1); }
+    {
+        var caught = false;
+        try { threads.Join(mainId); } catch (err) { caught = true; }
+        if (caught == false) { return byte(-1); }
+    }
     if (threads.Post(threads.Current(), AfterMain) != true) { return byte(-1); }
     phase = 1;
 }

@@ -56,6 +56,60 @@ int main() {
                 return item.width;
             }
             def module_loop() { return child.arithmetic(); }
+            interface Incrementable {
+                def Increment(): void;
+            }
+            class Counter implement Incrementable {
+                var width: number = 0;
+                def Increment(): void { this.width = this.width + 1; }
+            }
+            def class_members() {
+                var item = Counter();
+                var i = 0;
+                while (i < 200000) { item.width = item.width + 1; i = i + 1; }
+                return item.width;
+            }
+            def class_calls() {
+                var item = Counter();
+                var i = 0;
+                while (i < 200000) { item.Increment(); i = i + 1; }
+                return item.width;
+            }
+            def increment(item: Counter) { item.width = item.width + 1; }
+            def function_calls() {
+                var item = Counter();
+                var i = 0;
+                while (i < 200000) { increment(item); i = i + 1; }
+                return item.width;
+            }
+            def increment_void(item: Counter): void { item.width = item.width + 1; }
+            def function_calls_void() {
+                var item = Counter();
+                var i = 0;
+                while (i < 200000) { increment_void(item); i = i + 1; }
+                return item.width;
+            }
+            def array_function_calls() {
+                var items = array();
+                items.Add(Counter());
+                var i = 0;
+                while (i < 200000) { increment_void(items[0]); i = i + 1; }
+                return items[0].width;
+            }
+            def array_method_calls() {
+                var items = array();
+                items.Add(Counter());
+                var i = 0;
+                while (i < 200000) { items[0].Increment(); i = i + 1; }
+                return items[0].width;
+            }
+            def interface_calls() {
+                var item = Counter();
+                var target: Incrementable = item;
+                var i = 0;
+                while (i < 200000) { target.Increment(); i = i + 1; }
+                return item.width;
+            }
         )");
         Vm Machine(Program.Program);
         Program.LoadInto(Machine, "child");
@@ -79,6 +133,13 @@ int main() {
         MeasureFunction("local-arithmetic", Machine, Program.Functions.at("arithmetic"), 500000);
         MeasureFunction("module-arithmetic", Machine, Program.Functions.at("module_loop"), 500000);
         MeasureFunction("member-read-write", Machine, Program.Functions.at("members"), 200000);
+        MeasureFunction("class-read-write", Machine, Program.Functions.at("class_members"), 200000);
+        MeasureFunction("class-free-function", Machine, Program.Functions.at("function_calls"), 200000);
+        MeasureFunction("class-free-function-void", Machine, Program.Functions.at("function_calls_void"), 200000);
+        MeasureFunction("array-free-function-void", Machine, Program.Functions.at("array_function_calls"), 200000);
+        MeasureFunction("array-method", Machine, Program.Functions.at("array_method_calls"), 200000);
+        MeasureFunction("class-method", Machine, Program.Functions.at("class_calls"), 200000);
+        MeasureFunction("interface-method", Machine, Program.Functions.at("interface_calls"), 200000);
         Machine.CollectGarbage();
         Report("gc-expired-native", [&] {
             for (int I = 0; I < 32768; ++I)

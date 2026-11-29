@@ -392,7 +392,7 @@ std::vector<Value> BindConstants(const std::shared_ptr<Module>& Program) {
         case Constant::Kind::String: Values.push_back(Value::String(Item.Text)); break;
         case Constant::Kind::Function: {
             auto Plan = OptimizeFunction(*Item.Function, *Program);
-            if (Plan.Blocks.empty() && Plan.Calls.empty())
+            if (Plan.Blocks.empty() && Plan.Calls.empty() && Plan.Handlers.empty())
                 Values.push_back(Value::FromObject(std::make_shared<FunctionObject>(Program, Item.Function, Plan.WritesParameters)));
             else
                 Values.push_back(Value::FromObject(std::make_shared<OptimizedFunction>(Program, Item.Function, std::move(Plan))));
@@ -1141,6 +1141,7 @@ std::size_t FieldCacheIndex(const Object* Function, std::size_t Pc) noexcept {
     return ((Address >> 4) ^ (Pc * static_cast<std::size_t>(0x9e3779b9u))) & 1023u;
 }
 
+template<bool Direct>
 FEATHER_VM_NOINLINE bool Vm::TryLoadLocalField(Frame& Current, Op Instruction, const Value& Receiver,
                                               const std::vector<Value>& Constants, std::size_t& FaultPc) {
     if (DebugController || !Receiver.IsScriptObject() || Current.Stack.size() > MaxOperandStackSize - 2)
@@ -1159,13 +1160,17 @@ FEATHER_VM_NOINLINE bool Vm::TryLoadLocalField(Frame& Current, Op Instruction, c
         Current.Pc = Resume;
         return true;
     }
+    auto PushField = [&](const Value& Field) {
+        if constexpr (Direct) Current.Stack.emplace_back();
+        Current.Stack.push_back(Field);
+    };
     if (Object->Shape) {
         auto& Entry = FieldCaches[FieldCacheIndex(Current.Function.get(), Current.Pc)];
         if (Entry.Function == Current.Function.get() && Entry.Pc == Current.Pc &&
             Entry.Shape == Object->Shape) {
             const auto& Found = Object->Slots[Entry.Slot];
             if (Found.IsError()) return false;
-            Current.Stack.push_back(Found);
+            PushField(Found);
             Current.Pc += 5;
             return true;
         }
@@ -1176,7 +1181,7 @@ FEATHER_VM_NOINLINE bool Vm::TryLoadLocalField(Frame& Current, Op Instruction, c
         const auto& Result = Object->Slots[Found->second];
         if (Result.IsError()) return false;
         Entry = {Current.Function.get(), Current.Pc, Object->Shape, Found->second};
-        Current.Stack.push_back(Result);
+        PushField(Result);
         Current.Pc = Resume;
         return true;
     }
@@ -1184,7 +1189,7 @@ FEATHER_VM_NOINLINE bool Vm::TryLoadLocalField(Frame& Current, Op Instruction, c
     const auto& Key = Constants[ReadU32(Current.Function->GetBody().Code, Resume)];
     const auto Found = Object->Members.find(std::string_view(Key.AsString()));
     if (Found == Object->Members.end() || Found->second.IsError()) return false;
-    Current.Stack.push_back(Found->second);
+    PushField(Found->second);
     Current.Pc = Resume;
     return true;
 }
@@ -1203,9 +1208,10 @@ bool Vm::TryCallArrayMethod(Frame& Current, ScriptObject& Receiver,
     const auto CallPc = ArgumentPc + 1 + OperandBytes;
     if (CallPc > Code.size() || Code.size() - CallPc < CallBytes)
         return false;
+    const auto CallOp = static_cast<Op>(Code[Current.Pc]) == Op::PrepareCallField ? Op::CallField : Op::Call;
     const auto ArgumentOp = static_cast<Op>(Code[ArgumentPc]);
     if ((ArgumentOp != Op::GetLocal && ArgumentOp != Op::Const) ||
-        static_cast<Op>(Code[CallPc]) != Op::Call || Code[CallPc + 1] != 1 || Code[CallPc + 2] != 0)
+        static_cast<Op>(Code[CallPc]) != CallOp || Code[CallPc + 1] != 1 || Code[CallPc + 2] != 0)
         return false;
     if (CollectionPending || InstructionsRemaining < SkippedInstructions)
         return false;
@@ -1406,6 +1412,7 @@ Value Vm::Execute(ExecutionState& Execution) {
     const FunctionPrototype* FaultBody = nullptr;
     std::size_t FaultPc = 0;
     std::string_view FaultModuleId;
+    struct ScriptFault { Value Error; };
     try {
     while (!Frames.empty()) {
         MaybeCollectGarbage();
@@ -1442,6 +1449,7 @@ Value Vm::Execute(ExecutionState& Execution) {
             CheckStackSpace();
             Current.Stack.push_back(std::move(Input));
         };
+        try {
         auto Push = [&](Value Input, std::optional<DebugErrorOrigin> DebugOrigin = std::nullopt) {
             CheckStackSpace();
             if (Input.IsError()) {
@@ -1457,8 +1465,10 @@ Value Vm::Execute(ExecutionState& Execution) {
                 }
             }
             Current.Stack.push_back(std::move(Input));
-            if (DebugOrigin && Current.Stack.back().IsError())
-                ReachDebugError(Execution, Current.Stack.back(), *DebugOrigin, InstructionStart);
+            if (Current.Stack.back().IsError()) {
+                ReachDebugError(Execution, Current.Stack.back(), DebugOrigin.value_or(DebugErrorOrigin::Operation), InstructionStart);
+                throw ScriptFault{Pop()};
+            }
         };
         auto DispatchCall = [&](auto&& Self, Value Target, std::vector<Value>&& Args,
                                 unsigned Depth) -> void {
@@ -1748,6 +1758,23 @@ Value Vm::Execute(ExecutionState& Execution) {
             else Push(Value::Error("invalid operand"), DebugErrorOrigin::Operation);
             break;
         }
+        case Op::Try:
+            Current.Pc += 4;
+            break;
+        case Op::MakeError: {
+            auto Message = Pop();
+            if (Message.GetType() != ValueType::String) Push(Value::Error("Error expects a string"));
+            else PushPrimitive(Value::FromObject(std::make_shared<ErrorObject>(Message.AsString())));
+            break;
+        }
+        case Op::Throw: {
+            auto Error = Pop();
+            if (Error.GetType() != ValueType::Object || Error.GetObjectType() != ObjectType::Error)
+                Error = Value::Error("throw requires Error");
+            Error.Raised = true;
+            Push(std::move(Error), DebugErrorOrigin::Operation);
+            break;
+        }
         case Op::Jump: case Op::JumpIf: {
             auto Bits = ReadU32(Code, Current.Pc);
             bool Take = Instruction == Op::Jump || Pop().IsTruthy();
@@ -1755,10 +1782,16 @@ Value Vm::Execute(ExecutionState& Execution) {
                                                            std::bit_cast<std::int32_t>(Bits));
             break;
         }
-        case Op::Call: {
-            std::uint16_t Count = std::uint16_t(Code[Current.Pc]) |
+        case Op::CallField: case Op::Call: {
+            std::size_t Count = std::uint16_t(Code[Current.Pc]) |
                                   (std::uint16_t(Code[Current.Pc + 1]) << 8);
             Current.Pc += 2;
+            bool HasPlaceholder = false;
+            if (Instruction == Op::CallField) {
+                if (Current.Stack.size() < Count + 2) throw std::runtime_error("VM stack underflow");
+                HasPlaceholder = Current.Stack[Current.Stack.size() - Count - 2].GetType() == ValueType::Null;
+                if (!HasPlaceholder) ++Count; // The receiver is already argument zero.
+            }
             if (Current.Stack.size() > Count && Frames.size() < 1024) {
                 const auto& Target = Current.Stack[Current.Stack.size() - Count - 1];
                 auto* Function = Target.GetType() == ValueType::Object ?
@@ -1778,6 +1811,7 @@ Value Vm::Execute(ExecutionState& Execution) {
                     // Enter may relocate Current. Reacquire the caller before moving arguments.
                     auto& Caller = Frames[Frames.size() - 2];
                     InitializeFrameFromStack(Callee, std::move(Owner), Caller.Stack, Count);
+                    if (HasPlaceholder) Caller.Stack.pop_back();
                     Callee.Instance = CalleeInstance;
                     break;
                 }
@@ -1785,9 +1819,9 @@ Value Vm::Execute(ExecutionState& Execution) {
             CallArguments.resize(Count);
             for (std::size_t I = Count; I > 0; --I) CallArguments[I - 1] = Pop();
             Value Target = Pop();
+            if (HasPlaceholder) Current.Stack.pop_back();
             DispatchCall(DispatchCall, std::move(Target), std::move(CallArguments), 0);
             CallArguments.clear();
-
             break;
         }
         case Op::FfiBind:
@@ -1808,8 +1842,9 @@ Value Vm::Execute(ExecutionState& Execution) {
 #endif
             if (Current.Function->GetOwner()->Accepts(Expected, Input)) break;
             if (!Input.IsError()) Input = Value::Error("expected " + Expected);
+            Push(Pop(), DebugErrorOrigin::Operation);
+            break;
         }
-        [[fallthrough]];
         case Op::Return: {
             auto Result = Pop();
             if (Result.IsError())
@@ -1874,19 +1909,13 @@ Value Vm::Execute(ExecutionState& Execution) {
         case Op::ResolveMethod: {
             const auto& Name = FrameConstants[ReadU32(Code, Current.Pc)].AsString();
             auto Receiver = Pop();
-            Value Target = Value::Error("invalid method receiver");
+            Value Target;
             if (Receiver.IsScriptObject()) {
-                auto* Object = Receiver.AsScriptObject();
-                if (auto* Owner = Object->GetClassModule()) {
-                    const auto& Methods = Owner->Classes[Object->ClassIndex].Methods;
-                    if (auto It = Methods.find(Name); It != Methods.end()) {
-                        const auto& Values = Owner == Program.get() ? ConstantValues : ModuleByProgram.at(Owner)->ConstantValues;
-                        Target = Values[It->second];
-                    }
-                }
-            }
-            if (Receiver.GetType() == ValueType::Object && !Receiver.IsScriptObject())
+                if (auto* Method = FindScriptMethod(*Receiver.AsScriptObject(), Name)) Target = *Method;
+            } else if (Receiver.GetType() == ValueType::Object) {
                 if (auto* Type = Receiver.AsNativeObject()->GetInstanceClass()) Target = Type->FindMethod(Name);
+            }
+            if (Target.GetType() == ValueType::Null) Target = Value::Error("invalid method receiver");
             Push(std::move(Target)); Push(std::move(Receiver));
             break;
         }
@@ -1906,9 +1935,22 @@ Value Vm::Execute(ExecutionState& Execution) {
         case Op::NewObject:
             Push(Value::FromScript(CreateScriptObject()));
             break;
-        case Op::GetMember: case Op::GetField: case Op::GetCallField: {
+        case Op::GetMember: case Op::GetField: case Op::GetCallField: case Op::PrepareCallField: {
             auto Key = Instruction == Op::GetMember ? Pop() : FrameConstants[ReadU32(Code, Current.Pc)];
             auto Target = Pop();
+            // A direct call keeps [function, receiver] on the traced operand stack.
+            // For callable fields (including meta:index results), keep [null, callable].
+            const bool Direct = Instruction == Op::PrepareCallField;
+            if (Direct) PushPrimitive(Value{});
+            auto PushMethod = [&](Value Method) {
+                if (Direct) {
+                    Current.Stack.back() = std::move(Method);
+                    Push(std::move(Target));
+                } else {
+                    auto& Type = *BuiltinVmModule.AsNativeObject()->GetNativeObjectType();
+                    Push(Value::FromObject(std::make_shared<BoundFunction>(Type, std::move(Method), Target, Value{})));
+                }
+            };
             if (Target.GetType() != ValueType::Object) {
                 Push(Value::Error("value has no members"), DebugErrorOrigin::Operation); break;
             }
@@ -1918,12 +1960,14 @@ Value Vm::Execute(ExecutionState& Execution) {
                     if (Key.GetType() == ValueType::String) {
                         const auto& Name = Key.AsString();
                         const auto& Layout = Owner->Classes[Script->GetClassIndex()];
-                        if (Layout.Methods.contains(Name) || Layout.StaticMethods.contains(Name)) {
-                            auto* Method = FindScriptMethod(*Script, Name);
-                            if (Method && Instruction == Op::GetCallField && !Name.starts_with("meta:")) {
-                                auto& Type = *BuiltinVmModule.AsNativeObject()->GetNativeObjectType();
-                                Push(Value::FromObject(std::make_shared<BoundFunction>(Type, *Method, Target, Value{})));
-                            } else Push(Value::Error("method requires a method call"), DebugErrorOrigin::Operation);
+                        if (auto* Method = FindScriptMethod(*Script, Name)) {
+                            if ((Direct || Instruction == Op::GetCallField) && !Name.starts_with("meta:"))
+                                PushMethod(*Method);
+                            else Push(Value::Error("method requires a method call"), DebugErrorOrigin::Operation);
+                            break;
+                        }
+                        if (Layout.StaticMethods.contains(Name)) {
+                            Push(Value::Error("method requires a method call"), DebugErrorOrigin::Operation);
                             break;
                         }
                         if (auto Field = Script->GetRaw(Key)) { Push(*Field, DebugErrorOrigin::Operation); break; }
@@ -1944,11 +1988,9 @@ Value Vm::Execute(ExecutionState& Execution) {
                     break;
                 }
                 Push(Value::Error("member does not exist"), DebugErrorOrigin::Operation);
-            } else if (Instruction == Op::GetCallField && Target.AsNativeObject()->GetInstanceClass() &&
+            } else if ((Direct || Instruction == Op::GetCallField) && Target.AsNativeObject()->GetInstanceClass() &&
                        Target.AsNativeObject()->GetInstanceClass()->HasMethod(Key.AsString())) {
-                auto Method = Target.AsNativeObject()->GetInstanceClass()->FindMethod(Key.AsString());
-                auto& Type = *BuiltinVmModule.AsNativeObject()->GetNativeObjectType();
-                Push(Value::FromObject(std::make_shared<BoundFunction>(Type, std::move(Method), Target, Value{})));
+                PushMethod(Target.AsNativeObject()->GetInstanceClass()->FindMethod(Key.AsString()));
             } else {
                 Push(Target.AsNativeObject()->GetMember(Key), DebugErrorOrigin::Operation);
             }
@@ -1958,6 +2000,11 @@ Value Vm::Execute(ExecutionState& Execution) {
             if (Instruction == ReadLocalIndex || Instruction == PrepareLocalIndex) {
                 const auto& Receiver = Current.Locals[ReadU32(Code, Current.Pc)];
                 if (!TryLocalIndex(Current, Instruction, Receiver, FrameConstants)) Push(Receiver);
+                break;
+            }
+            if (Instruction == ReadLocalCallField) {
+                const auto& Receiver = Current.Locals[ReadU32(Code, Current.Pc)];
+                if (!TryLoadLocalField<true>(Current, ReadLocalField, Receiver, FrameConstants, FaultPc)) Push(Receiver);
                 break;
             }
             if (Instruction == ReadLocalField || Instruction == PrepareLocalField) {
@@ -1997,6 +2044,33 @@ Value Vm::Execute(ExecutionState& Execution) {
             }
             break;
         }
+        }
+        } catch (ScriptFault& Fault) {
+            CallArguments.clear();
+            bool Handled = false;
+            while (!Frames.empty()) {
+                auto& Frame = Frames.back();
+                const auto* Fn = dynamic_cast<const OptimizedFunction*>(Frame.Function.get());
+                if (Fn) {
+                    const auto& Regions = Fn->Plan.Handlers;
+                    auto Handler = std::find_if(Regions.rbegin(), Regions.rend(), [&](const auto& Range) {
+                        return Frame.Pc > Range.first && Frame.Pc <= Range.second;
+                    });
+                    if (Handler != Regions.rend()) {
+                        Frame.Stack.clear();
+                        Fault.Error.Raised = false;
+                        Frame.Stack.push_back(std::move(Fault.Error));
+                        Frame.Pc = Handler->second;
+                        Handled = true;
+                        break;
+                    }
+                }
+                Frames.Leave();
+            }
+            if (!Handled) {
+                if (OuterRun) NotifyDebugExecutionFinished(true);
+                return std::move(Fault.Error);
+            }
         }
     }
     throw std::logic_error("VM ended without Return");

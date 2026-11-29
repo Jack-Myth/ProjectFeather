@@ -120,7 +120,8 @@ SlotPlan OptimizeFunction(FunctionPrototype& Body, const Module& Program) {
             Plan.WritesParameters |= Operand(Bytes, Pc) < Body.ParameterCount;
         if (Instruction == Op::AddToLocal || Instruction == Op::AddConstToLocal)
             Plan.WritesParameters |= (Operand(Bytes, Pc) & 0xffff) < Body.ParameterCount;
-        if (Instruction == Op::Jump || Instruction == Op::JumpIf)
+        if (Instruction == Op::Try) Plan.Handlers.emplace_back(Pc + JumpSize, JumpTarget(Bytes, Pc));
+        if (Instruction == Op::Jump || Instruction == Op::JumpIf || Instruction == Op::Try)
             Targets.push_back(JumpTarget(Bytes, Pc));
         if ((Instruction == Op::Less || Instruction == Op::Equal) && Bytes.size()-Pc > 2*JumpSize &&
             At(Bytes, Pc+1) == Op::JumpIf && At(Bytes, Pc+1+JumpSize) == Op::Jump &&
@@ -136,8 +137,8 @@ SlotPlan OptimizeFunction(FunctionPrototype& Body, const Module& Program) {
         if (Instruction == Op::GetLocal && Bytes.size() - Pc > LoadSize) {
             const auto Next = Pc + LoadSize;
             const auto Entry = std::upper_bound(Targets.begin(), Targets.end(), Pc);
-            if ((At(Bytes, Next) == Op::GetField || At(Bytes, Next) == Op::GetCallField) && (Entry == Targets.end() || *Entry > Next)) {
-                Bytes[Pc] = static_cast<std::uint8_t>(ReadLocalField);
+            if ((At(Bytes, Next) == Op::GetField || At(Bytes, Next) == Op::GetCallField || At(Bytes, Next) == Op::PrepareCallField) && (Entry == Targets.end() || *Entry > Next)) {
+                Bytes[Pc] = static_cast<std::uint8_t>(At(Bytes, Next) == Op::PrepareCallField ? ReadLocalCallField : ReadLocalField);
                 LoadStart = Pc = Next + LoadSize;
                 continue;
             }

@@ -24,7 +24,7 @@ namespace {
 enum class TokenKind {
     End, Name, Number, String, Def, Var, Export, Return, If, Else, While, Break,
     Class, Interface, Extend, Implement, Static, Override, Colon, As, Dynamic, This,
-    Declare, ByRef, Continue, Null,
+    Try, Catch, Throw, Declare, ByRef, Continue, Null,
     True, False, Byte, Object, LeftParen, RightParen, LeftBrace, RightBrace,
     LeftBracket, RightBracket, Comma, Dot, Semicolon, Assign, Equal, NotEqual,
     Arrow, TypeAlias, Less, Plus, Minus, Star, Slash, QuickHash, QuickDollar,
@@ -109,6 +109,7 @@ public:
                     {"type", TokenKind::TypeAlias}, {"declare", TokenKind::Declare}, {"byref", TokenKind::ByRef},
                     {"def", TokenKind::Def}, {"var", TokenKind::Var},
                     {"export", TokenKind::Export}, {"return", TokenKind::Return},
+                    {"try", TokenKind::Try}, {"catch", TokenKind::Catch}, {"throw", TokenKind::Throw},
                     {"if", TokenKind::If}, {"else", TokenKind::Else}, {"while", TokenKind::While},
                     {"break", TokenKind::Break}, {"continue", TokenKind::Continue},
                     {"null", TokenKind::Null}, {"true", TokenKind::True}, {"false", TokenKind::False},
@@ -208,7 +209,7 @@ private:
 
 struct FunctionAst;
 enum class NodeKind { AnonymousFunction, Literal, Name, Byte, Object, Member, Call, Construct, VirtualCall, Cast, ForeignFunction, FunctionRef, MethodRef, Unary, Binary, Assign,
-    Var, Return, If, While, Break, Continue, Block, Expression };
+    Try, Throw, MakeError, Var, Return, If, While, Break, Continue, Block, Expression };
 struct Node {
     NodeKind Kind;
     Token At;
@@ -582,6 +583,23 @@ private:
             if (Match(TokenKind::Colon)) Result->Type = TypeName();
             if (Match(TokenKind::Assign)) Result->Children.push_back(ParseExpression());
             Expect(TokenKind::Semicolon, "expected ';'"); return Result;
+        }
+        if (Match(TokenKind::Try)) {
+            auto Result = Make(NodeKind::Try, Previous());
+            Result->Children.push_back(ParseBlock());
+            Expect(TokenKind::Catch, "expected catch after try block");
+            Expect(TokenKind::LeftParen, "expected '('");
+            Result->Name = Expect(TokenKind::Name, "expected catch variable").Text;
+            if (Match(TokenKind::Colon) && TypeName() != "Error") Fail(Previous(), "catch requires Error");
+            Expect(TokenKind::RightParen, "expected ')'");
+            Result->Children.push_back(ParseBlock());
+            return Result;
+        }
+        if (Match(TokenKind::Throw)) {
+            auto Result = Make(NodeKind::Throw, Previous());
+            Result->Children.push_back(ParseExpression());
+            Expect(TokenKind::Semicolon, "expected ';'");
+            return Result;
         }
         if (Match(TokenKind::Return)) {
             auto Result = Make(NodeKind::Return, Previous());
@@ -966,6 +984,31 @@ private:
             }
             break;
         }
+        case NodeKind::Throw:
+            EmitExpression(*Statement.Children.front());
+            Emit(Op::Throw);
+            break;
+        case NodeKind::Try: {
+            auto Handler = EmitJump(Op::Try);
+            EmitBlock(*Statement.Children[0], true);
+            auto End = EmitJump(Op::Jump);
+            Code.PatchJump(Handler, Code.Offset());
+            if (LocalCount >= 65'536) Fail(Statement.At, "too many local slots");
+            auto Slot = LocalCount++;
+            Scopes.emplace_back();
+            ScopeSymbols.emplace_back();
+            Scopes.back()[Statement.Name] = Slot;
+            EmitU32(Op::StoreLocal, Slot);
+            auto Symbol = LocalVariables.size();
+            LocalVariables.push_back({Statement.Name, Slot, Code.Offset(), 0});
+            EmitBlock(*Statement.Children[1], false);
+            LocalVariables[Symbol].EndPc = Code.Offset();
+            for (auto Index : ScopeSymbols.back()) LocalVariables[Index].EndPc = Code.Offset();
+            ScopeSymbols.pop_back();
+            Scopes.pop_back();
+            Code.PatchJump(End, Code.Offset());
+            break;
+        }
         case NodeKind::Return:
             if (Statement.Children.empty()) Emit(Op::Null);
             else EmitExpression(*Statement.Children[0]);
@@ -1049,6 +1092,7 @@ private:
         DepthGuard Guard(Depth, Expression.At);
         SourceGuard Source(CurrentAt, Expression.At);
         switch (Expression.Kind) {
+        case NodeKind::MakeError: EmitExpression(*Expression.Children[1]); Emit(Op::MakeError); break;
         case NodeKind::Construct: EmitU32(Op::NewInstance, Expression.Index); break;
         case NodeKind::Cast:
             EmitExpression(*Expression.Children[0]); EmitU32(Op::CheckType, StringConstant(Expression.Type)); break;
@@ -1112,14 +1156,18 @@ private:
             if (Expression.Children.size() - 1 > std::numeric_limits<std::uint16_t>::max())
                 Fail(Expression.At, "too many call arguments");
             const auto& Target = *Expression.Children.front();
-            if (Target.Kind == NodeKind::Member && Target.At.Kind == TokenKind::Dot) {
+            const bool DotCall = Target.Kind == NodeKind::Member && Target.At.Kind == TokenKind::Dot;
+            // The prepared target needs one more stack slot than a bound callable.
+            const bool Direct = DotCall && Target.RequiredType.empty() &&
+                Expression.Children.size() <= std::numeric_limits<std::uint16_t>::max();
+            if (DotCall) {
                 EmitExpression(*Target.Children[0]);
                 SourceGuard Source(CurrentAt, Target.At);
-                EmitU32(Op::GetCallField, ConstantFor(Target.Children[1]->Literal, Target.At));
+                EmitU32(Direct ? Op::PrepareCallField : Op::GetCallField, ConstantFor(Target.Children[1]->Literal, Target.At));
                 if (!Target.RequiredType.empty()) EmitU32(Op::RequireType, StringConstant(Target.RequiredType));
             } else EmitExpression(Target);
             for (std::size_t I = 1; I < Expression.Children.size(); ++I) EmitArgument(*Expression.Children[I]);
-            EmitU16(Op::Call, static_cast<std::uint16_t>(Expression.Children.size() - 1));
+            EmitU16(Direct ? Op::CallField : Op::Call, static_cast<std::uint16_t>(Expression.Children.size() - 1));
             break;
         }
         case NodeKind::Unary:

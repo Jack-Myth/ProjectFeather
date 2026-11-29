@@ -1,0 +1,25 @@
+def Raise(err: Error): number { throw err; }
+
+def main() {
+    var original = Error("broken");
+    var result = 7;
+    try {
+        try {
+            result = 5 + Raise(original);
+        } catch (inner: Error) {
+            if (inner != original) { throw Error("lost identity"); }
+            throw inner;
+        }
+    } catch (outer) {
+        if (outer.message != "broken") { throw outer; }
+    }
+    if (result != 7) { throw Error("assignment completed after throw"); }
+    var entered = false;
+    try {
+        byte(-1);
+    } catch (err) {
+        entered = true;
+    }
+    if (entered == false) { throw Error("conversion failure escaped catch"); }
+    return 0;
+}

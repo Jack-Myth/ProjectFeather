@@ -8,6 +8,10 @@ export class Boss extend combat.Enemy {
 class DerivedLookup extend combat.Lookup {
     override def meta:index(key: string): number { return this.stored + 1; }
 }
+def ReplaceReceiver(items, other) {
+    items[0] = other;
+    return items[0].Hit(1);
+}
 def main() {
     var entry: combat.Lookup = DerivedLookup();
     entry.label = "changed";
@@ -29,5 +33,11 @@ def main() {
     if (Boss.Count() != 7) { return byte(-1); }
     var other = combat.Enemy();
     if (other.Hit(1) != 19) { return byte(-1); }
+    var items = array();
+    items.Add(boss);
+    // Resolve Boss.Hit before evaluating the argument that replaces items[0].
+    if (items[0].Hit(ReplaceReceiver(items, other)) != -26) { return byte(-1); }
+    if (boss.Remaining() != -26) { return byte(-1); }
+    if (other.Remaining() != 18) { return byte(-1); }
     return true;
 }

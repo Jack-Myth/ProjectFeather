@@ -11,7 +11,11 @@ def Reply(result) {
 }
 
 export def CheckThreadId(expected) {
-    if (get_type(threads.Pump(0)) != "Error") { return byte(-1); }
+    {
+        var caught = false;
+        try { threads.Pump(0); } catch (err) { caught = true; }
+        if (caught == false) { return byte(-1); }
+    }
     if (threads.Current() != expected) { return byte(-1); }
 }
 

@@ -401,13 +401,6 @@ void ErrorBreakpoints() {
     Check(Channel->WaitFor(R"("id":72)").find("invalid operands") != std::string::npos,
           "paused Error could not be inspected through its object ID");
 
-    auto Start = Channel->Count();
-    Target->DispatchProtocolMessage(R"({"id":73,"method":"Debugger.resume"})");
-    auto Returned = Channel->WaitFor(R"("method":"Debugger.paused")", Start);
-    Check(Returned.find(R"("origin":"functionReturn")") != std::string::npos &&
-          Returned.find(R"("functionName":"pass")") != std::string::npos,
-          "function Error return did not create a typed stop");
-
     Target->DispatchProtocolMessage(
         R"({"id":74,"method":"Debugger.setPauseOnErrors","params":{"enabled":false}})");
     Channel->WaitFor(R"("id":74)");

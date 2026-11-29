@@ -133,6 +133,20 @@ local function advance(p)
     end
 end
 
+local Particle = {advance = advance}
+Particle.__index = Particle
+
+local function particle_checksum(items)
+    local checksum = 0
+    local i = 1
+    while i < 257 do
+        local p = items[i]
+        checksum = checksum + i * (p.x + 257 * p.y + 11 * p.vx + p.vy)
+        i = i + 1
+    end
+    return checksum
+end
+
 local function particles()
     local items = {[0] = 0}
     local i = 1
@@ -154,14 +168,31 @@ local function particles()
         end
         frame = frame + 1
     end
-    local checksum = 0
-    i = 1
+    return particle_checksum(items)
+end
+
+local function particle_methods()
+    local items = {[0] = 0}
+    local i = 1
     while i < 257 do
-        local p = items[i]
-        checksum = checksum + i * (p.x + 257 * p.y + 11 * p.vx + p.vy)
+        local p = setmetatable({}, Particle)
+        p.x = i - 1
+        p.y = 256 - i
+        p.vx = 3
+        p.vy = 2
+        items[#items + 1] = p
         i = i + 1
     end
-    return checksum
+    local frame = 0
+    while frame < 256 do
+        i = 1
+        while i < 257 do
+            items[i]:advance()
+            i = i + 1
+        end
+        frame = frame + 1
+    end
+    return particle_checksum(items)
 end
 
 local function measure(name, run)
@@ -178,4 +209,5 @@ for i = 1, 4 do
     measure("merge_sort", merge_sort)
     measure("edit_distance", edit_distance)
     measure("particles", particles)
+    measure("particle_methods", particle_methods)
 end

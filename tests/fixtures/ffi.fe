@@ -42,12 +42,28 @@ def CheckMemory() {
     if (text.Decode(encoded, text.UTF8) != "b") { return distinctBufferTypes; }
     S.SetUInt32(buf, 1, 4294967295);
     if (S.GetUInt32(buf, 1) != 4294967295) { return badUnaligned; }
-    if (get_type(S.SetUInt32(buf, 13, 1)) != "Error") { return badBounds; }
-    if (get_type(S.SetUInt32(buf, 1, -1)) != "Error") { return badSign; }
-    if (get_type(S.SetPointer(buf, 0, ffi.Ptr(buf))) != "Error") { return badCycle; }
+    {
+        var caught = false;
+        try { S.SetUInt32(buf, 13, 1); } catch (err) { caught = true; }
+        if (caught == false) { return badBounds; }
+    }
+    {
+        var caught = false;
+        try { S.SetUInt32(buf, 1, -1); } catch (err) { caught = true; }
+        if (caught == false) { return badSign; }
+    }
+    {
+        var caught = false;
+        try { S.SetPointer(buf, 0, ffi.Ptr(buf)); } catch (err) { caught = true; }
+        if (caught == false) { return badCycle; }
+    }
     var carrier = ByteBuffer(8);
     S.SetPointer(carrier, 0, ffi.Ptr(buf));
-    if (get_type(S.SetPointer(buf, 0, ffi.Ptr(carrier))) != "Error") { return indirectCycle; }
+    {
+        var caught = false;
+        try { S.SetPointer(buf, 0, ffi.Ptr(carrier)); } catch (err) { caught = true; }
+        if (caught == false) { return indirectCycle; }
+    }
     S.SetPointer(carrier, 0, ffi.Ptr(text.EncodeZ("雪😀", text.UTF16LE)));
     var length = ffi.Bind("kernel32.dll", "lstrlenW", ffi.Int32ByVal, ffi.PointerByVal);
     var suffix = ffi.Ptr(text.EncodeZ("abcd", text.UTF16LE), 4);
@@ -58,11 +74,31 @@ def CheckMemory() {
     if (ffi.SamePtr(ffi.Ptr(buf), ffi.Ptr(carrier))) { return badDistinctBuffers; }
     if (ffi.SamePtr(null, null) != true) { return badNull; }
     if (ffi.SamePtr(null, suffix)) { return badNullAddress; }
-    if (get_type(ffi.SamePtr(buf, null)) != "Error") { return badPointerType; }
-    if (get_type(ffi.Ptr(buf, -1)) != "Error") { return badNegativeOffset; }
-    if (get_type(ffi.Ptr(buf, 17)) != "Error") { return badLargeOffset; }
-    if (get_type(ffi.Ptr(buf, 0.5)) != "Error") { return badFractionalOffset; }
-    if (get_type(ffi.Ptr(buf, "1")) != "Error") { return badOffsetType; }
+    {
+        var caught = false;
+        try { ffi.SamePtr(buf, null); } catch (err) { caught = true; }
+        if (caught == false) { return badPointerType; }
+    }
+    {
+        var caught = false;
+        try { ffi.Ptr(buf, -1); } catch (err) { caught = true; }
+        if (caught == false) { return badNegativeOffset; }
+    }
+    {
+        var caught = false;
+        try { ffi.Ptr(buf, 17); } catch (err) { caught = true; }
+        if (caught == false) { return badLargeOffset; }
+    }
+    {
+        var caught = false;
+        try { ffi.Ptr(buf, 0.5); } catch (err) { caught = true; }
+        if (caught == false) { return badFractionalOffset; }
+    }
+    {
+        var caught = false;
+        try { ffi.Ptr(buf, "1"); } catch (err) { caught = true; }
+        if (caught == false) { return badOffsetType; }
+    }
     var empty = ByteBuffer(0);
     if (ffi.SamePtr(ffi.Ptr(empty), ffi.Ptr(empty, 0)) != true) { return badEmptyBase; }
     if (length(S.GetPointer(carrier, 0)) != 3) { return lostOwner; }
@@ -70,11 +106,19 @@ def CheckMemory() {
     if (S.GetPointer(carrier, 0) != null) { return badClear; }
     var z = text.EncodeZ("雪😀", text.UTF16LE);
     if (text.DecodeZ(z, text.UTF16LE) != "雪😀") { return badUtf16; }
-    if (get_type(text.DecodeZ(text.Encode("abc", text.UTF8), text.UTF8)) != "Error") { return badTerminator; }
+    {
+        var caught = false;
+        try { text.DecodeZ(text.Encode("abc", text.UTF8), text.UTF8); } catch (err) { caught = true; }
+        if (caught == false) { return badTerminator; }
+    }
     if (text.Decode(text.Encode("雪😀", text.UTF8), text.UTF8) != "雪😀") { return badUtf8; }
     var bad = ByteBuffer(2);
     S.SetUInt16(bad, 0, 55296);
-    if (get_type(text.Decode(bad, text.UTF16LE)) != "Error") { return badSurrogate; }
+    {
+        var caught = false;
+        try { text.Decode(bad, text.UTF16LE); } catch (err) { caught = true; }
+        if (caught == false) { return badSurrogate; }
+    }
     if (Enumerate(StopHere, 0, 0, null) == 0) { return badEnum; }
     if (count != 1) { return badCallbackCount; }
     var cb = Negative as IntProc;
@@ -117,7 +161,11 @@ def main() {
     var mixed = ffi.Bind(lib, "Mixed", ffi.Float64ByVal, ffi.Int8ByVal,
         ffi.Float32ByVal, ffi.Int16ByVal, ffi.Float64ByVal, ffi.UInt32ByVal);
     if (mixed(-8, 0.5, -20, 1.25, 32) != 5.75) { return badMixed; }
-    if (get_type(mixed(128, 0, 0, 0, 0)) != "Error") { return badRange; }
+    {
+        var caught = false;
+        try { mixed(128, 0, 0, 0, 0); } catch (err) { caught = true; }
+        if (caught == false) { return badRange; }
+    }
     var sumNine = ffi.Bind(lib, "SumNine", ffi.Int32ByVal, ffi.Int32ByVal,
         ffi.Int32ByVal, ffi.Int32ByVal, ffi.Int32ByVal, ffi.Int32ByVal,
         ffi.Int32ByVal, ffi.Int32ByVal, ffi.Int32ByVal, ffi.Int32ByVal);
@@ -129,17 +177,29 @@ def main() {
     if (r.Val != 10) { return badWriteback; }
     r.Val = 100;
     if (update(r, r) != 103) { return badReuse; }
-    if (get_type(update(1, r)) != "Error") { return badRef; }
+    {
+        var caught = false;
+        try { update(1, r); } catch (err) { caught = true; }
+        if (caught == false) { return badRef; }
+    }
     var p = ffi.Param(2);
     var fill = ffi.Bind(lib, "Fill", ffi.Void, p, p);
     var a = array();
     a.Add(byte(0));
-    if (get_type(fill(a, a)) != "Error") { return badLength; }
+    {
+        var caught = false;
+        try { fill(a, a); } catch (err) { caught = true; }
+        if (caught == false) { return badLength; }
+    }
     a.Add(byte(0));
     if (fill(a, a) != null) { return badFill; }
     if (a[0] != byte(123)) { return badFirstByte; }
     if (a[1] != byte(255)) { return badSecondByte; }
     var strings = ffi.Bind(lib, "Strings", ffi.Int32ByVal, ffi.Str.UTF8, ffi.Str.UTF16);
     if (strings("雪😀", "雪😀") != 1) { return badText; }
-    if (get_type(ffi.Bind(lib, "Missing", ffi.Void)) != "Error") { return badSymbol; }
+    {
+        var caught = false;
+        try { ffi.Bind(lib, "Missing", ffi.Void); } catch (err) { caught = true; }
+        if (caught == false) { return badSymbol; }
+    }
 }

@@ -16,9 +16,9 @@ int main() {
                 r[0] = get_type(null); r[1] = get_type(false);
                 r[2] = get_type(byte(255)); r[3] = get_type(255);
                 r[4] = get_type("hello"); r[5] = get_type(object());
-                r[6] = get_type(f); r[7] = get_type(byte(256));
-                r[8] = get_type(get_type); r[9] = get_type(get_type());
-                r[10] = get_type(get_type(1, 2));
+                r[6] = get_type(f); try { byte(256); } catch (err) { r[7] = get_type(err); }
+                r[8] = get_type(get_type); try { get_type(); } catch (err) { r[9] = get_type(err); }
+                try { get_type(1, 2); } catch (err) { r[10] = get_type(err); }
                 r[11] = get_type(byte(1) + byte(2));
                 return r;
             }

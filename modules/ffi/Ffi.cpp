@@ -121,8 +121,10 @@ public:
     }
     Value GetMember(const Value& Key) override {
         if (Key.GetType() == ValueType::String && Key.AsString() == "LastError") {
-            if (WrongThread.exchange(false)) return Value::Error("callback called from another thread");
-            return std::exchange(Failure, Value{});
+            if (WrongThread.exchange(false))
+                return Value::FromObject(std::make_shared<ErrorObject>("callback called from another thread"));
+            auto Last = std::exchange(Failure, Value{});
+            return Last.IsError() ? Value::FromObject(Last.AsNativeObject()) : Last;
         }
         return NativeObject::GetMember(Key);
     }
