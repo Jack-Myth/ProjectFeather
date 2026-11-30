@@ -1437,6 +1437,9 @@ Value Vm::Execute(ExecutionState& Execution) {
     std::string_view FaultModuleId;
     struct ScriptFault { Value Error; };
     try {
+    // Resume dispatch only after a script handler has restored its frame and PC.
+    for (;;) {
+        try {
     while (!Frames.empty()) {
         MaybeCollectGarbage();
         if (DebugController && DebugCallbackSuppression == 0)
@@ -1472,7 +1475,6 @@ Value Vm::Execute(ExecutionState& Execution) {
             CheckStackSpace();
             Current.Stack.push_back(std::move(Input));
         };
-        try {
         auto Raise = [&](Value Error, DebugErrorOrigin Origin) {
             if (auto* Object = dynamic_cast<ErrorObject*>(Error.AsObject())) {
                 auto Found = ErrorLocations.find(Object);
@@ -1618,7 +1620,9 @@ Value Vm::Execute(ExecutionState& Execution) {
         }
         case Op::GetLocal: {
             const auto& Local = Current.Locals[ReadU32(Code, Current.Pc)];
-            Push(Local);
+            if (Local.IsError()) Raise(Local, DebugErrorOrigin::Operation);
+            CheckStackSpace();
+            Current.Stack.push_back(Local);
             break;
         }
         case Op::StoreLocal: {
@@ -2049,6 +2053,8 @@ Value Vm::Execute(ExecutionState& Execution) {
             break;
         }
         }
+    }
+    throw std::logic_error("VM ended without Return");
         } catch (ScriptFault& Fault) {
             CallArguments.clear();
             bool Handled = false;
@@ -2077,7 +2083,6 @@ Value Vm::Execute(ExecutionState& Execution) {
             }
         }
     }
-    throw std::logic_error("VM ended without Return");
     } catch (const std::exception& Fault) {
         auto Thrown = std::current_exception();
         if (FaultObject != &Fault || !FaultLocation) {
