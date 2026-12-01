@@ -73,12 +73,15 @@ std::size_t Vm::CollectGarbageImpl() {
         MarkValue(Value::FromObject(Instance->Namespace));
     }
     for (const auto& [_, Entry] : HostRoots) MarkValue(Entry);
-    if (ActiveExecution)
+    if (ActiveExecution) {
+        for (const auto& Entry : ActiveExecution->Values) MarkValue(Entry);
+        for (const auto& Entry : ActiveExecution->CallArguments) MarkValue(Entry);
         for (const auto& Current : ActiveExecution->Frames) {
+            // Borrowed functions were marked through their constant tables.
+            if (Current.OwnedFunction) MarkValue(Value::FromObject(Current.OwnedFunction));
             for (const auto& Entry : Current.Arguments) MarkValue(Entry);
-            for (const auto& Entry : Current.Locals) MarkValue(Entry);
-            for (const auto& Entry : Current.Stack) MarkValue(Entry);
         }
+    }
     std::erase_if(NativeRegistry, [&](const auto& Entry) {
         auto Native = Entry.lock();
         if (!Native) return true;

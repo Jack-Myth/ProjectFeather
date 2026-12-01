@@ -1,4 +1,5 @@
 #include <Feather/Compiler.hpp>
+#include "../src/Vm/Internal.hpp"
 #include <cmath>
 
 #include <iostream>
@@ -408,6 +409,108 @@ void CheckFieldUpdates() {
           "debugger skipped public field update instructions");
 }
 
+class FrameLifetimeProbe final : public NativeObject {
+public:
+    explicit FrameLifetimeProbe(Vm& Machine) : Machine(Machine) {}
+    ObjectType GetObjectType() const override { return ObjectType::Host; }
+    bool IsCallable() const override { return true; }
+    Value Call(const std::vector<Value>&) override {
+        Machine.SetGlobal("work", {});
+        Check(Active.use_count() == 1, "active function has unexpected owners after unbinding");
+        auto Result = Machine.Call(Machine.GetGlobal("answer"), {});
+        Check(!Active.expired(), "function released across reentrant host call");
+        for (unsigned I = 0; I < 1024; ++I) Machine.CreateScriptObject();
+        return Result;
+    }
+    std::weak_ptr<NativeObject> Active;
+private:
+    Vm& Machine;
+};
+
+void CheckFrameLifetimes() {
+    auto Program = Compile("def answer() { return 42; } def work() { return probe(); } "
+                           "def run() { return work(); }", {}, {{"probe", "()->number"}});
+    Vm Machine(Program.Program);
+    auto Probe = std::make_shared<FrameLifetimeProbe>(Machine);
+    Machine.RegisterNativeFunction("probe", Probe);
+    Check(!Program.Initialize(Machine).IsError(), "lifetime test initializer");
+
+    auto Work = Machine.GetGlobal("work");
+    auto Owner = FunctionObject::FromObject(Work.AsObject())->GetOwner();
+    for (bool Borrowed : {true, false}) {
+        if (!Borrowed) {
+            // Same module and prototype, but this function has no constant-table root.
+            auto Temporary = std::make_shared<FunctionObject>(Owner,
+                Program.Program->Constants[Program.Functions.at("work")].Function, false);
+            Work = Value::FromObject(std::move(Temporary));
+            Machine.SetGlobal("work", Work);
+        }
+        Work.AsNativeObject()->SetGcVisibleMember("held", Value::FromScript(Machine.CreateScriptObject()));
+        Probe->Active = Work.AsNativeObject();
+        Work = {};
+        const auto Before = Machine.GetGcStatistics().CollectionCount;
+        Check(Machine.Run(Program.Functions.at("run")).AsNumber() == 42, "nested host call result");
+        auto Stats = Machine.GetGcStatistics();
+        Check(Stats.CollectionCount > Before && Stats.ScriptObjectCount == (Borrowed ? 1u : 2u),
+              "GC lost a member reachable through the active function");
+        Check(Probe->Active.expired() == !Borrowed, "frame retained a returned temporary function");
+    }
+}
+
+struct MethodSteps final : VmDebugController {
+    CompiledProgram Expression = Compile("def evaluate() { var f = @() { return 7; }; return f(); }");
+    std::vector<std::size_t> CallerPcs;
+    bool Evaluated = false;
+    void OnSafePoint(const VmDebugContext& Context) override {
+        auto Top = Context.GetFrame(0);
+        if (Context.GetFrameCount() == 1) {
+            CallerPcs.push_back(Top.Pc);
+            if (Top.Pc == 10)
+                Check(Top.Stack.size() == 2 && Top.Stack[0].GetObjectType() == ObjectType::Function &&
+                      Top.Stack[1].IsScriptObject(), "debugger lost prepared method operands");
+        } else if (!Evaluated) {
+            Check(Context.GetFrame(1).Pc == 13 && Top.Locals[0].IsScriptObject(),
+                  "debugger lost the caller resume PC or method receiver");
+            auto Result = Context.Evaluate(0, Expression.Program, Expression.Functions.at("evaluate"), {});
+            Check(Result.AsNumber() == 7 && Context.GetFrame(0).Locals[0].Equals(Top.Locals[0]),
+                  "temporary debug function disturbed the paused frame");
+            Evaluated = true;
+        }
+    }
+    void OnError(const VmDebugContext&, const Value&, DebugErrorOrigin) override {}
+    void OnExecutionFinished(bool) override {}
+};
+
+void CheckZeroArgMethodBudget() {
+    auto Program = Compile("class Counter { def Read(): number { return 42; } }");
+    for (auto Prepare : {Op::ResolveMethod, Op::PrepareCallField}) {
+        Builder Code;
+        Code.EmitU32(Op::NewInstance, 0);
+        Code.EmitU32(Prepare, Program.Program->AddString("Read"));
+        const bool Direct = Prepare == Op::PrepareCallField;
+        Code.EmitU16(Direct ? Op::CallField : Op::Call, Direct ? 0 : 1);
+        Code.Emit(Op::Return);
+        auto Body = std::make_shared<FunctionPrototype>();
+        Body->Code = std::move(Code).Finish();
+        const auto Entry = Program.Program->AddFunction(Body);
+        // Caller executes four instructions, Read executes Const and Return.
+        for (unsigned Limit = 1; Limit <= 6; ++Limit) {
+            Vm Machine(Program.Program, 100, Limit);
+            for (int Pass = 0; Pass < 2; ++Pass) {
+                auto Run = [&] { return Machine.Run(Entry); };
+                if (Limit < 6) BudgetExceeded(Run, "zero-arg method call lost a charge");
+                else Check(Run().AsNumber() == 42, "zero-arg method call overcharged");
+            }
+        }
+        Vm Machine(Program.Program);
+        auto Debug = std::make_shared<MethodSteps>();
+        Machine.SetDebugController(Debug);
+        Check(Machine.Run(Entry).AsNumber() == 42 && Debug->Evaluated &&
+              Debug->CallerPcs == std::vector<std::size_t>{0, 5, 10, 13},
+              "debugger skipped a zero-arg method instruction");
+    }
+}
+
 void CheckDiscardReturn() {
     auto Program = Compile("def value() { return 9; } def run(f) { f(); return 42; }");
     Builder Code;
@@ -445,6 +548,8 @@ int main() {
         CheckLocalFields();
         CheckLocalIndices();
         CheckFieldUpdates();
+        CheckFrameLifetimes();
+        CheckZeroArgMethodBudget();
         CheckDiscardReturn();
         auto Loop = Compile("def spin() { while (true) { } } def answer() { return 42; }");
         Vm Limited(Loop.Program, std::numeric_limits<std::size_t>::max(), 40);

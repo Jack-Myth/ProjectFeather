@@ -32,11 +32,13 @@ struct ObjectShape {
 
 class FunctionObject : public NativeObject {
 public:
-    FunctionObject(std::shared_ptr<Module> Owner, std::shared_ptr<FunctionPrototype> Body, bool WritesParameters)
-        : WritesParameters(WritesParameters), Owner(std::move(Owner)), Body(std::move(Body)) {
+    FunctionObject(std::shared_ptr<Module> Owner, std::shared_ptr<FunctionPrototype> Body, bool WritesParameters, bool Rooted = false)
+        : WritesParameters(WritesParameters), Rooted(Rooted), Owner(std::move(Owner)), Body(std::move(Body)) {
         Flags |= static_cast<std::uint8_t>(Flag::ScriptFunction);
     }
     const bool WritesParameters;
+    // Set only for functions installed in permanent VM constant tables.
+    const bool Rooted;
     FunctionObject(const FunctionObject&) = delete;
     FunctionObject& operator=(const FunctionObject&) = delete;
     static FunctionObject* FromObject(Object* Input) noexcept {
@@ -80,21 +82,29 @@ private:
 struct Frame {
     bool IndexSetter = false;
     std::shared_ptr<bool> ReferenceLifetime;
-    std::shared_ptr<FunctionObject> Function;
+    const FunctionObject* FunctionPtr = nullptr;
+    std::shared_ptr<FunctionObject> OwnedFunction;
+    void SetFunction(const Value& Target, bool ForceOwnership = false) {
+        FunctionPtr = static_cast<const FunctionObject*>(Target.AsObject());
+        if (ForceOwnership || !FunctionPtr->Rooted)
+            OwnedFunction = std::static_pointer_cast<FunctionObject>(Target.AsNativeObject());
+    }
     ModuleInstance* Instance = nullptr;
     std::size_t Pc = 0;
     // Immutable parameter slots double as the original argument list when all arguments fit.
     std::size_t ArgumentCount = 0;
+    std::size_t LocalsBase = 0;
+    std::size_t LocalCount = 0;
+    std::size_t StackBase = 0;
+    std::size_t ValueBase = 0;
     std::vector<Value> Arguments;
-    std::span<const Value> OriginalArguments() const {
+    std::span<const Value> OriginalArguments(std::span<const Value> Values) const {
         if (!Arguments.empty()) return Arguments;
-        return std::span<const Value>(Locals).first(ArgumentCount);
+        return Values.subspan(LocalsBase, ArgumentCount);
     }
     bool NeedsArgumentCopy() const {
-        return Function->WritesParameters || ArgumentCount > Function->GetBody().ParameterCount;
+        return FunctionPtr->WritesParameters || ArgumentCount > FunctionPtr->GetBody().ParameterCount;
     }
-    std::vector<Value> Locals;
-    std::vector<Value> Stack;
 };
 
 // Only the active prefix is visible to the debugger and GC. Returned frames
@@ -121,17 +131,16 @@ public:
         return *Top;
     }
 
-    void Leave() {
+    void Leave(std::vector<Value>& Values) {
         Top->IndexSetter = false;
         Top->ReferenceLifetime.reset();
+        Values.resize(Top->ValueBase);
         constexpr std::size_t RetainedDepths = 16;
         constexpr std::size_t MaximumRetainedSlots = 4096;
-        if (Depth <= RetainedDepths && Top->Stack.capacity() + Top->Locals.capacity() +
-                Top->Arguments.capacity() <= MaximumRetainedSlots) {
-            Top->Stack.clear();
-            Top->Locals.clear();
+        if (Depth <= RetainedDepths && Top->Arguments.capacity() <= MaximumRetainedSlots) {
             Top->Arguments.clear();
-            Top->Function.reset();
+            Top->FunctionPtr = nullptr;
+            Top->OwnedFunction.reset();
         } else {
             *Top = {};
         }
@@ -145,7 +154,16 @@ private:
 };
 
 struct ExecutionState {
+    ExecutionState() { Values.reserve(512); }
+    std::vector<Value> Values;
+    std::vector<Value> CallArguments;
     FrameStack Frames;
+
+    std::span<Value> OperandStack(std::size_t FrameIndex) {
+        const auto Base = Frames[FrameIndex].StackBase;
+        const auto End = FrameIndex + 1 == Frames.size() ? Values.size() : Frames[FrameIndex + 1].ValueBase;
+        return std::span(Values).subspan(Base, End - Base);
+    }
 };
 
 } // namespace Feather

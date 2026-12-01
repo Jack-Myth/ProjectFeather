@@ -572,13 +572,15 @@ private:
                                   const std::vector<Value>& Arguments);
     Value Execute(ExecutionState& Execution);
     template<bool Direct = false>
-    bool TryLoadLocalField(Frame& Current, Op Instruction, const Value& Receiver,
+    bool TryLoadLocalField(Frame& Current, std::vector<Value>& Values, Op Instruction, const Value& Receiver,
                            const std::vector<Value>& Constants, std::size_t& FaultPc);
-    bool TryCallArrayMethod(Frame& Current, ScriptObject& Receiver, const std::vector<Value>& Constants,
+    bool TryCallArrayMethod(Frame& Current, std::vector<Value>& Values, ScriptObject& Receiver, const std::vector<Value>& Constants,
                             std::size_t& FaultPc);
-    bool TryStoreLocalMember(Frame& Current);
-    bool TryUpdateLocalField(Frame& Current, ScriptObject& Receiver, const std::vector<Value>& Constants);
-    const Value* TryLocalIndex(Frame& Current, const std::vector<Value>& Constants);
+    bool TryStoreLocalMember(Frame& Current, std::vector<Value>& Values);
+    bool TryUpdateLocalField(Frame& Current, std::vector<Value>& Values, ScriptObject& Receiver, const std::vector<Value>& Constants);
+    const Value* TryLocalIndex(Frame& Current, std::vector<Value>& Values, const std::vector<Value>& Constants);
+    bool TryEnterStackCall(ExecutionState& Execution, std::size_t ResumePc, std::size_t Count, bool HasPlaceholder);
+    bool TryEnterZeroArgMethod(ExecutionState& Execution, Op Prepare, std::size_t& Site, std::size_t CallPc, const Value& Key);
     bool TryEnterSlotCall(ExecutionState& Execution, const Value*& Target);
     void ReachDebugSafePoint(ExecutionState& Execution);
     void ReachDebugError(ExecutionState& Execution, const Value& Error,

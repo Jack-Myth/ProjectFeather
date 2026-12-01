@@ -79,9 +79,11 @@ static void CheckClassStores() {
 
 static void CheckMethodCache() {
     auto Program = Compile(R"(
-        class Base { def Read(): number { return 11; } }
+        interface Reader { def Read(): number; }
+        class Base implement Reader { def Read(): number { return 11; } }
         class Child extend Base { override def Read(): number { return 22; } }
         var baseItem = Base(); var childItem = Child();
+        def throughInterface(p: Reader) { return p.Read(); }
         def typed(p: Base) { return p.Read(); }
         def indexed(a: Array) { return a[0].Read(); }
         def plain() { return 33; }
@@ -100,12 +102,17 @@ static void CheckMethodCache() {
         auto Target = Machine.GetGlobal(Name);
         auto Expected = std::string_view(Name) == "baseItem" ? 11 : 22;
         if (Machine.Run(Program.Functions.at("typed"), {Target}).AsNumber() != Expected ||
+            Machine.Run(Program.Functions.at("throughInterface"), {Target}).AsNumber() != Expected ||
             Indexed(Target).AsNumber() != Expected)
             throw std::runtime_error("method cache lost virtual override");
     }
     if (Indexed(Machine.Run(Program.Functions.at("makePlain"))).AsNumber() != 33 ||
         Indexed(Machine.GetGlobal("childItem")).AsNumber() != 22)
         throw std::runtime_error("method cache lost callable field or receiver");
+    auto Error = Value::Error("receiver");
+    auto Result = Indexed(Error);
+    if (!Result.IsError() || !Result.Equals(Error) || !Machine.GetErrorLocation(Result))
+        throw std::runtime_error("indexed method call swallowed raised receiver");
     auto Other = Compile(R"(
         class Other { def Read(): number { return 44; } }
         var item = Other();
@@ -195,12 +202,18 @@ int main() {
                     return b;
                 }
             }
+            def Grow(depth: number, byref value: number): void {
+                if (depth == 0) { value = value + 1; return; }
+                Grow(depth - 1, byref value);
+            }
             def Forward(target: Edit, byref x: number): number {
                 return target.Change(byref x, byref x);
             }
             def main() {
-                var n = 2;
+                var n = 1;
                 var target = Derived();
+                Grow(300, byref n);
+                if (n != 2) { return 0; }
                 if (Forward(target, byref n) != 6) { return 0; }
                 var method = Base.Change;
                 if (method.Invoke(target, byref n, byref n) != 10) { return 0; }

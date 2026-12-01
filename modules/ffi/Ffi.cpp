@@ -135,7 +135,8 @@ private:
         if (GetCurrentThreadId() != C.Thread) C.WrongThread = true;
         else try {
             std::vector<Value> Arguments;
-            struct Cell { Kind Base; Value Slot; Scalar Output; };
+            std::vector<Value> Slots;
+            struct Cell { Kind Base; size_t Slot; Scalar Output; };
             std::map<void*, Cell> Cells;
             std::shared_ptr<bool> Lifetime;
             for (size_t I = 0; I < C.Params.size(); ++I) {
@@ -147,17 +148,18 @@ private:
                 auto Input = ReadScalar(S, P.Base, C.Objects, {});
                 if (P.Base == Kind::U8) Input = Value::Number(S.Get<uint8_t>());
                 if (P.ByRef) {
-                    auto [It, Inserted] = Cells.try_emplace(Source, Cell{P.Base, Input, {}});
+                    auto [It, Inserted] = Cells.try_emplace(Source, Cell{P.Base, Slots.size(), {}});
                     Require(It->second.Base == P.Base, "conflicting callback reference types");
+                    if (Inserted) Slots.push_back(std::move(Input));
                     if (!Lifetime) Lifetime = std::make_shared<bool>(true);
-                    Input = Value::FromObject(std::make_shared<LocalReference>(Lifetime, It->second.Slot));
+                    Input = Value::FromObject(std::make_shared<LocalReference>(Lifetime, Slots, It->second.Slot));
                 }
                 Arguments.push_back(std::move(Input));
             }
             auto V = C.Objects.GetVm().Call(C.Target, std::move(Arguments));
             if (V.IsError()) C.Failure = V;
             else {
-                for (auto& [Addr, Cell] : Cells) WriteScalar(Cell.Output, Cell.Base, Cell.Slot);
+                for (auto& [Addr, Cell] : Cells) WriteScalar(Cell.Output, Cell.Base, Slots[Cell.Slot]);
                 if (C.Result.Base != Kind::Void) WriteScalar(Return, C.Result.Base, V);
                 for (auto& [Addr, Cell] : Cells)
                     std::memcpy(Addr, Cell.Output.Data, Spec{Cell.Base}.Abi()->size);
