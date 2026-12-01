@@ -10,8 +10,7 @@
 #include <Feather/ByteBuffer.hpp>
 #include <Feather/Runtime.hpp>
 #include <Feather/Utf8.hpp>
-#include "InstructionWidth.hpp"
-#include "VerifiedCode.hpp"
+#include "Instruction.hpp"
 
 #include <algorithm>
 #include <unordered_set>
@@ -23,124 +22,100 @@ namespace Feather {
 namespace {
 constexpr std::size_t MaxCode = 1'048'576;
 constexpr std::size_t MaxConstants = 65'536;
-constexpr std::size_t MaxStack = 65'536;
+constexpr std::size_t MaxRegisters = 65'536;
 
-void WriteU32(std::vector<std::uint8_t>& Code, std::uint32_t Value) {
-    for (unsigned I = 0; I < 4; ++I) Code.push_back(static_cast<std::uint8_t>(Value >> (I * 8)));
-}
-std::uint32_t ReadU32(const std::vector<std::uint8_t>& Code, std::size_t At) {
-    std::uint32_t Result = 0;
-    for (unsigned I = 0; I < 4; ++I) Result |= std::uint32_t(Code[At + I]) << (I * 8);
-    return Result;
-}
 [[noreturn]] void Invalid(const char* Message) { throw std::invalid_argument(Message); }
 
-void VerifyFunction(const Module& Program, const FunctionPrototype& Function, std::size_t ConstantId,
-                    const LoopVisitor& Visit) {
-    if (Function.Code.empty() || Function.Code.size() > MaxCode) Invalid("invalid function code size");
-    if (Function.ParameterCount > Function.LocalCount || Function.LocalCount > MaxStack ||
-        Function.Defaults.size() != Function.ParameterCount) Invalid("invalid function locals or defaults");
-    if (!Function.ParameterTypes.empty() && Function.ParameterTypes.size() != Function.ParameterCount) Invalid("invalid parameter type count");
+void VerifyFunction(const Module& Program, const FunctionPrototype& Function) {
+    if (Function.Code.empty() || Function.Code.size() > MaxCode / sizeof(Instruction)) Invalid("invalid function code size");
+    if (Function.ParameterCount > Function.LocalCount || Function.LocalCount > Function.MaxRegisters ||
+        Function.MaxRegisters > MaxRegisters || Function.Defaults.size() != Function.ParameterCount)
+        Invalid("invalid function register counts or defaults");
+    for (const auto& Type : Function.ParameterTypes) ValidateUtf8(Type);
+    ValidateUtf8(Function.ReturnType);
+    ValidateUtf8(Function.RestType);
+    if (!Function.ParameterTypes.empty() && Function.ParameterTypes.size() != Function.ParameterCount)
+        Invalid("invalid parameter type count");
     for (const auto& Default : Function.Defaults) {
         if (!Default) continue;
         if (Default->GetType() == ValueType::Object)
             Invalid("default must be a primitive constant");
     }
-    std::vector<VerifiedInstruction> Instructions;
-    bool HasLoop = false;
     const auto& Code = Function.Code;
-    // PCs are byte offsets bounded by MaxCode; a dense table avoids one
-    // allocation per instruction and still distinguishes operand bytes.
-    constexpr std::uint32_t NotInstruction = UINT32_MAX;
-    std::vector<std::uint32_t> Indices(Code.size(), NotInstruction);
-    auto IsInstruction = [&](std::size_t Pc) {
-        return Pc < Indices.size() && Indices[Pc] != NotInstruction;
-    };
-    for (std::size_t Pc = 0; Pc < Code.size();) {
-        VerifiedInstruction Current{static_cast<Op>(Code[Pc]), Pc, Pc + 1};
-        const auto Width = OperandWidth(Current.Code);
-        if (Code.size() - Pc - 1 < Width) Invalid("truncated instruction");
-        Current.End += Width;
-        if (Width == 4) Current.Operand = ReadU32(Code, Pc + 1);
-        if (Width == 2) Current.Operand = std::uint32_t(Code[Pc + 1]) | (std::uint32_t(Code[Pc + 2]) << 8);
-        switch (Current.Code) {
-        case Op::AddToLocal: case Op::AddConstToLocal: {
-            const auto Local = Current.Operand & 0xffff;
-            const auto Right = Current.Operand >> 16;
-            if (Local >= Function.LocalCount) Invalid("local index out of range");
-            if (Current.Code == Op::AddToLocal) {
-                if (Right >= Function.LocalCount) Invalid("local index out of range");
-            } else if (Right >= Program.Constants.size() || Program.Constants[Right].Type != Constant::Kind::Number)
-                Invalid("addition requires a number constant");
-            break;
-        }
-        case Op::AddConst: case Op::SubConst: case Op::MulConst: case Op::GetField: {
-            auto Type = Current.Code == Op::GetField ? Constant::Kind::String : Constant::Kind::Number;
-            if (Current.Operand >= Program.Constants.size() || Program.Constants[Current.Operand].Type != Type)
-                Invalid("invalid instruction constant");
-            Current.Consumes = 1; Current.Produces = 1; break;
-        }
-        case Op::FfiBind:
-            if (Current.Operand >= Program.Constants.size() || Program.Constants[Current.Operand].Type != Constant::Kind::String)
-                Invalid("invalid FFI signature");
-            Current.Produces = 1; break;
-        case Op::MethodRef:
-            if (Current.Operand >= Program.Constants.size() || Program.Constants[Current.Operand].Type != Constant::Kind::Function) Invalid("invalid method reference");
-            Current.Produces = 1; break;
-        case Op::ForeignFunction:
-            if ((Current.Operand >> 16) >= Program.Classes.size() ||
-                Program.Classes[Current.Operand >> 16].ImportAlias.empty()) Invalid("invalid foreign function owner");
-            Current.Produces = 1; break;
-        case Op::ClassValue:
-            if (Current.Operand >= Program.Classes.size()) Invalid("invalid class value");
-            Current.Produces = 1; break;
-        case Op::PrepareCallField: case Op::GetCallField:
-            if (Current.Operand >= Program.Constants.size() || Program.Constants[Current.Operand].Type != Constant::Kind::String) Invalid("invalid method name");
-            Current.Consumes = 1; Current.Produces = Current.Code == Op::PrepareCallField ? 2 : 1; break;
-        case Op::NewInstance:
-            if (Current.Operand >= Program.Classes.size() || Program.Classes[Current.Operand].Interface)
-                Invalid("invalid constructor type");
-            Current.Produces = 1; break;
-        case Op::MakeCallback: case Op::ResolveMethod: case Op::CheckType:
-            if (Current.Operand >= Program.Constants.size() || Program.Constants[Current.Operand].Type != Constant::Kind::String)
-                Invalid("invalid member or type name");
-            Current.Consumes = 1; Current.Produces = Current.Code == Op::ResolveMethod ? 2 : 1; break;
-        case Op::Const:
-            if (Current.Operand >= Program.Constants.size()) Invalid("constant index out of range");
-            [[fallthrough]];
-        case Op::Null: case Op::True: case Op::False: case Op::NewObject:
-        case Op::LocalRef: case Op::ReadRef:
-        case Op::GetLocal: case Op::GetGlobal: Current.Produces = 1; break;
-        case Op::Pop: case Op::StoreLocal: Current.Consumes = 1; break;
-        case Op::WriteRef: case Op::SetLocal: case Op::SetGlobal: case Op::ToByte: case Op::Negate: Current.Consumes = 1; Current.Produces = 1; break;
-        case Op::GetMember: case Op::Add: case Op::Sub: case Op::Mul: case Op::Div:
-        case Op::NotEqual: case Op::Equal: case Op::Less: Current.Consumes = 2; Current.Produces = 1; break;
-        case Op::SetMember: Current.Consumes = 3; Current.Produces = 1; break;
-        case Op::Try: break;
-        case Op::MakeError: Current.Consumes = Current.Produces = 1; break;
-        case Op::Throw: case Op::JumpIf: Current.Consumes = 1; break;
-        case Op::CallField: Current.Consumes = static_cast<int>(Current.Operand) + 2; Current.Produces = 1; break;
-        case Op::Call: Current.Consumes = static_cast<int>(Current.Operand) + 1; Current.Produces = 1; break;
-        case Op::Return: Current.Consumes = 1; break;
-        case Op::Jump: break;
-        }
-        if ((Current.Code == Op::LocalRef || Current.Code == Op::ReadRef || Current.Code == Op::WriteRef || Current.Code == Op::GetLocal || Current.Code == Op::SetLocal || Current.Code == Op::StoreLocal) &&
-            Current.Operand >= Function.LocalCount) Invalid("local index out of range");
-        if (Current.Code == Op::GetGlobal || Current.Code == Op::SetGlobal) {
-            if (Current.Operand >= Program.Constants.size() ||
-                Program.Constants[Current.Operand].Type != Constant::Kind::String)
-                Invalid("global name must be a string constant");
-        }
-        Indices[Pc] = static_cast<std::uint32_t>(Instructions.size());
-        Instructions.push_back(Current);
-        Pc = Current.End;
+    using namespace Bytecode;
+    for (std::size_t Pc = 0; Pc < Code.size(); ++Pc) {
+        const auto& I = Code[Pc];
+        const auto& D = Describe(I.Code);
+        if (I.Flags & ~D.Flags) Invalid("reserved instruction flags");
+        auto Operand = [&](Role Kind, std::uint32_t Index) {
+            auto Is = [&](Constant::Kind Type) {
+                return Index < Program.Constants.size() && Program.Constants[Index].Type == Type;
+            };
+            switch (Kind) {
+            case Role::Zero: if (Index) Invalid("reserved operand"); break;
+            case Role::Boolean: if (Index > 1) Invalid("invalid boolean"); break;
+            case Role::Local: if (Index >= Function.LocalCount) Invalid("invalid local"); break;
+            case Role::Temporary: case Role::Window: case Role::PairDestination:
+                if (Index < Function.LocalCount) Invalid("expected temporary register");
+                if (Kind == Role::PairDestination && Index + 1 >= Function.MaxRegisters) Invalid("invalid method pair");
+                [[fallthrough]];
+            case Role::Destination: case Role::Register:
+                if (Index >= Function.MaxRegisters) Invalid("invalid register");
+                break;
+            case Role::Constant: if (Index >= Program.Constants.size()) Invalid("invalid constant"); break;
+            case Role::String: if (!Is(Constant::Kind::String)) Invalid("expected string constant"); break;
+            case Role::Numeric: if (!Is(Constant::Kind::Number) && !Is(Constant::Kind::Byte)) Invalid("expected numeric constant"); break;
+            case Role::Function: if (!Is(Constant::Kind::Function)) Invalid("expected function constant"); break;
+            case Role::Class: case Role::ConcreteClass: case Role::ImportedClass:
+                if (Index >= Program.Classes.size() ||
+                    (Kind == Role::ConcreteClass && (Program.Classes[Index].Interface || !Program.Classes[Index].ImportAlias.empty())) ||
+                    (Kind == Role::ImportedClass && Program.Classes[Index].ImportAlias.empty()))
+                    Invalid("invalid class operand");
+                break;
+            case Role::Jump: case Role::ShortJump: {
+                auto Delta = Kind == Role::Jump ? I.sBx : std::bit_cast<std::int16_t>(I.BC.C);
+                auto Target = static_cast<std::int64_t>(Pc) + 1 + Delta;
+                if (Target < 0 || Target >= static_cast<std::int64_t>(Code.size())) Invalid("invalid jump target");
+                break;
+            }
+            case Role::Immediate: break;
+            }
+        };
+        Operand(D.A, I.A);
+        if (D.Layout == Form::ABC) {
+            Operand(D.B, I.BC.B);
+            Operand(D.C, I.BC.C);
+        } else Operand(D.B, D.Layout == Form::ABx ? I.Bx : 0);
+        if ((I.Code == Op::BranchEqual || I.Code == Op::BranchNotEqual) &&
+            (((I.Flags & Instruction::ReleaseA) && I.A < Function.LocalCount) ||
+             ((I.Flags & Instruction::ReleaseB) && I.BC.B < Function.LocalCount)))
+            Invalid("cannot release a local comparison operand");
+        if (I.Code == Op::Clear && I.A > I.BC.B) Invalid("reversed clear range");
+        if (D.B == Role::Window &&
+            (I.BC.B + 1u + (I.Code == Op::CallMethod) + I.BC.C > Function.MaxRegisters ||
+             I.A > I.BC.B || (I.Flags && I.A))) Invalid("invalid call window");
+    }
+    const auto Last = Describe(Code.back().Code).Control;
+    if (Last != Flow::Jump && Last != Flow::Exit)
+        Invalid("fallthrough outside function");
+    std::vector<HandlerRegion> Active;
+    std::uint32_t PreviousStart = 0;
+    for (const auto& H : Function.Handlers) {
+        if (H.Start < PreviousStart || H.Start >= H.End || H.End > Code.size() ||
+            H.CatchPc >= Code.size() || (H.Start <= H.CatchPc && H.CatchPc < H.End) ||
+            H.CatchLocal >= Function.LocalCount) Invalid("invalid handler region");
+        while (!Active.empty() && Active.back().End <= H.Start) Active.pop_back();
+        if (!Active.empty() && (Active.back().End < H.End ||
+            (Active.back().Start == H.Start && Active.back().End == H.End))) Invalid("overlapping handlers");
+        Active.push_back(H);
+        PreviousStart = H.Start;
     }
     if (!Function.Locations.empty()) {
-        if (Function.Locations.size() != Instructions.size())
+        if (Function.Locations.size() != Code.size())
             Invalid("debug location count does not match instructions");
-        for (std::size_t I = 0; I < Instructions.size(); ++I) {
+        for (std::size_t I = 0; I < Code.size(); ++I) {
             const auto& Location = Function.Locations[I];
-            if (Location.Pc != Instructions[I].Start ||
+            if (Location.Pc != I ||
                 Location.Source.Line == 0 || Location.Source.Column == 0)
                 Invalid("invalid debug instruction location");
         }
@@ -155,59 +130,12 @@ void VerifyFunction(const Module& Program, const FunctionPrototype& Function, st
         if (Variable.Slot >= Function.LocalCount || SeenLocalSlots[Variable.Slot])
             Invalid("invalid or duplicate debug local variable slot");
         SeenLocalSlots[Variable.Slot] = true;
-        if (Variable.StartPc > Variable.EndPc || Variable.EndPc > Code.size() ||
-            !IsInstruction(Variable.StartPc) ||
-            (Variable.EndPc != Code.size() && !IsInstruction(Variable.EndPc)))
+        if (Variable.StartPc > Variable.EndPc || Variable.EndPc > Code.size())
             Invalid("invalid debug local variable range");
         if (Variable.Slot < Function.ParameterCount &&
             (Variable.StartPc != 0 || Variable.EndPc != Code.size()))
             Invalid("debug parameter range must cover the function");
     }
-    std::vector<int> Heights(Instructions.size(), -1);
-    std::vector<std::uint32_t> Pending;
-    Heights[0] = 0;
-    Pending.push_back(0);
-    // Validate all encoded destinations, including those unreachable from entry.
-    for (const auto& Branch : Instructions) {
-        if (Branch.Code != Op::Jump && Branch.Code != Op::JumpIf && Branch.Code != Op::Try) continue;
-        auto Target = static_cast<std::int64_t>(Branch.End) + std::bit_cast<std::int32_t>(Branch.Operand);
-        if (!IsInstruction(static_cast<std::size_t>(Target))) Invalid("invalid jump target");
-        HasLoop |= Branch.Code == Op::Jump && Target <= static_cast<std::int64_t>(Branch.Start);
-        if (Branch.Code != Op::Try) continue;
-        if (Target <= static_cast<std::int64_t>(Branch.End)) Invalid("invalid catch target");
-        const auto Index = Indices[static_cast<std::size_t>(Target)];
-        if (Heights[Index] < 0) {
-            Heights[Index] = 1;
-            Pending.push_back(Index);
-        }
-    }
-    for (std::size_t Cursor = 0; Cursor < Pending.size(); ++Cursor) {
-        auto Index = Pending[Cursor];
-        auto& Current = Instructions[Index];
-        int Height = Heights[Index];
-        if ((Current.Code == Op::AddToLocal || Current.Code == Op::AddConstToLocal) && Height != 0)
-            Invalid("local update requires an empty expression stack");
-        if (Height < Current.Consumes) Invalid("bytecode stack underflow");
-        if (Current.Code == Op::Return && Height != 1) Invalid("Return requires exactly one value");
-        int NextHeight = Height - Current.Consumes + Current.Produces;
-        if (NextHeight > static_cast<int>(MaxStack)) Invalid("bytecode stack limit exceeded");
-        auto Enqueue = [&](std::uint32_t Next) {
-            if (Heights[Next] >= 0 && Heights[Next] != NextHeight) Invalid("stack height mismatch");
-            if (Heights[Next] < 0) { Heights[Next] = NextHeight; Pending.push_back(Next); }
-        };
-        if (Current.Code == Op::Return || Current.Code == Op::Throw) continue;
-        if (Current.Code == Op::Try && Height != 0) Invalid("try requires an empty operand stack");
-        if (Current.Code == Op::Jump || Current.Code == Op::JumpIf) {
-            auto Offset = std::bit_cast<std::int32_t>(Current.Operand);
-            auto Target = static_cast<std::int64_t>(Current.End) + Offset;
-            Enqueue(Indices[static_cast<std::size_t>(Target)]);
-        }
-        if (Current.Code != Op::Jump) {
-            if (Index + 1 == Instructions.size()) Invalid("fallthrough outside function");
-            Enqueue(Index + 1);
-        }
-    }
-    if (HasLoop && Visit) Visit(ConstantId, Instructions, Heights);
 }
 } // namespace
 
@@ -316,67 +244,68 @@ bool Module::Accepts(std::string_view Type, const Value& Input) const {
         [&](const auto& Name) { return Identity(ActualOwner, Name) == Expected; });
 }
 
-std::uint16_t Module::RequiredInstructionVersion() const {
-    std::uint16_t Version = 8;
-    for (const auto& Item : Constants) {
-        if (Item.Type != Constant::Kind::Function) continue;
-        const auto& Code = Item.Function->Code;
-        for (std::size_t Pc = 0; Pc < Code.size();) {
-            const auto Instruction = static_cast<Op>(Code[Pc]);
-            if (Instruction == Op::Try || Instruction == Op::MakeError || Instruction == Op::Throw) return 10;
-            if (Instruction == Op::PrepareCallField || Instruction == Op::CallField) Version = 9;
-            Pc += 1 + OperandWidth(Instruction);
-        }
-    }
-    return Version;
-}
-
 void Module::Validate() const {
-    ValidateModule(*this, {});
-}
-
-void ValidateModule(const Module& Program, const LoopVisitor& Visit) {
+    const auto& Program = *this;
     const auto& Classes = Program.Classes;
     const auto& Constants = Program.Constants;
     if (Classes.size() > MaxConstants) Invalid("invalid class table");
     std::unordered_set<std::string> Names;
     for (const auto& Type : Classes) {
+        for (const auto* Text : {&Type.Name, &Type.ImportAlias, &Type.ImportName, &Type.DefinitionPath, &Type.DefinitionName})
+            ValidateUtf8(*Text);
+        for (const auto& Base : Type.Supertypes) ValidateUtf8(Base);
         if (Type.Name.empty() || !Names.insert(Type.Name).second || Type.ImportName.empty() != Type.ImportAlias.empty()) Invalid("invalid class declaration");
         if (Type.Fields.size() > MaxConstants || Type.Supertypes.size() > MaxConstants) Invalid("oversized class declaration");
         for (const auto* Table : {&Type.Methods, &Type.StaticMethods, &Type.MethodReferences})
-            for (const auto& [Name, Function] : *Table)
+            for (const auto& [Name, Function] : *Table) {
+                ValidateUtf8(Name);
                 if (Function >= Constants.size() || Constants[Function].Type != Constant::Kind::Function)
                     Invalid("invalid method function");
+            }
         std::unordered_set<std::string> Fields;
-        for (const auto& F : Type.Fields)
+        for (const auto& F : Type.Fields) {
+            ValidateUtf8(F.Name);
+            ValidateUtf8(F.Type);
             if (F.Default.GetType() == ValueType::Object || !Fields.insert(F.Name).second ||
                 Type.Methods.contains(F.Name)) Invalid("invalid field");
+        }
     }
     if (Constants.size() > MaxConstants) Invalid("too many constants");
     for (const auto& Item : Constants) {
+        if (static_cast<unsigned>(Item.Type) > static_cast<unsigned>(Constant::Kind::Byte)) Invalid("invalid constant kind");
         if (Item.Type == Constant::Kind::String) ValidateUtf8(Item.Text);
         if (Item.Type == Constant::Kind::Function) {
             if (!Item.Function) Invalid("null function prototype");
-            VerifyFunction(Program, *Item.Function, &Item - Constants.data(), Visit);
+            VerifyFunction(Program, *Item.Function);
         }
     }
 }
-void Builder::Emit(Op Instruction) { Code.push_back(static_cast<std::uint8_t>(Instruction)); }
-void Builder::EmitU16(Op Instruction, std::uint16_t Operand) {
-    Emit(Instruction); Code.push_back(static_cast<std::uint8_t>(Operand));
-    Code.push_back(static_cast<std::uint8_t>(Operand >> 8));
+std::size_t Builder::ABC(Op CodeOp, std::uint16_t A, std::uint16_t B, std::uint16_t C, std::uint8_t Flags) {
+    if (Bytecode::Describe(CodeOp).Layout != Bytecode::Form::ABC) Invalid("expected ABC opcode");
+    Code.push_back({CodeOp, Flags, A, {{B, C}}});
+    return Code.size() - 1;
 }
-void Builder::EmitU32(Op Instruction, std::uint32_t Operand) { Emit(Instruction); WriteU32(Code, Operand); }
-std::size_t Builder::EmitJump(Op Instruction) {
-    if (Instruction != Op::Jump && Instruction != Op::JumpIf && Instruction != Op::Try) Invalid("not a jump opcode");
-    Emit(Instruction); auto Position = Code.size(); WriteU32(Code, 0); return Position;
+std::size_t Builder::ABx(Op CodeOp, std::uint16_t A, std::uint32_t Bx) {
+    if (Bytecode::Describe(CodeOp).Layout != Bytecode::Form::ABx) Invalid("expected ABx opcode");
+    Instruction I{CodeOp, 0, A};
+    I.Bx = Bx;
+    Code.push_back(I);
+    return Code.size() - 1;
 }
-void Builder::PatchJump(std::size_t OperandPosition, std::size_t Target) {
-    if (OperandPosition == 0 || OperandPosition + 4 > Code.size()) Invalid("invalid jump patch position");
-    auto Delta = static_cast<std::int64_t>(Target) - static_cast<std::int64_t>(OperandPosition + 4);
-    if (Delta < std::numeric_limits<std::int32_t>::min() ||
-        Delta > std::numeric_limits<std::int32_t>::max()) Invalid("jump offset out of range");
-    auto Bits = static_cast<std::uint32_t>(static_cast<std::int32_t>(Delta));
-    for (unsigned I = 0; I < 4; ++I) Code[OperandPosition + I] = static_cast<std::uint8_t>(Bits >> (I * 8));
+std::size_t Builder::AsBx(Op CodeOp, std::uint16_t A, std::int32_t Delta) {
+    if (Bytecode::Describe(CodeOp).Layout != Bytecode::Form::AsBx) Invalid("expected AsBx opcode");
+    Instruction I{CodeOp, 0, A};
+    I.sBx = Delta;
+    Code.push_back(I);
+    return Code.size() - 1;
+}
+void Builder::PatchJump(std::size_t Pc, std::size_t Target) {
+    if (Pc >= Code.size() || Target > Code.size()) Invalid("invalid jump patch");
+    auto& I = Code[Pc];
+    const auto Delta = static_cast<std::int64_t>(Target) - static_cast<std::int64_t>(Pc) - 1;
+    const auto& D = Bytecode::Describe(I.Code);
+    if (D.Layout == Bytecode::Form::AsBx && std::in_range<std::int32_t>(Delta)) I.sBx = static_cast<std::int32_t>(Delta);
+    else if (D.C == Bytecode::Role::ShortJump && std::in_range<std::int16_t>(Delta)) I.BC.C = static_cast<std::uint16_t>(Delta);
+    else Invalid("invalid jump patch displacement or opcode");
 }
 } // namespace Feather

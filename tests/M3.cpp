@@ -18,7 +18,8 @@ template<class Action> void Reject(Action Run, const char* Message) {
 std::shared_ptr<Module> Program() {
     auto ModuleValue = std::make_shared<Module>();
     auto Body = std::make_shared<FunctionPrototype>();
-    Builder Code; Code.Emit(Op::Null); Code.Emit(Op::Return);
+    Builder Code; Code.ABC(Op::LoadNull, 0); Code.ABC(Op::Return, 0);
+    Body->MaxRegisters = 2;
     Body->Code = std::move(Code).Finish();
     ModuleValue->AddFunction(Body);
     return ModuleValue;
@@ -116,7 +117,8 @@ void NativeVisibilityAndBoundaries() {
 
     auto CallbackProgram = std::make_shared<Module>();
     auto Body = std::make_shared<FunctionPrototype>();
-    Builder Code; Code.EmitU32(Op::GetLocal, 0); Code.EmitU16(Op::Call, 0); Code.Emit(Op::Return);
+    Builder Code; Code.ABC(Op::Move, 1, 0); Code.ABC(Op::Call, 1, 1, 0); Code.ABC(Op::Return, 1);
+    Body->MaxRegisters = 2;
     Body->Code = std::move(Code).Finish(); Body->ParameterCount = 1; Body->LocalCount = 1;
     Body->Defaults.resize(1);
     auto Id = CallbackProgram->AddFunction(Body);
@@ -155,16 +157,18 @@ void GlobalRoots() {
     auto Name = ModuleValue->AddString("saved");
     auto Store = std::make_shared<FunctionPrototype>();
     Builder StoreCode;
-    StoreCode.EmitU32(Op::GetLocal, 0);
-    StoreCode.EmitU32(Op::SetGlobal, Name); StoreCode.Emit(Op::Pop);
-    StoreCode.Emit(Op::Null); StoreCode.Emit(Op::Return);
+
+    StoreCode.ABx(Op::SetGlobal, 0, Name);
+    StoreCode.ABC(Op::LoadNull, 0); StoreCode.ABC(Op::Return, 0);
+    Store->MaxRegisters = 1;
     Store->Code = std::move(StoreCode).Finish();
     Store->ParameterCount = 1; Store->LocalCount = 1; Store->Defaults.resize(1);
     auto StoreId = ModuleValue->AddFunction(Store);
     auto Clear = std::make_shared<FunctionPrototype>();
     Builder ClearCode;
-    ClearCode.Emit(Op::Null); ClearCode.EmitU32(Op::SetGlobal, Name);
-    ClearCode.Emit(Op::Pop); ClearCode.Emit(Op::Null); ClearCode.Emit(Op::Return);
+    ClearCode.ABC(Op::LoadNull, 0); ClearCode.ABx(Op::SetGlobal, 0, Name);
+    ClearCode.ABC(Op::Return, 0);
+    Clear->MaxRegisters = 1;
     Clear->Code = std::move(ClearCode).Finish();
     auto ClearId = ModuleValue->AddFunction(Clear);
     Vm Machine(ModuleValue);
@@ -231,7 +235,8 @@ void NativeCollectionDeferral() {
     auto ModuleValue = std::make_shared<Module>();
     auto Body = std::make_shared<FunctionPrototype>();
     Builder Code;
-    Code.EmitU32(Op::GetLocal, 0); Code.EmitU16(Op::Call, 0); Code.Emit(Op::Return);
+    Code.ABC(Op::Move, 1, 0); Code.ABC(Op::Call, 1, 1, 0); Code.ABC(Op::Return, 1);
+    Body->MaxRegisters = 2;
     Body->Code = std::move(Code).Finish(); Body->ParameterCount = 1; Body->LocalCount = 1;
     Body->Defaults.resize(1);
     auto Id = ModuleValue->AddFunction(Body);
@@ -246,7 +251,8 @@ void NativeCollectionDeferral() {
 void FatalAllocationPath() {
     auto ModuleValue = std::make_shared<Module>();
     auto Body = std::make_shared<FunctionPrototype>();
-    Builder Code; Code.Emit(Op::NewObject); Code.Emit(Op::Return);
+    Builder Code; Code.ABC(Op::NewObject, 0); Code.ABC(Op::Return, 0);
+    Body->MaxRegisters = 2;
     Body->Code = std::move(Code).Finish();
     auto Id = ModuleValue->AddFunction(Body);
     Vm Limited(ModuleValue, 1);

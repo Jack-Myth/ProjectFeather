@@ -21,6 +21,7 @@ std::uint32_t Function(std::shared_ptr<Module> Program, Builder Code,
     Body->Code = std::move(Code).Finish();
     Body->ParameterCount = Parameters;
     Body->LocalCount = Parameters;
+    Body->MaxRegisters = 3;
     Body->Defaults.resize(Parameters);
     return Program->AddFunction(Body);
 }
@@ -45,13 +46,14 @@ void MemberInstructions() {
     auto Key = Program->AddString("answer");
     auto Number = Program->AddNumber(42);
     Builder Code;
-    Code.Emit(Op::NewObject); Code.EmitU32(Op::SetLocal, 0); Code.Emit(Op::Pop);
-    Code.EmitU32(Op::GetLocal, 0); Code.EmitU32(Op::Const, Key);
-    Code.EmitU32(Op::Const, Number); Code.Emit(Op::SetMember); Code.Emit(Op::Pop);
-    Code.EmitU32(Op::GetLocal, 0); Code.EmitU32(Op::Const, Key);
-    Code.Emit(Op::GetMember); Code.Emit(Op::Return);
+    Code.ABC(Op::NewObject, 0);
+    Code.ABx(Op::LoadConst, 1, Key);
+    Code.ABx(Op::LoadConst, 2, Number);
+    Code.ABC(Op::SetIndex, 2, 0, 1);
+    Code.ABC(Op::GetIndex, 1, 0, 1);
+    Code.ABC(Op::Return, 1);
     auto Body = std::make_shared<FunctionPrototype>();
-    Body->Code = std::move(Code).Finish(); Body->LocalCount = 1;
+    Body->Code = std::move(Code).Finish(); Body->LocalCount = 1; Body->MaxRegisters = 3;
     auto Id = Program->AddFunction(Body);
     Vm Machine(Program);
     Check(Machine.Run(Id).AsNumber() == 42, "ScriptObject member roundtrip");
@@ -71,10 +73,10 @@ void NativeAndErrorMembers() {
     auto Key = Program->AddString("saved");
     auto ValueId = Program->AddNumber(5);
     Builder Code;
-    Code.EmitU32(Op::GetLocal, 0); Code.EmitU32(Op::Const, Key);
-    Code.EmitU32(Op::Const, ValueId); Code.Emit(Op::SetMember); Code.Emit(Op::Pop);
-    Code.EmitU32(Op::GetLocal, 0); Code.EmitU32(Op::Const, Key);
-    Code.Emit(Op::GetMember); Code.Emit(Op::Return);
+    Code.ABx(Op::LoadConst, 1, ValueId);
+    Code.ABC(Op::SetField, 1, 0, Key);
+    Code.ABC(Op::GetField, 1, 0, Key);
+    Code.ABC(Op::Return, 1);
     auto Id = Function(Program, std::move(Code), 1);
     Vm Machine(Program);
     auto Host = std::make_shared<MemberNative>();
@@ -84,9 +86,8 @@ void NativeAndErrorMembers() {
           "NativeObject write failure");
 
     Builder Message;
-    Message.EmitU32(Op::GetLocal, 0);
-    Message.EmitU32(Op::Const, Program->AddString("message"));
-    Message.Emit(Op::GetMember); Message.Emit(Op::Return);
+    Message.ABC(Op::GetField, 1, 0, Program->AddString("message"));
+    Message.ABC(Op::Return, 1);
     auto MessageId = Function(Program, std::move(Message), 1);
     Vm Messages(Program);
     Check(Messages.Run(MessageId, {Value::FromObject(std::make_shared<ErrorObject>("oops"))}).AsString() == "oops",
@@ -97,20 +98,13 @@ void ShapeAndDictionaryFallback() {
     auto KeyA = Program->AddString("a");
     auto KeyB = Program->AddString("b");
     Builder ReadA;
-    ReadA.EmitU32(Op::GetLocal, 0);
-    ReadA.EmitU32(Op::GetField, KeyA);
-    ReadA.Emit(Op::Return);
+    ReadA.ABC(Op::GetField, 2, 0, KeyA);
+    ReadA.ABC(Op::Return, 2);
     auto ReadAId = Function(Program, std::move(ReadA), 1);
 
     Builder WriteA;
-    WriteA.EmitU32(Op::GetLocal, 0);
-    WriteA.EmitU32(Op::GetField, KeyA);
-    WriteA.Emit(Op::Pop);
-    WriteA.EmitU32(Op::GetLocal, 0);
-    WriteA.EmitU32(Op::Const, KeyA);
-    WriteA.EmitU32(Op::GetLocal, 1);
-    WriteA.Emit(Op::SetMember);
-    WriteA.Emit(Op::Return);
+    WriteA.ABC(Op::SetField, 1, 0, KeyA);
+    WriteA.ABC(Op::Return, 1);
     auto WriteAId = Function(Program, std::move(WriteA), 2);
 
     Vm Machine(Program);

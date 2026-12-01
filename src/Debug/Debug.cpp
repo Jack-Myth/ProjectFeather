@@ -302,8 +302,6 @@ struct DebugTarget::Impl final {
                 }
                 if (!Slot) throw std::invalid_argument("local variable is not visible");
                 Context.SetLocal(FrameId, *Slot, std::move(Input));
-            } else if (ScopeValue->String() == "stack") {
-                Context.SetStack(FrameId, ParseSlot(Frame.Stack.size()), std::move(Input));
             } else if (ScopeValue->String() == "globals") {
                 Context.SetGlobal(FrameId, Name, std::move(Input));
             } else throw std::invalid_argument("unknown variable scope");
@@ -348,13 +346,6 @@ struct DebugTarget::Impl final {
                     Variables.emplace_back(std::move(Summary));
                 }
                 std::reverse(Variables.begin(), Variables.end());
-            }
-        } else if (ScopeValue->String() == "stack") {
-            Variables.reserve(Frame.Stack.size());
-            for (std::size_t I = 0; I < Frame.Stack.size(); ++I) {
-                auto Summary = ValueSummary(Frame.Stack[I]);
-                Summary.emplace("name", Json("$" + std::to_string(I)));
-                Variables.emplace_back(std::move(Summary));
             }
         } else if (ScopeValue->String() == "globals") {
             auto Values = Context.GetGlobals(static_cast<std::size_t>(FrameId));

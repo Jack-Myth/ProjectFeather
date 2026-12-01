@@ -30,12 +30,32 @@ struct ObjectShape {
     std::unordered_map<ScriptObject::Key, ObjectShape*, ScriptObject::KeyHash, std::equal_to<>> Transitions;
 };
 
+struct FunctionRuntime {
+    struct Field {
+        const ObjectShape* Shape = nullptr;
+        std::uint32_t Slot = 0;
+        std::uint8_t AcceptedTypes = 0;
+    };
+    struct Method {
+        const Module* Owner = nullptr;
+        std::uint32_t Class = 0;
+        const Value* Target = nullptr;
+        const NativeClassBase* NativeClass = nullptr;
+        Value NativeTarget;
+        bool Array = false;
+    };
+    std::vector<Field> FieldCache;
+    std::vector<Method> MethodCache;
+    std::vector<Value*> GlobalCache;
+};
+
 class FunctionObject : public NativeObject {
 public:
     FunctionObject(std::shared_ptr<Module> Owner, std::shared_ptr<FunctionPrototype> Body, bool WritesParameters, bool Rooted = false)
         : WritesParameters(WritesParameters), Rooted(Rooted), Owner(std::move(Owner)), Body(std::move(Body)) {
         Flags |= static_cast<std::uint8_t>(Flag::ScriptFunction);
     }
+    mutable FunctionRuntime Runtime;
     const bool WritesParameters;
     // Set only for functions installed in permanent VM constant tables.
     const bool Rooted;
@@ -61,7 +81,6 @@ struct ModuleInstance {
     std::shared_ptr<Module> Program;
     std::vector<Value> ConstantValues;
     std::unordered_map<std::string, Value> Globals;
-    std::vector<const Value*> GlobalBindings;
     std::unordered_set<std::string> Exports;
     std::shared_ptr<NativeObject> Namespace;
     State Initialization = State::Loaded;
@@ -80,7 +99,10 @@ private:
 };
 
 struct Frame {
-    bool IndexSetter = false;
+    enum class Continuation { Result, Discard, MethodField, IndexSetter };
+    Continuation OnReturn = Continuation::Result;
+    std::uint16_t ResultRegister = 0;
+    Value SetterInput;
     std::shared_ptr<bool> ReferenceLifetime;
     const FunctionObject* FunctionPtr = nullptr;
     std::shared_ptr<FunctionObject> OwnedFunction;
@@ -95,7 +117,7 @@ struct Frame {
     std::size_t ArgumentCount = 0;
     std::size_t LocalsBase = 0;
     std::size_t LocalCount = 0;
-    std::size_t StackBase = 0;
+    std::size_t Extent = 0;
     std::size_t ValueBase = 0;
     std::vector<Value> Arguments;
     std::span<const Value> OriginalArguments(std::span<const Value> Values) const {
@@ -131,10 +153,16 @@ public:
         return *Top;
     }
 
+    // Slots beyond the active window stay constructed and null until reused.
+    static void Clear(std::vector<Value>& Values, std::size_t First, std::size_t End) {
+        for (auto I = First; I < End; ++I)
+            if (Values[I].Type != ValueType::Null) Values[I].Reset();
+    }
     void Leave(std::vector<Value>& Values) {
-        Top->IndexSetter = false;
+        Top->SetterInput.Reset();
+        Top->OnReturn = Frame::Continuation::Result;
         Top->ReferenceLifetime.reset();
-        Values.resize(Top->ValueBase);
+        Clear(Values, Top->ValueBase, Top->Extent);
         constexpr std::size_t RetainedDepths = 16;
         constexpr std::size_t MaximumRetainedSlots = 4096;
         if (Depth <= RetainedDepths && Top->Arguments.capacity() <= MaximumRetainedSlots) {
@@ -159,11 +187,7 @@ struct ExecutionState {
     std::vector<Value> CallArguments;
     FrameStack Frames;
 
-    std::span<Value> OperandStack(std::size_t FrameIndex) {
-        const auto Base = Frames[FrameIndex].StackBase;
-        const auto End = FrameIndex + 1 == Frames.size() ? Values.size() : Frames[FrameIndex + 1].ValueBase;
-        return std::span(Values).subspan(Base, End - Base);
-    }
+
 };
 
 } // namespace Feather

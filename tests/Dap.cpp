@@ -83,13 +83,14 @@ void Run() {
 
     Adapter.DispatchDapMessage(R"({"seq":5,"type":"request","command":"scopes","arguments":{"frameId":0}})");
     Check(Channel->DapContains(R"("name":"Locals")"), "locals scope missing");
+    Check(Channel->DapContains(R"("name":"Globals")") && !Channel->DapContains(R"("name":"Stack")"), "incorrect variable scopes");
     Adapter.DispatchDapMessage(R"({"seq":6,"type":"request","command":"variables","arguments":{"variablesReference":1}})");
     Adapter.DispatchTargetMessage(
         R"({"id":4,"result":{"variables":[{"name":"value","type":"object","description":"Object","objectId":9}]}})");
     Check(Channel->DapContains(R"("name":"value")"), "variable was not translated");
-    Check(Channel->DapContains(R"("variablesReference":4)"), "object reference missing");
+    Check(Channel->DapContains(R"("variablesReference":3)"), "object reference missing");
 
-    Adapter.DispatchDapMessage(R"({"seq":7,"type":"request","command":"variables","arguments":{"variablesReference":4}})");
+    Adapter.DispatchDapMessage(R"({"seq":7,"type":"request","command":"variables","arguments":{"variablesReference":3}})");
     Adapter.DispatchTargetMessage(
         R"({"id":5,"result":{"properties":[{"name":"answer","type":"number","description":"42","value":42}]}})");
     Check(Channel->DapContains(R"("name":"answer")"), "object property was not translated");

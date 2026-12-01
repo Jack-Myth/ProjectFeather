@@ -8,8 +8,7 @@
 #include <Feather/Utf8.hpp>
 #include "Internal.hpp"
 #include "LocalReference.hpp"
-#include "Optimize.hpp"
-#include "RegisterCode.hpp"
+#include "../Bytecode/Instruction.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -21,56 +20,30 @@
 
 namespace Feather {
 namespace {
-constexpr std::size_t MaxOperandStackSize = 65'536;
-
-// Both program and module scopes own this cache. Cache existing binding cells,
-// not values or misses; assigning and rehashing the globals table leaves cells live.
-const Value* ReadGlobalBinding(const Module& Program,
-                               const std::unordered_map<std::string, Value>& Globals,
-                               std::vector<const Value*>& Bindings, std::uint32_t Id) {
-    auto& Binding = Bindings[Id];
-    if (!Binding) {
-        const auto Found = Globals.find(Program.Constants[Id].Text);
-        if (Found != Globals.end()) Binding = &Found->second;
-    }
-    return Binding;
-}
-
-void FinishLocals(Frame& Next, std::vector<Value>& Values) {
+void FinishLocals(Frame& Next, std::vector<Value>& Values, std::size_t PreviousEnd) {
     const auto& Body = Next.FunctionPtr->GetBody();
     Next.LocalCount = Body.LocalCount;
-    Next.StackBase = Next.LocalsBase + Next.LocalCount;
-    for (auto I = Next.ArgumentCount; I < Body.ParameterCount; ++I) {
-        if (Body.Defaults[I]) Values.emplace_back(*Body.Defaults[I]);
-        else Values.emplace_back();
-    }
-    if (Body.LocalCount > Body.ParameterCount) Values.resize(Next.StackBase);
+    Next.Extent = Next.LocalsBase + Body.MaxRegisters;
+    if (Next.Extent > 65536ull * 1024 || Next.Extent > Values.max_size())
+        throw std::runtime_error("VM register limit exceeded");
+    const auto Supplied = std::min<std::size_t>(Next.ArgumentCount, Body.ParameterCount);
+    FrameStack::Clear(Values, Next.LocalsBase + Supplied, PreviousEnd);
+    if (Values.size() < Next.Extent) Values.resize(Next.Extent);
+    for (auto I = Supplied; I < Body.ParameterCount; ++I)
+        if (Body.Defaults[I]) Values[Next.LocalsBase + I] = *Body.Defaults[I];
 }
-
 void InitializeFrame(ExecutionState& Execution, const Value& Target, const std::vector<Value>& Args,
                      bool ForceOwnership = false) {
     auto& Next = Execution.Frames.Enter();
-    auto& Values = Execution.Values;
     Next.SetFunction(Target, ForceOwnership);
     Next.Pc = 0;
+    auto& Values = Execution.Values;
     Next.ValueBase = Next.LocalsBase = Values.size();
     Next.ArgumentCount = Args.size();
     if (Next.NeedsArgumentCopy()) Next.Arguments = Args;
-    const auto Supplied = std::min<std::size_t>(Args.size(), Next.FunctionPtr->GetBody().ParameterCount);
-    Values.insert(Values.end(), Args.begin(), Args.begin() + Supplied);
-    FinishLocals(Next, Values);
-}
-
-void InitializeFrameFromStack(Frame& Next, std::vector<Value>& Values, std::size_t Count,
-                              std::size_t CallableSlots) {
-    Next.Pc = 0;
-    Next.ArgumentCount = Count;
-    Next.LocalsBase = Values.size() - Count;
-    Next.ValueBase = Next.LocalsBase - CallableSlots;
-    if (Next.NeedsArgumentCopy()) Next.Arguments.assign(Values.begin() + Next.LocalsBase, Values.end());
-    const auto Parameters = Next.FunctionPtr->GetBody().ParameterCount;
-    if (Count > Parameters) Values.resize(Next.LocalsBase + Parameters);
-    FinishLocals(Next, Values);
+    const auto Count = std::min<std::size_t>(Args.size(), Next.FunctionPtr->GetBody().ParameterCount);
+    Values.insert(Values.end(), Args.begin(), Args.begin() + Count);
+    FinishLocals(Next, Values, Values.size());
 }
 
 double ArithmeticResult(Op Instruction, double A, double B) {
@@ -392,32 +365,17 @@ private:
     Value RawSet;
 };
 
-bool Equal(const Value& Left, const Value& Right) { return Left.Equals(Right); }
-template<class Bytes>
-std::uint32_t ReadU32(const Bytes& Code, std::size_t& Pc) {
-    const auto At = Pc;
-    const auto Result = std::uint32_t(Code[At]) |
-        (std::uint32_t(Code[At + 1]) << 8) |
-        (std::uint32_t(Code[At + 2]) << 16) |
-        (std::uint32_t(Code[At + 3]) << 24);
-    Pc = At + 4;
-    return Result;
-}
-std::size_t JumpDestination(const std::uint8_t* Code, std::size_t OperandPc) {
-    const auto Offset = std::bit_cast<std::int32_t>(ReadU32(Code, OperandPc));
-    return static_cast<std::size_t>(static_cast<std::int64_t>(OperandPc) + Offset);
+std::shared_ptr<Module> FreezeModule(const Module& Source) {
+    auto Snapshot = std::make_shared<Module>(Source);
+    Snapshot->LinkedTypes.clear();
+    for (auto& Item : Snapshot->Constants)
+        if (Item.Type == Constant::Kind::Function && Item.Function)
+            Item.Function = std::make_shared<FunctionPrototype>(*Item.Function);
+    Snapshot->Validate();
+    return Snapshot;
 }
 
-class OptimizedFunction final : public FunctionObject {
-public:
-    OptimizedFunction(const std::shared_ptr<Module>& Owner, const std::shared_ptr<FunctionPrototype>& Body,
-                      SlotPlan Plan, bool Rooted, std::vector<RegRegion> Regions)
-        : FunctionObject(Owner, Body, Plan.WritesParameters, Rooted), Plan(std::move(Plan)), Regions(std::move(Regions)) {}
-    const SlotPlan Plan;
-    const std::vector<RegRegion> Regions;
-};
-
-std::vector<Value> BindConstants(const std::shared_ptr<Module>& Program, bool Rooted, ModuleRegisterRegions Regions) {
+std::vector<Value> BindConstants(const std::shared_ptr<Module>& Program, bool Rooted) {
     std::vector<Value> Values;
     Values.reserve(Program->Constants.size());
     for (const auto& Item : Program->Constants) {
@@ -426,17 +384,17 @@ std::vector<Value> BindConstants(const std::shared_ptr<Module>& Program, bool Ro
         case Constant::Kind::Byte: Values.push_back(Value::Byte(Item.ByteValue)); break;
         case Constant::Kind::String: Values.push_back(Value::String(Item.Text)); break;
         case Constant::Kind::Function: {
-            auto Plan = OptimizeFunction(*Item.Function, *Program);
-            std::vector<RegRegion> Loops;
-            if (auto It = Regions.find(Values.size()); It != Regions.end()) {
-                Loops = std::move(It->second);
-                for (const auto& Loop : Loops)
-                    Item.Function->Code[Loop.BackedgePc] = static_cast<std::uint8_t>(RegisterBackedge);
+            const auto& Body = *Item.Function;
+            bool Writes = std::any_of(Body.Handlers.begin(), Body.Handlers.end(),
+                [&](const auto& H) { return H.CatchLocal < Body.ParameterCount; });
+            for (const auto& I : Body.Code) {
+                const auto& D = Bytecode::Describe(I.Code);
+                Writes |= (D.A == Bytecode::Role::Destination && I.A < Body.ParameterCount &&
+                          !(I.Flags & Instruction::Discard &&
+                              (D.B == Bytecode::Role::Window || I.Code == Op::SetField || I.Code == Op::SetIndex))) ||
+                          (I.Code == Op::LocalRef && I.BC.B < Body.ParameterCount);
             }
-            if (Loops.empty() && Plan.FieldBranches.empty() && Plan.Arrays.empty() && Plan.Blocks.empty() && Plan.Calls.empty() && Plan.Handlers.empty() && Plan.ComputedKeyStores.empty())
-                Values.push_back(Value::FromObject(std::make_shared<FunctionObject>(Program, Item.Function, Plan.WritesParameters, Rooted)));
-            else
-                Values.push_back(Value::FromObject(std::make_shared<OptimizedFunction>(Program, Item.Function, std::move(Plan), Rooted, std::move(Loops))));
+            Values.push_back(Value::FromObject(std::make_shared<FunctionObject>(Program, Item.Function, Writes, Rooted)));
             break;
         }
         }
@@ -444,9 +402,7 @@ std::vector<Value> BindConstants(const std::shared_ptr<Module>& Program, bool Ro
     return Values;
 }
 const InstructionLocation* LocationEntryAt(const FunctionPrototype& Body, std::size_t Pc) {
-    auto Found = std::lower_bound(Body.Locations.begin(), Body.Locations.end(), Pc,
-        [](const InstructionLocation& Location, std::size_t Target) { return Location.Pc < Target; });
-    return Found == Body.Locations.end() || Found->Pc != Pc ? nullptr : &*Found;
+    return Pc < Body.Locations.size() ? &Body.Locations[Pc] : nullptr;
 }
 std::optional<SourceLocation> LocationAt(const FunctionPrototype& Body, std::size_t Pc) {
     auto* Found = LocationEntryAt(Body, Pc);
@@ -485,6 +441,28 @@ public:
         return Invoke(*Receiver, Action, Arguments.front());
     }
 
+    // ResolveMethod supplies self in the call window. This callable can be
+    // cached at the site independently of any particular array.
+    class Prepared final : public NativeObject {
+    public:
+        Prepared(Vm& Owner, Operation Action) : Machine(Owner), Lifetime(Owner.Lifetime), Action(Action) {}
+        ObjectType GetObjectType() const override { return ObjectType::Host; }
+        bool IsCallable() const override { return true; }
+        Value Call(const std::vector<Value>& Args) override { return CallWindow(Args); }
+        Value CallWindow(std::span<const Value> Args) const {
+            if (Args.size() != 2) return Value::Error("array method expects exactly one argument");
+            if (Lifetime.expired() || !Args[0].IsScriptObject() || !Machine.OwnsScript(Args[0].AsScriptObject()))
+                return Value::Error("array receiver is no longer available");
+            auto& Self = *Args[0].AsScriptObject();
+            if (!Self.IsArray()) return Value::Error("invalid array receiver");
+            return Invoke(Self, Action, Args[1]);
+        }
+    private:
+        Vm& Machine;
+        std::weak_ptr<int> Lifetime;
+        Operation Action;
+    };
+
     static std::optional<Operation> Find(std::string_view Name) {
         if (Name == "Add") return Operation::Add;
         if (Name == "Remove") return Operation::Remove;
@@ -504,7 +482,7 @@ public:
         }
         auto& Elements = *Receiver.Elements;
         auto Found = std::find_if(Elements.begin(), Elements.end(),
-            [&](const Value& Entry) { return Equal(Entry, Input); });
+            [&](const Value& Entry) { return Entry.Equals(Input); });
         if (Found == Elements.end()) return Value::Bool(false);
         Elements.erase(Found);
         return Value::Bool(true);
@@ -588,7 +566,7 @@ DebugFrameView VmDebugContext::GetFrame(std::size_t FrameId) const {
     const auto& Body = Item.FunctionPtr->GetBody();
     return {FrameId, FunctionId, Body.DebugName, Pc, std::move(Source),
             !Location || Location->Breakable, std::span(Execution->Values).subspan(Item.LocalsBase, Item.LocalCount),
-            Execution->OperandStack(Execution->Frames.size() - 1 - FrameId), Body.LocalVariables};
+            Body.LocalVariables};
 }
 
 std::vector<DebugNamedValue> VmDebugContext::GetGlobals(std::size_t FrameId) const {
@@ -671,14 +649,6 @@ void VmDebugContext::SetLocal(std::size_t FrameId, std::size_t Slot, Value Input
     else Local = std::move(Input);
 }
 
-void VmDebugContext::SetStack(std::size_t FrameId, std::size_t Slot, Value Input) const {
-    if (FrameId >= Execution->Frames.size()) throw std::out_of_range("debug frame ID out of range");
-    auto Stack = Execution->OperandStack(Execution->Frames.size() - 1 - FrameId);
-    if (Slot >= Stack.size()) throw std::out_of_range("debug stack slot out of range");
-    if (Input.IsError()) throw std::invalid_argument("cannot assign a failed evaluation to the operand stack");
-    Stack[Slot] = std::move(Input);
-}
-
 void VmDebugContext::SetGlobal(std::size_t FrameId, std::string Name, Value Input) const {
     ValidateUtf8(Name);
     if (FrameId >= Execution->Frames.size()) throw std::out_of_range("debug frame ID out of range");
@@ -713,7 +683,7 @@ Vm::Vm(std::shared_ptr<Module> Input, std::size_t MaxScriptObjects,
     if (!Input) throw std::invalid_argument("null module");
     if (ScriptObjectLimit == 0) throw std::invalid_argument("ScriptObject limit must be positive");
     if (InstructionLimit == 0) throw std::invalid_argument("instruction limit must be positive");
-    auto Regions = BuildRegisterRegions(*Input);
+    Program = FreezeModule(*Input);
     SourceProgram = Input;
     Shapes.push_back(std::make_unique<ObjectShape>());
     RootShape = Shapes.front().get();
@@ -748,14 +718,7 @@ Vm::Vm(std::shared_ptr<Module> Input, std::size_t MaxScriptObjects,
         std::move(SetPaths), std::move(GetPaths),
         std::move(GetArgc), std::move(GetArgv), std::move(Invoke), std::move(Bind),
         Value::FromObject(RawSetType.Create<RawSetFunction>())));
-    // Freeze the mutable builder's module before any execution.
-    Program = std::make_shared<Module>(*Input);
-    for (auto& Item : Program->Constants) {
-        if (Item.Type == Constant::Kind::Function)
-            Item.Function = std::make_shared<FunctionPrototype>(*Item.Function);
-    }
-    ConstantValues = BindConstants(Program, true, std::move(Regions));
-    GlobalBindings.resize(Program->Constants.size());
+    ConstantValues = BindConstants(Program, true);
 }
 
 void Vm::LoadModule(std::string Id, std::shared_ptr<Module> Source,
@@ -773,7 +736,6 @@ void Vm::LoadModule(std::string Id, std::shared_ptr<Module> Source,
         throw std::invalid_argument("module ID already belongs to another program");
     }
     if (LoadedModules.size() >= 65'536) throw std::invalid_argument("too many loaded modules");
-    auto Regions = BuildRegisterRegions(*Source);
     auto Instance = std::make_shared<ModuleInstance>();
     Instance->Globals.emplace("#", BuiltinImport);
     Instance->Globals.emplace("get_type", BuiltinGetType);
@@ -783,13 +745,9 @@ void Vm::LoadModule(std::string Id, std::shared_ptr<Module> Source,
     Instance->Source = Source;
     if (!Identity.empty())
         Instance->Identity = std::make_shared<const std::vector<std::uint8_t>>(Identity.begin(), Identity.end());
-    Instance->Program = std::make_shared<Module>(*Source);
+    Instance->Program = FreezeModule(*Source);
     Instance->Exports = std::move(Exports);
-    for (auto& Item : Instance->Program->Constants)
-        if (Item.Type == Constant::Kind::Function)
-            Item.Function = std::make_shared<FunctionPrototype>(*Item.Function);
-    Instance->ConstantValues = BindConstants(Instance->Program, true, std::move(Regions));
-    Instance->GlobalBindings.resize(Instance->Program->Constants.size());
+    Instance->ConstantValues = BindConstants(Instance->Program, true);
     Instance->Namespace = std::make_shared<ModuleNamespace>(Instance);
     auto [Inserted, _] = LoadedModules.emplace(Id, Instance);
     try { ModuleByProgram.emplace(Instance->Program.get(), Instance); }
@@ -1094,7 +1052,6 @@ Value Vm::EvaluateDebugExpression(ExecutionState& PausedExecution, std::size_t F
     if (!EvaluationProgram) throw std::invalid_argument("missing debug expression program");
     if (FrameId >= PausedExecution.Frames.size())
         throw std::out_of_range("debug frame ID out of range");
-    auto Regions = BuildRegisterRegions(*EvaluationProgram);
 
     const auto& PausedFrame = PausedExecution.Frames[PausedExecution.Frames.size() - 1 - FrameId];
     const auto& PausedOwner = PausedFrame.FunctionPtr->GetOwner();
@@ -1108,13 +1065,9 @@ Value Vm::EvaluateDebugExpression(ExecutionState& PausedExecution, std::size_t F
     auto Instance = std::make_shared<ModuleInstance>();
     Instance->Id = "<debug-expression>";
     Instance->Source = EvaluationProgram;
-    Instance->Program = std::make_shared<Module>(*EvaluationProgram);
+    Instance->Program = FreezeModule(*EvaluationProgram);
     Instance->Globals = *PausedGlobals;
-    for (auto& Item : Instance->Program->Constants)
-        if (Item.Type == Constant::Kind::Function)
-            Item.Function = std::make_shared<FunctionPrototype>(*Item.Function);
-    Instance->ConstantValues = BindConstants(Instance->Program, false, std::move(Regions));
-    Instance->GlobalBindings.resize(Instance->Program->Constants.size());
+    Instance->ConstantValues = BindConstants(Instance->Program, false);
     if (FunctionConstant >= Instance->ConstantValues.size() || Instance->Program->Constants[FunctionConstant].Type != Constant::Kind::Function)
         throw std::invalid_argument("debug expression entry is not a function constant");
     auto [Registration, Inserted] = ModuleByProgram.emplace(Instance->Program.get(), Instance);
@@ -1179,486 +1132,747 @@ std::optional<SourceLocation> Vm::GetErrorLocation(const Value& Input) const {
     return Found->second.Source;
 }
 
-// Keep uncommon dispatch handlers out of the interpreter loop, including in LTO builds.
-#if defined(_MSC_VER)
-#define FEATHER_VM_NOINLINE __declspec(noinline)
-#elif defined(__GNUC__)
-#define FEATHER_VM_NOINLINE __attribute__((noinline))
-#else
-#define FEATHER_VM_NOINLINE
-#endif
-
-std::size_t FieldCacheIndex(const Object* Function, std::size_t Pc) noexcept {
-    const auto Address = reinterpret_cast<std::uintptr_t>(Function);
-    return ((Address >> 4) ^ (Pc * static_cast<std::size_t>(0x9e3779b9u))) & 1023u;
-}
-
-FEATHER_VM_NOINLINE const Value* Vm::FindSiteMethod(const Frame& Current, std::size_t Pc,
-                                                    const ScriptObject& Receiver, const std::string& Name) {
-    const auto* Owner = Receiver.GetClassModule();
+const Value* Vm::FindSiteMethod(const Frame& Current, std::size_t Pc,
+                                const ScriptObject& Receiver, const std::string& Name) {
+    auto* Owner = Receiver.GetClassModule();
     if (!Owner) return nullptr;
-    // Debug expression functions can be temporary.
-    if (DebugController) return FindScriptMethod(Receiver, Name);
-    const auto Class = Receiver.GetClassIndex();
-    if (!MethodCaches) MethodCaches = std::make_unique<MethodCacheTable>();
-    auto& Entry = (*MethodCaches)[FieldCacheIndex(Current.FunctionPtr, Pc) % MethodCaches->size()];
-    if (Entry.Function == Current.FunctionPtr && Entry.Pc == Pc && Entry.Owner == Owner &&
-        Entry.ClassIndex == Class) {
-        const auto& Constants = Owner == Program.get() ? ConstantValues : ModuleByProgram.at(Owner)->ConstantValues;
-        return &Constants[Entry.FunctionConstant];
-    }
-    std::uint32_t Constant;
-    auto* Method = FindScriptMethod(Receiver, Name, &Constant);
-    if (Method) Entry = {Current.FunctionPtr, Pc, Owner, Class, Constant};
+    auto& Cache = Current.FunctionPtr->Runtime.MethodCache;
+    if (Cache.empty()) Cache.resize(Current.FunctionPtr->GetBody().Code.size());
+    auto& Entry = Cache[Pc];
+    if (Entry.Owner == Owner && Entry.Class == Receiver.GetClassIndex()) return Entry.Target;
+    auto* Method = FindScriptMethod(Receiver, Name);
+    if (Method && FunctionObject::FromObject(Method->AsObject())->Rooted)
+        Entry = {Owner, Receiver.GetClassIndex(), Method};
     return Method;
 }
 
-FEATHER_VM_NOINLINE bool Vm::TryEnterZeroArgMethod(ExecutionState& Execution, Op Prepare,
-                                                  std::size_t& Site, std::size_t CallPc, const Value& Key) {
-    auto& Frames = Execution.Frames;
-    auto& Caller = Frames.back();
-    const auto& Code = Caller.FunctionPtr->GetBody().Code;
-    const bool Direct = Prepare == Op::PrepareCallField;
-    if (DebugController || CollectionPending || !InstructionsRemaining || Frames.size() >= 1024 ||
-        Code.size() - CallPc < 3 || static_cast<Op>(Code[CallPc]) != (Direct ? Op::CallField : Op::Call) ||
-        Code[CallPc + 1] != (Direct ? 0 : 1) || Code[CallPc + 2] != 0 ||
-        Execution.Values.size() == Caller.StackBase || (Execution.Values.size() - Caller.StackBase) >= MaxOperandStackSize)
-        return false;
-    const auto& Receiver = Execution.Values.back();
-    if (!Receiver.IsScriptObject() || Receiver.IsError()) return false;
-    const auto& Name = Key.AsString();
-    if (Direct && Name.starts_with("meta:")) return false;
-    auto* Target = FindSiteMethod(Caller, Site, *Receiver.AsScriptObject(), Name);
-    if (!Target) return false;
-    auto* Function = FunctionObject::FromObject(Target->AsObject());
-    if (!Function || Function->GetBody().ParameterCount != 1) return false;
-    const auto* Owner = Function->GetOwner().get();
-    auto* Instance = Owner == Caller.FunctionPtr->GetOwner().get() ? Caller.Instance :
-        Owner == Program.get() ? nullptr : ModuleByProgram.at(Owner).get();
+#if defined(_MSC_VER)
+#define FEATHER_NOINLINE __declspec(noinline)
+#define FEATHER_FORCEINLINE __forceinline
+#elif defined(__GNUC__)
+#define FEATHER_NOINLINE __attribute__((noinline))
+#define FEATHER_FORCEINLINE inline __attribute__((always_inline))
+#else
+#define FEATHER_NOINLINE
+#define FEATHER_FORCEINLINE inline
+#endif
 
-    if (InstructionsRemaining != std::numeric_limits<std::size_t>::max()) --InstructionsRemaining;
-    Site = CallPc; // Frame growth and local allocation belong to the call instruction.
-    Caller.Pc = CallPc + 3;
-    auto& Next = Frames.Enter();
-    Next.Instance = Instance;
-    Next.SetFunction(*Target);
-    InitializeFrameFromStack(Next, Execution.Values, 1, 0);
-    return true;
-}
+struct ScriptFault { Value Error; };
 
-FEATHER_VM_NOINLINE bool Vm::TryUpdateLocalField(Frame& Current, std::vector<Value>& Values, ScriptObject& Receiver,
-                                                const std::vector<Value>& Constants) {
-    // Prepare was charged by dispatch. Both reads, arithmetic and store/discard cost four more.
-    constexpr unsigned Charges = 4;
-    if (!Receiver.Shape || InstructionsRemaining < Charges ||
-        (Values.size() - Current.StackBase) > MaxOperandStackSize - 5) return false;
-    const auto Pc = Current.Pc - FieldLoadSize;
-    const auto& Code = Current.FunctionPtr->GetBody().Code;
-    if (!FieldUpdates) FieldUpdates = std::make_unique<FieldUpdateTable>();
-    auto& Entry = (*FieldUpdates)[FieldCacheIndex(Current.FunctionPtr, Pc) % FieldUpdates->size()];
-    if (Entry.Function != Current.FunctionPtr || Entry.Pc != Pc || Entry.Shape != Receiver.Shape) {
-        auto DstPc = Pc + FieldLoadSize + 1;
-        auto SrcPc = Pc + 5 * FieldLoadSize + 1;
-        const auto& Slots = Receiver.Shape->FieldSlots;
-        const auto Dst = Slots.find(std::string_view(Constants[ReadU32(Code, DstPc)].AsString()));
-        const auto Src = Slots.find(std::string_view(Constants[ReadU32(Code, SrcPc)].AsString()));
-        if (Dst != Slots.end() && Src != Slots.end()) {
-            const auto* Owner = Receiver.GetClassModule();
-            const auto Mask = Owner ? PrimitiveTypeMask(Owner->Classes[Receiver.GetClassIndex()].Fields[Dst->second].Type)
-                                    : std::uint8_t{UINT8_MAX};
-            Entry = {{Current.FunctionPtr, Pc, Receiver.Shape, Dst->second, Mask}, Src->second};
-        }
-        return false;
+// Per-run state shared by the dispatch loop and operations that can suspend it.
+struct Vm::Dispatch {
+    using Continuation = Frame::Continuation;
+    Vm& Machine;
+    ExecutionState& Execution;
+    FrameStack& Frames;
+    std::vector<Value>& Values;
+    std::vector<Value>& CallArguments;
+    Frame* Current;
+    const FunctionPrototype* Body;
+    Module* FrameOwner;
+    ModuleInstance* FrameInstance;
+    const std::vector<Value>* FrameConstants;
+    decltype(Vm::Globals)* FrameGlobals;
+    std::size_t Pc;
+    const Instruction* Fetched;
+    std::size_t SitePc() const { return static_cast<std::size_t>(Fetched - Body->Code.data()); }
+    Value* R;
+
+    void SyncFrame();
+    std::optional<SourceLocation> InstructionLocation() const;
+    void PublishFaultPc();
+    [[noreturn]] void Raise(Value Error, DebugErrorOrigin Origin = DebugErrorOrigin::Operation);
+    const Value& Checked(const Value& V) {
+        if (V.Raised) Raise(V);
+        return V;
     }
-    auto& Dst = Receiver.Slots[Entry.Slot];
-    const auto& Src = Receiver.Slots[Entry.SourceSlot];
-    if (Dst.Type != ValueType::Number || Src.Type != ValueType::Number || Dst.Raised || Src.Raised ||
-        !(Entry.AcceptedTypes & TypeBit(ValueType::Number))) return false;
-    if (static_cast<Op>(Code[Pc + 6 * FieldLoadSize]) == Op::Add) Dst.Data.Numeric += Src.Data.Numeric;
-    else Dst.Data.Numeric -= Src.Data.Numeric;
-    if (InstructionsRemaining != std::numeric_limits<std::size_t>::max()) InstructionsRemaining -= Charges;
-    Current.Pc = Pc + FieldUpdateSize;
-    return true;
-}
-
-template<bool Direct>
-FEATHER_VM_NOINLINE bool Vm::TryLoadLocalField(Frame& Current, std::vector<Value>& Values, Op Instruction, const Value& Receiver,
-                                              const std::vector<Value>& Constants, std::size_t& FaultPc) {
-    if (DebugController || !Receiver.IsScriptObject() || (Values.size() - Current.StackBase) > MaxOperandStackSize - 2)
-        return false;
-    auto* Object = Receiver.AsScriptObject();
-    if (Object->IsArray()) {
-        if (Instruction != ReadLocalField) return false;
-        return TryCallArrayMethod(Current, Values, *Object, Constants, FaultPc);
+    void Store(unsigned Dst, Value V) {
+        if (V.Raised) Raise(std::move(V));
+        R[Dst] = std::move(V);
     }
-    if (Instruction == PrepareLocalField || Instruction == UpdateLocalField) {
-        if (Instruction == UpdateLocalField && TryUpdateLocalField(Current, Values, *Object, Constants)) return true;
-        auto Resume = Current.Pc + 1;
-        const auto& Key = Constants[ReadU32(Current.FunctionPtr->GetBody().Code, Resume)];
-        // Keep the original receiver and key rooted across arbitrary RHS calls.
-        Values.push_back(Receiver);
-        Values.push_back(Key);
-        Current.Pc = Resume;
+    void Complete(Continuation Action, unsigned Dst, Value Result);
+    void CopyOther(Value& Dst, const Value& Source);
+    FEATHER_FORCEINLINE void Copy(Value& Dst, const Value& Source) {
+        if (Source.Type == ValueType::Number) Dst.AssignNumber(Source.Data.Numeric);
+        else if (Source.Type == ValueType::Bool) Dst.AssignBool(Source.Data.Boolean);
+        else CopyOther(Dst, Source);
+    }
+    template<Op Operation>
+    bool DenseIndex(const Instruction& I, Value* Registers) {
+        const auto& Receiver = Registers[I.BC.B];
+        const auto& Key = Registers[I.BC.C];
+        if (!Receiver.IsScriptObject() || Key.Type != ValueType::Number) return false;
+        auto& Object = *Receiver.Data.Script;
+        if (!Object.Elements) return false;
+        double Number = Key.Data.Numeric;
+        if constexpr (Operation == Op::GetIndexOffset) Number += std::bit_cast<std::int8_t>(I.Flags);
+        auto Index = Object.GetArrayIndex(Number);
+        if (!Index) return false;
+        auto& Element = (*Object.Elements)[*Index];
+        if constexpr (Operation == Op::SetIndex) Copy(Element, Registers[I.A]);
+        else Copy(Registers[I.A], Element);
         return true;
     }
-    auto PushField = [&](const Value& Field) {
-        if constexpr (Direct) Values.emplace_back();
-        Values.push_back(Field);
-    };
-    if (Object->Shape) {
-        auto& Entry = FieldCaches[FieldCacheIndex(Current.FunctionPtr, Current.Pc)];
-        if (Entry.Function == Current.FunctionPtr && Entry.Pc == Current.Pc &&
-            Entry.Shape == Object->Shape) {
-            const auto& Found = Object->Slots[Entry.Slot];
-            if (Found.IsError()) return false;
-            PushField(Found);
-            Current.Pc += 5;
-            return true;
-        }
-        auto Resume = Current.Pc + 1;
-        const auto& Key = Constants[ReadU32(Current.FunctionPtr->GetBody().Code, Resume)];
-        const auto Found = Object->Shape->FieldSlots.find(std::string_view(Key.AsString()));
-        if (Found == Object->Shape->FieldSlots.end()) return false;
-        const auto& Result = Object->Slots[Found->second];
-        if (Result.IsError()) return false;
-        Entry = {Current.FunctionPtr, Current.Pc, Object->Shape, Found->second};
-        PushField(Result);
-        Current.Pc = Resume;
-        return true;
+    void Enter(const Value& Target, std::size_t Base, std::size_t First, std::size_t Count,
+               Continuation Action, unsigned Dst, const Value* SetterInput = nullptr);
+    void MemberCall(const Value& Target, std::initializer_list<Value> Args,
+                    Continuation Action, unsigned Dst, Value Setter = {});
+    void MemberSlow(const Instruction& I);
+    void CallSlow(const Instruction& I, std::size_t Base, std::size_t First, std::size_t Count,
+                  Continuation Action, const Value& Callable);
+    void Rare(const Instruction& I);
+    template<Op Operation>
+    void Arithmetic(const Instruction& I, Value* Registers, const Value* Constants) {
+        constexpr bool Immediate = Operation == Op::AddConst || Operation == Op::SubConst || Operation == Op::MulConst;
+        const auto& Left = Registers[I.BC.B];
+        const auto& Right = Immediate ? Constants[I.BC.C] : Registers[I.BC.C];
+        if (Left.Type == ValueType::Number && Right.Type == ValueType::Number)
+            Registers[I.A].AssignNumber(ArithmeticResult(Operation, Left.Data.Numeric, Right.Data.Numeric));
+        else ArithmeticSlow(I, Left, Right);
     }
-    auto Resume = Current.Pc + 1;
-    const auto& Key = Constants[ReadU32(Current.FunctionPtr->GetBody().Code, Resume)];
-    const auto Found = Object->Members.find(std::string_view(Key.AsString()));
-    if (Found == Object->Members.end() || Found->second.IsError()) return false;
-    PushField(Found->second);
-    Current.Pc = Resume;
-    return true;
+    void ArithmeticSlow(const Instruction& I, const Value& Left, const Value& Right);
+    bool LessSlow(const Value& Left, const Value& Right);
+    FEATHER_FORCEINLINE bool Less(const Value& Left, const Value& Right) {
+        if (Left.Type == ValueType::Number && Right.Type == ValueType::Number)
+            return Left.Data.Numeric < Right.Data.Numeric;
+        return LessSlow(Left, Right);
+    }
+    void Observe(bool UnlimitedBudget);
+    Value Run(bool OuterRun);
+};
+
+void Vm::Dispatch::SyncFrame() {
+    Current = &Frames.back();
+    Body = &Current->FunctionPtr->GetBody();
+    FrameOwner = Current->FunctionPtr->GetOwner().get();
+    FrameInstance = Current->Instance;
+    FrameConstants = FrameInstance ? &FrameInstance->ConstantValues : &Machine.ConstantValues;
+    FrameGlobals = FrameInstance ? &FrameInstance->Globals : &Machine.Globals;
+    Pc = Current->Pc;
+    R = Values.data() + Current->LocalsBase;
 }
 
-bool Vm::TryCallArrayMethod(Frame& Current, std::vector<Value>& Values, ScriptObject& Receiver,
-                            const std::vector<Value>& Constants, std::size_t& FaultPc) {
-    // Only consume a read that immediately becomes a call. An extracted method
-    // keeps its identity and owns a GC-visible receiver through the normal path.
-    constexpr std::size_t SkippedInstructions = 3; // field, argument, call
-    const auto& Function = *Current.FunctionPtr;
-    const auto& Code = Function.GetBody().Code;
-    const auto FieldPc = Current.Pc + 1; // GetField operand
-    constexpr std::size_t OperandBytes = 4;
-    constexpr std::size_t CallBytes = 3;
-    const auto ArgumentPc = FieldPc + OperandBytes;
-    const auto CallPc = ArgumentPc + 1 + OperandBytes;
-    if (CallPc > Code.size() || Code.size() - CallPc < CallBytes)
-        return false;
-    const auto CallOp = static_cast<Op>(Code[Current.Pc]) == Op::PrepareCallField ? Op::CallField : Op::Call;
-    const auto ArgumentOp = static_cast<Op>(Code[ArgumentPc]);
-    if ((ArgumentOp != Op::GetLocal && ArgumentOp != Op::Const) ||
-        static_cast<Op>(Code[CallPc]) != CallOp || Code[CallPc + 1] != 1 || Code[CallPc + 2] != 0)
-        return false;
-    if (CollectionPending || InstructionsRemaining < SkippedInstructions)
-        return false;
-    auto Pc = FieldPc;
-    const auto& Key = Constants[ReadU32(Code, Pc)];
-    auto Operation = ScriptObject::ArrayMethod::Find(Key.AsString());
-    if (!Operation) return false;
-    Pc = ArgumentPc + 1;
-    const Value* Argument;
-    if (ArgumentOp == Op::GetLocal) {
-        Argument = &Values[Current.LocalsBase + ReadU32(Code, Pc)];
-        if (Argument->IsError()) return false; // Attribute the Error to its original instruction.
-    } else {
-        const auto Index = ReadU32(Code, Pc);
-        const auto Kind = Function.GetOwner()->Constants[Index].Type;
-        if (Kind != Constant::Kind::Number && Kind != Constant::Kind::Byte && Kind != Constant::Kind::String)
-            return false; // Buffer constants, for example, have allocation side effects.
-        Argument = &Constants[Index];
-    }
-    if (*Operation == ScriptObject::ArrayMethod::Operation::RemoveAt && !Receiver.GetArrayIndex(*Argument))
-        return false; // Generic path attaches the Error to the original call site.
-    FaultPc = Pc;
-    if (InstructionsRemaining != std::numeric_limits<std::size_t>::max()) InstructionsRemaining -= SkippedInstructions;
-    Current.Pc = Pc + 3;
-    ActiveRunGuard NativeGuard(ActiveNativeCalls);
-    Values.push_back(ScriptObject::ArrayMethod::Invoke(Receiver, *Operation, *Argument));
-    return true;
+std::optional<SourceLocation> Vm::Dispatch::InstructionLocation() const {
+    // A failed frame push can already have relocated the caller. Its body
+    // and module instance still belong to the VM.
+    auto Source = LocationAt(*Body, SitePc());
+    if (Source) Source->ModuleId = FrameInstance ? std::string_view(FrameInstance->Id) : std::string_view{};
+    return Source;
 }
 
-bool Vm::NumericKey(const ArrayKey& Key, const Value& Source, double& Number) {
-    if (Source.Type == ValueType::Number) {
-        Number = Key.Adjusted ? Source.Data.Numeric + Key.Delta : Source.Data.Numeric;
-        return true;
-    }
-    if (Source.Type != ValueType::Byte || Key.Adjusted) return false;
-    Number = Source.Data.ByteValue;
-    return true;
+void Vm::Dispatch::PublishFaultPc() {
+    if (!Frames.empty() && &Frames.back() == Current)
+        Frames.back().Pc = SitePc();
 }
 
-FEATHER_VM_NOINLINE const Value* Vm::TryFieldBranch(Frame& Current, std::vector<Value>& Values,
-                                                    const std::vector<Value>& Constants, std::size_t& FaultPc) {
-    const auto& Function = static_cast<const OptimizedFunction&>(*Current.FunctionPtr);
-    const auto& Plan = Function.Plan.FieldBranches[ReadU32(Function.GetBody().Code, Current.Pc)];
-    const auto& Receiver = Values[Current.LocalsBase + Plan.Receiver];
-    // The reverse form has a constant on the stack when ReadLocalField checks its stack limit.
-    if (!DebugController && InstructionsRemaining >= 2 && Receiver.IsScriptObject() && !Receiver.Raised &&
-        Values.size() - Current.StackBase <= MaxOperandStackSize - 2 - Plan.ConstantFirst) {
-        auto* Object = Receiver.Data.Script;
-        if (Object->Shape && Object->Shape != Plan.Shape) {
-            const auto It = Object->Shape->FieldSlots.find(std::string_view(Constants[Plan.Field].AsString()));
-            if (It != Object->Shape->FieldSlots.end()) {
-                Plan.Shape = Object->Shape;
-                Plan.Slot = It->second;
-            }
-        }
-        if (Plan.Shape && Plan.Shape == Object->Shape) {
-            const auto& Field = Object->Slots[Plan.Slot];
-            if (!Field.Raised && Field.Type == ValueType::Number) {
-                const bool Taken = Plan.ConstantFirst ? Plan.Threshold < Field.Data.Numeric : Field.Data.Numeric < Plan.Threshold;
-                Current.Pc = Taken ? Plan.TruePc : Plan.FalsePc;
-                if (InstructionsRemaining != std::numeric_limits<std::size_t>::max()) InstructionsRemaining -= 2;
-                return nullptr;
+FEATHER_NOINLINE void Vm::Dispatch::Raise(Value Error, DebugErrorOrigin Origin) {
+    Current->Pc = SitePc();
+    if (auto* Object = dynamic_cast<ErrorObject*>(Error.AsObject())) {
+        auto Found = Machine.ErrorLocations.find(Object);
+        if (Found == Machine.ErrorLocations.end() || Found->second.Lifetime.expired()) {
+            if (auto Source = InstructionLocation()) {
+                Machine.ErrorLocations.insert_or_assign(Object, ErrorOrigin{Error.AsNativeObject(), *Source});
             }
         }
     }
-    if (Plan.ConstantFirst) return &Constants[Plan.Constant];
-    if (TryLoadLocalField(Current, Values, ReadLocalField, Receiver, Constants, FaultPc)) return nullptr;
-    return &Receiver;
+    Machine.ReachDebugError(Execution, Error, Origin, SitePc());
+    throw ScriptFault{std::move(Error)};
 }
 
-FEATHER_VM_NOINLINE bool Vm::TryEnterIndexedCall(ExecutionState& Execution, const Value*& Target, std::size_t& FaultPc) {
-    auto& Frames = Execution.Frames;
-    auto& Caller = Frames.back();
-    const auto& Function = static_cast<const OptimizedFunction&>(*Caller.FunctionPtr);
-    const auto& Code = Function.GetBody().Code;
-    const auto& Plan = Function.Plan.IndexedCalls[ReadU32(Code, Caller.Pc)];
-    auto* Instance = Caller.Instance;
-    Target = ReadGlobalBinding(*Function.GetOwner(), Instance ? Instance->Globals : Globals,
-        Instance ? Instance->GlobalBindings : GlobalBindings, Plan.Global);
-    auto& Values = Execution.Values;
-    const unsigned Charges = 2 + Plan.CheckedType.has_value();
-    if (DebugController || InstructionsRemaining < Charges || Frames.size() >= 1024 ||
-        Values.size() - Caller.StackBase > MaxOperandStackSize - 3 ||
-        !Target || Target->Raised || Target->Type != ValueType::Object) return false;
-    const auto* Callee = FunctionObject::FromObject(Target->AsObject());
-    if (!Callee || !Callee->Rooted || Callee->GetOwner() != Function.GetOwner() ||
-        Callee->GetBody().ParameterCount != 1) return false;
-    const auto* Locals = Values.data() + Caller.LocalsBase;
-    const auto& Array = Locals[Plan.Key.ArraySlot];
-    if (!Array.IsScriptObject() || Array.Raised || !Array.Data.Script->IsArray()) return false;
-    const auto& Constants = Instance ? Instance->ConstantValues : ConstantValues;
-    const auto& Key = Plan.Key.Constant ? Constants[Plan.Key.KeyId] : Locals[Plan.Key.KeyId];
-    double Number;
-    if (Key.Raised || !NumericKey(Plan.Key, Key, Number)) return false;
-    const auto Index = Array.Data.Script->GetArrayIndex(Number);
-    if (!Index) return false;
-    const auto& Argument = (*Array.Data.Script->Elements)[*Index];
-    if (Argument.Raised) return false;
-    // Type checks on host values may invoke host code. Replay those with the callee rooted.
-    if (Plan.CheckedType && (!Argument.IsScriptObject() ||
-        !Function.GetOwner()->Accepts(Constants[*Plan.CheckedType].AsString(), Argument))) return false;
-
-    if (InstructionsRemaining != std::numeric_limits<std::size_t>::max()) InstructionsRemaining -= Charges;
-    FaultPc = Plan.CallPc;
-    Caller.Pc = FaultPc + 3;
-    auto& Next = Frames.Enter();
-    Next.Instance = Instance;
-    Next.FunctionPtr = Callee;
-    Values.push_back(Argument); // Already in the callee's first local slot.
-    InitializeFrameFromStack(Next, Values, 1, 0);
-    return true;
+void Vm::Dispatch::Complete(Continuation Action, unsigned Dst, Value Result) {
+    if (Action == Continuation::Discard) return;
+    if (Action == Continuation::MethodField) {
+        R[Dst] = {};
+        R[Dst + 1] = std::move(Result);
+    } else R[Dst] = std::move(Result);
 }
 
-FEATHER_VM_NOINLINE const Value* Vm::TryLocalIndex(Frame& Current, std::vector<Value>& Values, const std::vector<Value>& Constants) {
-    const auto& Function = static_cast<const OptimizedFunction&>(*Current.FunctionPtr);
-    const auto& Plan = Function.Plan.Arrays[ReadU32(Function.GetBody().Code, Current.Pc)];
-    const auto& Receiver = Values[Current.LocalsBase + Plan.Key.ArraySlot];
-    if (DebugController || !Receiver.IsScriptObject() || !Receiver.Data.Script->IsArray() ||
-        (Values.size() - Current.StackBase) > MaxOperandStackSize - 2) return &Receiver;
-
-    auto KeyValue = [&](const ArrayKey& Key) -> const Value& {
-        return Key.Constant ? Constants[Key.KeyId] : Values[Current.LocalsBase + Key.KeyId];
-    };
-    const auto& Key = KeyValue(Plan.Key);
-    double Number;
-    if (!NumericKey(Plan.Key, Key, Number)) return &Receiver;
-    auto* Array = Receiver.Data.Script;
-    using Kind = ArrayIndexPlan::Kind;
-    if (Plan.Operation == Kind::Read || Plan.Operation == Kind::ReadToLocal || Plan.Operation == Kind::AddToLocal) {
-        const auto Index = Array->GetArrayIndex(Number);
-        if (!Index) return &Receiver;
-        const auto& Result = (*Array->Elements)[*Index];
-        if (Result.Raised) return &Receiver;
-        if (Plan.Operation == Kind::Read || InstructionsRemaining < Plan.ExtraCharges ||
-            (Plan.Operation == Kind::AddToLocal && Result.Type != ValueType::Number)) {
-            Values.push_back(Result);
-            Current.Pc = Plan.AccessEnd;
-            return nullptr;
+void Vm::Dispatch::Enter(const Value& Target, std::size_t Base, std::size_t First, std::size_t Count,
+                         Continuation Action, unsigned Dst, const Value* SetterInput) {
+    if (Frames.size() >= 1024) throw std::runtime_error("VM call depth exceeded");
+    auto* Function = FunctionObject::FromObject(Target.AsObject());
+    auto* Owner = Function->GetOwner().get();
+    ModuleInstance* Instance = nullptr;
+    if (Owner != FrameOwner) {
+        if (Owner != Machine.Program.get()) {
+            auto Found = Machine.ModuleByProgram.find(Owner);
+            if (Found == Machine.ModuleByProgram.end()) throw std::invalid_argument("function belongs to another VM module");
+            Instance = Found->second.get();
         }
-        auto& Destination = Values[Current.LocalsBase + Plan.Local];
-        if (Plan.Operation == Kind::ReadToLocal) Destination = Result;
-        else Destination = Value::Number(Result.Data.Numeric + Plan.Addend);
-    } else {
-        const Value* Input = nullptr;
-        if (InstructionsRemaining >= Plan.ExtraCharges) {
-            if (Plan.Operation == Kind::WriteLocal && (Values.size() - Current.StackBase) <= MaxOperandStackSize - 3)
-                Input = &Values[Current.LocalsBase + Plan.Local];
-            if (Plan.Operation == Kind::CopyElement && (Values.size() - Current.StackBase) <= MaxOperandStackSize - 4) {
-                const auto& Source = Values[Current.LocalsBase + Plan.Source.ArraySlot];
-                double SourceKey;
-                if (Source.IsScriptObject() && Source.Data.Script->IsArray() &&
-                    NumericKey(Plan.Source, KeyValue(Plan.Source), SourceKey)) {
-                    if (auto Index = Source.Data.Script->GetArrayIndex(SourceKey))
-                        Input = &(*Source.Data.Script->Elements)[*Index];
+    } else Instance = FrameInstance;
+    Current->Pc = SitePc();
+    const auto PreviousEnd = std::max(Current->Extent, First + Count);
+    auto& Next = Frames.Enter();
+    Next.SetFunction(Target);
+    Next.Pc = 0;
+    Next.Instance = Instance;
+    Next.ValueBase = Base;
+    Next.LocalsBase = First;
+    Next.ArgumentCount = Count;
+    Next.OnReturn = Action;
+    if (SetterInput) Next.SetterInput = *SetterInput;
+    Next.ResultRegister = Dst;
+    if (Next.NeedsArgumentCopy()) Next.Arguments.assign(Values.begin() + First, Values.begin() + First + Count);
+    FrameStack::Clear(Values, Base, First);
+    FinishLocals(Next, Values, PreviousEnd);
+    SyncFrame();
+}
+
+void Vm::Dispatch::MemberCall(const Value& Target, std::initializer_list<Value> Args,
+                              Continuation Action, unsigned Dst, Value Setter) {
+    auto Base = Current->Extent;
+    if (Values.size() < Base + Args.size()) Values.resize(Base + Args.size());
+    std::copy(Args.begin(), Args.end(), Values.begin() + Base);
+    Enter(Target, Base, Base, Args.size(), Action, Dst, Action == Continuation::IndexSetter ? &Setter : nullptr);
+}
+
+FEATHER_NOINLINE void Vm::Dispatch::Rare(const Instruction& I) {
+    const auto Instruction = I.Code;
+    switch (Instruction) {
+    case Op::LocalRef:
+        if (!Current->ReferenceLifetime) Current->ReferenceLifetime = std::make_shared<bool>(true);
+        R[I.A] = Value::FromObject(std::make_shared<LocalReference>(Current->ReferenceLifetime, Values, Current->LocalsBase + I.BC.B));
+        break;
+    case Op::ReadRef: case Op::WriteRef: {
+        auto* Slot = LocalReference::Resolve(Checked(R[I.BC.B]));
+        if (!Slot) throw std::runtime_error("byref requires a live local variable");
+        if (Instruction == Op::ReadRef) R[I.A] = Checked(*Slot);
+        else *Slot = Checked(R[I.A]);
+        break;
+    }
+    case Op::GetGlobal: {
+        auto& Cache = Current->FunctionPtr->Runtime.GlobalCache;
+        if (Cache.empty()) Cache.resize(Body->Code.size());
+        auto& Cell = Cache[SitePc()];
+        if (!Cell) {
+            auto It = FrameGlobals->find(FrameOwner->Constants[I.Bx].Text);
+            if (It == FrameGlobals->end()) Raise(Value::Error("undefined global"), DebugErrorOrigin::Operation);
+            Cell = &It->second;
+        }
+        R[I.A] = Checked(*Cell);
+        break;
+    }
+    case Op::SetGlobal: {
+        auto Id = I.Bx;
+        const auto& Name = FrameOwner->Constants[Id].Text;
+        const auto& Value = Checked(R[I.A]);
+        if (!FrameOwner->Classes.empty() && Value.GetType() == ValueType::Object && !Value.IsScriptObject()) {
+            auto* Namespace = dynamic_cast<ModuleNamespace*>(Value.AsObject());
+            if (Namespace) {
+                auto Found = Machine.LoadedModules.find(Namespace->GetModuleId());
+                if (Found == Machine.LoadedModules.end()) throw std::runtime_error("module namespace belongs to another VM");
+                const auto& Dependency = *Found->second;
+                std::optional<std::uint64_t> Fingerprint;
+                for (const auto& Type : FrameOwner->Classes) {
+                    if (Type.ImportAlias != Name) continue;
+                    if (!Fingerprint && Dependency.Identity) Fingerprint = Module::Fingerprint(*Dependency.Identity);
+                    if (!Fingerprint || Type.ImportFingerprint != *Fingerprint)
+                        throw std::runtime_error("module changed since compilation: " + Dependency.Id);
+                    const auto& Classes = Dependency.Program->Classes;
+                    auto It = std::find_if(Classes.begin(), Classes.end(), [&](const auto& T){ return T.Name == Type.ImportName; });
+                    if (It == Classes.end()) throw std::runtime_error("missing imported class " + Type.ImportName);
+                    FrameOwner->LinkedTypes[Type.Name] = {Dependency.Program, static_cast<std::uint32_t>(It - Classes.begin())};
                 }
             }
         }
-        const auto Index = Input && !Input->Raised ? Array->GetArrayIndex(Number) : std::nullopt;
-        if (!Index) {
-            // Snapshot the receiver and key across RHS effects or a partial budget.
-            Value SavedKey = Plan.Key.Adjusted ? Value::Number(Number) : Key;
-            Values.push_back(Receiver);
-            Values.push_back(std::move(SavedKey));
-            Current.Pc = Plan.AccessEnd;
-            return nullptr;
-        }
-        (*Array->Elements)[*Index] = *Input;
-        if (!Plan.Discard) Values.push_back(*Input);
+        auto& Cache = Current->FunctionPtr->Runtime.GlobalCache;
+        if (Cache.empty()) Cache.resize(Body->Code.size());
+        auto& Cell = Cache[SitePc()];
+        if (!Cell) Cell = &(*FrameGlobals)[Name];
+        *Cell = Value;
+        break;
     }
-    if (InstructionsRemaining != std::numeric_limits<std::size_t>::max()) InstructionsRemaining -= Plan.ExtraCharges;
-    Current.Pc = Plan.ResumePc;
-    return nullptr;
+    case Op::Negate: case Op::ToByte: {
+        const auto& Input = Checked(R[I.BC.B]);
+        if (!Input.IsNumeric()) Raise(Value::Error(Instruction == Op::Negate ? "invalid operand" : "byte requires a numeric value"), DebugErrorOrigin::Operation);
+        if (Instruction == Op::Negate) R[I.A] = Value::Number(-Input.AsNumber());
+        else try { R[I.A] = Value::Byte(Input.AsNumber()); }
+             catch (const std::invalid_argument& E) { Raise(Value::Error(E.what()), DebugErrorOrigin::Operation); }
+        break;
+    }
+    case Op::MakeError: {
+        const auto& Message = Checked(R[I.BC.B]);
+        if (Message.GetType() != ValueType::String) Store(I.A, Value::Error("Error expects a string"));
+        else R[I.A] = Value::FromObject(std::make_shared<ErrorObject>(Message.AsString()));
+        break;
+    }
+    case Op::Throw: {
+        auto Error = R[I.A];
+        if (Error.GetType() != ValueType::Object || Error.GetObjectType() != ObjectType::Error)
+            Error = Value::Error("throw requires Error");
+        Error.Raised = true;
+        Raise(std::move(Error), DebugErrorOrigin::Operation);
+        break;
+    }
+    case Op::FfiBind:
+#ifdef FEATHER_ENABLE_FFI
+        Store(I.A, Foreign::Bind(Machine, (*FrameConstants)[I.Bx].AsString()));
+        break;
+#else
+        throw std::runtime_error("FFI is disabled in this build");
+#endif
+    case Op::MakeCallback: {
+#ifdef FEATHER_ENABLE_FFI
+        const auto& Expected = (*FrameConstants)[I.Bx].AsString();
+        Store(I.A, Foreign::CallbackAddress(Machine, Checked(R[I.A]), Expected));
+        break;
+#else
+        throw std::runtime_error("FFI is disabled");
+#endif
+    }
+    case Op::CheckType: {
+        const auto& Expected = (*FrameConstants)[I.Bx].AsString();
+        if (!FrameOwner->Accepts(Expected, Checked(R[I.A]))) {
+            Raise(Value::Error("expected " + Expected), DebugErrorOrigin::Operation);
+        }
+        break;
+    }
+    case Op::NewInstance: {
+        auto Id = I.Bx;
+        const auto& Owner = Current->FunctionPtr->GetOwner();
+        Store(I.A, Value::FromScript(Machine.CreateInstance(Owner, Id)));
+        break;
+    }
+    case Op::ForeignFunction: {
+        const auto& Type = FrameOwner->Classes[I.BC.B];
+        auto It = FrameOwner->LinkedTypes.find(Type.Name);
+        auto Owner = It == FrameOwner->LinkedTypes.end() ? nullptr : It->second.first.lock();
+        auto Module = Owner ? Machine.ModuleByProgram.find(Owner.get()) : Machine.ModuleByProgram.end();
+        auto Id = I.BC.C;
+        if (Module == Machine.ModuleByProgram.end() || Id >= Module->second->ConstantValues.size() ||
+            Owner->Constants[Id].Type != Constant::Kind::Function)
+            Store(I.A, Value::Error("unresolved imported method"));
+        else Store(I.A, Module->second->ConstantValues[Id]);
+        break;
+    }
+    case Op::ClassValue: {
+        auto Id = I.Bx;
+        auto& Type = *Machine.BuiltinVmModule.AsNativeObject()->GetNativeObjectType();
+        Store(I.A, Value::FromObject(std::make_shared<ScriptClassValue>(Type, Current->FunctionPtr->GetOwner(), Id, *FrameConstants)));
+        break;
+    }
+    case Op::MethodRef:
+        Store(I.A, Value::FromObject(std::make_shared<MethodReference>((*FrameConstants)[I.Bx])));
+        break;
+    case Op::NewObject: R[I.A] = Value::FromScript(Machine.CreateScriptObject()); break;
+    default: throw std::logic_error("invalid cold opcode");
+    }
 }
 
-FEATHER_VM_NOINLINE std::size_t Vm::ExecuteRegisterBackedge(const Frame& Current, std::vector<Value>& Values,
-                                                            std::size_t OperandPc) {
-    const auto& Function = static_cast<const OptimizedFunction&>(*Current.FunctionPtr);
-    const auto Entry = JumpDestination(Function.GetBody().Code.data(), OperandPc);
-    if (InstructionsRemaining != std::numeric_limits<std::size_t>::max() || DebugController ||
-        CollectionPending || Values.size() != Current.StackBase) return Entry;
-    auto It = std::lower_bound(Function.Regions.begin(), Function.Regions.end(), Entry,
-        [](const RegRegion& Region, auto Pc) { return Region.EntryPc < Pc; });
-    return ExecuteRegisterRegion(*It, Values.data() + Current.LocalsBase, CollectionPending);
+FEATHER_NOINLINE void Vm::Dispatch::CallSlow(const Instruction& I, std::size_t Base, std::size_t First,
+                            std::size_t Count, Continuation Action, const Value& Callable) {
+    Current->Pc = SitePc();
+    if (Callable.Type == ValueType::Object && !Callable.ScriptReference) {
+        if (auto* Method = dynamic_cast<ScriptObject::ArrayMethod::Prepared*>(Callable.Data.Reference.get())) {
+            ActiveRunGuard Guard(Machine.ActiveNativeCalls);
+            auto Result = Method->CallWindow(std::span<const Value>(Values).subspan(First, Count));
+            if (Result.Raised) Raise(std::move(Result), DebugErrorOrigin::FunctionReturn);
+            FrameStack::Clear(Values, Base, Current->Extent);
+            Complete(Action, I.A, std::move(Result));
+            return;
+        }
+    }
+    Value Target = Callable;
+    CallArguments.assign(Values.begin() + First, Values.begin() + First + Count);
+    for (unsigned Depth = 0;; ++Depth) {
+        if (Depth == 64) Raise(Value::Error("Invoke forwarding limit exceeded"), DebugErrorOrigin::Operation);
+        if (Target.IsScriptObject()) {
+            auto* Method = Machine.FindScriptMethod(*Target.AsScriptObject(), "meta:call");
+            if (Method) { CallArguments.insert(CallArguments.begin(), Target); Target = *Method; }
+        }
+        if (Target.Type != ValueType::Object || Target.IsScriptObject() || !Target.AsNativeObject()->IsCallable())
+            Raise(Value::Error("value is not callable"), DebugErrorOrigin::Operation);
+        auto* Native = Target.AsNativeObject().get();
+        if (auto* Bound = dynamic_cast<BoundFunction*>(Native)) {
+            Target = Bound->Expand(CallArguments);
+            continue;
+        }
+        if (dynamic_cast<InvokeFunction*>(Native)) {
+            auto Error = InvokeFunction::Expand(CallArguments, Target, CallArguments);
+            if (Error.IsError()) Raise(std::move(Error), DebugErrorOrigin::FunctionReturn);
+            continue;
+        }
+        if (Native->HasFlag(Object::Flag::ScriptFunction)) {
+            const auto End = Base + CallArguments.size();
+            if (Values.size() < End) Values.resize(End);
+            std::copy(CallArguments.begin(), CallArguments.end(), Values.begin() + Base);
+            Enter(Target, Base, Base, CallArguments.size(), Action, I.A);
+        } else {
+            ActiveRunGuard NativeGuard(Machine.ActiveNativeCalls);
+            auto Result = Native->Call(CallArguments);
+            if (Result.IsError()) Raise(std::move(Result), DebugErrorOrigin::FunctionReturn);
+            FrameStack::Clear(Values, Base, Current->Extent);
+            R = Values.data() + Current->LocalsBase;
+            Complete(Action, I.A, std::move(Result));
+        }
+        CallArguments.clear();
+        break;
+    }
 }
 
-FEATHER_VM_NOINLINE bool Vm::TryStoreLocalMember(Frame& Current, std::vector<Value>& Values) {
-    auto& Stack = Values;
-    const auto Base = Stack.size() - 3;
-    const auto& Receiver = Stack[Base];
-    const auto& Key = Stack[Base + 1];
-    auto& Input = Stack.back();
-    if (DebugController || !Receiver.IsScriptObject() || Input.IsError())
-        return false;
-    auto* Object = Receiver.AsScriptObject();
-    if (Object->IsArray()) {
-        const auto Index = Object->GetArrayIndex(Key);
-        if (!Index) return false;
-        (*Object->Elements)[*Index] = Input;
-    } else if (Object->Shape) {
-        auto& Entry = FieldCaches[FieldCacheIndex(Current.FunctionPtr, Current.Pc)];
-        if (Entry.Function != Current.FunctionPtr || Entry.Pc != Current.Pc ||
-            Entry.Shape != Object->Shape) {
-            if (Key.GetType() != ValueType::String) return false;
-            // A computed key can name different slots at this PC. Only cache constant keys.
-            if (const auto* Fn = dynamic_cast<const OptimizedFunction*>(Current.FunctionPtr)) {
-                const auto& Stores = Fn->Plan.ComputedKeyStores;
-                if (std::binary_search(Stores.begin(), Stores.end(), Current.Pc)) return false;
+FEATHER_NOINLINE void Vm::Dispatch::MemberSlow(const Instruction& I) {
+    const auto Instruction = I.Code;
+    const bool Method = Instruction == Op::ResolveMethod;
+    const bool Virtual = Method && I.Flags;
+    const bool Set = Instruction == Op::SetField || Instruction == Op::SetIndex;
+    const bool Named = Instruction != Op::GetIndex && Instruction != Op::GetIndexOffset && Instruction != Op::SetIndex;
+    const auto& Receiver = Checked(R[I.BC.B]);
+    const auto& Operand = Named ? (*FrameConstants)[I.BC.C] : Checked(R[I.BC.C]);
+    Value OffsetKey;
+    if (Instruction == Op::GetIndexOffset) {
+        if (!Operand.IsNumeric()) Raise(Value::Error("invalid operands"));
+        OffsetKey.AssignNumber(Operand.AsNumber() + std::bit_cast<std::int8_t>(I.Flags));
+    }
+    const auto& Key = Instruction == Op::GetIndexOffset ? OffsetKey : Operand;
+    if (Set) Checked(R[I.A]);
+    if (Receiver.Type != ValueType::Object)
+        Raise(Value::Error(Virtual ? "invalid method receiver" : "value has no members"), DebugErrorOrigin::Operation);
+    const auto Action = Method ? Continuation::MethodField :
+                        Set && I.Flags ? Continuation::Discard : Continuation::Result;
+    auto FieldResult = [&](Value Result) {
+        Checked(Result);
+        Complete(Action, I.A, std::move(Result));
+    };
+    auto Prepared = [&](Value Target) {
+        Checked(Target);
+        Value Self = Receiver;
+        R[I.A] = std::move(Target);
+        R[I.A + 1] = std::move(Self);
+    };
+    if (!Receiver.IsScriptObject()) {
+        auto Native = Receiver.AsNativeObject();
+        Current->Pc = SitePc();
+        if (Method) {
+            auto* Class = Native->GetInstanceClass();
+            if (Class) {
+                auto& Cache = Current->FunctionPtr->Runtime.MethodCache;
+                if (Cache.empty()) Cache.resize(Body->Code.size());
+                auto& Entry = Cache[SitePc()];
+                if (Entry.NativeClass == Class) { Prepared(Entry.NativeTarget); return; }
+                if (Class->HasMethod(Key.AsString())) {
+                    auto Target = Class->FindMethod(Key.AsString());
+                    // Registration is insert-only. A direct method is stable, while an
+                    // inherited method could be shadowed by a later registration.
+                    if (Class->GetMethods().contains(Key.AsString())) {
+                        Entry = {};
+                        Entry.NativeClass = Class;
+                        Entry.NativeTarget = Target;
+                    }
+                    Prepared(std::move(Target));
+                    return;
+                }
             }
-            auto Found = Object->Shape->FieldSlots.find(std::string_view(Key.AsString()));
-            if (Found == Object->Shape->FieldSlots.end()) return false;
-            const auto* Owner = Object->GetClassModule();
-            const auto Mask = Owner ? PrimitiveTypeMask(Owner->Classes[Object->GetClassIndex()].Fields[Found->second].Type)
-                                    : std::uint8_t{UINT8_MAX};
-            Entry = {Current.FunctionPtr, Current.Pc, Object->Shape, Found->second, Mask};
+            if (Virtual) Raise(Value::Error("invalid method receiver"), DebugErrorOrigin::Operation);
         }
-        if (!(Entry.AcceptedTypes & TypeBit(Input.GetType()))) return false;
-        Object->Slots[Entry.Slot] = Input;
-    } else {
-        if (Key.GetType() != ValueType::String) return false;
-        auto Found = Object->Members.find(std::string_view(Key.AsString()));
-        if (Found == Object->Members.end()) return false;
-        Found->second = Input;
+        Value SavedKey = Key;
+        Value Result = Set ? Native->SetMember(SavedKey, Value(Checked(R[I.A]))) : Native->GetMember(SavedKey);
+        R = Values.data() + Current->LocalsBase;
+        FieldResult(std::move(Result));
+        return;
     }
-    const auto& Code = Current.FunctionPtr->GetBody().Code;
-    if (Current.Pc < Code.size() && static_cast<Op>(Code[Current.Pc]) == Op::Pop) {
-        ++Current.Pc;
-        Stack.resize(Base);
-    } else {
-        Stack[Base] = std::move(Input);
-        Stack.resize(Base + 1);
+    auto& Object = *Receiver.AsScriptObject();
+    if (Method && !Virtual && Object.IsArray()) {
+        if (auto Op = ScriptObject::ArrayMethod::Find(Key.AsString())) {
+            auto& Methods = Current->FunctionPtr->Runtime.MethodCache;
+            if (Methods.empty()) Methods.resize(Body->Code.size());
+            auto& Cache = Methods[SitePc()];
+            Cache = {};
+            Cache.NativeTarget = Value::FromObject(std::make_shared<ScriptObject::ArrayMethod::Prepared>(Machine, *Op));
+            Cache.Array = true;
+            if (I.A + 1u != I.BC.B) R[I.A + 1].Assign(Receiver);
+            R[I.A] = Cache.NativeTarget;
+            return;
+        }
     }
-    return true;
+    auto* Owner = Object.GetClassModule();
+    FunctionRuntime::Field* Cache = nullptr;
+    if (Named && Object.Shape && !Object.Elements) {
+        auto& Fields = Current->FunctionPtr->Runtime.FieldCache;
+        if (Fields.empty()) Fields.resize(Body->Code.size());
+        Cache = &Fields[SitePc()];
+        if (Method && !Virtual && Cache->Shape == Object.Shape) {
+            FieldResult(Object.Slots[Cache->Slot]);
+            return;
+        }
+    }
+    if (Owner && Key.Type == ValueType::String && !Set) {
+        const auto& Name = Key.AsString();
+        const auto* Target = Method && (Virtual || !Name.starts_with("meta:")) ? Machine.FindSiteMethod(*Current, SitePc(), Object, Name) : Machine.FindScriptMethod(Object, Name);
+        if (Target) {
+            if (!Method || (!Virtual && Name.starts_with("meta:")))
+                Raise(Value::Error("method requires a method call"), DebugErrorOrigin::Operation);
+            Prepared(*Target);
+            return;
+        }
+        if (Owner->Classes[Object.ClassIndex].StaticMethods.contains(Name))
+            Raise(Value::Error("method requires a method call"), DebugErrorOrigin::Operation);
+    }
+    if (Virtual) Raise(Value::Error("invalid method receiver"), DebugErrorOrigin::Operation);
+    std::optional<Value> Result = Set ? std::optional(Object.SetRaw(Key, Checked(R[I.A]))) : Object.GetRaw(Key);
+    if (Result && (!Set || !Result->IsError())) {
+        if (Cache && Object.Shape) {
+            auto Found = Object.Shape->FieldSlots.find(std::string_view(Key.AsString()));
+            if (Found != Object.Shape->FieldSlots.end()) {
+                auto Slot = Found->second;
+                auto Mask = Owner ? PrimitiveTypeMask(Owner->Classes[Object.ClassIndex].Fields[Slot].Type) : std::uint8_t(UINT8_MAX);
+                *Cache = {Object.Shape, Slot, Mask};
+            }
+        }
+        FieldResult(std::move(*Result));
+        return;
+    }
+    if (Owner) {
+        bool Known = Set && Key.Type == ValueType::String &&
+            (Object.GetRaw(Key) || Owner->Classes[Object.ClassIndex].Methods.contains(Key.AsString()) ||
+             Owner->Classes[Object.ClassIndex].StaticMethods.contains(Key.AsString()));
+        if (!Known) if (auto* Fn = Machine.FindScriptMethod(Object, Set ? "meta:index_set" : "meta:index")) {
+            if (Set) MemberCall(*Fn, {Receiver, Key, R[I.A]}, I.Flags ? Continuation::Discard : Continuation::IndexSetter, I.A, R[I.A]);
+            else MemberCall(*Fn, {Receiver, Key}, Action, I.A);
+            return;
+        }
+    }
+    if (Result) FieldResult(std::move(*Result));
+    if (!Owner && !ScriptObject::ConvertKey(Key)) Store(I.A, Value::Error("invalid ScriptObject key"));
+    Store(I.A, Value::Error(Object.IsArray() ? "invalid array index or member" : "member does not exist"));
+    return;
 }
 
-FEATHER_VM_NOINLINE bool Vm::TryEnterStackCall(ExecutionState& Execution, std::size_t ResumePc,
-                                                std::size_t Count, bool HasPlaceholder) {
-    auto& Frames = Execution.Frames;
-    auto& Caller = Frames.back();
-    if ((Execution.Values.size() - Caller.StackBase) <= Count || Frames.size() >= 1024) return false;
-    const auto& Target = Execution.Values[Execution.Values.size() - Count - 1];
-    if (Target.GetType() != ValueType::Object) return false;
-    auto* Function = FunctionObject::FromObject(Target.AsObject());
-    if (!Function) return false;
-    const auto& Owner = Function->GetOwner();
-    ModuleInstance* Instance = nullptr;
-    if (Owner == Caller.FunctionPtr->GetOwner()) Instance = Caller.Instance;
-    else if (Owner != Program) {
-        auto Found = ModuleByProgram.find(Owner.get());
-        if (Found == ModuleByProgram.end()) throw std::invalid_argument("function belongs to another VM module");
-        Instance = Found->second.get();
-    }
-    Caller.Pc = ResumePc;
-    auto& Next = Frames.Enter();
-    Next.Instance = Instance;
-    // Enter can relocate frames, but Target stays in the execution value stack.
-    Next.SetFunction(Target);
-    InitializeFrameFromStack(Next, Execution.Values, Count, HasPlaceholder ? 2 : 1);
-    return true;
+FEATHER_NOINLINE void Vm::Dispatch::ArithmeticSlow(const Instruction& I, const Value& Left, const Value& Right) {
+    Checked(Left);
+    Checked(Right);
+    if (Left.IsNumeric() && Right.IsNumeric())
+        R[I.A].AssignNumber(ArithmeticResult(I.Code, Left.AsNumber(), Right.AsNumber()));
+    else if (I.Code == Op::Add) Store(I.A, NonNumericSum(Left, Right));
+    else Raise(Value::Error("invalid operands"));
 }
 
-FEATHER_VM_NOINLINE bool Vm::TryEnterSlotCall(ExecutionState& Execution, const Value*& Target) {
-    auto& Frames = Execution.Frames;
-    auto& Caller = Frames.back();
-    const auto& Function = static_cast<const OptimizedFunction&>(*Caller.FunctionPtr);
-    const auto& Call = Function.Plan.Calls[ReadU32(Function.GetBody().Code, Caller.Pc)];
-    auto* Instance = Caller.Instance;
-    if (Call.Global) {
-        auto& Scope = Instance ? Instance->Globals : Globals;
-        auto& Bindings = Instance ? Instance->GlobalBindings : GlobalBindings;
-        Target = ReadGlobalBinding(*Function.GetOwner(), Scope, Bindings, Call.Target);
-        if (!Target) return false;
-    } else {
-        Target = &Execution.Values[Caller.LocalsBase + Call.Target];
-    }
+FEATHER_NOINLINE void Vm::Dispatch::CopyOther(Value& Dst, const Value& Source) {
+    Dst.Assign(Checked(Source));
+}
 
-    const auto Count = Call.Arguments.size();
-    if (DebugController || Frames.size() >= 1024 ||
-        Count + 1 > MaxOperandStackSize - (Execution.Values.size() - Caller.StackBase) || Target->GetType() != ValueType::Object)
-        return false;
-    auto* Callee = FunctionObject::FromObject(Target->AsObject());
-    if (!Callee || Callee->GetOwner() != Function.GetOwner()) return false;
-    for (auto Slot : Call.Arguments) {
-        const auto& Arg = Execution.Values[Caller.LocalsBase + Slot];
-        if (Arg.IsError()) return false; // Replay the load to record its source location.
-    }
+FEATHER_NOINLINE bool Vm::Dispatch::LessSlow(const Value& Left, const Value& Right) {
+    Checked(Left);
+    Checked(Right);
+    if (!Left.IsNumeric() || !Right.IsNumeric()) Raise(Value::Error("invalid operands"));
+    return Left.AsNumber() < Right.AsNumber();
+}
 
-    const auto CallerBase = Caller.LocalsBase;
-    Caller.Pc = Call.ResumePc;
-    auto& Next = Frames.Enter();
-    Next.SetFunction(*Target);
-    Next.Pc = 0;
-    Next.Instance = Instance;
-    Next.ArgumentCount = Count;
-    auto& Values = Execution.Values;
-    Next.ValueBase = Next.LocalsBase = Values.size();
-    const auto& Body = Callee->GetBody();
-    const auto Required = Values.size() + Body.LocalCount;
-    if (Required > Values.capacity()) Values.reserve(std::max(Required, Values.capacity() * 2));
-    if (Next.NeedsArgumentCopy()) {
-        Next.Arguments.reserve(Count);
-        for (auto Slot : Call.Arguments) Next.Arguments.push_back(Values[CallerBase + Slot]);
+FEATHER_NOINLINE void Vm::Dispatch::Observe(bool UnlimitedBudget) {
+    if (Machine.CollectionPending) {
+        Current->Pc = SitePc();
+        Machine.CollectGarbageIfSafe();
     }
-    const auto Supplied = std::min<std::size_t>(Count, Body.ParameterCount);
-    for (auto Slot : std::span(Call.Arguments).first(Supplied)) Values.push_back(Values[CallerBase + Slot]);
-    FinishLocals(Next, Values);
-    return true;
+    if (!UnlimitedBudget) {
+        if (Machine.InstructionsRemaining == 0)
+            throw std::runtime_error("VM instruction budget exceeded");
+        --Machine.InstructionsRemaining;
+    }
+    if (Machine.DebugController && Machine.DebugCallbackSuppression == 0) {
+        Current->Pc = SitePc();
+        Machine.ReachDebugSafePoint(Execution);
+    }
+}
+
+Value Vm::Dispatch::Run(bool OuterRun) {
+    const bool UnlimitedBudget = Machine.InstructionsRemaining == std::numeric_limits<std::size_t>::max();
+    const bool ObserveDispatch = !UnlimitedBudget || (Machine.DebugController && Machine.DebugCallbackSuppression == 0);
+ResumeFrame:
+    const auto* Code = Body->Code.data();
+    const auto* Ip = Code + Pc;
+    auto* const Registers = R;
+    const auto* Constants = FrameConstants->data();
+    auto& Runtime = Current->FunctionPtr->Runtime;
+    for (;;) {
+        Fetched = Ip;
+        if (Machine.CollectionPending | ObserveDispatch) Observe(UnlimitedBudget);
+        const auto& I = *Ip++;
+        const auto Instruction = I.Code;
+#ifdef FEATHER_TYPE_CONTRACTS
+        if (SitePc() == 0) {
+            for (std::size_t N = 0; N < Body->ParameterTypes.size(); ++N) {
+                std::string_view Type = Body->ParameterTypes[N];
+                const Value* Arg = &Registers[N];
+                if (Type.starts_with("ffi ")) continue;
+                if (Type.starts_with("byref ")) {
+                    Type.remove_prefix(6);
+                    Arg = LocalReference::Resolve(*Arg);
+                }
+                if (!Arg || !FrameOwner->Accepts(Type, *Arg))
+                    Raise(Value::Error("expected argument " + std::to_string(N + 1) + " of type " + std::string(Type)), DebugErrorOrigin::Operation);
+            }
+        }
+#endif
+        switch (Instruction) {
+        case Op::Move: Copy(Registers[I.A], Registers[I.BC.B]); break;
+        case Op::LoadConst: Registers[I.A].Assign(Constants[I.Bx]); break;
+        case Op::LoadNull: Registers[I.A].Reset(); break;
+        case Op::LoadBool: Registers[I.A].AssignBool(I.BC.B != 0); break;
+        case Op::Clear:
+            for (unsigned N = I.A; N <= I.BC.B; ++N) Registers[N].Reset();
+            break;
+        case Op::GetGlobal: {
+            auto& Cache = Runtime.GlobalCache;
+            if (Cache.empty() || !Cache[SitePc()]) { Rare(I); break; }
+            Registers[I.A].Assign(Checked(*Cache[SitePc()]));
+            break;
+        }
+        case Op::Add: Arithmetic<Op::Add>(I, Registers, Constants); break;
+        case Op::Sub: Arithmetic<Op::Sub>(I, Registers, Constants); break;
+        case Op::Mul: Arithmetic<Op::Mul>(I, Registers, Constants); break;
+        case Op::Div: Arithmetic<Op::Div>(I, Registers, Constants); break;
+        case Op::AddConst: Arithmetic<Op::AddConst>(I, Registers, Constants); break;
+        case Op::SubConst: Arithmetic<Op::SubConst>(I, Registers, Constants); break;
+        case Op::MulConst: Arithmetic<Op::MulConst>(I, Registers, Constants); break;
+        case Op::Less: Registers[I.A].AssignBool(Less(Registers[I.BC.B], Registers[I.BC.C])); break;
+        case Op::Equal: case Op::NotEqual: {
+            const auto& Left = Checked(Registers[I.BC.B]);
+            Registers[I.A].AssignBool(Left.Equals(Checked(Registers[I.BC.C])) != (Instruction == Op::NotEqual));
+            break;
+        }
+        case Op::BranchLess: case Op::BranchLessConst: {
+            const auto& Right = Instruction == Op::BranchLessConst ? Constants[I.BC.B] : Registers[I.BC.B];
+            if (Less(Registers[I.A], Right) != bool(I.Flags)) Ip += std::bit_cast<std::int16_t>(I.BC.C);
+            break;
+        }
+        case Op::BranchEqual: case Op::BranchNotEqual: {
+            const auto& Left = Registers[I.A];
+            const auto& Right = Registers[I.BC.B];
+            bool Equal;
+            if (Left.Type == ValueType::Bool && Right.Type == ValueType::Bool)
+                Equal = Left.Data.Boolean == Right.Data.Boolean;
+            else if (Left.Type == ValueType::Number && Right.Type == ValueType::Number)
+                Equal = Left.Data.Numeric == Right.Data.Numeric;
+            else {
+                Checked(Left);
+                Equal = Left.Equals(Checked(Right));
+                if ((I.Flags & Instruction::ReleaseA) && (Left.Type == ValueType::String || Left.Type == ValueType::Object))
+                    Registers[I.A].Reset();
+                if ((I.Flags & Instruction::ReleaseB) && (Right.Type == ValueType::String || Right.Type == ValueType::Object))
+                    Registers[I.BC.B].Reset();
+            }
+            if (Equal != ((Instruction == Op::BranchNotEqual) != bool(I.Flags & Instruction::Invert)))
+                Ip += std::bit_cast<std::int16_t>(I.BC.C);
+            break;
+        }
+        case Op::Jump: Ip += I.sBx; break;
+        case Op::JumpIfFalse: case Op::JumpIfTrue:
+            if (Checked(Registers[I.A]).IsTruthy() == (Instruction == Op::JumpIfTrue)) Ip += I.sBx;
+            break;
+        case Op::CallMethod: case Op::Call: {
+            const auto Base = Current->LocalsBase + I.BC.B;
+            const bool Prepared = Instruction == Op::CallMethod;
+            const bool Field = Prepared && Values[Base].Type == ValueType::Null;
+            const auto TargetSlot = Base + Field;
+            const auto First = TargetSlot + 1;
+            const auto Count = I.BC.C + unsigned(Prepared && !Field);
+            const auto Action = I.Flags ? Continuation::Discard : Continuation::Result;
+            const auto& Callable = Checked(Values[TargetSlot]);
+            if (Callable.Type == ValueType::Object && Callable.AsObject()->HasFlag(Object::Flag::ScriptFunction)) {
+                Enter(Callable, Base, First, Count, Action, I.A);
+                goto ResumeFrame;
+            }
+            Pc = SitePc() + 1;
+            CallSlow(I, Base, First, Count, Action, Callable);
+            goto ResumeFrame;
+        }
+        case Op::Return: {
+            auto& Returned = Registers[I.A];
+            if (Returned.Raised) Raise(Returned, DebugErrorOrigin::FunctionReturn);
+#ifdef FEATHER_TYPE_CONTRACTS
+            if (!FrameOwner->Accepts(Body->ReturnType, Returned))
+                Raise(Value::Error("expected return type " + Body->ReturnType), DebugErrorOrigin::Operation);
+#endif
+            auto Action = Current->OnReturn;
+            auto Dst = Current->ResultRegister;
+            Value Result;
+            if (Action == Continuation::IndexSetter) Result = std::move(Current->SetterInput);
+            else if (Action != Continuation::Discard) Result = std::move(Returned);
+            Frames.Leave(Values);
+            if (Frames.empty()) {
+                if (OuterRun) {
+                    Machine.FaultLocation.reset(); Machine.FaultException = {}; Machine.FaultObject = nullptr;
+                    Machine.NotifyDebugExecutionFinished(false);
+                }
+                return Result;
+            }
+            SyncFrame();
+            ++Pc;
+            Complete(Action, Dst, std::move(Result));
+            goto ResumeFrame;
+        }
+        case Op::MinAssign: {
+            auto& Best = Registers[I.A];
+            const auto& Candidate = Registers[I.BC.B];
+            if (Best.Type == ValueType::Number && Candidate.Type == ValueType::Number)
+                Best.Data.Numeric = Candidate.Data.Numeric < Best.Data.Numeric ? Candidate.Data.Numeric : Best.Data.Numeric;
+            else if (Less(Candidate, Best)) Best.Assign(Candidate);
+            break;
+        }
+        case Op::IncrementBranchLessConst: {
+            auto& Counter = Registers[I.A];
+            const auto& Limit = Constants[I.BC.B];
+            if (!Counter.IsNumeric()) { Checked(Counter); Raise(Value::Error("invalid operands")); }
+            const double Next = (Counter.Type == ValueType::Number ? Counter.Data.Numeric : Counter.Data.ByteValue) + 1;
+            Counter.AssignNumber(Next);
+            if (Next < (Limit.Type == ValueType::Number ? Limit.Data.Numeric : Limit.Data.ByteValue))
+                Ip += std::bit_cast<std::int16_t>(I.BC.C);
+            break;
+        }
+        case Op::GetIndexOffset:
+            if (DenseIndex<Op::GetIndexOffset>(I, Registers)) break;
+            Pc = SitePc() + 1;
+            MemberSlow(I);
+            goto ResumeFrame;
+        case Op::GetIndex:
+            if (DenseIndex<Op::GetIndex>(I, Registers)) break;
+            Pc = SitePc() + 1;
+            MemberSlow(I);
+            goto ResumeFrame;
+        case Op::SetIndex:
+            if (DenseIndex<Op::SetIndex>(I, Registers)) break;
+            Pc = SitePc() + 1;
+            MemberSlow(I);
+            goto ResumeFrame;
+        case Op::GetField: case Op::SetField: {
+            const auto& Receiver = Registers[I.BC.B];
+            auto& Fields = Runtime.FieldCache;
+            if (Receiver.IsScriptObject() && !Fields.empty()) {
+                const auto& Cache = Fields[SitePc()];
+                auto& Object = *Receiver.Data.Script;
+                if (Cache.Shape && Object.Shape == Cache.Shape) {
+                    auto& Slot = Object.Slots[Cache.Slot];
+                    if (Instruction == Op::GetField) { Copy(Registers[I.A], Slot); break; }
+                    if (Cache.AcceptedTypes & TypeBit(Registers[I.A].Type)) { Copy(Slot, Registers[I.A]); break; }
+                }
+            }
+            Pc = SitePc() + 1;
+            MemberSlow(I);
+            goto ResumeFrame;
+        }
+        case Op::ResolveMethod: {
+            const auto& Receiver = Registers[I.BC.B];
+            auto& Methods = Runtime.MethodCache;
+            if (Receiver.IsScriptObject() && !Methods.empty()) {
+                const auto& Cache = Methods[SitePc()];
+                auto& Object = *Receiver.Data.Script;
+                if (Cache.Array && Object.IsArray()) {
+                    if (I.A + 1u != I.BC.B) Registers[I.A + 1].Assign(Receiver);
+                    Registers[I.A] = Cache.NativeTarget;
+                    break;
+                }
+                if (Cache.Target && Cache.Owner == Object.GetClassModule() && Cache.Class == Object.ClassIndex) {
+                    if (I.A + 1u != I.BC.B) Registers[I.A + 1].Assign(Receiver);
+                    Registers[I.A] = *Cache.Target;
+                    break;
+                }
+            }
+            Pc = SitePc() + 1;
+            MemberSlow(I);
+            goto ResumeFrame;
+        }
+        default: Rare(I); break;
+        }
+    }
 }
 
 Value Vm::Execute(ExecutionState& Execution) {
@@ -1684,815 +1898,58 @@ Value Vm::Execute(ExecutionState& Execution) {
         ~RestoreExecution() { Target = Previous; }
     } Restore{ActiveExecution, PreviousExecution};
     auto& Frames = Execution.Frames;
-    auto BindFrame = [&](Frame& Target) {
-        const auto& Owner = Target.FunctionPtr->GetOwner();
-        Target.Instance = Owner == Program ? nullptr : ModuleByProgram.at(Owner.get()).get();
-    };
-    BindFrame(Frames.back());
-    auto PushFrame = [&](const Value& Function, const std::vector<Value>& Args) {
-        if (Frames.size() >= 1024) throw std::runtime_error("VM call depth exceeded");
-        InitializeFrame(Execution, Function, Args);
-        BindFrame(Frames.back());
-    };
-    // A reentrant Execute has its own buffer. Release argument values after each call.
-    auto& CallArguments = Execution.CallArguments;
     auto& Values = Execution.Values;
-    Frame* Current;
-    const FunctionObject* ActiveFunction;
-    const FunctionPrototype* Body;
-    const std::uint8_t* Code;
-    std::size_t CodeSize;
-    std::size_t Pc;
-    Module* FrameOwner;
-    ModuleInstance* FrameInstance;
-    const std::vector<Value>* FrameConstants;
-    decltype(Globals)* FrameGlobals;
-    std::size_t LocalsBase;
-    std::size_t StackBase;
-    std::size_t StackLimit;
-    auto SyncFrame = [&] {
-        Current = &Frames.back();
-        ActiveFunction = Current->FunctionPtr;
-        Body = &ActiveFunction->GetBody();
-        Code = Body->Code.data();
-        CodeSize = Body->Code.size();
-        Pc = Current->Pc;
-        FrameOwner = ActiveFunction->GetOwner().get();
-        FrameInstance = Current->Instance;
-        FrameConstants = FrameInstance ? &FrameInstance->ConstantValues : &ConstantValues;
-        FrameGlobals = FrameInstance ? &FrameInstance->Globals : &Globals;
-        LocalsBase = Current->LocalsBase;
-        StackBase = Current->StackBase;
-        StackLimit = StackBase + MaxOperandStackSize;
-    };
-    SyncFrame();
-    const bool UnlimitedBudget = InstructionsRemaining == std::numeric_limits<std::size_t>::max();
-    const bool ObserveDispatch = !UnlimitedBudget || (DebugController && DebugCallbackSuppression == 0);
-    std::size_t InstructionStart = Pc;
-    auto InstructionLocation = [&] {
-        // A failed frame push can already have relocated the caller. Its body
-        // and module instance still belong to the VM.
-        auto Source = LocationAt(*Body, InstructionStart);
-        if (Source) Source->ModuleId = FrameInstance ? std::string_view(FrameInstance->Id) : std::string_view{};
-        return Source;
-    };
-    auto PublishFaultPc = [&] {
-        if (!Frames.empty() && &Frames.back() == Current)
-            Frames.back().Pc = InstructionStart;
-    };
-    struct ScriptFault { Value Error; };
+    auto& CallArguments = Execution.CallArguments;
+    auto& Entry = Frames.back();
+    const auto& Owner = Entry.FunctionPtr->GetOwner();
+    Entry.Instance = Owner == Program ? nullptr : ModuleByProgram.at(Owner.get()).get();
+    Dispatch D{*this, Execution, Frames, Values, CallArguments};
+    D.SyncFrame();
     try {
-    for (;;) {
-        try {
-    for (;;) {
-        InstructionStart = Pc;
-        if (CollectionPending | ObserveDispatch) {
-            if (CollectionPending) {
-                Current->Pc = Pc;
-                CollectGarbageIfSafe();
-            }
-            if (DebugController && DebugCallbackSuppression == 0) {
-                Current->Pc = Pc;
-                ReachDebugSafePoint(Execution);
-            }
-            if (!UnlimitedBudget) {
-                if (InstructionsRemaining == 0)
-                    throw std::runtime_error("VM instruction budget exceeded");
-                --InstructionsRemaining;
-            }
-        }
-        if (Pc >= CodeSize) throw std::runtime_error("VM PC out of range");
-        auto Instruction = static_cast<Op>(Code[Pc++]);
-        // This pointer is valid only until an operand push or frame transition.
-        auto* Locals = Values.data() + LocalsBase;
-        auto Pop = [&]() -> Value {
-            if (Values.size() == StackBase) throw std::runtime_error("VM stack underflow");
-            Value Result = std::move(Values.back());
-            Values.pop_back();
-            return Result;
-        };
-        auto CheckStackSpace = [&] {
-            if (Values.size() >= StackLimit) throw std::runtime_error("VM stack limit exceeded");
-        };
-        auto PushPrimitive = [&](Value Input) {
-            CheckStackSpace();
-            Values.push_back(std::move(Input));
-        };
-        auto Raise = [&](Value Error, DebugErrorOrigin Origin) {
-            Current->Pc = InstructionStart;
-            if (auto* Object = dynamic_cast<ErrorObject*>(Error.AsObject())) {
-                auto Found = ErrorLocations.find(Object);
-                if (Found == ErrorLocations.end() || Found->second.Lifetime.expired()) {
-                    if (auto Source = InstructionLocation()) {
-                        ErrorLocations.insert_or_assign(Object, ErrorOrigin{Error.AsNativeObject(), *Source});
-                    }
-                }
-            }
-            // The debugger can edit visible stack slots while stopped. Keep the pending exception separately.
-            PushPrimitive(Error);
-            ReachDebugError(Execution, Values.back(), Origin, InstructionStart);
-            Current->Pc = Pc; // Handler ranges use the resume PC.
-            throw ScriptFault{std::move(Error)};
-        };
-        auto Push = [&](Value Input, DebugErrorOrigin Origin = DebugErrorOrigin::Operation) {
-            if (Input.IsError()) Raise(std::move(Input), Origin);
-            PushPrimitive(std::move(Input));
-        };
-#ifdef FEATHER_TYPE_CONTRACTS
-        if (InstructionStart == 0) {
-            for (std::size_t I = 0; I < Body->ParameterTypes.size(); ++I) {
-                std::string_view Type = Body->ParameterTypes[I];
-                const Value* Arg = &Locals[I];
-                if (Type.starts_with("ffi ")) continue; // The ABI marshaler validates foreign arguments.
-                if (Type.starts_with("byref ")) {
-                    Type.remove_prefix(6);
-                    Arg = LocalReference::Resolve(*Arg);
-                }
-                if (!Arg || !FrameOwner->Accepts(Type, *Arg))
-                    Raise(Value::Error("expected argument " + std::to_string(I + 1) + " of type " + std::string(Type)), DebugErrorOrigin::Operation);
-            }
-        }
-#endif
-        auto DispatchCall = [&](auto&& Self, Value Target, std::vector<Value>&& Args,
-                                unsigned Depth) -> void {
-            if (Depth >= 64) {
-                Push(Value::Error("Invoke forwarding limit exceeded"), DebugErrorOrigin::Operation); return;
-            }
-            if (Target.GetType() != ValueType::Object) {
-                Push(Value::Error("value is not callable"),
-                     DebugErrorOrigin::Operation); return;
-            }
-            if (Target.IsScriptObject()) {
-                auto* Fn = FindScriptMethod(*Target.AsScriptObject(), "meta:call");
-                if (!Fn) { Push(Value::Error("value is not callable"), DebugErrorOrigin::Operation); return; }
-                Args.insert(Args.begin(), Target);
-                Target = *Fn;
-            }
-            auto* Native = Target.AsNativeObject().get();
-            if (!Native->IsCallable()) {
-                Push(Value::Error("value is not callable"),
-                     DebugErrorOrigin::Operation); return;
-            }
-            if (auto* Bound = dynamic_cast<BoundFunction*>(Native)) {
-                auto Function = Bound->Expand(Args);
-                Self(Self, std::move(Function), std::move(Args), Depth + 1); return;
-            }
-            if (dynamic_cast<InvokeFunction*>(Native)) {
-                if (Depth == 63) {
-                    Push(Value::Error("Invoke forwarding limit exceeded"), DebugErrorOrigin::Operation);
-                    return;
-                }
-                if (auto Failure = InvokeFunction::Expand(Args, Target, Args); Failure.IsError()) {
-                    Push(std::move(Failure), DebugErrorOrigin::FunctionReturn);
-                    return;
-                }
-                Self(Self, std::move(Target), std::move(Args), Depth + 1);
-            } else if (Native->HasFlag(Object::Flag::ScriptFunction)) {
-                auto* Function = static_cast<FunctionObject*>(Native);
-                if (Function->GetOwner() != Program &&
-                    !ModuleByProgram.contains(Function->GetOwner().get()))
-                    throw std::invalid_argument("function belongs to another VM module");
-                Current->Pc = Pc;
-                PushFrame(Target, Args);
-                SyncFrame();
-            } else {
-                ActiveRunGuard NativeGuard(ActiveNativeCalls);
-                Current->Pc = Pc;
-                auto Result = Native->Call(Args);
-                SyncFrame();
-                Push(std::move(Result), DebugErrorOrigin::FunctionReturn);
-            }
-        };
-        switch (Instruction) {
-        case Op::Const: {
-            auto Id = ReadU32(Code, Pc);
-            PushPrimitive((*FrameConstants)[Id]);
-            break;
-        }
-        case Op::Null: PushPrimitive({}); break;
-        case Op::True: PushPrimitive(Value::Bool(true)); break;
-        case Op::False: PushPrimitive(Value::Bool(false)); break;
-        case Op::Pop: Pop(); break;
-        case OptimizedLocal: {
-            const auto& Plan = static_cast<const OptimizedFunction&>(*ActiveFunction).Plan;
-            const auto& Block = Plan.Blocks[ReadU32(Code, Pc)];
-            const auto& Source = Locals[Block.Source];
-            if (!DebugController) {
-                // MatchBlock validates the numeric constant when preparing a less-than loop guard.
-                if (Block.Operation == SlotBlock::Kind::CompareConstant && Source.Type == ValueType::Number &&
-                    Values.size() <= StackLimit - 2) {
-                    Pc = Source.Data.Numeric < (*FrameConstants)[Block.Operand].Data.Numeric ?
-                        Block.EndPc : Block.FalsePc;
-                    break;
-                }
-                switch (Block.Operation) {
-                case SlotBlock::Kind::CompareConstant:
-                    break;
-                case SlotBlock::Kind::CompareLocal: {
-                    const auto& Right = Locals[Block.Operand];
-                    if (Source.Type != ValueType::Number || Right.Type != ValueType::Number ||
-                        Values.size() > StackLimit - 2) break;
-                    Pc = Source.Data.Numeric < Right.Data.Numeric ? Block.EndPc : Block.FalsePc;
-                    continue;
-                }
-                case SlotBlock::Kind::CompareEqualLiteral: {
-                    if (Source.IsError() || Values.size() > StackLimit - 2) break;
-                    const auto Literal = static_cast<Op>(Block.Operand);
-                    const bool Matches = Literal == Op::Null ? Source.Type == ValueType::Null :
-                        Source.Type == ValueType::Bool && Source.Data.Boolean == (Literal == Op::True);
-                    Pc = Matches != (Block.BinaryOp == Op::NotEqual) ? Block.EndPc : Block.FalsePc;
-                    continue;
-                }
-                case SlotBlock::Kind::CompareEqualConstant:
-                case SlotBlock::Kind::CompareEqualLocal: {
-                    const auto& Right = Block.Operation == SlotBlock::Kind::CompareEqualConstant ?
-                        (*FrameConstants)[Block.Operand] : Locals[Block.Operand];
-                    if (Source.IsError() || Right.IsError() || Values.size() > StackLimit - 2) break;
-                    const bool Taken = Equal(Source, Right) != (Block.BinaryOp == Op::NotEqual);
-                    Pc = Taken ? Block.EndPc : Block.FalsePc;
-                    continue;
-                }
-                case SlotBlock::Kind::MoveLocal:
-                    if (Source.IsError() || Values.size() >= StackLimit) break;
-                    Locals[Block.Destination] = Source;
-                    Pc = Block.EndPc;
-                    continue;
-                case SlotBlock::Kind::Arithmetic: {
-                    if (Source.Type != ValueType::Number || Values.size() >= StackLimit ||
-                        Locals[Block.Operand].Type != ValueType::Number) break;
-                    double Result = Source.Data.Numeric;
-                    for (std::size_t I = 0; I < Block.StepCount; ++I) {
-                        const auto& Step = Plan.Steps[Block.FirstStep + I];
-                        const double Right = (*FrameConstants)[Step.Constant].Data.Numeric;
-                        Result = ArithmeticResult(Step.Operation, Result, Right);
-                    }
-                    Locals[Block.Operand].Data.Numeric = Result;
-                    Pc = Block.EndPc;
-                    continue;
-                }
-                case SlotBlock::Kind::BinaryLocal:
-                case SlotBlock::Kind::BinaryConstant: {
-                    const auto& Right = Block.Operation == SlotBlock::Kind::BinaryLocal ?
-                        Locals[Block.Operand] : (*FrameConstants)[Block.Operand];
-                    auto& Destination = Locals[Block.Destination];
-                    if (Source.Type != ValueType::Number || Right.Type != ValueType::Number ||
-                        Destination.Type != ValueType::Number || Values.size() > StackLimit - 2) break;
-                    Destination.Data.Numeric = ArithmeticResult(Block.BinaryOp, Source.Data.Numeric, Right.Data.Numeric);
-                    Pc = Block.EndPc;
-                    continue;
-                }
-                }
-            }
-            // Replay the original GetLocal; subsequent instructions still have their original PCs.
-            Push(Source);
-            break;
-        }
-        case CallGlobalIndex: case CallFromSlots: {
-            const Value* Target = nullptr;
-            Current->Pc = Pc;
-            if (Instruction == CallGlobalIndex ? TryEnterIndexedCall(Execution, Target, InstructionStart) : TryEnterSlotCall(Execution, Target)) {
-                SyncFrame();
-            } else {
-                Pc = Current->Pc;
-                if (Target) Push(*Target);
-                else Push(Value::Error("undefined global"), DebugErrorOrigin::Operation);
-            }
-            break;
-        }
-        case Op::LocalRef: {
-            auto Slot = ReadU32(Code, Pc);
-            if (!Current->ReferenceLifetime) Current->ReferenceLifetime = std::make_shared<bool>(true);
-            Push(Value::FromObject(std::make_shared<LocalReference>(Current->ReferenceLifetime, Values, Current->LocalsBase + Slot)));
-            break;
-        }
-        case Op::ReadRef: case Op::WriteRef: {
-            auto* Slot = LocalReference::Resolve(Locals[ReadU32(Code, Pc)]);
-            if (!Slot) throw std::runtime_error("byref requires a live local variable");
-            if (Instruction == Op::ReadRef) Push(*Slot);
-            else *Slot = Values.back();
-            break;
-        }
-        case Op::GetLocal: {
-            const auto& Local = Locals[ReadU32(Code, Pc)];
-            if (Local.IsError()) Raise(Local, DebugErrorOrigin::Operation);
-            CheckStackSpace();
-            Values.push_back(Local);
-            break;
-        }
-        case Op::StoreLocal: {
-            auto Id = ReadU32(Code, Pc);
-            Locals[Id] = std::move(Values.back());
-            Values.pop_back();
-            break;
-        }
-        case ReturnDestination: case Op::SetLocal: {
-            auto Id = ReadU32(Code, Pc);
-            Locals[Id] = Values.back(); break;
-        }
-        case Op::GetGlobal: {
-            auto Id = ReadU32(Code, Pc);
-            auto& Bindings = FrameInstance ? FrameInstance->GlobalBindings : GlobalBindings;
-            const auto* Binding = ReadGlobalBinding(*FrameOwner, *FrameGlobals, Bindings, Id);
-            if (!Binding)
-                Push(Value::Error("undefined global"), DebugErrorOrigin::Operation);
-            else Push(*Binding);
-            break;
-        }
-        case Op::SetGlobal: {
-            auto Id = ReadU32(Code, Pc);
-            const auto& Name = FrameOwner->Constants[Id].Text;
-            const auto& Value = Values.back();
-            if (!FrameOwner->Classes.empty() && Value.GetType() == ValueType::Object && !Value.IsScriptObject()) {
-                auto* Namespace = dynamic_cast<ModuleNamespace*>(Value.AsObject());
-                if (Namespace) {
-                    auto Found = LoadedModules.find(Namespace->GetModuleId());
-                    if (Found == LoadedModules.end()) throw std::runtime_error("module namespace belongs to another VM");
-                    const auto& Dependency = *Found->second;
-                    std::optional<std::uint64_t> Fingerprint;
-                    for (const auto& Type : FrameOwner->Classes) {
-                        if (Type.ImportAlias != Name) continue;
-                        if (!Fingerprint && Dependency.Identity) Fingerprint = Module::Fingerprint(*Dependency.Identity);
-                        if (!Fingerprint || Type.ImportFingerprint != *Fingerprint)
-                            throw std::runtime_error("module changed since compilation: " + Dependency.Id);
-                        const auto& Classes = Dependency.Program->Classes;
-                        auto It = std::find_if(Classes.begin(), Classes.end(), [&](const auto& T){ return T.Name == Type.ImportName; });
-                        if (It == Classes.end()) throw std::runtime_error("missing imported class " + Type.ImportName);
-                        FrameOwner->LinkedTypes[Type.Name] = {Dependency.Program, static_cast<std::uint32_t>(It - Classes.begin())};
-                    }
-                }
-            }
-            (*FrameGlobals)[Name] = Value; break;
-        }
-        case Op::AddToLocal: case Op::AddConstToLocal: {
-            const auto Slots = ReadU32(Code, Pc);
-            auto& Left = Locals[Slots & 0xffff];
-            const auto& Right = Instruction == Op::AddToLocal ?
-                Locals[Slots >> 16] : (*FrameConstants)[Slots >> 16];
-            if (Left.Type == ValueType::Number && Right.Type == ValueType::Number) {
-                Left.Data.Numeric += Right.Data.Numeric;
-                // A numeric local update cannot allocate or raise an Error. Consume a trailing
-                // loop backedge here when neither instruction has a pending observation.
-                if (!ObserveDispatch && !CollectionPending && Pc < CodeSize &&
-                    static_cast<Op>(Code[Pc]) == Op::Jump) {
-                    Pc = JumpDestination(Code, Pc + 1);
-                }
-            } else if (Left.IsNumeric() && Right.IsNumeric()) {
-                Left = Value::Number(Left.AsNumber() + Right.AsNumber());
-            } else {
-                // Keep the operation result visible to the debugger before assigning it.
-                Push(NonNumericSum(Left, Right), DebugErrorOrigin::Operation);
-                Values[LocalsBase + (Slots & 0xffff)] = Pop();
-            }
-            break;
-        }
-        case Op::AddConst: case Op::SubConst: case Op::MulConst: {
-            const auto Right = (*FrameConstants)[ReadU32(Code, Pc)].Data.Numeric;
-            auto& Left = Values.back();
-            if (Left.Type == ValueType::Number) {
-                Left.Data.Numeric = ArithmeticResult(Instruction, Left.Data.Numeric, Right);
-            } else if (Left.IsNumeric()) {
-                Left = Value::Number(ArithmeticResult(Instruction, Left.AsNumber(), Right));
-            } else {
-                Pop();
-                Push(Value::Error("invalid operands"), DebugErrorOrigin::Operation);
-            }
-            break;
-        }
-        case Op::Add: case Op::Sub: case Op::Mul: case Op::Div: {
-            if (Values.size() - StackBase < 2) throw std::runtime_error("VM stack underflow");
-            auto& Left = Values[Values.size() - 2];
-            const auto& Right = Values.back();
-            if (Left.Type == ValueType::Number && Right.Type == ValueType::Number) {
-                Left.Data.Numeric = ArithmeticResult(Instruction, Left.Data.Numeric, Right.Data.Numeric);
-            } else if (Left.IsNumeric() && Right.IsNumeric()) {
-                Left = Value::Number(ArithmeticResult(Instruction, Left.AsNumber(), Right.AsNumber()));
-            } else {
-                auto B = Pop();
-                auto A = Pop();
-                Push(Instruction == Op::Add ? NonNumericSum(A, B) : Value::Error("invalid operands"),
-                     DebugErrorOrigin::Operation);
-                break;
-            }
-            Values.pop_back();
-            break;
-        }
-        case BranchEqual: case BranchNotEqual: case BranchLess: {
-            Instruction = static_cast<Op>(static_cast<unsigned>(Instruction) & 0x7f);
-            if (!DebugController && Values.size() - StackBase >= 2) {
-                const auto Size = Values.size();
-                const auto& Left = Values[Size - 2];
-                const auto& Right = Values[Size - 1];
-                if (Instruction != Op::Less || (Left.IsNumeric() && Right.IsNumeric())) {
-                    bool Taken = Instruction == Op::Less ? Left.AsNumber() < Right.AsNumber() :
-                        Equal(Left, Right) != (Instruction == Op::NotEqual);
-                    if (Code[Pc] == static_cast<std::uint8_t>(Op::False)) {
-                        Taken = !Taken;
-                        Pc += 2; // False, Equal
-                    }
-                    Values.pop_back();
-                    Values.pop_back();
-                    Pc += JumpSize; // JumpIf skips the unconditional jump when true.
-                    if (Taken) Pc += JumpSize;
-                    else {
-                        ++Pc;
-                        const auto Offset = std::bit_cast<std::int32_t>(ReadU32(Code, Pc));
-                        Pc = static_cast<std::size_t>(static_cast<std::int64_t>(Pc) + Offset);
-                    }
-                    break;
-                }
-            }
-            [[fallthrough]];
-        }
-        case Op::NotEqual: case Op::Equal: case Op::Less: {
-            const auto Size = Values.size();
-            if (Size - StackBase >= 2 && Values[Size - 2].IsNumeric() &&
-                Values[Size - 1].IsNumeric()) {
-                const double A = Values[Size - 2].AsNumber();
-                const double B = Values[Size - 1].AsNumber();
-                // Numeric/bool results cannot need ownership or Error hooks;
-                // replacing two values with one also cannot exceed the stack limit.
-                Values[Size - 2] = Value::Bool(Instruction == Op::Less ? A < B :
-                                                      (A == B) != (Instruction == Op::NotEqual));
-                Values.pop_back();
-                break;
-            }
-            auto Right = Pop(); auto Left = Pop();
-            if (Instruction != Op::Less) {
-                Push(Value::Bool(Equal(Left, Right) != (Instruction == Op::NotEqual)));
-                break;
-            }
-            Push(Value::Error("invalid operands"), DebugErrorOrigin::Operation);
-            break;
-        }
-        case Op::ToByte: {
-            auto Input = Pop();
-            if (!Input.IsNumeric()) {
-                Push(Value::Error("byte requires a numeric value"), DebugErrorOrigin::Operation);
-            } else {
-                try { Push(Value::Byte(Input.AsNumber())); }
-                catch (const std::invalid_argument& Failure) {
-                    Push(Value::Error(Failure.what()), DebugErrorOrigin::Operation);
-                }
-            }
-            break;
-        }
-        case Op::Negate: {
-            auto Input = Pop();
-            if (Input.IsNumeric()) PushPrimitive(Value::Number(-Input.AsNumber()));
-            else Push(Value::Error("invalid operand"), DebugErrorOrigin::Operation);
-            break;
-        }
-        case Op::Try:
-            Pc += 4;
-            break;
-        case Op::MakeError: {
-            auto Message = Pop();
-            if (Message.GetType() != ValueType::String) Push(Value::Error("Error expects a string"));
-            else PushPrimitive(Value::FromObject(std::make_shared<ErrorObject>(Message.AsString())));
-            break;
-        }
-        case Op::Throw: {
-            auto Error = Pop();
-            if (Error.GetType() != ValueType::Object || Error.GetObjectType() != ObjectType::Error)
-                Error = Value::Error("throw requires Error");
-            Error.Raised = true;
-            Raise(std::move(Error), DebugErrorOrigin::Operation);
-            break;
-        }
-        case Op::JumpIf:
-            if (!Pop().IsTruthy()) { Pc += sizeof(std::uint32_t); break; }
-            [[fallthrough]];
-        case Op::Jump:
-            Pc = JumpDestination(Code, Pc);
-            break;
-        case Op::CallField: case Op::Call: {
-            std::size_t Count = std::uint16_t(Code[Pc]) |
-                                  (std::uint16_t(Code[Pc + 1]) << 8);
-            Pc += 2;
-            bool HasPlaceholder = false;
-            if (Instruction == Op::CallField) {
-                if (Values.size() - StackBase < Count + 2) throw std::runtime_error("VM stack underflow");
-                HasPlaceholder = Values[Values.size() - Count - 2].GetType() == ValueType::Null;
-                if (!HasPlaceholder) ++Count; // The receiver is already argument zero.
-            }
-            if (TryEnterStackCall(Execution, Pc, Count, HasPlaceholder)) {
-                SyncFrame();
-                break;
-            }
-            CallArguments.resize(Count);
-            for (std::size_t I = Count; I > 0; --I) CallArguments[I - 1] = Pop();
-            Value Target = Pop();
-            if (HasPlaceholder) Values.pop_back();
-            DispatchCall(DispatchCall, std::move(Target), std::move(CallArguments), 0);
-            CallArguments.clear();
-            break;
-        }
-        case Op::FfiBind:
-#ifdef FEATHER_ENABLE_FFI
-            Push(Foreign::Bind(*this, (*FrameConstants)[ReadU32(Code, Pc)].AsString()));
-            break;
-#else
-            throw std::runtime_error("FFI is disabled in this build");
-#endif
-        case Op::MakeCallback: {
-#ifdef FEATHER_ENABLE_FFI
-            const auto& Expected = (*FrameConstants)[ReadU32(Code, Pc)].AsString();
-            Push(Foreign::CallbackAddress(*this, Pop(), Expected));
-            break;
-#else
-            throw std::runtime_error("FFI is disabled");
-#endif
-        }
-        case Op::CheckType: {
-            const auto& Expected = (*FrameConstants)[ReadU32(Code, Pc)].AsString();
-            if (!FrameOwner->Accepts(Expected, Values.back())) {
-                Pop();
-                Raise(Value::Error("expected " + Expected), DebugErrorOrigin::Operation);
-            }
-            break;
-        }
-        case Op::Return: {
-            auto Result = Pop();
-#ifdef FEATHER_TYPE_CONTRACTS
-            const auto& Type = Body->ReturnType;
-            if (!FrameOwner->Accepts(Type, Result))
-                Raise(Value::Error("expected return type " + Type), DebugErrorOrigin::Operation);
-#endif
-            bool Setter = Current->IndexSetter;
-            Current->Pc = Pc;
-            Frames.Leave(Values);
-            if (Setter) {
-                Result = std::move(Values.back());
-                Values.pop_back();
-            }
-            if (Frames.empty()) {
-                if (ActiveRuns == 1) {
-                    FaultLocation.reset(); FaultException = {}; FaultObject = nullptr;
-                    NotifyDebugExecutionFinished(false);
-                }
-                return Result;
-            }
-            auto& Caller = Frames.back();
-            const auto& Bytes = Caller.FunctionPtr->GetBody().Code;
-            if (!DebugController && Caller.Pc < Bytes.size()) {
-                const auto Resume = static_cast<Op>(Bytes[Caller.Pc]);
-                if (Resume == Op::Pop && InstructionsRemaining) {
-                    if (!UnlimitedBudget) --InstructionsRemaining;
-                    ++Caller.Pc;
-                } else if (Resume == Op::StoreLocal || Resume == ReturnDestination) {
-                    ++Caller.Pc;
-                    const auto Slot = ReadU32(Bytes, Caller.Pc);
-                    if (Resume == ReturnDestination) ++Caller.Pc; // Pop after SetLocal
-                    Execution.Values[Caller.LocalsBase + Slot] = std::move(Result);
-                } else {
-                    Values.push_back(std::move(Result));
-                }
-            } else {
-                Values.push_back(std::move(Result));
-            }
-            SyncFrame();
-            break;
-        }
-        case Op::NewInstance: {
-            auto Id = ReadU32(Code, Pc);
-            const auto& Owner = Current->FunctionPtr->GetOwner();
-            Push(Value::FromScript(CreateInstance(Owner, Id)));
-            break;
-        }
-        case Op::ForeignFunction: {
-            auto Ref = ReadU32(Code, Pc);
-            const auto& Type = FrameOwner->Classes[Ref >> 16];
-            auto It = FrameOwner->LinkedTypes.find(Type.Name);
-            auto Owner = It == FrameOwner->LinkedTypes.end() ? nullptr : It->second.first.lock();
-            auto Module = Owner ? ModuleByProgram.find(Owner.get()) : ModuleByProgram.end();
-            auto Id = Ref & 0xffff;
-            if (Module == ModuleByProgram.end() || Id >= Module->second->ConstantValues.size() ||
-                Owner->Constants[Id].Type != Constant::Kind::Function)
-                Push(Value::Error("unresolved imported method"));
-            else Push(Module->second->ConstantValues[Id]);
-            break;
-        }
-        case Op::ClassValue: {
-            auto Id = ReadU32(Code, Pc);
-            auto& Type = *BuiltinVmModule.AsNativeObject()->GetNativeObjectType();
-            Push(Value::FromObject(std::make_shared<ScriptClassValue>(Type, Current->FunctionPtr->GetOwner(), Id, *FrameConstants)));
-            break;
-        }
-        case Op::MethodRef:
-            Push(Value::FromObject(std::make_shared<MethodReference>((*FrameConstants)[ReadU32(Code, Pc)])));
-            break;
-        case Op::ResolveMethod: {
-            const auto& Key = (*FrameConstants)[ReadU32(Code, Pc)];
-            if (TryEnterZeroArgMethod(Execution, Instruction, InstructionStart, Pc, Key)) {
-                SyncFrame();
-                break;
-            }
-            const auto& Name = Key.AsString();
-            auto Receiver = Pop();
-            Value Target;
-            if (Receiver.IsScriptObject()) {
-                if (auto* Method = FindSiteMethod(*Current, InstructionStart, *Receiver.AsScriptObject(), Name)) Target = *Method;
-            } else if (Receiver.GetType() == ValueType::Object) {
-                if (auto* Type = Receiver.AsNativeObject()->GetInstanceClass()) Target = Type->FindMethod(Name);
-            }
-            if (Target.GetType() == ValueType::Null) Target = Value::Error("invalid method receiver");
-            Push(std::move(Target)); Push(std::move(Receiver));
-            break;
-        }
-        case Op::NewObject:
-            PushPrimitive(Value::FromScript(CreateScriptObject()));
-            break;
-        case Op::GetMember: case Op::GetField: case Op::GetCallField: case Op::PrepareCallField: {
-            Value ComputedKey;
-            const auto& Key = Instruction == Op::GetMember ? (ComputedKey = Pop()) : (*FrameConstants)[ReadU32(Code, Pc)];
-            if (Instruction == Op::PrepareCallField && TryEnterZeroArgMethod(Execution, Instruction, InstructionStart, Pc, Key)) {
-                SyncFrame();
-                break;
-            }
-            auto Target = Pop();
-            // A direct call keeps [function, receiver] on the traced operand stack.
-            // For callable fields (including meta:index results), keep [null, callable].
-            const bool Direct = Instruction == Op::PrepareCallField;
-            if (Direct) PushPrimitive(Value{});
-            auto PushMethod = [&](Value Method) {
-                if (Direct) {
-                    Values.back() = std::move(Method);
-                    Push(std::move(Target));
-                } else {
-                    auto& Type = *BuiltinVmModule.AsNativeObject()->GetNativeObjectType();
-                    Push(Value::FromObject(std::make_shared<BoundFunction>(Type, std::move(Method), Target, Value{})));
-                }
-            };
-            if (Target.GetType() != ValueType::Object) {
-                Push(Value::Error("value has no members"), DebugErrorOrigin::Operation); break;
-            }
-            if (Target.IsScriptObject()) {
-                auto* Script = Target.AsScriptObject();
-                if (auto* Owner = Script->GetClassModule()) {
-                    if (Key.GetType() == ValueType::String) {
-                        const auto& Name = Key.AsString();
-                        const auto& Layout = Owner->Classes[Script->GetClassIndex()];
-                        if (auto* Method = Direct ? FindSiteMethod(*Current, InstructionStart, *Script, Name)
-                                                  : FindScriptMethod(*Script, Name)) {
-                            if ((Direct || Instruction == Op::GetCallField) && !Name.starts_with("meta:"))
-                                PushMethod(*Method);
-                            else Push(Value::Error("method requires a method call"), DebugErrorOrigin::Operation);
-                            break;
-                        }
-                        if (Layout.StaticMethods.contains(Name)) {
-                            Push(Value::Error("method requires a method call"), DebugErrorOrigin::Operation);
-                            break;
-                        }
-                        if (auto Field = Script->GetRaw(Key)) { Push(*Field, DebugErrorOrigin::Operation); break; }
-                    }
-                    if (auto* Fn = FindScriptMethod(*Script, "meta:index"))
-                        DispatchCall(DispatchCall, *Fn, {Target, Key}, 0);
-                    else Push(Value::Error("member does not exist"), DebugErrorOrigin::Operation);
-                    break;
-                }
-                if ((Key.GetType() != ValueType::String && !Key.IsNumeric()) ||
-                    (Key.GetType() == ValueType::Number && std::isnan(Key.AsNumber()))) {
-                    Push(Value::Error("invalid ScriptObject key"), DebugErrorOrigin::Operation); break;
-                }
-                auto Found = Script->GetRaw(Key);
-                if (Found) { Push(*Found, DebugErrorOrigin::Operation); break; }
-                if (Script->IsArray()) {
-                    Push(Value::Error("invalid array index or member"), DebugErrorOrigin::Operation);
-                    break;
-                }
-                Push(Value::Error("member does not exist"), DebugErrorOrigin::Operation);
-            } else if ((Direct || Instruction == Op::GetCallField) && Target.AsNativeObject()->GetInstanceClass() &&
-                       Target.AsNativeObject()->GetInstanceClass()->HasMethod(Key.AsString())) {
-                PushMethod(Target.AsNativeObject()->GetInstanceClass()->FindMethod(Key.AsString()));
-            } else {
-                Current->Pc = Pc;
-                auto Result = Target.AsNativeObject()->GetMember(Key);
-                SyncFrame();
-                Push(std::move(Result), DebugErrorOrigin::Operation);
-            }
-            break;
-        }
-        default:
-            if (Instruction == ReadLocalIndex || Instruction == PrepareLocalIndex) {
-                Current->Pc = Pc;
-                auto* Receiver = TryLocalIndex(*Current, Values, *FrameConstants);
-                Pc = Current->Pc;
-                if (Receiver) Push(*Receiver);
-                break;
-            }
-            if (Instruction == ReadLocalCallField) {
-                const auto& Receiver = Locals[ReadU32(Code, Pc)];
-                Current->Pc = Pc;
-                const bool Loaded = TryLoadLocalField<true>(*Current, Values, ReadLocalField, Receiver, *FrameConstants, InstructionStart);
-                Pc = Current->Pc;
-                if (!Loaded) Push(Receiver);
-                break;
-            }
-            if (Instruction == ReadLocalField || Instruction == PrepareLocalField || Instruction == UpdateLocalField) {
-                const auto& Receiver = Locals[ReadU32(Code, Pc)];
-                Current->Pc = Pc;
-                const bool Loaded = TryLoadLocalField(*Current, Values, Instruction, Receiver, *FrameConstants, InstructionStart);
-                Pc = Current->Pc;
-                if (!Loaded) Push(Receiver);
-                break;
-            }
-            if (Instruction == BranchLocalField) {
-                Current->Pc = Pc;
-                auto* Operand = TryFieldBranch(*Current, Values, *FrameConstants, InstructionStart);
-                Pc = Current->Pc;
-                if (Operand) Push(*Operand);
-                break;
-            }
-            if (Instruction == RegisterBackedge) {
-                Pc = ExecuteRegisterBackedge(*Current, Values, Pc);
-                break;
-            }
-            if (Instruction != StoreLocalMember) throw std::logic_error("invalid opcode");
-            Current->Pc = Pc;
-            if (TryStoreLocalMember(*Current, Values)) {
-                Pc = Current->Pc;
-                break;
-            }
-            [[fallthrough]];
-        case Op::SetMember: {
-            auto Input = Pop(); auto Key = Pop(); auto Target = Pop();
-            if (Target.GetType() != ValueType::Object) {
-                Push(Value::Error("value has no members"), DebugErrorOrigin::Operation); break;
-            }
-            if (Target.IsScriptObject()) {
-                auto* Script = Target.AsScriptObject();
-                auto Result = Script->SetRaw(Key, Input);
-                if (Result.IsError() && Script->GetClassModule()) {
-                    if (auto* Fn = FindScriptMethod(*Script, "meta:index_set")) {
-                        const auto& Layout = Script->GetClassModule()->Classes[Script->GetClassIndex()];
-                        bool Known = Key.GetType() == ValueType::String &&
-                            (Script->GetRaw(Key).has_value() || Layout.Methods.contains(Key.AsString()) ||
-                             Layout.StaticMethods.contains(Key.AsString()));
-                        if (!Known) {
-                            Values.push_back(Input);
-                            Current->Pc = Pc;
-                            PushFrame(*Fn, {Target, Key, Input});
-                            Frames.back().IndexSetter = true;
-                            SyncFrame();
-                            break;
-                        }
-                    }
-                }
-                Push(std::move(Result), DebugErrorOrigin::Operation);
-            } else {
-                Current->Pc = Pc;
-                auto Result = Target.AsNativeObject()->SetMember(Key, Input);
-                SyncFrame();
-                Push(std::move(Result), DebugErrorOrigin::Operation);
-            }
-            break;
-        }
-        }
-    }
-        } catch (ScriptFault& Fault) {
-            CallArguments.clear();
-            bool Handled = false;
-            while (!Frames.empty()) {
-                auto& Frame = Frames.back();
-                const auto* Fn = dynamic_cast<const OptimizedFunction*>(Frame.FunctionPtr);
-                if (Fn) {
-                    const auto& Regions = Fn->Plan.Handlers;
-                    auto Handler = std::find_if(Regions.rbegin(), Regions.rend(), [&](const auto& Range) {
-                        return Frame.Pc > Range.first && Frame.Pc <= Range.second;
+        for (;;) {
+            try {
+                return D.Run(OuterRun);
+            } catch (ScriptFault& Fault) {
+                CallArguments.clear();
+                bool Handled = false;
+                while (!Frames.empty()) {
+                    auto& Frame = Frames.back();
+                    const auto& Regions = Frame.FunctionPtr->GetBody().Handlers;
+                    auto H = std::find_if(Regions.rbegin(), Regions.rend(), [&](const auto& Range) {
+                        return Frame.Pc >= Range.Start && Frame.Pc < Range.End;
                     });
-                    if (Handler != Regions.rend()) {
-                        Values.resize(Frame.StackBase);
+                    if (H != Regions.rend()) {
+                        FrameStack::Clear(Values, Frame.LocalsBase + Frame.LocalCount, Frame.Extent);
                         Fault.Error.Raised = false;
-                        Values.push_back(std::move(Fault.Error));
-                        Frame.Pc = Handler->second;
+                        Values[Frame.LocalsBase + H->CatchLocal] = std::move(Fault.Error);
+                        Frame.Pc = H->CatchPc;
                         Handled = true;
                         break;
                     }
+                    Frames.Leave(Values);
                 }
-                Frames.Leave(Values);
+                if (!Handled) {
+                    if (OuterRun) NotifyDebugExecutionFinished(true);
+                    return std::move(Fault.Error);
+                }
+                D.SyncFrame();
             }
-            if (!Handled) {
-                if (OuterRun) NotifyDebugExecutionFinished(true);
-                return std::move(Fault.Error);
-            }
-            SyncFrame();
         }
-    }
     } catch (const std::exception& Fault) {
-        PublishFaultPc();
+        D.PublishFaultPc();
         auto Thrown = std::current_exception();
         if (FaultObject != &Fault || !FaultLocation) {
-            FaultLocation = InstructionLocation();
+            FaultLocation = D.InstructionLocation();
         }
         FaultObject = &Fault;
         FaultException = std::move(Thrown);
         if (ActiveRuns == 1) NotifyDebugExecutionFinished(true);
         throw;
     } catch (...) {
-        PublishFaultPc();
+        D.PublishFaultPc();
         auto Thrown = std::current_exception();
         if (FaultException != Thrown || !FaultLocation) {
-            FaultLocation = InstructionLocation();
+            FaultLocation = D.InstructionLocation();
         }
         FaultObject = nullptr;
         FaultException = std::move(Thrown);

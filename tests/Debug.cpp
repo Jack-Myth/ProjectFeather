@@ -77,6 +77,7 @@ struct TargetCloser {
 std::uint32_t AddFunction(const std::shared_ptr<Module>& Program, Builder Code,
                           std::vector<InstructionLocation> Locations) {
     auto Body = std::make_shared<FunctionPrototype>();
+    Body->MaxRegisters = 1;
     Body->Code = std::move(Code).Finish();
     Body->Locations = std::move(Locations);
     return Program->AddFunction(std::move(Body));
@@ -180,16 +181,16 @@ void SteppingAcrossCalls() {
     auto Program = std::make_shared<Module>();
     auto Two = Program->AddNumber(2);
     Builder Helper;
-    Helper.EmitU32(Op::Const, Two);
-    Helper.Emit(Op::Return);
+    auto HelperLoad = Helper.ABx(Op::LoadConst, 0, Two);
+    auto HelperReturn = Helper.ABC(Op::Return, 0);
     auto HelperId = AddFunction(Program, std::move(Helper),
-        {{0, {0, 2, 1, {}}}, {5, {1, 2, 2, {}}}});
+        {{HelperLoad, {0, 2, 1, {}}}, {HelperReturn, {1, 2, 2, {}}}});
     Builder Caller;
-    Caller.EmitU32(Op::Const, HelperId);
-    Caller.EmitU16(Op::Call, 0);
-    Caller.Emit(Op::Return);
+    auto Load = Caller.ABx(Op::LoadConst, 0, HelperId);
+    auto Call = Caller.ABC(Op::Call, 0, 0, 0);
+    auto Return = Caller.ABC(Op::Return, 0);
     auto CallerId = AddFunction(Program, std::move(Caller),
-        {{0, {2, 5, 1, {}}}, {5, {3, 5, 2, {}}}, {8, {4, 5, 3, {}}}});
+        {{Load, {2, 5, 1, {}}}, {Call, {3, 5, 2, {}}}, {Return, {4, 5, 3, {}}}});
     Vm Machine(Program);
     auto Channel = std::make_shared<RecordingChannel>();
     auto Target = std::make_shared<DebugTarget>(Channel);
@@ -202,7 +203,7 @@ void SteppingAcrossCalls() {
     Channel->WaitFor(R"("id":21)");
     auto Result = std::async(std::launch::async, [&] { return Machine.Run(CallerId); });
     auto First = Channel->WaitFor(R"("method":"Debugger.paused")");
-    Check(First.find(R"("pc":5)") != std::string::npos, "call breakpoint resolved to wrong PC");
+    Check(First.find(R"("pc":)" + std::to_string(Call)) != std::string::npos, "call breakpoint resolved to wrong PC");
 
     auto Start = Channel->Count();
     Target->DispatchProtocolMessage(R"({"id":22,"method":"Debugger.stepInto"})");
@@ -219,7 +220,7 @@ void SteppingAcrossCalls() {
     Target->DispatchProtocolMessage(R"({"id":24,"method":"Debugger.stepOut"})");
     auto Returned = Channel->WaitFor(R"("method":"Debugger.paused")", Start);
     Check(Returned.find(R"("functionId":2)") != std::string::npos &&
-          Returned.find(R"("pc":8)") != std::string::npos,
+          Returned.find(R"("pc":)" + std::to_string(Return)) != std::string::npos,
           "step-out did not return to the caller");
     Target->DispatchProtocolMessage(R"({"id":25,"method":"Debugger.resume"})");
     Check(Result.wait_for(5s) == std::future_status::ready && Result.get().AsNumber() == 2,

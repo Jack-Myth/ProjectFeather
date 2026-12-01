@@ -34,7 +34,7 @@ private:
     std::string& Text;
 };
 
-void CheckOptimizedInstructions() {
+void CheckRegisterInstructions() {
     auto Source = Compile(R"(
         def update(x, y) { x = x + y; return x; }
         def doubled(x) { x = x + x; return x; }
@@ -44,11 +44,11 @@ void CheckOptimizedInstructions() {
     )");
     auto HasOp = [&](const char* Name, Op Expected) {
         const auto& Body = *Source.Program->Constants.at(Source.Functions.at(Name)).Function;
-        for (const auto& Location : Body.Locations)
-            if (Body.Code.at(Location.Pc) == static_cast<std::uint8_t>(Expected)) return true;
+        for (const auto& I : Body.Code)
+            if (I.Code == Expected) return true;
         return false;
     };
-    Check(HasOp("update", Op::AddToLocal) && HasOp("increment", Op::AddConstToLocal) &&
+    Check(HasOp("update", Op::Add) && HasOp("increment", Op::AddConst) &&
           HasOp("score", Op::GetField) && HasOp("score", Op::MulConst) &&
           HasOp("score", Op::AddConst) && HasOp("score", Op::SubConst), "optimized opcodes missing");
     Check(HasOp("different", Op::NotEqual), "compiler did not emit NotEqual");
@@ -74,26 +74,32 @@ void CheckOptimizedInstructions() {
     Item->SetRaw(Value::String("value"), Value::Byte(5));
     Check(Machine.Run(Loaded.Functions.at("score"), {Value::FromScript(Item)}).AsNumber() == 17,
           "constant field or arithmetic changed");
-    for (auto Version : {2, 3, 4, 5, 6}) {
-        auto Old = Bytes;
-        Old.at(10) = static_cast<std::uint8_t>(Version);
-        Reject([&] { DeserializeProgram(Old); }, "obsolete instruction version accepted");
-    }
     auto Store = Compile("def move(x) { var y = x; y = 2; return y; }");
     const auto Index = Store.Functions.at("move");
     auto& Body = *Store.Program->Constants[Index].Function;
-    Check(Body.Code.at(5) == static_cast<std::uint8_t>(Op::StoreLocal), "expected consuming StoreLocal");
+    Check(Body.Code[0].Code == Op::Move && Body.Code[0].A == 1 && Body.Code[0].BC.B == 0 &&
+          Body.Code[1].Code == Op::LoadConst && Body.Code[1].A == 1, "local destination was not used directly");
     Vm StoreVm(Store.Program);
-    Check(StoreVm.Run(Index, {Value::Number(17)}).AsNumber() == 2, "StoreLocal failed");
-    Body.Code[6] = 0xff;
-    Reject([&] { Store.Program->Validate(); }, "invalid StoreLocal destination accepted");
+    Body.Code[0].A = 65535;
+    Reject([&] { Store.Program->Validate(); }, "invalid register destination accepted");
+    Check(StoreVm.Run(Index, {Value::Number(17)}).AsNumber() == 2, "builder mutation changed a live VM");
+
+    auto Branch = Compile("def same(a,b) { if (a == b) { return true; } return false; }");
+    auto& First = Branch.Program->Constants[Branch.Functions.at("same")].Function->Code.front();
+    First.Flags |= Instruction::ReleaseA;
+    Reject([&] { Branch.Program->Validate(); }, "comparison released a local register");
+    auto Loop = Compile("def count(i) { while (i < 3) { i = i + 1; } return i; }");
+    auto& Latch = Loop.Program->Constants[Loop.Functions.at("count")].Function->Code.at(1);
+    Latch.BC.C = INT16_MAX;
+    Reject([&] { Loop.Program->Validate(); }, "invalid counted-loop target accepted");
+
 }
 
 } // namespace
 
 int main() {
     try {
-        CheckOptimizedInstructions();
+        CheckRegisterInstructions();
         auto EmptyScope = Compile("def local(x) { if (true) { var unused = x + 1; } return x; }");
         auto EmptyScopeRoundtrip = DeserializeProgram(SerializeProgram(EmptyScope));
         AttachSymbols(EmptyScopeRoundtrip, SerializeSymbols(EmptyScope));
@@ -102,20 +108,32 @@ int main() {
         Check(Unused.StartPc == Unused.EndPc, "scope dropped at the next instruction must have an empty debug range");
         auto Source = Compile("var base = 2; def score(x = 3) { return base + x; }");
         auto Bytes = SerializeProgram(Source);
-        Check(Bytes.size() > 16 && Bytes[8] == 10 && Bytes[9] == 0,
+        Check(Bytes.size() > 16 && Bytes[8] == 12 && Bytes[9] == 0,
               "unexpected current bytecode version");
         Check(Bytes == SerializeProgram(Source), "artifact is not deterministic");
-        auto V8 = Bytes;
-        V8[10] = 8; // This particular program uses only v8 instructions.
-        auto Legacy = DeserializeProgram(V8);
-        Check(SerializeProgram(Legacy) == V8, "v8 module identity changed");
-        AttachSymbols(Legacy, SerializeSymbols(Legacy));
-        auto Imported = SerializeProgram(Compile("import math;"));
-        Check(Imported[10] == 8, "module import should use ordinary call instructions");
-        auto Direct = SerializeProgram(Compile("def call(x) { return x.Method(); }"));
-        Direct[10] = 8;
-        Reject([&] { DeserializeProgram(Direct); }, "v9 field call accepted in v8 bytecode");
+        // Independent little-endian fixture. Load true into register 256 and return it.
+        std::vector<std::uint8_t> Wire{'F','T','H','R','R','G',0,0,12,0,0,0,82,0,0,0,
+            255,255,255,255,255,255,255,255, 1,0,0,0, 2,
+            0,0,0,0, 0,0,0,0, 1,1,0,0, 0,0,0,0, 2,0,0,0,
+            3,0,0,1,1,0,0,0, 37,0,0,1,0,0,0,0,
+            0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0,
+            0,0,0,0, 0,0,0,0, 0, 0,0,0,0, 0,0,0,0};
+        auto Fixed = DeserializeProgram(Wire);
+        Vm FixedVm(Fixed.Program);
+        Check(Fixed.Initialize(FixedVm).AsBool() && SerializeProgram(Fixed) == Wire, "little-endian instruction fixture");
         const auto Cached = SerializeProgram(Source, 4096, 42);
+        auto BadRegions = Compile("def f(x) { try { return x + 1; } catch (e) { return e; } }");
+        auto& F = *BadRegions.Program->Constants[BadRegions.Functions.at("f")].Function;
+        auto Region = F.Handlers.at(0);
+        for (auto Bad : {HandlerRegion{Region.Start, Region.End, Region.Start, Region.CatchLocal},
+                         HandlerRegion{Region.Start, Region.Start, Region.CatchPc, Region.CatchLocal},
+                         HandlerRegion{Region.Start, Region.End, Region.CatchPc, static_cast<std::uint16_t>(F.LocalCount)}}) {
+            F.Handlers = {Bad};
+            Reject([&] { BadRegions.Program->Validate(); }, "invalid exception region accepted");
+        }
+        F.Handlers = {Region, Region};
+        Reject([&] { BadRegions.Program->Validate(); }, "duplicate exception region accepted");
+
         auto CachedProgram = DeserializeProgram(Cached, 4096, 42);
         Check(SerializeProgram(CachedProgram) == Bytes, "source size changed program identity");
         AttachSymbols(CachedProgram, SerializeSymbols(Source));
@@ -166,9 +184,8 @@ int main() {
         Reject([&] { (void)DeserializeProgram(Corrupt); }, "bad length accepted");
         Corrupt = Bytes; Corrupt.pop_back();
         Reject([&] { (void)DeserializeProgram(Corrupt); }, "truncated artifact accepted");
-        Corrupt = Bytes; Corrupt[Corrupt.size() - 5] = 2;
-        Reject([&] { (void)DeserializeProgram(Corrupt); }, "invalid flags accepted");
-        Corrupt = Bytes; Corrupt[28] = 255;
+        constexpr std::size_t FirstConstantTag = 16 + 8 + 4;
+        Corrupt = Bytes; Corrupt[FirstConstantTag] = 255;
         Reject([&] { (void)DeserializeProgram(Corrupt); }, "invalid constant accepted");
         Reject([&] { (void)DeserializeProgram(Bytes, Bytes.size() - 1); },
                "artifact size limit ignored");
@@ -177,10 +194,9 @@ int main() {
         BrokenEntry.Initializer = 999'999;
         Reject([&] { (void)SerializeProgram(BrokenEntry); }, "invalid initializer encoded");
 
-        auto Simple = SerializeProgram(Compile("def main() { return 1; }"));
-        Check(Simple.size() > 45 && Simple[28] == 2, "unexpected function layout");
-        Simple[45] = 255; // First instruction of the first function.
-        Reject([&] { (void)DeserializeProgram(Simple); }, "invalid opcode accepted");
+        constexpr std::size_t FirstInstruction = FirstConstantTag + 1 + 5 * 4;
+        Wire[FirstInstruction] = 255;
+        Reject([&] { (void)DeserializeProgram(Wire); }, "invalid opcode accepted");
 
         std::cout << "Artifact tests passed\n";
         return 0;

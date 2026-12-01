@@ -117,9 +117,9 @@ int main(int Argc, char** Argv) {
         auto Old = Bytes; Old[8] = 3;
         Reject([&] { (void)DeserializeProgram(Old); }, "old bytecode version accepted");
         auto Broken = Compile("def main() { return byte(1); }");
-        Broken.Program->Constants[Broken.Functions.at("main")].Function->Code =
-            {static_cast<std::uint8_t>(Op::ToByte), static_cast<std::uint8_t>(Op::Return)};
-        Reject([&] { Broken.Program->Validate(); }, "ToByte underflow accepted");
+        auto& Body = *Broken.Program->Constants[Broken.Functions.at("main")].Function;
+        Body.Code[0] = {Op::ToByte, 0, 0, {{static_cast<std::uint16_t>(Body.MaxRegisters), 0}}};
+        Reject([&] { Broken.Program->Validate(); }, "invalid ToByte source accepted");
 
         auto Path = std::filesystem::path(Argv[1]);
         std::filesystem::create_directories(Path.parent_path());

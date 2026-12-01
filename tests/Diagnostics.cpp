@@ -22,17 +22,15 @@ private:
     Value Result;
 };
 
-class EditErrorStack final : public VmDebugController {
+class EditErrorLocal final : public VmDebugController {
 public:
     void OnSafePoint(const VmDebugContext&) override {}
     void OnExecutionFinished(bool) override {}
     void OnError(const VmDebugContext& Context, const Value& Error, DebugErrorOrigin) override {
-        const auto Slot = Context.GetFrame(0).Stack.size() - 1;
-        try { Context.SetStack(0, Slot, Error); }
-        catch (const std::invalid_argument&) { RejectedFailure = true; }
-        Context.SetStack(0, Slot, Value::Number(7));
+        Context.SetLocal(0, 0, Value::Number(7));
+        Edited = Error.IsError();
     }
-    bool RejectedFailure = false;
+    bool Edited = false;
 };
 
 class ThrowCall final : public NativeObject {
@@ -70,7 +68,7 @@ private:
 
 int main() {
     try {
-        constexpr std::string_view Text = "def helper() {\n  return 1 + \"x\";\n}\ndef main() { return helper(); }\n";
+        constexpr std::string_view Text = "def helper(x) {\n  return 1 + \"x\";\n}\ndef main() { return helper(); }\n";
         auto Source = Compile(Text);
         Vm Machine(Source.Program);
         Check(!Source.Initialize(Machine).IsError(), "initializer failed");
@@ -81,10 +79,10 @@ int main() {
               Origin->Line == 2 && Origin->Column == 12,
               "cross-function Error lost its operator location");
 
-        auto Editor = std::make_shared<EditErrorStack>();
+        auto Editor = std::make_shared<EditErrorLocal>();
         Machine.SetDebugController(Editor);
-        Check(Machine.Run(Source.Functions.at("main")).IsError() && Editor->RejectedFailure,
-              "editing the debugger stack changed the pending exception");
+        Check(Machine.Run(Source.Functions.at("main")).IsError() && Editor->Edited,
+              "editing the debugger local changed the pending exception");
         Machine.SetDebugController({});
 
         auto Loaded = DeserializeProgram(SerializeProgram(Source));

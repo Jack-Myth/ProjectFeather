@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <memory_resource>
 
 namespace Feather {
 namespace {
@@ -48,9 +49,14 @@ std::size_t Vm::CollectGarbageImpl() {
         std::vector<std::unique_ptr<ScriptObject>>& Heap;
         ~MarkReset() { for (auto& Entry : Heap) Entry->Marked = false; }
     } Reset{ScriptHeap};
-    std::vector<ScriptObject*> ScriptWork;
-    std::vector<std::shared_ptr<NativeObject>> NativeWork;
-    std::unordered_set<NativeObject*> SeenNative;
+    // Mark queues and visited nodes share one lifetime. Small collections can
+    // trace the entire graph without allocating individual hash nodes.
+    std::byte Buffer[4096];
+    std::pmr::monotonic_buffer_resource Scratch(Buffer, sizeof Buffer);
+    std::pmr::vector<ScriptObject*> ScriptWork(&Scratch);
+    std::pmr::vector<std::shared_ptr<NativeObject>> NativeWork(&Scratch);
+    std::pmr::unordered_set<NativeObject*> SeenNative(&Scratch);
+    SeenNative.reserve(std::min<std::size_t>(64, ConstantValues.size() + Globals.size()));
     auto MarkScript = [&](ScriptObject* Input) {
         if (!ScriptObjects.contains(Input))
             throw std::invalid_argument("foreign or stale ScriptObject in GC graph");
@@ -74,9 +80,12 @@ std::size_t Vm::CollectGarbageImpl() {
     }
     for (const auto& [_, Entry] : HostRoots) MarkValue(Entry);
     if (ActiveExecution) {
-        for (const auto& Entry : ActiveExecution->Values) MarkValue(Entry);
+        const auto& Frames = ActiveExecution->Frames;
+        auto ActiveSlots = std::span(ActiveExecution->Values).first(Frames.empty() ? 0 : Frames.back().Extent);
+        for (const auto& Entry : ActiveSlots) MarkValue(Entry);
         for (const auto& Entry : ActiveExecution->CallArguments) MarkValue(Entry);
         for (const auto& Current : ActiveExecution->Frames) {
+            MarkValue(Current.SetterInput);
             // Borrowed functions were marked through their constant tables.
             if (Current.OwnedFunction) MarkValue(Value::FromObject(Current.OwnedFunction));
             for (const auto& Entry : Current.Arguments) MarkValue(Entry);
@@ -97,6 +106,8 @@ std::size_t Vm::CollectGarbageImpl() {
         }
         while (!NativeWork.empty()) {
             auto Native = std::move(NativeWork.back()); NativeWork.pop_back();
+            if (auto* F = FunctionObject::FromObject(Native.get()))
+                for (const auto& Site : F->Runtime.MethodCache) MarkValue(Site.NativeTarget);
             for (const auto& [_, Entry] : Native->GcVisibleMembers) MarkValue(Entry);
         }
     }

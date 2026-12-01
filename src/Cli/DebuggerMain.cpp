@@ -37,7 +37,6 @@ void PrintHelp() {
         "  out                         step out\n"
         "  stack                       show the call stack\n"
         "  locals <frame-id>           show locals\n"
-        "  values <frame-id>           show the operand stack\n"
         "  globals <frame-id>          show module globals\n"
         "  properties <object-id>      show object properties\n"
         "  eval <frame-id> <expression> evaluate a Feather expression\n"
@@ -212,12 +211,12 @@ int Run(std::string_view EndpointText) {
                 else Send("Debugger.getProperties", {{"objectId", Json(*Id)}});
                 continue;
             }
-            if (Command == "locals" || Command == "values" || Command == "globals") {
+            if (Command == "locals" || Command == "globals") {
                 std::string FrameText;
                 Input >> FrameText;
                 auto Frame = Number(FrameText);
                 if (!Frame) throw std::invalid_argument("a frame id is required");
-                auto Scope = Command == "values" ? "stack" : Command;
+                const auto& Scope = Command;
                 Send("Debugger.getVariables", {{"frameId", Json(*Frame)}, {"scope", Json(Scope)}});
                 continue;
             }
@@ -242,8 +241,8 @@ int Run(std::string_view EndpointText) {
                 Json::Object Params{{"frameId", Json(*Frame)}, {"name", Json(std::move(Name))},
                                     {"expression", Json(std::move(Expression))}};
                 if (Command == "set") {
-                    if (TargetText != "locals" && TargetText != "stack" && TargetText != "globals")
-                        throw std::invalid_argument("scope must be locals, stack, or globals");
+                    if (TargetText != "locals" && TargetText != "globals")
+                        throw std::invalid_argument("scope must be locals or globals");
                     Params.emplace("scope", Json(std::move(TargetText)));
                 } else {
                     auto Object = Number(TargetText);

@@ -8,8 +8,8 @@
 namespace Feather {
 namespace {
 
-constexpr std::uint8_t Magic[8] = {'F', 'T', 'H', 'R', 'S', 'Y', 0, 0};
-constexpr std::uint16_t FormatVersion = 3;
+constexpr std::uint8_t Magic[8] = {'F', 'T', 'H', 'R', 'R', 'S', 0, 0};
+constexpr std::uint16_t FormatVersion = 4;
 constexpr std::uint32_t MaxFunctions = 65'536;
 
 [[noreturn]] void Invalid(const char* Message) { throw std::invalid_argument(Message); }
@@ -111,7 +111,7 @@ std::vector<std::uint8_t> SerializeSymbols(const CompiledProgram& Input,
     Writer Output(MaxBytes);
     Output.MagicBytes();
     Output.U16(FormatVersion);
-    Output.U16(Input.Program->RequiredInstructionVersion());
+    Output.U16(0);
     Output.U32(0); // Payload size, including the final checksum.
     Output.U32(Narrow(ProgramBytes.size()));
     Output.U64(Module::Fingerprint(ProgramBytes));
@@ -122,7 +122,6 @@ std::vector<std::uint8_t> SerializeSymbols(const CompiledProgram& Input,
         Output.String(Function.DebugName);
         Output.U32(Narrow(Function.Locations.size()));
         for (const auto& Entry : Function.Locations) {
-            Output.U32(Narrow(Entry.Pc));
             Output.U32(Narrow(Entry.Source.ByteOffset));
             Output.U32(Narrow(Entry.Source.Line));
             Output.U32(Narrow(Entry.Source.Column));
@@ -153,8 +152,8 @@ void AttachSymbols(CompiledProgram& Input, std::span<const std::uint8_t> Bytes,
     for (auto Byte : Magic) if (Source.U8() != Byte) Invalid("invalid symbol magic");
     if (Source.U16() != FormatVersion) Invalid("unsupported symbol format version");
     auto ProgramBytes = SerializeProgram(Input);
-    if (Source.U16() != Input.Program->RequiredInstructionVersion())
-        Invalid("symbol instruction version does not match bytecode");
+    if (Source.U16() != 0)
+        Invalid("invalid symbol reserved field");
     if (Source.U32() != Bytes.size() - 16) Invalid("invalid symbol payload size");
     if (Source.U32() != ProgramBytes.size() || Source.U64() != Module::Fingerprint(ProgramBytes))
         Invalid("symbols do not match bytecode");
@@ -177,7 +176,7 @@ void AttachSymbols(CompiledProgram& Input, std::span<const std::uint8_t> Bytes,
         Symbols.Locations.reserve(Count);
         for (std::uint32_t I = 0; I < Count; ++I) {
             InstructionLocation Entry;
-            Entry.Pc = Source.U32();
+            Entry.Pc = I;
             Entry.Source.ByteOffset = Source.U32();
             Entry.Source.Line = Source.U32();
             Entry.Source.Column = Source.U32();

@@ -1,6 +1,6 @@
 # ProjectFeather
 
-ProjectFeather 是用 C++20 实现的轻量嵌入式脚本语言。它提供源码编译器、栈式字节码 VM、单 VM 多文件模块、自动 GC、Native 模块和可选调试器。当前版本为 **0.3.1**，发布记录见 [CHANGELOG](CHANGELOG.md)。公开 C++ 接口与编译产物格式仍处于实验阶段。
+ProjectFeather 是用 C++20 实现的轻量嵌入式脚本语言。它提供源码编译器、寄存器字节码 VM、单 VM 多文件模块、自动 GC、Native 模块和可选调试器。当前版本为 **0.3.1**，发布记录见 [CHANGELOG](CHANGELOG.md)。公开 C++ 接口与编译产物格式仍处于实验阶段。
 
 ## 构建
 

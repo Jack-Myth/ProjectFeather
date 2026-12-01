@@ -82,11 +82,11 @@ Error 断点是一个会话级策略，不占用 `breakpointId`，也不伪装�
 
 #### 检查
 
-- `Debugger.getStackTrace` 返回从栈顶开始的 frame。每个 frame 包含本次暂停内有效的 `frameId`、`functionId`、`functionName`、`pc` 和可用源码位置。缺少 v3 `.fbs` 调试名时，显示名回退为 `<function #N>`。
-- `Debugger.getVariables` 参数为 `frameId` 和 `scope`；scope 可为 `locals`、`stack` 或 `globals`。
+- `Debugger.getStackTrace` 返回从栈顶开始的 frame。每个 frame 包含本次暂停内有效的 `frameId`、`functionId`、`functionName`、指令槽索引 `pc` 和可用源码位置。缺少 v4 `.fbs` 调试名时，显示名回退为 `<function #N>`。
+- `Debugger.getVariables` 参数为 `frameId` 和 `scope`；scope 可为 `locals` 或 `globals`。
 - `Debugger.getProperties` 参数为本次暂停返回的 `objectId`。ScriptObject 返回原始成员；Error 返回 `message`；普通 NativeObject 只返回显式登记的 GC 可见成员。
 - `Debugger.evaluate` 参数为 `frameId` 和非空字符串 `expression`，返回普通值摘要。表达式采用 Feather 表达式语法，可读取该帧当前词法范围内的具名局部变量和所属模块 globals；缺少局部符号时只能通过 globals 求值。求值发生在暂停 VM 线程上，使用同一 VM 的对象和函数身份。
-- `Debugger.setVariable` 使用非空字符串 `expression` 计算新值。scope 变量要求 `frameId`、`scope`（`locals`、`stack` 或 `globals`）和 `name`；对象属性要求 `objectId` 和 `name`。局部变量只允许写当前词法范围内的具名变量或无符号帧的 `$N`，stack 使用 `$N`，global 可创建或覆盖当前帧所属模块的名字；对象属性必须是当前可枚举且名字无歧义的可写属性。返回写入后的值摘要。
+- `Debugger.setVariable` 使用非空字符串 `expression` 计算新值。scope 变量要求 `frameId`、`scope`（`locals` 或 `globals`）和 `name`；对象属性要求 `objectId` 和 `name`。局部变量只允许写当前词法范围内的具名变量或无符号帧的 `$N`，global 可创建或覆盖当前帧所属模块的名字；对象属性必须是当前可枚举且名字无歧义的可写属性。返回写入后的值摘要。
 
 调试表达式是表达式而非语句，不能声明函数或变量。函数调用、Native 调用和成员赋值仍可能产生脚本可见副作用；对求值临时函数自身参数或临时 global 的直接赋值不会回写暂停帧，修改帧变量应使用 `Debugger.setVariable`。求值期间不触发安全点、Error 断点或 executionFinished 通知，因此不会递归进入调试器；它仍共享当前 VM 的指令预算和对象上限。
 
@@ -104,7 +104,7 @@ Error 断点是一个会话级策略，不占用 `breakpointId`，也不伪装�
 
 ### 暂不属于 v1
 
-DAP 转换由独立 `DapAdapter` 实现，见 [DAP 转换](#dap-转换)。网络监听、进程管理、鉴权、日志点、命中次数、数据断点、热重载及 Native C++ 单步仍不属于 v1 target。v3 `.fbs` 提供可断点标记、函数和当前词法作用域内的局部变量名；没有局部符号的手写函数仍使用 `$0`、`$1` 等槽位名，但这类局部槽只能修改，不能在表达式中以 `$N` 引用。
+DAP 转换由独立 `DapAdapter` 实现，见 [DAP 转换](#dap-转换)。网络监听、进程管理、鉴权、日志点、命中次数、数据断点、热重载及 Native C++ 单步仍不属于 v1 target。v4 `.fbs` 提供可断点标记、函数和当前词法作用域内的局部变量名；没有局部符号的手写函数仍使用 `$0`、`$1` 等槽位名，但这类局部槽只能修改，不能在表达式中以 `$N` 引用。
 
 ## 控制台与 TCP 宿主
 
@@ -158,10 +158,10 @@ header 最多 8 KiB，每条 JSON 默认最多 1 MiB。`Content-Length` 不得�
 - `errors on`、`errors off`：开启或关闭 Error 结果断点；默认关闭。
 - `continue`、`pause`、`step`、`next`、`out`：执行控制。
 - `stack`：调用栈。
-- `locals <frame-id>`、`values <frame-id>`、`globals <frame-id>`：三个变量 scope。
+- `locals <frame-id>` 和 `globals <frame-id>`：两个变量 scope。
 - `properties <object-id>`：展开对象。
 - `eval <frame-id> <expression>`：在暂停帧求值。
-- `set <frame-id> <locals|stack|globals> <name> <expression>`：修改 scope 变量。
+- `set <frame-id> <locals|globals> <name> <expression>`：修改 scope 变量。
 - `setprop <frame-id> <object-id> <name> <expression>`：修改可枚举对象属性。
 - `raw <json>`：直接发送一条 Feather 调试协议消息，供实验协议时使用。
 - `help`、`quit`：帮助和退出。
@@ -190,7 +190,7 @@ adapter 与 `DebugTarget` 可以装在同一进程，也可以位于 IDE 插件�
 - 执行：`threads`（单一 Feather VM 线程）、`continue`、`next`、`stepIn`、`stepOut`、`pause`。
 - 断点：`setBreakpoints`，包括 `condition`。同一 source 再次设置时先替换旧断点；最初返回 `verified:false`，target 解析位置后发送 DAP `breakpoint/changed`。条件失败导致的停顿以普通 breakpoint stop 呈现，并把错误放入 `description`。
 - Error 断点：`initialize` 声明一个默认关闭的 `error` exception filter；`setExceptionBreakpoints` 是否包含该 filter 会转换为 `Debugger.setPauseOnErrors`。target 的 Error 暂停映射为 DAP `stopped` 的 `reason:"exception"`，Error 摘要放入 `text`。
-- 检查：`stackTrace`、`scopes`、`variables`、`evaluate`、`setVariable`。三个 scope 为 Locals、Stack、Globals；对象属性继续通过新的 `variablesReference` 展开。`evaluate` 支持 watch、hover 和 Debug Console context，`setVariable` 对 scope 和可枚举对象属性使用相同的 Feather 表达式 RHS。
+- 检查：`stackTrace`、`scopes`、`variables`、`evaluate`、`setVariable`。两个 scope 为 Locals 和 Globals；对象属性继续通过新的 `variablesReference` 展开。`evaluate` 支持 watch、hover 和 Debug Console context，`setVariable` 对 scope 和可枚举对象属性使用相同的 Feather 表达式 RHS。
 - 事件：`initialized`、`stopped`、`continued`、`breakpoint`、`terminated` 和协议故障的 `output/stderr`。
 
 frame ID 直接使用 Feather 当前暂停的 frame ID。`variablesReference` 由 adapter 分配，只在当前暂停内有效；收到 resumed、下一次 paused 或 executionFinished 后全部失效。所有不支持的 DAP 请求以失败 response 返回。

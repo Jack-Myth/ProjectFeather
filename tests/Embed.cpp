@@ -115,11 +115,12 @@ int main() {
         auto Name = Program->AddString("double");
         auto Three = Program->AddNumber(3);
         Builder Code;
-        Code.EmitU32(Op::GetGlobal, Name);
-        Code.EmitU32(Op::Const, Three);
-        Code.EmitU16(Op::Call, 1);
-        Code.Emit(Op::Return);
+        Code.ABx(Op::GetGlobal, 0, Name);
+        Code.ABx(Op::LoadConst, 1, Three);
+        Code.ABC(Op::Call, 0, 0, 1);
+        Code.ABC(Op::Return, 0);
         auto Body = std::make_shared<FunctionPrototype>();
+        Body->MaxRegisters = 2;
         Body->Code = std::move(Code).Finish();
         auto Entry = Program->AddFunction(Body);
 

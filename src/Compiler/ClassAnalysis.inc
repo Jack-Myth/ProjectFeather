@@ -169,7 +169,8 @@ class ClassAnalysis {
             if (auto Foreign = Decl.ImportedBodies.find(M.Name); Foreign != Decl.ImportedBodies.end()) {
                 auto Call = Make(NodeKind::Call, M.At);
                 auto Fn = Make(NodeKind::ForeignFunction, M.At);
-                Fn->Index = (T.Index << 16) | Foreign->second;
+                Fn->OwnerIndex = T.Index;
+                Fn->Index = Foreign->second;
                 Call->Children.push_back(std::move(Fn));
                 auto Add = [&](const std::string& Name) {
                     auto N = Make(NodeKind::Name, M.At); N->Name = Name; N->ByRef = N->CheckedRef = M.ReferenceParameters.contains(Name); Call->Children.push_back(std::move(N));

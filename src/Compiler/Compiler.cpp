@@ -218,7 +218,7 @@ struct Node {
     Value Literal;
     bool ByRef = false, CheckedRef = false;
     std::string Type, CallbackType;
-    std::uint32_t Index = 0;
+    std::uint32_t Index = 0, OwnerIndex = 0;
     TokenKind Operator = TokenKind::End;
     std::vector<std::unique_ptr<Node>> Children;
 };
@@ -825,13 +825,11 @@ public:
             if (Function.ReferenceParameters.contains(Function.Parameters[I])) Prototype.ParameterTypes[I] = "byref " + Function.ParameterTypes[I];
         Prototype.ReturnType = Function.ReturnType;
         Prototype.RestType = Function.RestType;
-        Prototype.LocalCount = Output.GetLocalCount();
-        Prototype.LocalVariables = Output.FinishLocalVariables();
-        Prototype.Code = Output.Finish();
-        Prototype.Locations = Output.FinishLocations();
+        Output.FinishFrame(Prototype);
     }
     void AddParameters(const FunctionAst& Function) {
         if (Function.Parameters.size() > 65'536) Fail(Function.At, "too many parameters");
+        ParameterCount = static_cast<unsigned>(Function.Parameters.size());
         for (const auto& Name : Function.Parameters) {
             auto Slot = LocalCount++;
             if (Function.ReferenceParameters.contains(Name)) RefSlots.insert(Slot);
@@ -841,63 +839,132 @@ public:
         }
     }
     void EmitFunctionBody(const FunctionAst& Function) {
+        if (Function.Body) PlanLocals(*Function.Body, false);
+        FreeReg = MaxRegisters = LocalCount;
 #ifdef FEATHER_ENABLE_FFI
         if (!Function.ForeignSignature.empty()) {
-            if (Function.Parameters.size() > UINT16_MAX) Fail(Function.At, "too many foreign parameters");
-            EmitU32(Op::FfiBind, StringConstant(Function.ForeignSignature));
-            for (std::uint32_t I = 0; I < Function.Parameters.size(); ++I) EmitU32(Op::GetLocal, I);
-            EmitU16(Op::Call, static_cast<std::uint16_t>(Function.Parameters.size()));
-            Emit(Op::Return);
+            auto Base = Reserve(Function.Parameters.size() + 1);
+            ABx(Op::FfiBind, Base, StringConstant(Function.ForeignSignature));
+            for (unsigned I = 0; I < Function.Parameters.size(); ++I) ABC(Op::Move, Base + 1 + I, I);
+            ABC(Op::Call, Base, Base, static_cast<unsigned>(Function.Parameters.size()));
+            ABC(Op::Return, Base);
             return;
         }
 #endif
-        for (std::size_t I = 0; I < Function.ParameterTypes.size(); ++I) {
+        for (unsigned I = 0; I < Function.ParameterTypes.size(); ++I) {
             const auto& Type = Function.ParameterTypes[I];
-            if (!Type.starts_with("callback(") || RefSlots.contains(static_cast<std::uint32_t>(I))) continue;
-            ReadLocal(static_cast<std::uint32_t>(I));
-            EmitU32(Op::MakeCallback, StringConstant(Type));
-            EmitU32(Op::StoreLocal, static_cast<std::uint32_t>(I));
+            if (Type.starts_with("callback(") && !RefSlots.contains(I)) ABx(Op::MakeCallback, I, StringConstant(Type));
         }
         for (const auto& Statement : Function.Body->Children) EmitStatement(*Statement, false);
-        BreakableGuard Synthetic(CurrentBreakable, false);
-        EmitReturn(nullptr);
+        if (Function.Body->Children.empty() || Function.Body->Children.back()->Kind != NodeKind::Return) {
+            BreakableGuard Synthetic(CurrentBreakable, false);
+            EmitReturn(nullptr);
+        }
     }
     void EmitReturn(const Node* Expression) {
-        if (Expression) EmitExpression(*Expression);
-        else Emit(Op::Null);
-        Emit(Op::Return);
+        auto Mark = FreeReg;
+        unsigned Result;
+        if (Expression) Result = Operand(*Expression, true, false);
+        else { Result = Reserve(); ABC(Op::LoadNull, Result); }
+        ABC(Op::Return, Result);
+        Release(Mark, false);
     }
     void EmitInitializer(const ProgramAst& Ast,
                          const std::unordered_map<std::string, std::uint32_t>& Functions) {
-        for (const auto& Function : Ast.Functions) {
-            SourceGuard Source(CurrentAt, Function.At);
+        for (const auto& S : Ast.Statements) PlanLocals(*S, true);
+        FreeReg = MaxRegisters = LocalCount;
+        auto Define = [&](const Token& At, const std::string& Name, Op Load, unsigned Id) {
+            SourceGuard Source(CurrentAt, At);
             BreakableGuard Synthetic(CurrentBreakable, false);
-            EmitU32(Op::Const, Functions.at(Function.Name));
-            EmitU32(Op::SetGlobal, StringConstant(Function.Name));
-            Emit(Op::Pop);
+            auto Temp = Reserve();
+            ABx(Load, Temp, Id);
+            ABx(Op::SetGlobal, Temp, StringConstant(Name));
+            Owning[Temp] = Load == Op::ClassValue;
+            Release(Temp);
+        };
+        for (const auto& F : Ast.Functions) Define(F.At, F.Name, Op::LoadConst, Functions.at(F.Name));
+        for (unsigned I = 0; I < Ast.Classes.size(); ++I) {
+            const auto& C = Ast.Classes[I];
+            if (C.Alias.empty()) Define(C.At, C.At.Text, Op::ClassValue, I);
         }
-        for (std::uint32_t I = 0; I < Ast.Classes.size(); ++I) {
-            if (!Ast.Classes[I].Alias.empty()) continue;
-            SourceGuard Source(CurrentAt, Ast.Classes[I].At);
-            EmitU32(Op::ClassValue, I);
-            EmitU32(Op::SetGlobal, StringConstant(Ast.Classes[I].At.Text)); Emit(Op::Pop);
-        }
-        for (const auto& Statement : Ast.Statements) EmitStatement(*Statement, true);
+        for (const auto& S : Ast.Statements) EmitStatement(*S, true);
         BreakableGuard Synthetic(CurrentBreakable, false);
-        Emit(Op::Null); Emit(Op::Return);
+        EmitReturn(nullptr);
     }
-    std::vector<std::uint8_t> Finish() { return std::move(Code).Finish(); }
-    std::vector<InstructionLocation> FinishLocations() { return std::move(Locations); }
-    std::vector<LocalVariableInfo> FinishLocalVariables() {
-        auto End = Code.Offset();
-        for (auto& Variable : LocalVariables)
-            if (Variable.EndPc == std::numeric_limits<std::size_t>::max()) Variable.EndPc = End;
-        return std::move(LocalVariables);
+    void FinishFrame(FunctionPrototype& F) {
+        F.LocalCount = LocalCount;
+        F.MaxRegisters = MaxRegisters;
+        F.Code = std::move(Code).Finish();
+        F.Locations = std::move(Locations);
+        for (auto& V : LocalVariables)
+            if (V.EndPc == SIZE_MAX) V.EndPc = F.Code.size();
+        F.LocalVariables = std::move(LocalVariables);
+        std::sort(Handlers.begin(), Handlers.end(), [](const auto& A, const auto& B) {
+            return A.Start < B.Start || (A.Start == B.Start && A.End > B.End);
+        });
+        F.Handlers = std::move(Handlers);
+        if (HasClears || !ConditionalJumps.empty()) CompactCode(F);
     }
-    std::uint32_t GetLocalCount() const { return LocalCount; }
 private:
+    void CompactCode(FunctionPrototype& F) {
+        // Each comparison initially skips a full-width jump. Collapse short edges
+        // after all labels are bound and remap every consumer of instruction PCs.
+        std::vector<bool> Removed(F.Code.size());
+        for (std::size_t Pc = 0; Pc + 1 < F.Code.size(); ++Pc) {
+            const auto& Clear = F.Code[Pc];
+            if (Clear.Code != Op::Clear) continue;
+            const auto& Next = F.Code[Pc + 1];
+            if (Next.Code == Op::Return && (Next.A < Clear.A || Next.A > Clear.BC.B))
+                Removed[Pc] = true;
+            else if (Clear.A == Clear.BC.B && Next.A == Clear.A &&
+                     (Next.Code == Op::LoadNull || Next.Code == Op::LoadBool || Next.Code == Op::LoadConst ||
+                      (Next.Code == Op::Move && Next.BC.B != Next.A)))
+                Removed[Pc] = true;
+        }
+        for (const auto& Latch : CountedLoops) {
+            auto& Add = F.Code[Latch.Backedge - 1];
+            const auto Delta = int(Latch.Body) - int(Latch.Backedge);
+            if (Add.Code != Op::AddConst || Add.A != Latch.Counter || Add.BC.B != Latch.Counter ||
+                Program.Constants[Add.BC.C].Numeric != 1 || !std::in_range<std::int16_t>(Delta)) continue;
+            Add = {Op::IncrementBranchLessConst, 0, Add.A,
+                   {{Latch.Limit, static_cast<std::uint16_t>(Delta)}}};
+            Removed[Latch.Backedge] = true;
+        }
+        for (auto Pc : ConditionalJumps) {
+            auto Delta = F.Code[Pc].sBx + 1;
+            if (std::in_range<std::int16_t>(Delta)) {
+                Removed[Pc] = true;
+                F.Code[Pc - 1].Flags ^= Instruction::Invert;
+                F.Code[Pc - 1].BC.C = static_cast<std::uint16_t>(Delta);
+            }
+        }
+        if (std::none_of(Removed.begin(), Removed.end(), [](bool Drop) { return Drop; })) return;
+        std::vector<unsigned> Offset(F.Code.size() + 1);
+        for (unsigned I = 0; I < F.Code.size(); ++I)
+            Offset[I + 1] = Offset[I] + !Removed[I];
+        for (unsigned Pc = 0; Pc < F.Code.size(); ++Pc) {
+            if (Removed[Pc]) continue;
+            auto I = F.Code[Pc];
+            auto Remap = [&](int Delta) {
+                return int(Offset[Pc + 1 + Delta]) - int(Offset[Pc]) - 1;
+            };
+            if (I.Code >= Op::Jump && I.Code <= Op::JumpIfTrue) I.sBx = Remap(I.sBx);
+            else if ((I.Code >= Op::BranchLess && I.Code <= Op::BranchNotEqual) || I.Code == Op::IncrementBranchLessConst)
+                I.BC.C = static_cast<std::uint16_t>(Remap(std::bit_cast<std::int16_t>(I.BC.C)));
+            auto NewPc = Offset[Pc];
+            F.Code[NewPc] = I;
+            if (NewPc != Pc) F.Locations[NewPc] = std::move(F.Locations[Pc]);
+            F.Locations[NewPc].Pc = NewPc;
+        }
+        F.Code.resize(Offset.back());
+        F.Locations.resize(Offset.back());
+        for (auto& L : F.LocalVariables) { L.StartPc = Offset[L.StartPc]; L.EndPc = Offset[L.EndPc]; }
+        for (auto& H : F.Handlers) {
+            H.Start = Offset[H.Start]; H.End = Offset[H.End]; H.CatchPc = Offset[H.CatchPc];
+        }
+    }
     struct LoopContext {
-        std::size_t ContinueTarget;
+        std::vector<std::size_t> ContinueJumps;
         std::vector<std::size_t> BreakJumps;
     };
     struct SourceGuard {
@@ -946,10 +1013,53 @@ private:
         }
         return std::nullopt;
     }
-    void Emit(Op Instruction) { RecordLocation(); Code.Emit(Instruction); }
-    void EmitU16(Op Instruction, std::uint16_t Operand) { RecordLocation(); Code.EmitU16(Instruction, Operand); }
-    void EmitU32(Op Instruction, std::uint32_t Operand) { RecordLocation(); Code.EmitU32(Instruction, Operand); }
-    std::size_t EmitJump(Op Instruction) { RecordLocation(); return Code.EmitJump(Instruction); }
+    void PlanLocals(const Node& S, bool TopLevel) {
+        DepthGuard Guard(Depth, S.At);
+        if (S.Kind == NodeKind::Try || (S.Kind == NodeKind::Var && !TopLevel)) {
+            if (LocalCount == 65536) Fail(S.At, "too many local slots");
+            Slots.emplace(&S, LocalCount++);
+        }
+        if (S.ByRef) AddressTaken.insert(S.Name);
+        for (const auto& Child : S.Children) PlanLocals(*Child, false);
+    }
+    unsigned Reserve(std::size_t Count = 1) {
+        if (Count > 65536 - FreeReg) Fail(*CurrentAt, "register limit exceeded");
+        auto Start = FreeReg;
+        FreeReg += static_cast<unsigned>(Count);
+        MaxRegisters = std::max(MaxRegisters, FreeReg);
+        Owning.resize(FreeReg);
+        return Start;
+    }
+    void Release(unsigned Mark, bool Clear = true) {
+        // Unknown results can own native handles. Release them before subsequent user code runs.
+        if (Clear) for (auto I = Mark; I < FreeReg;) {
+            if (!Owning[I]) { ++I; continue; }
+            const auto Start = I++;
+            while (I < FreeReg && Owning[I]) ++I;
+            ABC(Op::Clear, Start, I - 1);
+        }
+        FreeReg = Mark;
+        Owning.resize(Mark);
+    }
+    void ABC(Op O, unsigned A, unsigned B = 0, unsigned C = 0, unsigned Flags = 0) {
+        RecordLocation();
+        Code.ABC(O, A, B, C, Flags);
+        HasClears |= O == Op::Clear;
+    }
+    void ABx(Op O, unsigned A, unsigned B) { RecordLocation(); Code.ABx(O, A, B); }
+    std::size_t Jump(Op O = Op::Jump, unsigned A = 0) { RecordLocation(); return Code.AsBx(O, A); }
+    std::optional<unsigned> PlainLocal(const Node& N) const {
+        if (N.Kind != NodeKind::Name || !N.CallbackType.empty()) return {};
+        auto Slot = FindLocal(N.Name);
+        return Slot && !RefSlots.contains(*Slot) ? Slot : std::nullopt;
+    }
+    unsigned Operand(const Node& N, bool Borrow = true, bool ClearTemps = true) {
+        if (Borrow && N.At.Line == CurrentAt->Line)
+            if (auto L = PlainLocal(N)) return *L;
+        auto Temp = Reserve();
+        EmitExpr(N, Temp, ClearTemps);
+        return Temp;
+    }
     void EmitBlock(const Node& Block, bool NewScope) {
         DepthGuard Guard(Depth, Block.At);
         if (NewScope) {
@@ -963,295 +1073,384 @@ private:
             Scopes.pop_back();
         }
     }
-    bool EmitLocalAddition(const Node& Assignment) {
-        if (Assignment.Kind != NodeKind::Assign) return false;
-        const auto& Target = *Assignment.Children[0];
-        const auto& Sum = *Assignment.Children[1];
-        if (Target.Kind != NodeKind::Name || Sum.Kind != NodeKind::Binary ||
-            Sum.Operator != TokenKind::Plus) return false;
-        const auto& Left = *Sum.Children[0];
-        const auto& Right = *Sum.Children[1];
-        if (Left.Kind != NodeKind::Name || Left.Name != Target.Name ||
-            Target.At.Line != Sum.At.Line || Left.At.Line != Sum.At.Line ||
-            Assignment.At.Line != Sum.At.Line || Right.At.Line != Sum.At.Line) return false;
-        auto Destination = FindLocal(Target.Name);
-        if (!Destination || RefSlots.contains(*Destination)) return false;
-        SourceGuard Source(CurrentAt, Sum.At);
-        if (Right.Kind == NodeKind::Literal && Right.Literal.GetType() == ValueType::Number) {
-            auto Index = ConstantFor(Right.Literal, Right.At);
-            EmitU32(Op::AddConstToLocal, *Destination | (Index << 16));
-            return true;
-        }
-        if (Right.Kind == NodeKind::Name) {
-            if (auto Slot = FindLocal(Right.Name)) {
-                if (RefSlots.contains(*Slot)) return false;
-                EmitU32(Op::AddToLocal, *Destination | (*Slot << 16));
-                return true;
-            }
-        }
-        return false;
-    }
-    void EmitStatement(const Node& Statement, bool TopLevel) {
-        DepthGuard Guard(Depth, Statement.At);
-        SourceGuard Source(CurrentAt, Statement.At);
-        switch (Statement.Kind) {
+    void EmitStatement(const Node& S, bool TopLevel) {
+        DepthGuard Guard(Depth, S.At);
+        SourceGuard Source(CurrentAt, S.At);
+        const auto Mark = FreeReg;
+        switch (S.Kind) {
         case NodeKind::Var: {
-            if (!TopLevel && Scopes.back().contains(Statement.Name))
-                Fail(Statement.At, "duplicate local declaration");
-            if (Statement.Children.empty()) Emit(Op::Null);
-            else EmitExpression(*Statement.Children[0]);
-            if (TopLevel) {
-                EmitU32(Op::SetGlobal, StringConstant(Statement.Name));
-                Emit(Op::Pop);
-            } else {
-                if (LocalCount >= 65'536) Fail(Statement.At, "too many local slots");
-                auto Slot = LocalCount++;
-                Scopes.back()[Statement.Name] = Slot;
-                EmitU32(Op::StoreLocal, Slot);
+            if (!TopLevel && Scopes.back().contains(S.Name)) Fail(S.At, "duplicate local declaration");
+            auto Dst = TopLevel ? Reserve() : Slots.at(&S);
+            if (S.Children.empty()) ABC(Op::LoadNull, Dst);
+            else EmitExpr(*S.Children.front(), Dst);
+            if (TopLevel) ABx(Op::SetGlobal, Dst, StringConstant(S.Name));
+            else {
+                Scopes.back()[S.Name] = Dst;
                 ScopeSymbols.back().push_back(LocalVariables.size());
-                LocalVariables.push_back({Statement.Name, Slot, Code.Offset(),
-                    std::numeric_limits<std::size_t>::max()});
+                LocalVariables.push_back({S.Name, Dst, Code.Offset(), SIZE_MAX});
             }
             break;
         }
         case NodeKind::Throw:
-            EmitExpression(*Statement.Children.front());
-            Emit(Op::Throw);
-            break;
+            ABC(Op::Throw, Operand(*S.Children[0], true, false));
+            Release(Mark, false);
+            return;
+        case NodeKind::Return: EmitReturn(S.Children.empty() ? nullptr : S.Children[0].get()); break;
         case NodeKind::Try: {
-            auto Handler = EmitJump(Op::Try);
-            EmitBlock(*Statement.Children[0], true);
-            auto End = EmitJump(Op::Jump);
-            Code.PatchJump(Handler, Code.Offset());
-            if (LocalCount >= 65'536) Fail(Statement.At, "too many local slots");
-            auto Slot = LocalCount++;
-            Scopes.emplace_back();
-            ScopeSymbols.emplace_back();
-            Scopes.back()[Statement.Name] = Slot;
-            EmitU32(Op::StoreLocal, Slot);
-            auto Symbol = LocalVariables.size();
-            LocalVariables.push_back({Statement.Name, Slot, Code.Offset(), 0});
-            EmitBlock(*Statement.Children[1], false);
-            LocalVariables[Symbol].EndPc = Code.Offset();
-            for (auto Index : ScopeSymbols.back()) LocalVariables[Index].EndPc = Code.Offset();
+            auto Start = Code.Offset();
+            EmitBlock(*S.Children[0], true);
+            auto End = Jump();
+            auto Catch = Code.Offset();
+            auto Slot = Slots.at(&S);
+            if (Start != End) Handlers.push_back({static_cast<unsigned>(Start), static_cast<unsigned>(End),
+                static_cast<unsigned>(Catch), static_cast<std::uint16_t>(Slot)});
+            Scopes.push_back({{S.Name, Slot}});
+            ScopeSymbols.push_back({LocalVariables.size()});
+            LocalVariables.push_back({S.Name, Slot, Catch, 0});
+            EmitBlock(*S.Children[1], false);
+            for (auto I : ScopeSymbols.back()) LocalVariables[I].EndPc = Code.Offset();
             ScopeSymbols.pop_back();
             Scopes.pop_back();
             Code.PatchJump(End, Code.Offset());
             break;
         }
-        case NodeKind::Return:
-            EmitReturn(Statement.Children.empty() ? nullptr : Statement.Children[0].get());
-            break;
-        case NodeKind::Expression: {
-            const auto& Expression = *Statement.Children[0];
-            if (EmitLocalAddition(Expression)) break;
-            if (Expression.Kind == NodeKind::Assign && Expression.Children[0]->Kind == NodeKind::Name) {
-                if (const auto Local = FindLocal(Expression.Children[0]->Name)) {
-                    EmitExpression(*Expression.Children[1]);
-                    SourceGuard Source(CurrentAt, Expression.At);
-                    if (RefSlots.contains(*Local)) { EmitU32(Op::WriteRef, *Local); Emit(Op::Pop); }
-                    else EmitU32(Op::StoreLocal, *Local);
-                    break;
-                }
-            }
-            EmitExpression(Expression); Emit(Op::Pop); break;
-        }
-        case NodeKind::Block:
-            EmitBlock(Statement, true); break;
-        case NodeKind::If: {
-            EmitExpression(*Statement.Children[0]);
-            auto True = EmitJump(Op::JumpIf);
-            auto False = EmitJump(Op::Jump);
-            Code.PatchJump(True, Code.Offset());
-            EmitBlock(*Statement.Children[1], true);
-            if (Statement.Children.size() == 3) {
-                auto End = EmitJump(Op::Jump);
-                Code.PatchJump(False, Code.Offset());
-                EmitBlock(*Statement.Children[2], true);
-                Code.PatchJump(End, Code.Offset());
-            } else Code.PatchJump(False, Code.Offset());
-            break;
-        }
+        case NodeKind::Block: EmitBlock(S, true); break;
         case NodeKind::While: {
-            auto Start = Code.Offset();
-            EmitExpression(*Statement.Children[0]);
-            auto Body = EmitJump(Op::JumpIf);
-            auto Exit = EmitJump(Op::Jump);
-            Code.PatchJump(Body, Code.Offset());
-            Loops.push_back({Start, {}});
-            EmitBlock(*Statement.Children[1], true);
-            auto Back = EmitJump(Op::Jump);
-            Code.PatchJump(Back, Start);
-            auto Loop = std::move(Loops.back());
-            Loops.pop_back();
-            auto End = Code.Offset();
-            Code.PatchJump(Exit, End);
-            for (auto Jump : Loop.BreakJumps) Code.PatchJump(Jump, End);
-            break;
-        }
-        case NodeKind::Break:
-            if (Loops.empty()) Fail(Statement.At, "internal break outside loop");
-            Loops.back().BreakJumps.push_back(EmitJump(Op::Jump));
-            break;
-        case NodeKind::Continue: {
-            if (Loops.empty()) Fail(Statement.At, "internal continue outside loop");
-            auto Jump = EmitJump(Op::Jump);
-            Code.PatchJump(Jump, Loops.back().ContinueTarget);
-            break;
-        }
-        default: Fail(Statement.At, "internal invalid statement");
-        }
-    }
-    void ReadLocal(std::uint32_t Slot) {
-        EmitU32(RefSlots.contains(Slot) ? Op::ReadRef : Op::GetLocal, Slot);
-    }
-    void EmitArgument(const Node& Arg) {
-        if (!Arg.ByRef) { EmitExpression(Arg); return; }
-        auto Local = FindLocal(Arg.Name);
-        if (!Arg.CheckedRef || !Local || Arg.Name == "this")
-            Fail(Arg.At, "byref requires a writable local and a declared byref parameter");
-        EmitU32(RefSlots.contains(*Local) ? Op::GetLocal : Op::LocalRef, *Local);
-    }
-    void EmitExpression(const Node& Expression) {
-        EmitValue(Expression);
-        if (!Expression.CallbackType.empty()) EmitU32(Op::MakeCallback, StringConstant(Expression.CallbackType));
-    }
-    void EmitValue(const Node& Expression) {
-        DepthGuard Guard(Depth, Expression.At);
-        SourceGuard Source(CurrentAt, Expression.At);
-        switch (Expression.Kind) {
-        case NodeKind::MakeError: EmitExpression(*Expression.Children[1]); Emit(Op::MakeError); break;
-        case NodeKind::Import:
-            EmitU32(Op::GetGlobal, StringConstant("#"));
-            EmitU32(Op::Const, StringConstant(Expression.Name));
-            EmitU16(Op::Call, 1);
-            break;
-        case NodeKind::Construct: EmitU32(Op::NewInstance, Expression.Index); break;
-        case NodeKind::Cast:
-            EmitExpression(*Expression.Children[0]); EmitU32(Expression.Type.starts_with("callback(") ? Op::MakeCallback : Op::CheckType, StringConstant(Expression.Type)); break;
-        case NodeKind::ForeignFunction: EmitU32(Op::ForeignFunction, Expression.Index); break;
-        case NodeKind::FunctionRef: EmitU32(Op::Const, Expression.Index); break;
-        case NodeKind::MethodRef: EmitU32(Op::MethodRef, Expression.Index); break;
-        case NodeKind::VirtualCall:
-            EmitExpression(*Expression.Children[0]);
-            EmitU32(Op::ResolveMethod, StringConstant(Expression.Name));
-            if (Expression.Children.size() > UINT16_MAX) Fail(Expression.At, "too many method arguments");
-            for (std::size_t I = 1; I < Expression.Children.size(); ++I) EmitArgument(*Expression.Children[I]);
-            EmitU16(Op::Call, static_cast<std::uint16_t>(Expression.Children.size()));
-            break;
-        case NodeKind::AnonymousFunction: {
-            auto Prototype = std::make_shared<FunctionPrototype>();
-            CompileFunction(Program, Indices, *Expression.Function, *Prototype);
-            if (Program.Constants.size() >= 65'536) Fail(Expression.At, "too many constants");
-            EmitU32(Op::Const, Program.AddFunction(std::move(Prototype)));
-            break;
-        }
-        case NodeKind::Literal:
-            switch (Expression.Literal.GetType()) {
-            case ValueType::Null: Emit(Op::Null); break;
-            case ValueType::Bool: Emit(Expression.Literal.AsBool() ? Op::True : Op::False); break;
-            case ValueType::Byte: case ValueType::Number: case ValueType::String:
-                EmitU32(Op::Const, ConstantFor(Expression.Literal, Expression.At)); break;
-            default: Fail(Expression.At, "invalid literal");
+            const auto& Condition = *S.Children[0];
+            const auto& Block = *S.Children[1];
+            // A counted loop needs a separate guard for zero trips and continue.
+            const auto Counter = Condition.Kind == NodeKind::Binary && Condition.Operator == TokenKind::Less
+                ? PlainLocal(*Condition.Children[0]) : std::nullopt;
+            const bool Counted = Counter && Condition.Children[1]->Kind == NodeKind::Literal &&
+                Condition.Children[1]->Literal.GetType() == ValueType::Number && !Block.Children.empty() &&
+                Block.Children.back()->Kind == NodeKind::Expression &&
+                Block.Children.back()->Children[0]->Kind == NodeKind::Assign;
+            const auto Head = Code.Offset();
+            const auto Entry = Counted ? EmitCondition(Condition, false) : Jump();
+            const auto Body = Code.Offset();
+            Loops.emplace_back();
+            EmitBlock(Block, true);
+            const auto Test = Counted ? Head : Code.Offset();
+            if (Counted) {
+                auto Back = Jump();
+                Code.PatchJump(Back, Head);
+                CountedLoops.push_back({Body, Back, *Counter,
+                    static_cast<std::uint16_t>(ConstantFor(Condition.Children[1]->Literal, Condition.At))});
+                Code.PatchJump(Entry, Code.Offset());
+            } else {
+                Code.PatchJump(Entry, Test);
+                Code.PatchJump(EmitCondition(Condition, true), Body);
             }
+            for (auto Pc : Loops.back().ContinueJumps) Code.PatchJump(Pc, Test);
+            for (auto Pc : Loops.back().BreakJumps) Code.PatchJump(Pc, Code.Offset());
+            Loops.pop_back();
             break;
+        }
+        case NodeKind::If: {
+            const auto& Test = *S.Children[0];
+            const auto& Block = *S.Children[1];
+            if (S.Children.size() == 2 && Test.Kind == NodeKind::Binary && Test.Operator == TokenKind::Less &&
+                Block.Children.size() == 1 && Block.Children[0]->Kind == NodeKind::Expression) {
+                const auto& Assignment = *Block.Children[0]->Children[0];
+                if (Assignment.Kind == NodeKind::Assign) {
+                    const auto Candidate = PlainLocal(*Test.Children[0]);
+                    const auto Best = PlainLocal(*Test.Children[1]);
+                    if (Candidate && Best && PlainLocal(*Assignment.Children[0]) == Best &&
+                        PlainLocal(*Assignment.Children[1]) == Candidate) {
+                        SourceGuard At(CurrentAt, Test.At);
+                        ABC(Op::MinAssign, *Best, *Candidate);
+                        break;
+                    }
+                }
+            }
+            auto Exit = EmitCondition(*S.Children[0], false);
+            EmitBlock(*S.Children[1], true);
+            if (S.Children.size() == 3) {
+                auto End = Jump();
+                Code.PatchJump(Exit, Code.Offset());
+                EmitBlock(*S.Children[2], true);
+                Code.PatchJump(End, Code.Offset());
+            } else Code.PatchJump(Exit, Code.Offset());
+            break;
+        }
+        case NodeKind::Break: Loops.back().BreakJumps.push_back(Jump()); break;
+        case NodeKind::Continue: Loops.back().ContinueJumps.push_back(Jump()); break;
+        case NodeKind::Expression: {
+            const auto& E = *S.Children[0];
+            if (E.Kind == NodeKind::Assign && E.Children[0]->Kind == NodeKind::Name) {
+                const auto& Target = *E.Children[0];
+                if (auto L = PlainLocal(Target)) { EmitExpr(*E.Children[1], *L); break; }
+            }
+            if (E.Kind == NodeKind::Assign && E.Children[0]->Kind == NodeKind::Member) {
+                EmitMemberStore(*E.Children[0], *E.Children[1], std::nullopt);
+                break;
+            }
+            if (E.Kind == NodeKind::Call || E.Kind == NodeKind::VirtualCall) EmitCall(E, 0, true);
+            else EmitExpr(E, Reserve());
+            break;
+        }
+        default: Fail(S.At, "internal invalid statement");
+        }
+        Release(Mark);
+    }
+    // A local without an escaped reference cannot be rebound by a getter or call.
+    // Parameters may contain a raised host value, so preserve their read order.
+    bool CanDefer(const Node& Local, const Node& Later) const {
+        if (Later.Kind == NodeKind::Literal || PlainLocal(Later)) return true;
+        auto Slot = PlainLocal(Local);
+        if (!Slot || AddressTaken.contains(Local.Name)) return false;
+        if (Later.Kind == NodeKind::Member || Later.Kind == NodeKind::Binary ||
+            Later.Kind == NodeKind::Unary || Later.Kind == NodeKind::Cast) {
+            for (const auto& Child : Later.Children)
+                if (!CanDefer(Local, *Child)) return false;
+            if (*Slot >= ParameterCount) return true;
+            // Reading this receiver again is the first observable operation.
+            if (Later.Kind == NodeKind::Member) return PlainLocal(*Later.Children[0]) == Slot;
+            if (Later.Kind == NodeKind::Binary) {
+                const auto& First = *Later.Children[0];
+                const auto& Read = First.Kind == NodeKind::Literal ? *Later.Children[1] : First;
+                return Read.Kind == NodeKind::Member && PlainLocal(*Read.Children[0]) == Slot;
+            }
+            return false;
+        }
+        return false;
+    }
+    std::size_t EmitCondition(const Node& Condition, bool JumpOnTrue) {
+        SourceGuard Source(CurrentAt, Condition.At);
+        auto Mark = FreeReg;
+        const Node* N = &Condition;
+        bool Negate = false;
+        if (N->Kind == NodeKind::Binary && N->Operator == TokenKind::Equal &&
+            N->Children[1]->Kind == NodeKind::Literal && N->Children[1]->Literal.GetType() == ValueType::Bool &&
+            !N->Children[1]->Literal.AsBool()) {
+            const auto& Inner = *N->Children[0];
+            if (Inner.Kind == NodeKind::Binary && (Inner.Operator == TokenKind::Equal || Inner.Operator == TokenKind::NotEqual)) {
+                N = &Inner;
+                Negate = true;
+            }
+        }
+        if (N->Kind == NodeKind::Binary && (N->Operator == TokenKind::Equal ||
+            N->Operator == TokenKind::NotEqual || N->Operator == TokenKind::Less)) {
+            const auto& Left = *N->Children[0];
+            const auto& Right = *N->Children[1];
+            bool Less = N->Operator == TokenKind::Less;
+            bool Constant = Less && Right.Kind == NodeKind::Literal && Right.Literal.IsNumeric();
+            Op Branch = Less ? (Constant ? Op::BranchLessConst : Op::BranchLess)
+                             : ((N->Operator == TokenKind::NotEqual) != Negate ? Op::BranchNotEqual : Op::BranchEqual);
+            auto A = Operand(Left, CanDefer(Left, Right));
+            auto B = Constant ? ConstantFor(Right.Literal, Right.At) : Operand(Right);
+            unsigned Flags = JumpOnTrue ? Instruction::Invert : 0;
+            // Successful ordered comparisons prove both operands are scalars.
+            if (!Less && A >= Mark && Owning[A]) Flags |= Instruction::ReleaseA;
+            if (!Less && B >= Mark && Owning[B]) Flags |= Instruction::ReleaseB;
+            ABC(Branch, A, B, 1, Flags);
+            Release(Mark, false);
+            ConditionalJumps.push_back(Jump());
+            return ConditionalJumps.back();
+        }
+        auto Test = Operand(Condition);
+        if (Test >= LocalCount && Owning[Test]) {
+            auto Skip = Jump(JumpOnTrue ? Op::JumpIfFalse : Op::JumpIfTrue, Test);
+            Release(Mark);
+            auto Target = Jump();
+            Code.PatchJump(Skip, Code.Offset());
+            ABC(Op::Clear, Test, Test);
+            return Target;
+        }
+        auto Target = Jump(JumpOnTrue ? Op::JumpIfTrue : Op::JumpIfFalse, Test);
+        Release(Mark);
+        return Target;
+    }
+    void EmitArgument(const Node& Arg, unsigned Dst) {
+        if (!Arg.ByRef) { EmitExpr(Arg, Dst); return; }
+        auto L = FindLocal(Arg.Name);
+        if (!Arg.CheckedRef || !L || Arg.Name == "this")
+            Fail(Arg.At, "byref requires a writable local and a declared byref parameter");
+        ABC(RefSlots.contains(*L) ? Op::Move : Op::LocalRef, Dst, *L);
+    }
+    void EmitCall(const Node& N, unsigned Dst, bool Discard = false) {
+        SourceGuard Source(CurrentAt, N.At);
+        const auto& Target = *N.Children[0];
+        bool Virtual = N.Kind == NodeKind::VirtualCall;
+        bool Method = Virtual || (Target.Kind == NodeKind::Member && Target.At.Kind == TokenKind::Dot);
+        auto Count = static_cast<unsigned>(N.Children.size() - 1);
+        auto Mark = FreeReg;
+        bool Reuse = !Discard && Dst >= LocalCount && Dst + 1 == FreeReg;
+        auto Base = Reuse ? Dst : FreeReg;
+        Reserve(Count + (Method ? 2 : 1) - Reuse);
+        if (Method) {
+            const auto& Receiver = Virtual ? Target : *Target.Children[0];
+            auto Self = PlainLocal(Receiver).value_or(Base + 1);
+            if (Self == Base + 1) EmitExpr(Receiver, Self);
+            SourceGuard Lookup(CurrentAt, Target.At);
+            auto Name = Virtual ? StringConstant(N.Name) : ConstantFor(Target.Children[1]->Literal, Target.At);
+            ABC(Op::ResolveMethod, Base, Self, Name, Virtual ? Instruction::VirtualOnly : 0);
+        } else EmitExpr(Target, Base);
+        for (unsigned I = 0; I < Count; ++I) EmitArgument(*N.Children[I+1], Base + (Method ? 2 : 1) + I);
+        ABC(Method ? Op::CallMethod : Op::Call, Dst, Base, Count, Discard ? Instruction::Discard : 0);
+        Release(Mark, false);
+    }
+    void EmitExpr(const Node& N, unsigned Dst, bool ClearTemps = true) {
+        DepthGuard Guard(Depth, N.At);
+        SourceGuard Source(CurrentAt, N.At);
+        auto Mark = FreeReg;
+        bool Owns = true;
+        if (!N.CallbackType.empty()) {
+            auto Temp = Reserve();
+            EmitValue(N, Temp);
+            ABx(Op::MakeCallback, Temp, StringConstant(N.CallbackType));
+            ABC(Op::Move, Dst, Temp);
+            Owning[Temp] = true;
+        } else Owns = EmitValue(N, Dst);
+        Release(Mark, ClearTemps);
+        if (Dst >= LocalCount) Owning[Dst] = Owns;
+    }
+    void EmitMemberStore(const Node& Target, const Node& Input, std::optional<unsigned> Dst) {
+        const auto& Receiver = *Target.Children[0];
+        const auto& Key = *Target.Children[1];
+        const bool Named = Key.Kind == NodeKind::Literal && Key.Literal.GetType() == ValueType::String;
+        auto B = Operand(Receiver, (Named || CanDefer(Receiver, Key)) && CanDefer(Receiver, Input));
+        auto C = Named ? ConstantFor(Key.Literal, Key.At) : Operand(Key, CanDefer(Key, Input));
+        if (!Dst) {
+            ABC(Named ? Op::SetField : Op::SetIndex, Operand(Input), B, C, Instruction::Discard);
+            return;
+        }
+        auto V = *Dst >= LocalCount ? *Dst : Reserve();
+        EmitExpr(Input, V);
+        ABC(Named ? Op::SetField : Op::SetIndex, V, B, C);
+        if (V != *Dst) ABC(Op::Move, *Dst, V);
+        Owning[V] = true;
+    }
+    bool EmitValue(const Node& N, unsigned Dst) {
+        switch (N.Kind) {
+        case NodeKind::Import: {
+            auto Base = Reserve(2);
+            ABx(Op::GetGlobal, Base, StringConstant("#"));
+            ABx(Op::LoadConst, Base + 1, StringConstant(N.Name));
+            ABC(Op::Call, Dst, Base, 1);
+            Release(Base, false);
+            break;
+        }
+        case NodeKind::AnonymousFunction: {
+            auto F = std::make_shared<FunctionPrototype>();
+            CompileFunction(Program, Indices, *N.Function, *F);
+            if (Program.Constants.size() >= 65536) Fail(N.At, "too many constants");
+            ABx(Op::LoadConst, Dst, Program.AddFunction(std::move(F)));
+            return false;
+        }
+        case NodeKind::FunctionRef: ABx(Op::LoadConst, Dst, N.Index); return false;
+        case NodeKind::Construct: ABx(Op::NewInstance, Dst, N.Index); break;
+        case NodeKind::MethodRef: ABx(Op::MethodRef, Dst, N.Index); break;
+        case NodeKind::ForeignFunction: ABC(Op::ForeignFunction, Dst, N.OwnerIndex, N.Index); break;
+        case NodeKind::Object: ABC(Op::NewObject, Dst); break;
+        case NodeKind::Literal:
+            if (N.Literal.GetType() == ValueType::Null) ABC(Op::LoadNull, Dst);
+            else if (N.Literal.GetType() == ValueType::Bool) ABC(Op::LoadBool, Dst, N.Literal.AsBool());
+            else ABx(Op::LoadConst, Dst, ConstantFor(N.Literal, N.At));
+            return false;
+        case NodeKind::Name: {
+            auto L = FindLocal(N.Name);
+            if (L) ABC(RefSlots.contains(*L) ? Op::ReadRef : Op::Move, Dst, *L);
+            else ABx(Op::GetGlobal, Dst, StringConstant(N.Name));
+            break;
+        }
+        case NodeKind::MakeError: ABC(Op::MakeError, Dst, Operand(*N.Children[1])); break;
+        case NodeKind::Unary: ABC(Op::Negate, Dst, Operand(*N.Children[0])); return false;
         case NodeKind::Byte: {
-            const auto& Input = *Expression.Children[0];
-            if (Input.Kind == NodeKind::Literal && Input.Literal.IsNumeric()) {
-                std::optional<Value> ConstantByte;
-                try { ConstantByte = Value::Byte(Input.Literal.AsNumber()); }
-                catch (const std::invalid_argument&) {} // Invalid conversions remain runtime Error values.
-                if (ConstantByte) {
-                    EmitU32(Op::Const, ConstantFor(*ConstantByte, Expression.At));
+            const auto& V = *N.Children[0];
+            if (V.Kind == NodeKind::Literal && V.Literal.IsNumeric()) {
+                try { ABx(Op::LoadConst, Dst, ConstantFor(Value::Byte(V.Literal.AsNumber()), V.At)); return false; }
+                catch (const std::invalid_argument&) {}
+            }
+            ABC(Op::ToByte, Dst, Operand(V)); return false;
+        }
+        case NodeKind::Cast: {
+            auto Temp = Dst >= LocalCount ? Dst : Reserve();
+            EmitExpr(*N.Children[0], Temp);
+            ABx(N.Type.starts_with("callback(") ? Op::MakeCallback : Op::CheckType, Temp, StringConstant(N.Type));
+            const bool Owns = N.Type != "number" && N.Type != "bool" && N.Type != "byte";
+            Owning[Temp] = Owns;
+            if (Dst != Temp) ABC(Op::Move, Dst, Temp);
+            return Owns;
+        }
+        case NodeKind::Call: case NodeKind::VirtualCall: EmitCall(N, Dst); break;
+        case NodeKind::Binary: {
+            const auto& Right = *N.Children[1];
+            auto B = Operand(*N.Children[0], CanDefer(*N.Children[0], Right));
+            bool K = Right.Kind == NodeKind::Literal && Right.Literal.GetType() == ValueType::Number &&
+                     (N.Operator == TokenKind::Plus || N.Operator == TokenKind::Minus || N.Operator == TokenKind::Star);
+            auto C = K ? ConstantFor(Right.Literal, Right.At) : Operand(Right);
+            Op O;
+            switch (N.Operator) {
+            case TokenKind::Plus: O = K ? Op::AddConst : Op::Add; break;
+            case TokenKind::Minus: O = K ? Op::SubConst : Op::Sub; break;
+            case TokenKind::Star: O = K ? Op::MulConst : Op::Mul; break;
+            case TokenKind::Slash: O = Op::Div; break;
+            case TokenKind::Less: O = Op::Less; break;
+            case TokenKind::Equal: O = Op::Equal; break;
+            case TokenKind::NotEqual: O = Op::NotEqual; break;
+            default: Fail(N.At, "invalid binary operator");
+            }
+            ABC(O, Dst, B, C);
+            if (O != Op::Add && O != Op::Equal && O != Op::NotEqual) {
+                if (B >= LocalCount) Owning[B] = false;
+                if (!K && C >= LocalCount) Owning[C] = false;
+            }
+            return O == Op::Add;
+        }
+        case NodeKind::Assign: case NodeKind::Member: {
+            bool Set = N.Kind == NodeKind::Assign;
+            const auto& T = Set ? *N.Children[0] : N;
+            if (Set && T.Kind == NodeKind::Name) {
+                auto L = FindLocal(T.Name);
+                if (L && !RefSlots.contains(*L)) {
+                    EmitExpr(*N.Children[1], *L);
+                    if (*L != Dst) ABC(Op::Move, Dst, *L);
+                } else {
+                    auto V = Operand(*N.Children[1]);
+                    if (L) ABC(Op::WriteRef, V, *L);
+                    else ABx(Op::SetGlobal, V, StringConstant(T.Name));
+                    if (V != Dst) ABC(Op::Move, Dst, V);
+                }
+                break;
+            }
+            if (Set) { EmitMemberStore(T, *N.Children[1], Dst); break; }
+            const auto& Key = *T.Children[1];
+            bool Named = Key.Kind == NodeKind::Literal && Key.Literal.GetType() == ValueType::String;
+            const auto& Receiver = *T.Children[0];
+            if (Key.Kind == NodeKind::Binary && Key.Children[1]->Kind == NodeKind::Literal &&
+                Key.Children[1]->Literal.GetType() == ValueType::Number &&
+                (Key.Operator == TokenKind::Plus || Key.Operator == TokenKind::Minus)) {
+                const auto Offset = Key.Children[1]->Literal.AsNumber() * (Key.Operator == TokenKind::Minus ? -1 : 1);
+                if (Offset != 0 && Offset >= INT8_MIN && Offset <= INT8_MAX && std::trunc(Offset) == Offset) {
+                    auto B = Operand(Receiver, CanDefer(Receiver, Key));
+                    auto C = Operand(*Key.Children[0]);
+                    ABC(Op::GetIndexOffset, Dst, B, C, static_cast<std::uint8_t>(static_cast<std::int8_t>(Offset)));
+                    if (C >= LocalCount) Owning[C] = false;
                     break;
                 }
             }
-            EmitExpression(Input); Emit(Op::ToByte); break;
-        }
-        case NodeKind::Name: {
-            auto Local = FindLocal(Expression.Name);
-            if (Local) ReadLocal(*Local);
-            else EmitU32(Op::GetGlobal, StringConstant(Expression.Name));
+            auto B = Operand(Receiver, Named || CanDefer(Receiver, Key));
+            auto C = Named ? ConstantFor(Key.Literal, Key.At) : Operand(Key);
+            ABC(Named ? Op::GetField : Op::GetIndex, Dst, B, C);
             break;
         }
-        case NodeKind::Object: Emit(Op::NewObject); break;
-        case NodeKind::Member: {
-            EmitExpression(*Expression.Children[0]);
-            const auto& Key = *Expression.Children[1];
-            if (Key.Kind == NodeKind::Literal && Key.Literal.GetType() == ValueType::String &&
-                Key.At.Line == Expression.At.Line) {
-                EmitU32(Op::GetField, ConstantFor(Key.Literal, Key.At)); break;
-            }
-            EmitExpression(Key);
-            Emit(Op::GetMember); break;
+        default: Fail(N.At, "invalid expression");
         }
-        case NodeKind::Call: {
-            if (Expression.Children.size() - 1 > std::numeric_limits<std::uint16_t>::max())
-                Fail(Expression.At, "too many call arguments");
-            const auto& Target = *Expression.Children.front();
-            const bool DotCall = Target.Kind == NodeKind::Member && Target.At.Kind == TokenKind::Dot;
-            // The prepared target needs one more stack slot than a bound callable.
-            const bool Direct = DotCall &&
-                Expression.Children.size() <= std::numeric_limits<std::uint16_t>::max();
-            if (DotCall) {
-                EmitExpression(*Target.Children[0]);
-                SourceGuard Source(CurrentAt, Target.At);
-                EmitU32(Direct ? Op::PrepareCallField : Op::GetCallField, ConstantFor(Target.Children[1]->Literal, Target.At));
-            } else EmitExpression(Target);
-            for (std::size_t I = 1; I < Expression.Children.size(); ++I) EmitArgument(*Expression.Children[I]);
-            EmitU16(Direct ? Op::CallField : Op::Call, static_cast<std::uint16_t>(Expression.Children.size() - 1));
-            break;
-        }
-        case NodeKind::Unary:
-            EmitExpression(*Expression.Children[0]); Emit(Op::Negate); break;
-        case NodeKind::Binary: {
-            EmitExpression(*Expression.Children[0]);
-            const auto& Right = *Expression.Children[1];
-            if (Right.Kind == NodeKind::Literal && Right.Literal.GetType() == ValueType::Number &&
-                Right.At.Line == Expression.At.Line) {
-                std::optional<Op> WithConstant;
-                switch (Expression.Operator) {
-                case TokenKind::Plus: WithConstant = Op::AddConst; break;
-                case TokenKind::Minus: WithConstant = Op::SubConst; break;
-                case TokenKind::Star: WithConstant = Op::MulConst; break;
-                default: break;
-                }
-                if (WithConstant) {
-                    EmitU32(*WithConstant, ConstantFor(Right.Literal, Right.At)); break;
-                }
-            }
-            EmitExpression(Right);
-            switch (Expression.Operator) {
-            case TokenKind::Plus: Emit(Op::Add); break;
-            case TokenKind::Minus: Emit(Op::Sub); break;
-            case TokenKind::Star: Emit(Op::Mul); break;
-            case TokenKind::Slash: Emit(Op::Div); break;
-            case TokenKind::Equal: Emit(Op::Equal); break;
-            case TokenKind::NotEqual:
-                Emit(Op::NotEqual); break;
-            case TokenKind::Less: Emit(Op::Less); break;
-            default: Fail(Expression.At, "internal invalid binary operator");
-            }
-            break;
-        }
-        case NodeKind::Assign: {
-            const auto& Target = *Expression.Children[0];
-            if (Target.Kind == NodeKind::Name) {
-                EmitExpression(*Expression.Children[1]);
-                auto Local = FindLocal(Target.Name);
-                if (Local) EmitU32(RefSlots.contains(*Local) ? Op::WriteRef : Op::SetLocal, *Local);
-                else EmitU32(Op::SetGlobal, StringConstant(Target.Name));
-            } else {
-                EmitExpression(*Target.Children[0]);
-                EmitExpression(*Target.Children[1]);
-                EmitExpression(*Expression.Children[1]);
-                Emit(Op::SetMember);
-            }
-            break;
-        }
-        default: Fail(Expression.At, "internal invalid expression");
-        }
+        return true;
     }
+    struct CountedLoop {
+        std::size_t Body, Backedge;
+        unsigned Counter;
+        std::uint16_t Limit;
+    };
+    bool HasClears = false;
+    std::vector<CountedLoop> CountedLoops;
+    std::vector<std::size_t> ConditionalJumps;
+    unsigned FreeReg = 0, MaxRegisters = 0;
+    std::vector<bool> Owning;
+    std::unordered_map<const Node*, unsigned> Slots;
+    std::vector<HandlerRegion> Handlers;
     Module& Program;
     ConstantIndices& Indices;
     Token At;
@@ -1261,6 +1460,8 @@ private:
     std::vector<InstructionLocation> Locations;
     std::unordered_set<std::uint32_t> RefSlots;
     std::uint32_t LocalCount = 0;
+    unsigned ParameterCount = 0;
+    std::unordered_set<std::string> AddressTaken;
     std::size_t Depth = 0;
     std::vector<std::unordered_map<std::string, std::uint32_t>> Scopes;
     std::vector<std::vector<std::size_t>> ScopeSymbols;
@@ -1323,10 +1524,7 @@ static CompiledProgram CompileUnit(std::string_view Source, const DeclarationRes
     Emitter Output(*Result.Program, Indices, Start);
     Output.EmitInitializer(Ast, Result.Functions);
     Initializer->DebugName = "<initializer>";
-    Initializer->LocalCount = Output.GetLocalCount();
-    Initializer->LocalVariables = Output.FinishLocalVariables();
-    Initializer->Code = Output.Finish();
-    Initializer->Locations = Output.FinishLocations();
+    Output.FinishFrame(*Initializer);
     try { Result.Program->Validate(); }
     catch (const std::exception& Error) { Fail(Start, std::string("generated bytecode invalid: ") + Error.what()); }
     if (!Result.Program->Classes.empty()) Result.Program->SourceIdentity = Module::Fingerprint(SerializeProgram(Result));

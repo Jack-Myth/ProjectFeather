@@ -27,7 +27,8 @@ struct DebugTargetOptions {
     bool ReportEachExecution = true;
 };
 
-// An embeddable, transport-independent Feather debug protocol endpoint.
+// An embeddable Feather debug protocol endpoint. Frame PCs are instruction slots.
+// Variable scopes expose declared locals and module globals.
 // DispatchProtocolMessage is thread-safe and never directly accesses the VM.
 class FEATHER_DEBUG_API DebugTarget final : public VmDebugController {
 public:

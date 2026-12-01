@@ -244,7 +244,7 @@ struct DapAdapter::Impl final {
         if (Command == "scopes") {
             auto Frame = IntegerField(Arguments, "frameId");
             Json::Array Scopes;
-            for (auto Name : {"Locals", "Stack", "Globals"}) {
+            for (auto Name : {"Locals", "Globals"}) {
                 std::string Scope = Name;
                 std::transform(Scope.begin(), Scope.end(), Scope.begin(),
                                [](unsigned char C) { return static_cast<char>(std::tolower(C)); });

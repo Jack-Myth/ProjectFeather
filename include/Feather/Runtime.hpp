@@ -96,7 +96,34 @@ public:
 
 private:
     friend class Vm;
-    friend struct RegisterValues;
+    friend class FrameStack;
+    bool OwnsStorage() const {
+        return Type == ValueType::String || (Type == ValueType::Object && !ScriptReference);
+    }
+    void Reset() {
+        if (OwnsStorage()) Destroy();
+        Type = ValueType::Null;
+        ScriptReference = Raised = false;
+    }
+    void AssignNumber(double V) {
+        if (Type != ValueType::Number) { Reset(); Type = ValueType::Number; }
+        Data.Numeric = V;
+    }
+    void AssignBool(bool V) {
+        if (Type != ValueType::Bool) { Reset(); Type = ValueType::Bool; }
+        Data.Boolean = V;
+    }
+    void Assign(const Value& V) {
+        if (V.Type == ValueType::Number) AssignNumber(V.Data.Numeric);
+        else if (V.Type == ValueType::Bool) AssignBool(V.Data.Boolean);
+        else if (V.IsScriptObject()) {
+            auto* Script = V.Data.Script;
+            Reset();
+            Type = ValueType::Object;
+            ScriptReference = true;
+            Data.Script = Script;
+        } else *this = V;
+    }
     explicit Value(ValueType NewType);
     void Destroy();
     void CopyFrom(const Value& Other);
@@ -214,7 +241,6 @@ public:
     std::uint32_t GetClassIndex() const { return ClassIndex; }
 private:
     friend class Vm;
-    friend struct RegisterValues;
     friend class VmDebugContext;
     friend class MessageValueArchive;
     friend struct ObjectShape;
@@ -236,8 +262,8 @@ private:
     class ArrayMethod;
     std::optional<std::size_t> GetArrayIndex(double Key) const {
         // Ordered range checks reject NaN and infinity before the integer conversion.
-        if (!(Key >= 0 && Key < static_cast<double>(Elements->size()))) return {};
-        const auto Index = static_cast<std::size_t>(Key);
+        if (!(Key >= 0 && Key < static_cast<double>(static_cast<std::ptrdiff_t>(Elements->size())))) return {};
+        const auto Index = static_cast<std::ptrdiff_t>(Key);
         if (static_cast<double>(Index) != Key) return {};
         return Index;
     }
@@ -313,7 +339,6 @@ struct DebugFrameView {
     std::optional<SourceLocation> Source;
     bool Breakable = true;
     std::span<const Value> Locals;
-    std::span<const Value> Stack;
     std::span<const LocalVariableInfo> LocalVariables;
 };
 
@@ -344,7 +369,6 @@ public:
                    std::uint32_t FunctionConstant,
                    const std::vector<Value>& Arguments) const;
     void SetLocal(std::size_t FrameId, std::size_t Slot, Value Input) const;
-    void SetStack(std::size_t FrameId, std::size_t Slot, Value Input) const;
     void SetGlobal(std::size_t FrameId, std::string Name, Value Input) const;
     Value SetProperty(const Value& Target, const Value& Key, Value Input) const;
 private:
@@ -378,16 +402,35 @@ private:
 };
 
 enum class Op : std::uint8_t {
-    Const, Null, True, False, Pop, GetLocal, GetGlobal, SetLocal, SetGlobal,
-    NewObject, GetMember, SetMember, Add, Sub, Mul, Div, Negate, Equal, Less,
-    Jump, JumpIf, Call, Return, ToByte,
-    AddToLocal, AddConstToLocal, AddConst, SubConst, MulConst, GetField, StoreLocal, NotEqual,
-    NewInstance, ResolveMethod, CheckType, MethodRef, MakeCallback, ClassValue, GetCallField, ForeignFunction, FfiBind, LocalRef = FfiBind + 2, ReadRef, WriteRef,
-    PrepareCallField, CallField, Try, Throw, MakeError
+    Move, LoadConst, LoadNull, LoadBool, Clear, GetGlobal, SetGlobal, Add, Sub, Mul, Div,
+    Equal, NotEqual, Less, AddConst, SubConst, MulConst, Negate, ToByte, Jump,
+    JumpIfFalse, JumpIfTrue, BranchLess, BranchLessConst, BranchEqual, BranchNotEqual,
+    NewObject, NewInstance, GetField, SetField, GetIndex, SetIndex, ResolveMethod, Call,
+    CallMethod, MethodRef, ClassValue, Return, LocalRef, ReadRef, WriteRef, CheckType,
+    MakeCallback, ForeignFunction, FfiBind, Throw, MakeError, IncrementBranchLessConst, GetIndexOffset, MinAssign
+};
+
+struct Instruction {
+    Op Code;
+    std::uint8_t Flags;
+    std::uint16_t A;
+    struct Pair { std::uint16_t B, C; };
+    union { Pair BC; std::uint32_t Bx; std::int32_t sBx; };
+    enum Flag : std::uint8_t { Invert = 1, Discard = 1, VirtualOnly = 1, ReleaseA = 2, ReleaseB = 4 };
+};
+static_assert(sizeof(Op) == 1 && sizeof(Instruction) == 8);
+static_assert(offsetof(Instruction, A) == 2 && offsetof(Instruction, BC) == 4);
+static_assert(std::is_trivially_copyable_v<Instruction>);
+
+struct HandlerRegion {
+    std::uint32_t Start, End, CatchPc;
+    std::uint16_t CatchLocal;
 };
 
 struct FunctionPrototype {
-    std::vector<std::uint8_t> Code;
+    std::vector<Instruction> Code;
+    std::uint32_t MaxRegisters = 0;
+    std::vector<HandlerRegion> Handlers;
     // Optional debug data; .fbc omits it and a matching .fbs may supply it.
     std::vector<InstructionLocation> Locations;
     std::string DebugName;
@@ -437,8 +480,6 @@ public:
     // VM-local links are installed when the corresponding import is initialized.
     std::unordered_map<std::string, std::pair<std::weak_ptr<Module>, std::uint32_t>> LinkedTypes;
     std::vector<Constant> Constants;
-    static constexpr std::uint16_t CurrentInstructionVersion = 10;
-    std::uint16_t RequiredInstructionVersion() const;
     std::uint32_t AddNumber(double Input);
     std::uint32_t AddByte(double Input);
     std::uint32_t AddString(std::string Input);
@@ -452,15 +493,14 @@ private:
 
 class FEATHER_API Builder final {
 public:
-    void Emit(Op Instruction);
-    void EmitU16(Op Instruction, std::uint16_t Operand);
-    void EmitU32(Op Instruction, std::uint32_t Operand);
-    std::size_t EmitJump(Op Instruction);
-    void PatchJump(std::size_t OperandPosition, std::size_t Target);
+    std::size_t ABC(Op Code, std::uint16_t A = 0, std::uint16_t B = 0, std::uint16_t C = 0, std::uint8_t Flags = 0);
+    std::size_t ABx(Op Code, std::uint16_t A, std::uint32_t Bx);
+    std::size_t AsBx(Op Code, std::uint16_t A = 0, std::int32_t Delta = 0);
+    void PatchJump(std::size_t Pc, std::size_t Target);
     std::size_t Offset() const { return Code.size(); }
-    std::vector<std::uint8_t> Finish() && { return std::move(Code); }
+    std::vector<Instruction> Finish() && { return std::move(Code); }
 private:
-    std::vector<std::uint8_t> Code;
+    std::vector<Instruction> Code;
 };
 
 // Keep the returned token alive to stay registered; resetting it unregisters.
@@ -572,23 +612,8 @@ private:
                                   const std::shared_ptr<Module>& EvaluationProgram,
                                   std::uint32_t FunctionConstant,
                                   const std::vector<Value>& Arguments);
+    struct Dispatch;
     Value Execute(ExecutionState& Execution);
-    template<bool Direct = false>
-    bool TryLoadLocalField(Frame& Current, std::vector<Value>& Values, Op Instruction, const Value& Receiver,
-                           const std::vector<Value>& Constants, std::size_t& FaultPc);
-    bool TryCallArrayMethod(Frame& Current, std::vector<Value>& Values, ScriptObject& Receiver, const std::vector<Value>& Constants,
-                            std::size_t& FaultPc);
-    bool TryStoreLocalMember(Frame& Current, std::vector<Value>& Values);
-    std::size_t ExecuteRegisterBackedge(const Frame& Current, std::vector<Value>& Values, std::size_t OperandPc);
-    bool TryUpdateLocalField(Frame& Current, std::vector<Value>& Values, ScriptObject& Receiver, const std::vector<Value>& Constants);
-    static bool NumericKey(const struct ArrayKey& Key, const Value& Source, double& Number);
-    const Value* TryLocalIndex(Frame& Current, std::vector<Value>& Values, const std::vector<Value>& Constants);
-    bool TryEnterStackCall(ExecutionState& Execution, std::size_t ResumePc, std::size_t Count, bool HasPlaceholder);
-    bool TryEnterZeroArgMethod(ExecutionState& Execution, Op Prepare, std::size_t& Site, std::size_t CallPc, const Value& Key);
-    const Value* TryFieldBranch(Frame& Current, std::vector<Value>& Values, const std::vector<Value>& Constants,
-                                std::size_t& FaultPc);
-    bool TryEnterIndexedCall(ExecutionState& Execution, const Value*& Target, std::size_t& FaultPc);
-    bool TryEnterSlotCall(ExecutionState& Execution, const Value*& Target);
     void ReachDebugSafePoint(ExecutionState& Execution);
     void ReachDebugError(ExecutionState& Execution, const Value& Error,
                          DebugErrorOrigin Origin, std::size_t InstructionPc);
@@ -602,28 +627,6 @@ private:
     std::vector<std::unique_ptr<ObjectShape>> Shapes;
     std::map<std::pair<std::shared_ptr<Module>, std::uint32_t>, std::unique_ptr<ObjectShape>> ClassShapes;
     ObjectShape* RootShape = nullptr;
-    struct FieldCacheEntry {
-        const Object* Function = nullptr;
-        std::size_t Pc = 0;
-        const ObjectShape* Shape = nullptr;
-        std::uint32_t Slot = 0;
-        std::uint8_t AcceptedTypes = 0;
-    };
-    std::array<FieldCacheEntry, 1024> FieldCaches{};
-    struct FieldUpdateEntry : FieldCacheEntry {
-        std::uint32_t SourceSlot = 0;
-    };
-    struct MethodCacheEntry {
-        const Object* Function = nullptr;
-        std::size_t Pc = 0;
-        const Module* Owner = nullptr;
-        std::uint32_t ClassIndex = 0;
-        std::uint32_t FunctionConstant = 0;
-    };
-    using FieldUpdateTable = std::array<FieldUpdateEntry, 512>;
-    using MethodCacheTable = std::array<MethodCacheEntry, 512>;
-    std::unique_ptr<FieldUpdateTable> FieldUpdates;
-    std::unique_ptr<MethodCacheTable> MethodCaches;
     std::vector<std::unique_ptr<ScriptObject>> ScriptHeap;
     std::unordered_set<ScriptObject*> ScriptObjects;
     Value BuiltinImport;
@@ -636,7 +639,6 @@ private:
     Value BuiltinByteBuffer;
     Value BuiltinVmModule;
     std::unordered_map<std::string, Value> Globals;
-    std::vector<const Value*> GlobalBindings;
     std::unordered_map<std::string, std::shared_ptr<ModuleInstance>> LoadedModules;
     std::unordered_map<const Module*, std::shared_ptr<ModuleInstance>> ModuleByProgram;
     struct ErrorOrigin {

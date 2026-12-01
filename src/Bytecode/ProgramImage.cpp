@@ -1,3 +1,4 @@
+#include "Instruction.hpp"
 #include <Feather/Compiler.hpp>
 #include <Feather/Utf8.hpp>
 
@@ -11,8 +12,8 @@
 namespace Feather {
 namespace {
 
-constexpr std::uint8_t Magic[8] = {'F', 'T', 'H', 'R', 'B', 'C', 0, 0};
-constexpr std::uint16_t FormatVersion = 10;
+constexpr std::uint8_t Magic[8] = {'F', 'T', 'H', 'R', 'R', 'G', 0, 0};
+constexpr std::uint16_t FormatVersion = 12;
 constexpr std::size_t HeaderSize = 16;
 constexpr std::uint32_t MaxEntries = 65'536;
 
@@ -161,7 +162,7 @@ std::vector<std::uint8_t> SerializeProgram(const CompiledProgram& Input, std::si
     Writer Output(MaxBytes);
     Output.Raw(Magic);
     Output.U16(FormatVersion);
-    Output.U16(Input.Program->RequiredInstructionVersion());
+    Output.U16(0);
     Output.U32(0);
     Output.U64(SourceBytes.value_or(std::numeric_limits<std::uint64_t>::max()));
     Output.U32(static_cast<std::uint32_t>(Input.Program->Constants.size()));
@@ -177,9 +178,24 @@ std::vector<std::uint8_t> SerializeProgram(const CompiledProgram& Input, std::si
             Output.U8(2);
             Output.U32(Item.Function->ParameterCount);
             Output.U32(Item.Function->LocalCount);
+            Output.U32(Item.Function->MaxRegisters);
             Output.U32(static_cast<std::uint32_t>(Item.Function->Defaults.size()));
             for (const auto& Default : Item.Function->Defaults) WriteDefault(Output, Default);
-            Output.Blob(Item.Function->Code);
+            Output.U32(static_cast<std::uint32_t>(Item.Function->Code.size()));
+            for (const auto& I : Item.Function->Code) {
+                Output.U8(static_cast<std::uint8_t>(I.Code));
+                Output.U8(I.Flags);
+                Output.U16(I.A);
+                switch (Bytecode::Describe(I.Code).Layout) {
+                case Bytecode::Form::ABC: Output.U16(I.BC.B); Output.U16(I.BC.C); break;
+                case Bytecode::Form::ABx: Output.U32(I.Bx); break;
+                case Bytecode::Form::AsBx: Output.U32(std::bit_cast<std::uint32_t>(I.sBx)); break;
+                }
+            }
+            Output.U32(static_cast<std::uint32_t>(Item.Function->Handlers.size()));
+            for (const auto& H : Item.Function->Handlers) {
+                Output.U32(H.Start); Output.U32(H.End); Output.U32(H.CatchPc); Output.U16(H.CatchLocal);
+            }
             Output.U32(static_cast<std::uint32_t>(Item.Function->ParameterTypes.size()));
             for (const auto& T : Item.Function->ParameterTypes) Output.String(T);
             Output.String(Item.Function->ReturnType); Output.String(Item.Function->RestType);
@@ -230,9 +246,7 @@ CompiledProgram DeserializeProgram(std::span<const std::uint8_t> Bytes, std::siz
     Reader Input(Bytes);
     for (auto Byte : Magic) if (Input.U8() != Byte) Invalid("invalid bytecode magic");
     if (Input.U16() != FormatVersion) Invalid("unsupported bytecode format version");
-    const auto InstructionVersion = Input.U16();
-    if (InstructionVersion < 8 || InstructionVersion > Module::CurrentInstructionVersion)
-        Invalid("unsupported instruction version");
+    if (Input.U16()) Invalid("invalid bytecode reserved field");
     if (Bytes.size() < HeaderSize || Input.U32() != Bytes.size() - HeaderSize)
         Invalid("invalid bytecode payload size");
     const auto SourceBytes = Input.U64();
@@ -252,6 +266,7 @@ CompiledProgram DeserializeProgram(std::span<const std::uint8_t> Bytes, std::siz
             auto Function = std::make_shared<FunctionPrototype>();
             Function->ParameterCount = Input.U32();
             Function->LocalCount = Input.U32();
+            Function->MaxRegisters = Input.U32();
             auto DefaultCount = Input.U32();
             if (Function->ParameterCount > MaxEntries ||
                 Function->LocalCount > MaxEntries ||
@@ -260,9 +275,23 @@ CompiledProgram DeserializeProgram(std::span<const std::uint8_t> Bytes, std::siz
             Function->Defaults.reserve(DefaultCount);
             for (std::uint32_t J = 0; J < DefaultCount; ++J)
                 Function->Defaults.push_back(ReadDefault(Input));
-            auto Code = Input.Blob();
-            if (Code.empty() || Code.size() > 1'048'576) Invalid("invalid bytecode code size");
-            Function->Code.assign(Code.begin(), Code.end());
+            auto Count = Input.U32();
+            if (!Count || Count > 131072) Invalid("invalid instruction count");
+            Reader Code(Input.Raw(std::size_t(Count) * 8));
+            Function->Code.reserve(Count);
+            while (Count--) {
+                Instruction I{static_cast<Op>(Code.U8()), Code.U8(), Code.U16()};
+                switch (Bytecode::Describe(I.Code).Layout) {
+                case Bytecode::Form::ABC: I.BC = {Code.U16(), Code.U16()}; break;
+                case Bytecode::Form::ABx: I.Bx = Code.U32(); break;
+                case Bytecode::Form::AsBx: I.sBx = std::bit_cast<std::int32_t>(Code.U32()); break;
+                }
+                Function->Code.push_back(I);
+            }
+            Count = Input.U32();
+            if (Count > 2 * Function->Code.size()) Invalid("invalid handler count");
+            Reader Regions(Input.Raw(std::size_t(Count) * 14));
+            while (Count--) Function->Handlers.push_back({Regions.U32(), Regions.U32(), Regions.U32(), Regions.U16()});
             auto N = Input.U32();
             if (N != 0 && N != Function->ParameterCount) Invalid("invalid parameter type count");
             while (N--) Function->ParameterTypes.push_back(Input.String());
@@ -321,7 +350,6 @@ CompiledProgram DeserializeProgram(std::span<const std::uint8_t> Bytes, std::siz
     }
     if (!Input.Done()) Invalid("trailing bytecode data");
     ValidateProgram(Result);
-    if (Result.Program->RequiredInstructionVersion() != InstructionVersion) Invalid("incorrect instruction version for bytecode");
     if (!Result.Program->Classes.empty()) Result.Program->SourceIdentity = Module::Fingerprint(SerializeProgram(Result, MaxBytes));
     return Result;
 }

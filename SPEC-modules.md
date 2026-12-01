@@ -50,7 +50,7 @@ CLI 按列表顺序搜索裸名 Native 模块，再按同样顺序搜索 Feather
 
 `vm.GetArgumentCount()` 返回当前 Feather 调用帧的实参数量。用 `vm.GetArgument(index)` 按零基索引读取调用时的值。多传的实参和显式传入的 `null` 都计入。默认值只填入命名形参。重新给形参赋值时，原实参仍可通过 `GetArgument` 读取。
 
-VM 在装载函数时分析字节码中的形参写入。只读形参直接作为原始实参视图，实参数量单独记录；可能写形参或收到额外实参的调用保留副本。调试器改写只读形参前也会保存原值。
+VM 在装载函数时分析寄存器目的操作数、异常绑定和形参取址。只读形参直接作为原始实参视图，实参数量单独记录；可能写形参或收到额外实参的调用保留副本。调试器改写只读形参前也会保存原值。
 
 索引必须是范围内的整数，接受 number 和 byte。参数错误、索引越界或宿主在没有活动脚本帧时调用，均返回 Error。嵌套函数读取自己的实参。实例方法帧的第一个实参为接收者。匿名函数按普通函数规则接收实参。
 
@@ -98,7 +98,7 @@ var listener = delegate.Create(Report, owner, ": finished");
 
 主模块由 `Vm(primaryProgram)` 建立，调用 `Run(index)`、`GetGlobal` 和 `SetGlobal` 的既有入口，诊断中的模块 ID 为空。新增模块由宿主选择非空 UTF-8 逻辑 ID，调用 `CompiledProgram::LoadInto(vm, id)`。一个 ID 在一台 VM 中只有一个实例；标准 v6 程序编码相同（忽略源码大小字段）的编译模块再次装载复用该实例，即使宿主重新反序列化得到新的 C++ 对象也一样。手工调用 `Vm::LoadModule` 而未提供字节身份时，按源程序对象身份复用。尝试用不同内容占用同一 ID 则拒绝。同一源码在不同 ID 下可建立两个独立实例。
 
-每个实例保存自己的只读代码副本、函数对象、全局表、导出名集合及初始化状态。`Const`、`GetGlobal` 和 `SetGlobal` 从当前函数所属实例读取；模块间脚本函数调用沿用同一 VM 的值栈、GC 与指令预算。`RunModule(id, index, args)` 是宿主调用新模块函数的入口。宿主可以用 `SetModuleGlobal` 注入该模块需要的 native 值；主模块与其他模块的全局名不会自动互通。
+每个实例保存自己的只读代码副本、函数对象、全局表、导出名集合及初始化状态。`LoadConst`、`GetGlobal` 和 `SetGlobal` 从当前函数所属实例读取；模块间脚本函数调用沿用同一 VM 的寄存器窗口、GC 与指令预算。`RunModule(id, index, args)` 是宿主调用新模块函数的入口。宿主可以用 `SetModuleGlobal` 注入该模块需要的 native 值；主模块与其他模块的全局名不会自动互通。
 
 ### `export` 与导入
 
