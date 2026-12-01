@@ -104,14 +104,24 @@ if get_option('debugger')
   FeatherCliArguments += '-DFEATHER_CLI_DEBUGGER=1'
 endif
 
-FeatherCli = executable('feather', FeatherCliSources,
+PgoLinkArgs = []
+if get_option('msvc_pgo') != 'off'
+  assert(meson.get_compiler('cpp').get_id() == 'msvc' and get_option('b_lto'),
+    'MSVC PGO requires cl.exe and b_lto=true')
+  # LINK derives a separate PGD from each executable's output filename.
+  PgoLinkArgs = get_option('msvc_pgo') == 'generate' ? ['/GENPROFILE'] : ['/USEPROFILE']
+endif
+
+FeatherCli = executable('feather', FeatherCliSources, link_args : PgoLinkArgs,
   cpp_args : FeatherCliArguments,
   dependencies : [FeatherBundledDependency, NativeLoaderSystemDependency] + SocketSystemDependencies,
   install : true)
 FeatherCompilerCli = executable('featherc', 'src/Cli/CompilerMain.cpp',
   'src/Cli/File.cpp', 'src/Cli/NativeModules.cpp', cpp_args : '-DFEATHER_CLI_SOURCE_LOADER=1',
+  link_args : PgoLinkArgs,
   dependencies : [FeatherDependency, NativeLoaderSystemDependency], install : true)
 FeatherVmCli = executable('feathervm', FeatherVmCliSources,
+  link_args : PgoLinkArgs,
   dependencies : [FeatherDependency, NativeLoaderSystemDependency],
   install : true)
 

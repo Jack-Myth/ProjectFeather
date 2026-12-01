@@ -1,3 +1,6 @@
+option('msvc_pgo', type : 'combo', choices : ['off', 'generate', 'use'], value : 'off',
+  description : 'MSVC profile stage for the trained CLI and benchmark executables')
+
 option(
   'debugger',
   type : 'boolean',
