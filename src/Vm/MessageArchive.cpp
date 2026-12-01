@@ -26,7 +26,8 @@ public:
             if (!Objects[I].IsScriptObject()) continue;
             const auto* Object = Objects[I].AsScriptObject();
             for (const auto& Data : Object->Slots) Track(Source, Vm::ExportValue(Data));
-            for (const auto& [_, Data] : Object->Members) Track(Source, Vm::ExportValue(Data));
+            if (Object->Members)
+                for (const auto& [_, Data] : *Object->Members) Track(Source, Vm::ExportValue(Data));
             if (Object->Elements) for (auto Element : *Object->Elements) Track(Source, Vm::ExportValue(Element));
         }
 
@@ -51,8 +52,8 @@ public:
                     WriteValue(Source, Vm::ExportValue(Object->Slots[Slot]));
                 }
             } else {
-                WriteCount(Object->Members.size());
-                for (const auto& [Key, Data] : Object->Members) {
+                WriteCount(Object->Members->size());
+                for (const auto& [Key, Data] : *Object->Members) {
                     WriteValue(Source, Key.Type == ValueType::String ? Value::String(Key.Text)
                                                                    : Value::Number(Key.Number));
                     WriteValue(Source, Vm::ExportValue(Data));

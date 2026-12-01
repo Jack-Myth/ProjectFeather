@@ -8,6 +8,7 @@ namespace Feather {
 
 struct VmString {
     std::shared_ptr<const std::string> Text;
+    const std::size_t Hash = std::hash<std::string_view>{}(*Text);
     bool Marked = false;
 };
 

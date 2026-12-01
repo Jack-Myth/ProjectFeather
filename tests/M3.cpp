@@ -95,10 +95,16 @@ void NativeVisibilityAndBoundaries() {
     Machine.RegisterNativeObject(Native);
     for (int I = 0; I < 64; ++I) Machine.RegisterNativeObject(std::make_shared<HostNative>());
     auto Script = Machine.CreateScriptObject();
-    Native->SetGcVisibleMember("held", Value::FromScript(Script));
+    auto Borrowed = Value::FromScript(Script);
+    Native->SetGcVisibleMember("held", Borrowed);
     Check(Machine.CollectGarbage() == 0, "registered NativeObject member should retain");
     Native->RemoveGcVisibleMember("held");
     Check(Machine.CollectGarbage() == 1, "cleared native member should release");
+    auto Next = Machine.AddToRoot(Value::FromScript(Machine.CreateScriptObject()));
+    Reject([&] { Machine.ValidateOwnedValue(Borrowed); }, "host validation accepted a collected object");
+    Native->SetGcVisibleMember("stale", Borrowed);
+    Reject([&] { Machine.CollectGarbage(); }, "native GC member retained a collected object");
+    Native->RemoveGcVisibleMember("stale");
 
     auto Foreign = std::make_unique<Vm>(Program());
     auto ForeignScript = Foreign->CreateScriptObject();

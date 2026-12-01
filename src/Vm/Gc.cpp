@@ -63,14 +63,16 @@ std::size_t Vm::CollectGarbageImpl() {
     std::pmr::unordered_set<NativeObject*> SeenNative(&Scratch);
     SeenNative.reserve(std::min<std::size_t>(64, ConstantValues.size() + Globals.size()));
     auto MarkScript = [&](ScriptObject* Input) {
-        if (!ScriptObjects.contains(Input))
-            throw std::invalid_argument("foreign or stale ScriptObject in GC graph");
+        if (Input->Owner != this) throw std::invalid_argument("foreign ScriptObject in GC graph");
         if (!Input->Marked) { Input->Marked = true; ScriptWork.push_back(Input); }
     };
     auto MarkPublic = [&](const Value& Input) {
         if (Input.GetType() != ValueType::Object) return;
-        if (Input.IsScriptObject()) MarkScript(Input.AsScriptObject());
-        else {
+        if (Input.IsScriptObject()) {
+            auto* Script = Input.AsScriptObject();
+            if (!OwnsScript(Input)) throw std::invalid_argument("foreign or stale ScriptObject in GC graph");
+            MarkScript(Script);
+        } else {
             const auto& Native = Input.AsNativeObject();
             if (SeenNative.insert(Native.get()).second) NativeWork.push_back(Native);
         }
@@ -87,6 +89,8 @@ std::size_t Vm::CollectGarbageImpl() {
     for (auto Builtin : {BuiltinImport, BuiltinGetType, BuiltinArray, BuiltinByteBuffer, BuiltinVmModule})
         MarkValue(Builtin);
     for (const auto& Entry : ConstantValues) MarkValue(Entry);
+    for (const auto& [_, Layout] : ClassLayouts)
+        for (auto Default : Layout.Defaults) MarkValue(Default);
     for (const auto& [_, Entry] : Globals) MarkValue(Entry);
     for (const auto& [_, Instance] : LoadedModules) {
         for (const auto& Entry : Instance->ConstantValues) MarkValue(Entry);
@@ -97,18 +101,24 @@ std::size_t Vm::CollectGarbageImpl() {
     for (const auto& [_, Entry] : HostRoots) MarkPublic(Entry);
     if (ActiveExecution) {
         const auto& Frames = ActiveExecution->Frames;
-        auto ActiveSlots = std::span(ActiveExecution->Values).first(Frames.empty() ? 0 : Frames.back().Extent);
-        for (const auto& Entry : ActiveSlots) MarkValue(Entry);
         for (const auto& Entry : ActiveExecution->CallArguments) MarkValue(Entry);
-        for (auto& Current : ActiveExecution->Frames) {
-            MarkValue(Current.SetterInput);
-            // Borrowed functions were marked through their constant tables.
-            if (!Current.FunctionPtr->Rooted) {
-                if (!Current.OwnedFunction)
-                    Current.OwnedFunction = NativeHeap.at(Current.FunctionPtr).Object;
-                MarkPublic(Value::FromObject(Current.OwnedFunction));
+        // A call consumes its caller's temporary suffix. Only the prefix below
+        // the call window remains live until return, including across nested GC.
+        for (std::size_t I = 0; I < Frames.size(); ++I) {
+            auto& Current = ActiveExecution->Frames[I];
+            const auto End = I + 1 < Frames.size() ? Frames[I + 1].ReturnBase() : Current.Extent();
+            for (auto Slot = Current.LocalsBase; Slot < End; ++Slot)
+                MarkValue(ActiveExecution->Values[Slot]);
+            if (Current.Flags & Frame::HasSetterInput) MarkValue(Current.Cold->SetterInput);
+            if (!Current.Runtime->Rooted) {
+                if (!(Current.Flags & Frame::HasOwnedFunction)) {
+                    Current.EnsureExtras().OwnedFunction = NativeHeap.at(Current.Runtime->Function).Object;
+                    Current.Flags |= Frame::HasOwnedFunction;
+                }
+                MarkPublic(Value::FromObject(Current.Cold->OwnedFunction));
             }
-            for (const auto& Entry : Current.Arguments) MarkValue(Entry);
+            if (Current.Flags & Frame::HasArguments)
+                for (const auto& Entry : Current.Cold->Arguments) MarkValue(Entry);
         }
     }
     for (const auto& Entry : NativeRegistry) {
@@ -122,7 +132,7 @@ std::size_t Vm::CollectGarbageImpl() {
         while (!ScriptWork.empty()) {
             auto Script = ScriptWork.back(); ScriptWork.pop_back();
             for (const auto& Entry : Script->Slots) MarkValue(Entry);
-            for (const auto& [_, Entry] : Script->Members) MarkValue(Entry);
+            if (Script->Members) for (const auto& [_, Entry] : *Script->Members) MarkValue(Entry);
             if (Script->Elements) for (auto Entry : *Script->Elements) MarkValue(Entry);
         }
         while (!NativeWork.empty()) {
@@ -130,7 +140,9 @@ std::size_t Vm::CollectGarbageImpl() {
             if (auto* F = FunctionObject::FromObject(Native.get())) {
                 if (F->GetOwner() != Program && !ModuleByProgram.contains(F->GetOwner().get()))
                     throw std::invalid_argument("foreign function in GC graph");
-                for (const auto& Site : F->Runtime.MethodCache) MarkValue(Site.NativeTarget);
+                for (const auto& Site : F->Runtime.MethodCache)
+                    for (const auto& Entry : Site.Entries)
+                        if (Entry.Receiver) MarkValue(Entry.Target);
             }
             for (const auto& [_, Entry] : Native->GcVisibleMembers) MarkPublic(Entry);
         }
@@ -139,11 +151,7 @@ std::size_t Vm::CollectGarbageImpl() {
     std::erase_if(NativeHeap, [](const auto& Entry) { return !Entry.second.Marked; });
     std::erase_if(NativeRegistry, [](const auto& Entry) { return Entry.expired(); });
     auto Before = ScriptHeap.size();
-    std::erase_if(ScriptHeap, [&](const auto& Entry) {
-        if (Entry->Marked) return false;
-        ScriptObjects.erase(Entry.get());
-        return true;
-    });
+    std::erase_if(ScriptHeap, [](const auto& Entry) { return !Entry->Marked; });
     auto Collected = Before - ScriptHeap.size();
     ++CollectionCount;
     TotalCollectedScriptObjects += Collected;
@@ -159,11 +167,11 @@ GcStatistics Vm::GetGcStatistics() const {
             Result.EstimatedScriptBytes += sizeof(*Script->Elements) + Script->Elements->capacity() * sizeof(VmValue);
         if (Script->Shape) {
             Result.ScriptMemberCount += Script->Slots.size();
-            Result.EstimatedScriptBytes += Script->Slots.capacity() * sizeof(VmValue);
-        } else {
-            Result.ScriptMemberCount += Script->Members.size();
-            Result.EstimatedScriptBytes += Script->Members.bucket_count() * sizeof(void*);
-            for (const auto& [Key, _] : Script->Members)
+            if (Script->ExtraSlots) Result.EstimatedScriptBytes += Script->SlotCapacity * sizeof(VmValue);
+        } else if (Script->Members) {
+            Result.ScriptMemberCount += Script->Members->size();
+            Result.EstimatedScriptBytes += sizeof(*Script->Members) + Script->Members->bucket_count() * sizeof(void*);
+            for (const auto& [Key, _] : *Script->Members)
                 Result.EstimatedScriptBytes += sizeof(Key) + sizeof(VmValue) + 2 * sizeof(void*) + Key.Text.capacity();
         }
     }

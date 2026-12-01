@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <limits>
 #include <optional>
@@ -78,6 +79,7 @@ public:
     static Value Error(std::string Message);
     static Value String(std::string Input);
     static Value FromObject(std::shared_ptr<NativeObject> Input);
+    // Borrow a live VM object. Use a RootHandle to retain it across collection.
     static Value FromScript(ScriptObject* Input);
 
     ValueType GetType() const { return Type; }
@@ -110,7 +112,10 @@ private:
         std::uint8_t ByteValue;
         std::shared_ptr<const std::string> Text;
         std::shared_ptr<NativeObject> Reference;
-        ScriptObject* Script;
+        struct {
+            ScriptObject* Pointer;
+            std::size_t AllocationId;
+        } Script;
         Storage() {}
         ~Storage() {}
     } Data;
@@ -216,7 +221,11 @@ private:
     friend class VmDebugContext;
     friend class MessageValueArchive;
     friend struct ObjectShape;
+    friend class Value;
     explicit ScriptObject(Vm* Owner);
+    ScriptObject(const ScriptObject&) = delete;
+    ScriptObject& operator=(const ScriptObject&) = delete;
+    void ResizeSlots(std::size_t Count);
     void TransitionToDictionary();
     struct Key {
         ValueType Type;
@@ -224,11 +233,13 @@ private:
         double Number = 0;
         bool operator==(const Key& Other) const;
         bool operator==(std::string_view Other) const { return Type == ValueType::String && Text == Other; }
+        bool operator==(const VmString& Other) const;
     };
     struct KeyHash {
         using is_transparent = void;
         std::size_t operator()(const Key& Input) const;
         std::size_t operator()(std::string_view Text) const;
+        std::size_t operator()(const VmString& Input) const;
     };
     // Lookup borrows the key's text. Only dictionary and shape entries own a copy.
     struct LookupKey {
@@ -245,12 +256,17 @@ private:
     std::optional<VmValue> GetFieldValue(const LookupKey& Key) const;
     VmValue SetFieldValue(const LookupKey& Key, VmValue Input);
     Vm* Owner;
+    std::size_t AllocationId;
     std::shared_ptr<const Module> ClassModule;
     std::uint32_t ClassIndex = 0;
     ObjectShape* Shape = nullptr;
     bool Marked = false;
-    std::vector<VmValue> Slots;
-    std::unordered_map<Key, VmValue, KeyHash, std::equal_to<>> Members;
+    VmValue InlineSlots[7];
+    std::span<VmValue> Slots{InlineSlots, 0};
+    std::unique_ptr<VmValue[]> ExtraSlots;
+    std::size_t SlotCapacity = std::size(InlineSlots);
+    using MemberMap = std::unordered_map<Key, VmValue, KeyHash, std::equal_to<>>;
+    std::unique_ptr<MemberMap> Members;
     std::unique_ptr<std::vector<VmValue>> Elements;
 };
 
@@ -383,7 +399,7 @@ enum class Op : std::uint8_t {
     JumpIfFalse, JumpIfTrue, BranchLess, BranchLessConst, BranchEqual, BranchNotEqual,
     NewObject, NewInstance, GetField, SetField, GetIndex, SetIndex, ResolveMethod, Call,
     CallMethod, MethodRef, ClassValue, Return, LocalRef, ReadRef, WriteRef, CheckType,
-    MakeCallback, ForeignFunction, FfiBind, Throw, MakeError, IncrementBranchLessConst, GetIndexOffset, MinAssign
+    MakeCallback, ForeignFunction, FfiBind, Throw, MakeError, IncrementBranchLessConst, GetIndexOffset, MinAssign, ReturnNull
 };
 
 struct Instruction {
@@ -576,8 +592,9 @@ private:
     friend class VmDebugContext;
     friend class MessageValueArchive;
     ScriptObject* AllocateScriptObject();
-    VmNativeBox* BoxNative(const std::shared_ptr<NativeObject>& Native);
-    std::vector<VmValue> BindConstants(const std::shared_ptr<Module>& Owner, bool Rooted);
+    VmValue BoxString(std::shared_ptr<const std::string> Text);
+    VmNativeBox* BoxNative(const std::shared_ptr<NativeObject>& Native, ModuleInstance* Instance = nullptr);
+    void BindConstants(const std::shared_ptr<Module>& Owner, bool Rooted, ModuleInstance* Instance = nullptr);
     void MaybeCollectGarbage() {
         if (CollectionPending)
             CollectGarbageIfSafe();
@@ -587,7 +604,7 @@ private:
     void UpdateCollectionThresholds();
     void RemoveFromRoot(std::uint64_t Token);
     void RegisterNativeObjectType(std::shared_ptr<NativeObjectType> Input);
-    bool OwnsScript(ScriptObject* Input) const;
+    bool OwnsScript(const Value& Input) const;
     Value EvaluateDebugExpression(ExecutionState& PausedExecution, std::size_t FrameId,
                                   const std::shared_ptr<Module>& EvaluationProgram,
                                   std::uint32_t FunctionConstant,
@@ -605,10 +622,13 @@ private:
     std::shared_ptr<Module> SourceProgram;
     std::vector<VmValue> ConstantValues;
     std::vector<std::unique_ptr<ObjectShape>> Shapes;
-    std::map<std::pair<std::shared_ptr<Module>, std::uint32_t>, std::unique_ptr<ObjectShape>> ClassShapes;
+    struct ClassLayout {
+        std::unique_ptr<ObjectShape> Shape;
+        std::vector<VmValue> Defaults;
+    };
+    std::map<std::pair<std::shared_ptr<Module>, std::uint32_t>, ClassLayout> ClassLayouts;
     ObjectShape* RootShape = nullptr;
     std::vector<std::unique_ptr<ScriptObject>> ScriptHeap;
-    std::unordered_set<ScriptObject*> ScriptObjects;
     std::vector<std::unique_ptr<VmString>> StringHeap;
     std::unordered_map<const NativeObject*, VmNativeBox> NativeHeap;
     std::size_t NextWrapperSweep = 1024;

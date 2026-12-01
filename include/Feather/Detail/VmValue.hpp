@@ -9,8 +9,10 @@ enum class ValueType;
 class ScriptObject;
 class NativeObject;
 struct VmString;
+struct FunctionRuntime;
 struct VmNativeBox {
     std::shared_ptr<NativeObject> Object;
+    const FunctionRuntime* Script = nullptr;
     bool Marked = false;
 };
 

@@ -160,7 +160,7 @@ C++ 宿主通过 `Value::FromObject(std::shared_ptr<NativeObject>)` 传入原生
 
 公开操作码在 [Runtime.hpp](include/Feather/Runtime.hpp) 中顺序定义，各操作数的格式、用途与允许的标志见 [指令描述表](src/Bytecode/Instruction.hpp)。算术、比较和成员读取从源寄存器取值，成功后写入目的寄存器。成员赋值返回 setter 的实际结果。普通跳转使用 32 位有符号位移，融合比较分支使用 16 位有符号位移，均相对于下一条指令。远距离条件边使用反向条件跳过一条长跳转。
 
-编译器在函数内预先分配局部槽，按词法范围绑定名称，在局部槽之后分配临时寄存器。接收者、键和实参按源码顺序求值。点调用先执行 ResolveMethod，再计算显式实参。Clear 将指定的临时寄存器区间释放为 null。
+编译器在函数内预先分配局部槽，按词法范围绑定名称，在局部槽之后分配临时寄存器。接收者、键和实参按源码顺序求值。点调用先执行 ResolveMethod，再计算显式实参。Clear 将指定的临时寄存器区间释放为 null。空返回使用无操作数的 ReturnNull，直接返回 null。
 
 计数循环先检查入口条件，短回边可用 `IncrementBranchLessConst A, K, delta` 将 A 加一、按 number 写回，并在结果小于常量 K 时跳转。`GetIndexOffset A, B, C` 将 flags 解释为有符号 8 位偏移，用 C 的数值加偏移读取 B 的成员。`MinAssign A, B` 仅在 B 严格小于 A 时复制 B，保留所选值的类型及有符号零。相等分支的 ReleaseA、ReleaseB 标志在比较完成后清空指定临时寄存器中的字符串或对象引用，标量保留原值。SetField、SetIndex 的 Discard 标志丢弃成功结果，保留输入寄存器并传播 setter 错误。
 

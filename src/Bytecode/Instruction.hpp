@@ -63,6 +63,7 @@ inline constexpr Descriptor Instructions[] = {
     {Form::ABC, Role::Destination, Role::Numeric, Role::ShortJump, 0, Flow::Branch}, // IncrementBranchLessConst
     {Form::ABC, Role::Destination, Role::Register, Role::Register, UINT8_MAX, Flow::Next}, // GetIndexOffset
     {Form::ABC, Role::Destination, Role::Register, Role::Zero, 0, Flow::Next}, // MinAssign
+    {Form::ABC, Role::Zero, Role::Zero, Role::Zero, 0, Flow::Exit}, // ReturnNull
 };
 inline const Descriptor& Describe(Op Code) {
     const auto Index = static_cast<unsigned>(Code);

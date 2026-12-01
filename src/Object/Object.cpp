@@ -41,15 +41,29 @@ void NativeObject::RemoveGcVisibleMember(const std::string& Name) {
 }
 
 ScriptObject::ScriptObject(Vm* InputOwner)
-    : Owner(InputOwner), Shape(InputOwner ? InputOwner->RootShape : nullptr) {}
+    : Owner(InputOwner), AllocationId(InputOwner->TotalAllocatedScriptObjects),
+      Shape(InputOwner->RootShape) {}
+
+void ScriptObject::ResizeSlots(std::size_t Count) {
+    if (Count > SlotCapacity) {
+        const auto Capacity = std::max(Count, Slots.size() * 2);
+        auto Storage = std::make_unique<VmValue[]>(Capacity);
+        std::copy(Slots.begin(), Slots.end(), Storage.get());
+        ExtraSlots = std::move(Storage);
+        SlotCapacity = Capacity;
+    }
+    Slots = {ExtraSlots ? ExtraSlots.get() : InlineSlots, Count};
+}
 
 void ScriptObject::TransitionToDictionary() {
-    if (!Shape) return;
-    for (const auto& [FieldKey, Slot] : Shape->FieldSlots) {
-        Members.emplace(FieldKey, std::move(Slots[Slot]));
-    }
-    Slots.clear();
-    Slots.shrink_to_fit();
+    auto Dictionary = std::make_unique<MemberMap>();
+    Dictionary->reserve(Slots.size() + 1);
+    for (const auto& [FieldKey, Slot] : Shape->FieldSlots)
+        Dictionary->emplace(FieldKey, Slots[Slot]);
+    Members = std::move(Dictionary);
+    Slots = {InlineSlots, 0};
+    ExtraSlots.reset();
+    SlotCapacity = std::size(InlineSlots);
     Shape = nullptr;
 }
 
@@ -58,7 +72,13 @@ bool ScriptObject::Key::operator==(const Key& Other) const {
     return Type == ValueType::String ? Text == Other.Text : Number == Other.Number;
 }
 std::size_t ScriptObject::KeyHash::operator()(std::string_view Text) const {
-    return std::hash<std::string_view>{}(Text) ^ 0x517cc1b727220a95ULL;
+    return std::hash<std::string_view>{}(Text);
+}
+bool ScriptObject::Key::operator==(const VmString& Other) const {
+    return *this == std::string_view(*Other.Text);
+}
+std::size_t ScriptObject::KeyHash::operator()(const VmString& Input) const {
+    return Input.Hash;
 }
 std::size_t ScriptObject::KeyHash::operator()(const Key& Input) const {
     if (Input.Type == ValueType::String)
@@ -107,14 +127,14 @@ std::optional<VmValue> ScriptObject::GetFieldValue(const LookupKey& Input) const
         return Slots[Found->second];
     }
     if (Input.Type == ValueType::String) {
-        auto Found = Members.find(Input.Text);
-        if (Found == Members.end()) return std::nullopt;
+        auto Found = Members->find(Input.Text);
+        if (Found == Members->end()) return std::nullopt;
         return Found->second;
     }
     auto Key = Input.ToKey();
     if (!Key) return std::nullopt;
-    auto Found = Members.find(*Key);
-    if (Found == Members.end()) return std::nullopt;
+    auto Found = Members->find(*Key);
+    if (Found == Members->end()) return std::nullopt;
     return Found->second;
 }
 Value ScriptObject::SetRaw(const Value& InputKey, const Value& Input) {
@@ -155,15 +175,16 @@ VmValue ScriptObject::SetFieldValue(const LookupKey& InputKey, VmValue Input) {
             }
         }
         if (const auto Next = Shape->Transitions.find(*Key); Next != Shape->Transitions.end()) {
+            ResizeSlots(Slots.size() + 1);
+            Slots.back() = Input;
             Shape = Next->second;
-            Slots.push_back(Input);
             return Input;
         }
         if (!Owner || Shape->FieldSlots.size() >= ObjectShape::MaxFields ||
             Shape->Transitions.size() >= ObjectShape::MaxTransitions ||
             Owner->Shapes.size() >= ObjectShape::MaxVmShapes) {
             TransitionToDictionary();
-            Members.insert_or_assign(std::move(*Key), Input);
+            Members->emplace(std::move(*Key), Input);
             return Input;
         }
         auto NewShape = std::make_unique<ObjectShape>();
@@ -173,13 +194,20 @@ VmValue ScriptObject::SetFieldValue(const LookupKey& InputKey, VmValue Input) {
         auto* NextShape = NewShape.get();
         Owner->Shapes.push_back(std::move(NewShape));
         Shape->Transitions.emplace(std::move(*Key), NextShape);
+        ResizeSlots(Slots.size() + 1);
+        Slots.back() = Input;
         Shape = NextShape;
-        Slots.push_back(Input);
         return Input;
+    }
+    if (InputKey.Type == ValueType::String) {
+        if (auto Found = Members->find(InputKey.Text); Found != Members->end()) {
+            Found->second = Input;
+            return Input;
+        }
     }
     auto Key = InputKey.ToKey();
     if (!Key) return Owner->ImportValue(Value::Error("invalid ScriptObject key"));
-    Members.insert_or_assign(std::move(*Key), Input);
+    Members->insert_or_assign(std::move(*Key), Input);
     return Input;
 }
 

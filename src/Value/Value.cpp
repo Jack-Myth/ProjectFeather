@@ -106,7 +106,7 @@ Value Value::FromScript(ScriptObject* Input) {
     if (!Input) throw std::invalid_argument("null ScriptObject reference");
     Value Result(ValueType::Object);
     Result.ScriptReference = true;
-    Result.Data.Script = Input;
+    Result.Data.Script = {Input, Input->AllocationId};
     return Result;
 }
 bool Value::AsBool() const {
@@ -124,7 +124,7 @@ const std::string& Value::AsString() const {
 }
 Object* Value::AsObject() const {
     if (Type != ValueType::Object) throw std::logic_error("value is not object");
-    return ScriptReference ? static_cast<Object*>(Data.Script) : Data.Reference.get();
+    return ScriptReference ? static_cast<Object*>(Data.Script.Pointer) : Data.Reference.get();
 }
 ObjectType Value::GetObjectType() const { return AsObject()->GetObjectType(); }
 bool Value::IsError() const {
@@ -133,7 +133,7 @@ bool Value::IsError() const {
 ScriptObject* Value::AsScriptObject() const {
     if (Type != ValueType::Object || !ScriptReference)
         throw std::logic_error("value is not ScriptObject");
-    return Data.Script;
+    return Data.Script.Pointer;
 }
 const std::shared_ptr<NativeObject>& Value::AsNativeObject() const {
     if (Type != ValueType::Object || ScriptReference)

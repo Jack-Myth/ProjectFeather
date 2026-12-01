@@ -1,0 +1,324 @@
+import io from "stdio";
+import time;
+import text;
+
+def Fib(n: number): number {
+    if (n < 2) {
+        return n;
+    }
+    return Fib(n - 1) + Fib(n - 2);
+}
+
+def FibRecursive(): number {
+    return Fib(26);
+}
+
+def Tak(x: number, y: number, z: number): number {
+    if (y < x) {
+        return Tak(Tak(x - 1, y, z), Tak(y - 1, z, x), Tak(z - 1, x, y));
+    }
+    return z;
+}
+
+def TakWorkload(): number {
+    return Tak(18, 12, 6);
+}
+
+class Node {
+    var left: Node;
+    var right: Node;
+    var val: number;
+}
+
+def BuildTree(depth: number, val: number): Node {
+    var node = Node();
+    node.val = val;
+    if (0 < depth) {
+        node.left = BuildTree(depth - 1, val * 2);
+        node.right = BuildTree(depth - 1, val * 2 + 1);
+    }
+    return node;
+}
+
+def TreeSum(node: Node): number {
+    if (node.left == null) {
+        return node.val;
+    }
+    return node.val + TreeSum(node.left) + TreeSum(node.right);
+}
+
+def BinaryTrees(): number {
+    var total = 0;
+    var seed = 1;
+    while (seed < 3) {
+        total = total + TreeSum(BuildTree(12, seed));
+        seed = seed + 1;
+    }
+    return total;
+}
+
+class Body {
+    var x: number;
+    var y: number;
+    var z: number;
+    var vx: number;
+    var vy: number;
+    var vz: number;
+    var mass: number;
+}
+
+def MakeBody(x: number, y: number, z: number, vx: number, vy: number, vz: number, mass: number): Body {
+    var b = Body();
+    b.x = x;
+    b.y = y;
+    b.z = z;
+    b.vx = vx;
+    b.vy = vy;
+    b.vz = vz;
+    b.mass = mass;
+    return b;
+}
+
+// Five Newton steps from 1 for the inner planets' range of separations.
+def Sqrt(x: number): number {
+    var r = 1.0;
+    var i = 0;
+    while (i < 5) {
+        r = 0.5 * (r + x / r);
+        i = i + 1;
+    }
+    return r;
+}
+
+// Round a signed coordinate to the nearest 1/100000 in offset integer units.
+def Quantize(x: number): number {
+    var scaled = (x + 4) * 100000 + 0.5;
+    var result = 0;
+    var bit = 524288;
+    while (0.5 < bit) {
+        if ((scaled < result + bit) == false) {
+            result = result + bit;
+        }
+        bit = bit * 0.5;
+    }
+    return result;
+}
+
+def Nbody(): number {
+    // Sun and four inner planets. AU, solar masses and G = 1.
+    var bodies = array();
+    bodies.Add(MakeBody(0, 0, 0, 0, 0, 0, 1));
+    bodies.Add(MakeBody(0.39, 0, 0.01, 0, 1.60, 0.02, 0.000000166));
+    bodies.Add(MakeBody(0, 0.72, 0.02, -1.18, 0, 0.01, 0.00000245));
+    bodies.Add(MakeBody(-1, 0, 0, 0, -1, 0, 0.00000300));
+    bodies.Add(MakeBody(0, -1.52, 0.03, 0.81, 0, -0.01, 0.000000323));
+    var step = 0;
+    while (step < 2000) {
+        var i = 0;
+        while (i < 5) {
+            var a = bodies[i] as Body;
+            var j = i + 1;
+            while (j < 5) {
+                var b = bodies[j] as Body;
+                var dx = a.x - b.x;
+                var dy = a.y - b.y;
+                var dz = a.z - b.z;
+                var d2 = dx * dx + dy * dy + dz * dz;
+                var factor = 0.001 / (d2 * Sqrt(d2));
+                var pullA = b.mass * factor;
+                var pullB = a.mass * factor;
+                a.vx = a.vx - dx * pullA;
+                b.vx = b.vx + dx * pullB;
+                a.vy = a.vy - dy * pullA;
+                b.vy = b.vy + dy * pullB;
+                a.vz = a.vz - dz * pullA;
+                b.vz = b.vz + dz * pullB;
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+        i = 0;
+        while (i < 5) {
+            var b = bodies[i] as Body;
+            b.x = b.x + 0.001 * b.vx;
+            b.y = b.y + 0.001 * b.vy;
+            b.z = b.z + 0.001 * b.vz;
+            i = i + 1;
+        }
+        step = step + 1;
+    }
+    var checksum = 0;
+    var i = 0;
+    while (i < 5) {
+        var b = bodies[i] as Body;
+        var pos = Quantize(b.x) + 3 * Quantize(b.y) + 5 * Quantize(b.z);
+        var vel = Quantize(b.vx) + 7 * Quantize(b.vy) + 11 * Quantize(b.vz);
+        checksum = checksum + (i + 1) * (pos + 13 * vel);
+        i = i + 1;
+    }
+    return checksum;
+}
+
+def Sieve(): number {
+    var prime = array();
+    var i = 0;
+    while (i < 50001) {
+        prime.Add(true);
+        i = i + 1;
+    }
+    var p = 2;
+    while (p * p < 50001) {
+        if (prime[p]) {
+            var multiple = p * p;
+            while (multiple < 50001) {
+                prime[multiple] = false;
+                multiple = multiple + p;
+            }
+        }
+        p = p + 1;
+    }
+    var total = 0;
+    i = 2;
+    while (i < 50001) {
+        if (prime[i]) {
+            total = total + i;
+        }
+        i = i + 1;
+    }
+    return total;
+}
+
+interface Scorable {
+    def Advance(): void;
+    def Score(): number;
+}
+
+class Shape {
+    var size: number = 1;
+}
+
+class Circle extend Shape implement Scorable {
+    def Advance(): void {
+        this.size = this.size + 1;
+    }
+
+    def Score(): number {
+        return this.size * 2;
+    }
+}
+
+class Rect extend Shape implement Scorable {
+    def Advance(): void {
+        this.size = this.size + 2;
+    }
+
+    def Score(): number {
+        return this.size * 3;
+    }
+}
+
+class Triangle extend Shape implement Scorable {
+    def Advance(): void {
+        this.size = this.size + 3;
+    }
+
+    def Score(): number {
+        return this.size * 4;
+    }
+}
+
+class Rhombus extend Shape implement Scorable {
+    def Advance(): void {
+        this.size = this.size + 4;
+    }
+
+    def Score(): number {
+        return this.size * 5;
+    }
+}
+
+def PolyDispatch(): number {
+    var items = array();
+    var group = 0;
+    while (group < 64) {
+        items.Add(Circle());
+        items.Add(Rect());
+        items.Add(Triangle());
+        items.Add(Rhombus());
+        group = group + 1;
+    }
+    var total = 0;
+    var frame = 0;
+    while (frame < 128) {
+        var i = 0;
+        while (i < 256) {
+            var shape = items[i] as Scorable;
+            shape.Advance();
+            total = total + shape.Score();
+            i = i + 1;
+        }
+        frame = frame + 1;
+    }
+    return total;
+}
+
+def StringDict(): number {
+    var suffixes = array();
+    var counts = object();
+    var hi = 0;
+    while (hi < 16) {
+        var a = text.Slice("0123456789abcdef", hi, 1);
+        var lo = 0;
+        while (lo < 16) {
+            var suffix = a + text.Slice("0123456789abcdef", lo, 1);
+            suffixes.Add(suffix);
+            counts["k_" + suffix] = hi * 16 + lo;
+            lo = lo + 1;
+        }
+        hi = hi + 1;
+    }
+    var total = 0;
+    var index = 0;
+    var op = 0;
+    while (op < 16384) {
+        var key = "k_" + (suffixes[index] as string);
+        var value = (counts[key] as number) + 1;
+        counts[key] = value;
+        total = total + value;
+        index = index + 73;
+        if (255 < index) {
+            index = index - 256;
+        }
+        op = op + 1;
+    }
+    return total;
+}
+
+def Measure(name: string, run: ()->number) {
+    var start = time.Monotonic();
+    var r1 = run();
+    var r2 = run();
+    var r3 = run();
+    var r4 = run();
+    var elapsed = time.Monotonic() - start;
+    io.Console.PrintLine(name);
+    io.Console.PrintLine(elapsed * 250);
+    io.Console.PrintLine(r1);
+    io.Console.PrintLine(r2);
+    io.Console.PrintLine(r3);
+    io.Console.PrintLine(r4);
+}
+
+def main() {
+    var batch = 0;
+    while (batch < 4) {
+        Measure("fib_recursive", FibRecursive);
+        Measure("tak", TakWorkload);
+        Measure("binary_trees", BinaryTrees);
+        Measure("nbody", Nbody);
+        Measure("sieve", Sieve);
+        Measure("poly_dispatch", PolyDispatch);
+        Measure("string_dict", StringDict);
+        batch = batch + 1;
+    }
+}

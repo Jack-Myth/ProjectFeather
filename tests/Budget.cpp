@@ -336,8 +336,15 @@ void CheckIndexedCalls() {
     auto Object = Value::FromScript(Machine.CreateScriptObject());
     Object.AsScriptObject()->SetRaw(Zero, Answer);
     Check(Machine.Run(Entry, {Object, Zero}).Equals(Answer), "object index fallback");
-    auto BadCast = Machine.Run(Program.Functions.at("checked"), {Array});
-    Check(BadCast.IsError() && Machine.GetErrorLocation(BadCast).has_value(), "indexed call skipped its cast");
+    Check(Machine.Run(Program.Functions.at("checked"), {Array}).IsError(), "indexed call accepted a numeric element");
+    auto LocalItem = Machine.Run(Program.Functions.at("item"));
+    Array.AsScriptObject()->SetRaw(Zero, LocalItem);
+    auto Checked = Program.Functions.at("checked");
+    Check(Machine.Run(Checked, {Array}).Equals(LocalItem), "local class cast failed");
+    Program.LoadInto(Machine, "other");
+    Array.AsScriptObject()->SetRaw(Zero, Machine.RunModule("other", Program.Functions.at("item")));
+    auto BadCast = Machine.Run(Checked, {Array});
+    Check(BadCast.IsError() && Machine.GetErrorLocation(BadCast).has_value(), "warmed cast accepted another module's class");
     auto Oob = Machine.Run(Entry, {Array, Value::Number(1)});
     Check(Oob.IsError() && Machine.GetErrorLocation(Oob).has_value(), "out-of-bounds indexed argument");
     auto Raised = Value::Error("element");
@@ -745,8 +752,33 @@ void CheckWindowClobbers() {
     F->LocalCount = 1; F->MaxRegisters = 4;
     F->Code = std::move(C).Finish();
     auto Id = P.Program->AddFunction(F);
+
+    // The caller cannot see r4 of either callee. The second callee can legally
+    // read it before writing it and must see null even at the same stack depth.
+    auto Writer = std::make_shared<FunctionPrototype>();
+    Writer->MaxRegisters = 5;
+    Builder Write;
+    Write.ABC(Op::NewObject, 4);
+    Write.ABC(Op::ReturnNull, 0);
+    Writer->Code = std::move(Write).Finish();
+    auto Reader = std::make_shared<FunctionPrototype>();
+    Reader->MaxRegisters = 5;
+    Builder Read;
+    Read.ABC(Op::Return, 4);
+    Reader->Code = std::move(Read).Finish();
+    Builder Calls;
+    Calls.ABx(Op::LoadConst, 0, P.Program->AddFunction(Writer));
+    Calls.ABC(Op::Call, 0, 0, 0);
+    Calls.ABx(Op::LoadConst, 0, P.Program->AddFunction(Reader));
+    Calls.ABC(Op::Call, 0, 0, 0);
+    Calls.ABC(Op::Return, 0);
+    auto Reuse = std::make_shared<FunctionPrototype>();
+    Reuse->MaxRegisters = 1;
+    Reuse->Code = std::move(Calls).Finish();
+    auto ReuseId = P.Program->AddFunction(Reuse);
     Vm Machine(P.Program);
     Check(Machine.Run(Id).AsBool(), "returned window retained an argument, target, or suffix value");
+    Check(Machine.Run(ReuseId).GetType() == ValueType::Null, "reused callee temporary was not null");
 }
 
 void CheckWideRegisters() {

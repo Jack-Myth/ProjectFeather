@@ -862,11 +862,12 @@ public:
         }
     }
     void EmitReturn(const Node* Expression) {
+        if (!Expression) {
+            ABC(Op::ReturnNull, 0);
+            return;
+        }
         auto Mark = FreeReg;
-        unsigned Result;
-        if (Expression) Result = Operand(*Expression, true, false);
-        else { Result = Reserve(); ABC(Op::LoadNull, Result); }
-        ABC(Op::Return, Result);
+        ABC(Op::Return, Operand(*Expression, true, false));
         Release(Mark, false);
     }
     void EmitInitializer(const ProgramAst& Ast,
@@ -914,7 +915,7 @@ private:
             const auto& Clear = F.Code[Pc];
             if (Clear.Code != Op::Clear) continue;
             const auto& Next = F.Code[Pc + 1];
-            if (Next.Code == Op::Return && (Next.A < Clear.A || Next.A > Clear.BC.B))
+            if (Next.Code == Op::ReturnNull || (Next.Code == Op::Return && (Next.A < Clear.A || Next.A > Clear.BC.B)))
                 Removed[Pc] = true;
             else if (Clear.A == Clear.BC.B && Next.A == Clear.A &&
                      (Next.Code == Op::LoadNull || Next.Code == Op::LoadBool || Next.Code == Op::LoadConst ||

@@ -39,35 +39,62 @@ struct ObjectShape {
     std::unordered_map<ScriptObject::Key, ObjectShape*, ScriptObject::KeyHash, std::equal_to<>> Transitions;
 };
 
+class FunctionObject;
 struct FunctionRuntime {
-    struct Field {
+    FunctionRuntime(const FunctionObject* Function, const FunctionPrototype& Body, bool Writes, bool Rooted)
+        : Function(Function), Body(&Body), Code(Body.Code.data()), RegisterCount(Body.MaxRegisters),
+          SimpleArity(Rooted && !Writes ? Body.ParameterCount : SIZE_MAX),
+          WritesParameters(Writes), Rooted(Rooted) {}
+    const FunctionObject* Function;
+    const FunctionPrototype* Body;
+    const Instruction* Code;
+    const VmValue* Constants = nullptr;
+    std::unordered_map<std::string, VmValue>* Globals = nullptr;
+    ModuleInstance* Instance = nullptr;
+    std::uint32_t RegisterCount;
+    // Exact arity for calls that can borrow their arguments without further setup.
+    std::size_t SimpleArity;
+    bool WritesParameters;
+    bool Rooted;
+
+    // Each instruction uses its site for either a field slot or a checked type.
+    struct ShapeSite {
         const ObjectShape* Shape = nullptr;
         std::uint32_t Slot = 0;
         std::uint8_t AcceptedTypes = 0;
     };
-    struct Method {
-        const Module* Owner = nullptr;
-        std::uint32_t Class = 0;
-        const VmValue* Target = nullptr;
-        const NativeClassBase* NativeClass = nullptr;
-        VmValue NativeTarget;
-        bool Array = false;
+    struct MethodEntry {
+        // ObjectShape, native class, or the shared identity for array methods.
+        const void* Receiver = nullptr;
+        VmValue Target;
     };
-    std::vector<Field> FieldCache;
-    std::vector<Method> MethodCache;
-    std::vector<VmValue*> GlobalCache;
+    struct Method {
+        inline static constexpr char ArrayReceiver = 0;
+        std::array<MethodEntry, 4> Entries{};
+
+        VmValue Find(const void* Receiver) const {
+            for (const auto& Entry : Entries)
+                if (Entry.Receiver == Receiver) return Entry.Target;
+            return {};
+        }
+        void Insert(const void* Receiver, VmValue Target) {
+            std::move_backward(Entries.begin(), Entries.end() - 1, Entries.end());
+            Entries.front() = {Receiver, Target};
+        }
+    };
+    static_assert(sizeof(Method) == 64);
+    mutable std::vector<ShapeSite> ShapeCache;
+    mutable std::vector<Method> MethodCache;
+    mutable std::vector<VmValue*> GlobalCache;
 };
 
 class FunctionObject : public NativeObject {
 public:
     FunctionObject(std::shared_ptr<Module> Owner, std::shared_ptr<FunctionPrototype> Body, bool WritesParameters, bool Rooted = false)
-        : WritesParameters(WritesParameters), Rooted(Rooted), Owner(std::move(Owner)), Body(std::move(Body)) {
+        : Runtime(this, *Body, WritesParameters, Rooted), Owner(std::move(Owner)), Body(std::move(Body)) {
         Flags |= static_cast<std::uint8_t>(Flag::ScriptFunction);
     }
-    mutable FunctionRuntime Runtime;
-    const bool WritesParameters;
-    // Set only for functions installed in permanent VM constant tables.
-    const bool Rooted;
+    FunctionRuntime Runtime;
     bool RegisteredForGc = false;
     FunctionObject(const FunctionObject&) = delete;
     FunctionObject& operator=(const FunctionObject&) = delete;
@@ -109,32 +136,43 @@ private:
 };
 
 struct Frame {
-    enum class Continuation { Result, Discard, MethodField, IndexSetter };
-    Continuation OnReturn = Continuation::Result;
-    std::uint16_t ResultRegister = 0;
-    VmValue SetterInput;
-    std::shared_ptr<bool> ReferenceLifetime;
-    const FunctionObject* FunctionPtr = nullptr;
-    // Only a collection during an unrooted call needs to acquire ownership.
-    std::shared_ptr<NativeObject> OwnedFunction;
-    void SetFunction(VmValue Target) {
-        FunctionPtr = static_cast<const FunctionObject*>(Target.AsNativeObject());
-    }
-    ModuleInstance* Instance = nullptr;
-    std::size_t Pc = 0;
-    // Immutable parameter slots double as the original argument list when all arguments fit.
-    std::size_t ArgumentCount = 0;
+    enum Flag : std::uint8_t {
+        DiscardResult = 1, HasContinuation = 2, HasSetterInput = 4,
+        HasOwnedFunction = 8, HasLifetime = 16, HasArguments = 32
+    };
+    static constexpr unsigned SlowReturnMask = HasContinuation | HasSetterInput |
+        HasOwnedFunction | HasLifetime | HasArguments;
+    enum class Continuation : std::uint8_t {
+        Result = 0, Discard = DiscardResult, MethodField = HasContinuation, IndexSetter = HasSetterInput
+    };
+    struct Extras {
+        std::vector<VmValue> Arguments;
+        std::shared_ptr<bool> ReferenceLifetime;
+        std::shared_ptr<NativeObject> OwnedFunction;
+        VmValue SetterInput;
+    };
+
+    const FunctionRuntime* Runtime = nullptr;
     std::size_t LocalsBase = 0;
-    std::size_t LocalCount = 0;
-    std::size_t Extent = 0;
-    std::size_t ValueBase = 0;
-    std::vector<VmValue> Arguments;
-    std::span<const VmValue> OriginalArguments(std::span<const VmValue> Values) const {
-        if (!Arguments.empty()) return Arguments;
-        return Values.subspan(LocalsBase, ArgumentCount);
+    std::unique_ptr<Extras> Cold;
+    std::uint32_t Pc = 0; // Call site while suspended, including for exception handlers.
+    std::uint16_t ResultRegister = 0;
+    std::uint8_t HeaderSlots = 0; // Callable and optional field-call sentinel below the arguments.
+    std::uint8_t Flags = 0;
+
+    std::size_t Extent() const { return LocalsBase + Runtime->RegisterCount; }
+    std::size_t ReturnBase() const { return LocalsBase - HeaderSlots; }
+    Extras& EnsureExtras() {
+        if (!Cold) Cold = std::make_unique<Extras>();
+        return *Cold;
     }
-    bool NeedsArgumentCopy() const {
-        return FunctionPtr->WritesParameters || ArgumentCount > FunctionPtr->GetBody().ParameterCount;
+    std::span<const VmValue> OriginalArguments(std::span<const VmValue> Values) const {
+        if (Flags & HasArguments) return Cold->Arguments;
+        return Values.subspan(LocalsBase, Runtime->Body->ParameterCount);
+    }
+    void SaveArguments(std::span<const VmValue> Args) {
+        EnsureExtras().Arguments.assign(Args.begin(), Args.end());
+        Flags |= HasArguments;
     }
 };
 
@@ -148,46 +186,24 @@ public:
 
     std::size_t size() const { return Depth; }
     bool empty() const { return Depth == 0; }
-    Frame& back() { return *Top; }
-    const Frame& back() const { return *Top; }
+    Frame& back() { return Slots[Depth - 1]; }
+    const Frame& back() const { return Slots[Depth - 1]; }
     Frame& operator[](std::size_t Index) { return Slots[Index]; }
     const Frame& operator[](std::size_t Index) const { return Slots[Index]; }
-    auto begin() { return Slots.begin(); }
-    auto end() { return Slots.begin() + Depth; }
-    auto begin() const { return Slots.begin(); }
-    auto end() const { return Slots.begin() + Depth; }
 
     Frame& Enter() {
-        if (Depth == Slots.size()) Slots.emplace_back();
+        if (Depth == Slots.size()) Grow();
         // Growth can relocate every frame, including the former top.
-        Top = &Slots[Depth++];
-        return *Top;
+        return Slots[Depth++];
     }
 
-    // Slots beyond the active window stay constructed and null until reused.
     static void Clear(std::vector<VmValue>& Values, std::size_t First, std::size_t End) {
         if (First < End) std::fill(Values.begin() + First, Values.begin() + End, VmValue::Null());
     }
-    void Leave(std::vector<VmValue>& Values) {
-        Top->SetterInput = {};
-        Top->OnReturn = Frame::Continuation::Result;
-        Top->ReferenceLifetime.reset();
-        Clear(Values, Top->ValueBase, Top->Extent);
-        constexpr std::size_t RetainedDepths = 16;
-        constexpr std::size_t MaximumRetainedSlots = 4096;
-        if (Depth <= RetainedDepths && Top->Arguments.capacity() <= MaximumRetainedSlots) {
-            Top->Arguments.clear();
-            Top->FunctionPtr = nullptr;
-            Top->OwnedFunction.reset();
-        } else {
-            *Top = {};
-        }
-        --Depth;
-        Top = Depth ? Top - 1 : nullptr;
-    }
+    void Pop() { --Depth; }
 private:
+    void Grow();
     std::vector<Frame> Slots;
-    Frame* Top = nullptr;
     std::size_t Depth = 0;
 };
 

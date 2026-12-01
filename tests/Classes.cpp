@@ -126,8 +126,35 @@ static void CheckMethodCache() {
         throw std::runtime_error("method cache confused class indices across modules");
 }
 
+static void CheckClassDefaultsAfterGc() {
+    auto Program = Compile(R"(
+        class Small { var text: string = "inline default"; }
+        class Large extend Small {
+            var a: number; var b: number; var c: number; var d: number;
+            var e: number; var f: number; var last: string = "overflow default";
+        }
+        def small() { return Small(); }
+        def large() { return Large(); }
+    )");
+    Vm Machine(Program.Program);
+    Program.Initialize(Machine);
+    for (auto Name : {"small", "large"}) {
+        const auto Make = Program.Functions.at(Name);
+        const bool Overflow = std::string_view(Name) == "large";
+        const auto Key = Value::String(Overflow ? "last" : "text");
+        auto First = Machine.Run(Make);
+        First.AsScriptObject()->SetRaw(Key, Value::String("changed"));
+        Machine.CollectGarbage();
+        auto Fresh = Machine.Run(Make);
+        if (Fresh.AsScriptObject()->GetRaw(Key)->AsString() !=
+            (Overflow ? "overflow default" : "inline default"))
+            throw std::runtime_error("class layout lost its default across GC");
+    }
+}
+
 int main() {
     try {
+        CheckClassDefaultsAfterGc();
         CheckClassStores();
         CheckMethodCache();
         auto Source = Compile(R"(
