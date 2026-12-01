@@ -91,10 +91,10 @@ void CheckMessageArchive() {
         auto* State = Root.Get().AsScriptObject();
         auto* Items = Arguments[6].AsScriptObject();
         Check(State->GetRaw(Value::Number(2.5))->AsScriptObject() == Items &&
-                  Items->GetArrayElements()[0].AsScriptObject() == State &&
+                  Items->GetArrayElement(0).AsScriptObject() == State &&
                   State->GetRaw(Value::String("owner"))->AsScriptObject() == State,
               "message preserves shared references, cycles and self references");
-        Check(Items->GetArrayElements()[1].AsObject() == Arguments[7].AsObject() &&
+        Check(Items->GetArrayElement(1).AsObject() == Arguments[7].AsObject() &&
                   *ByteBufferData(Arguments[7]) == std::string("a\0b", 3) &&
                   &static_cast<NativeObject*>(Arguments[7].AsObject())->GetNativeObjectType()->GetVm() == &Receiver,
               "binary data uses the receiver's native type");

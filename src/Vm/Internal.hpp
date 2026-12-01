@@ -1,6 +1,7 @@
 #pragma once
 
-#include <Feather/Runtime.hpp>
+#include "VmValue.hpp"
+#include <algorithm>
 
 #include <unordered_set>
 
@@ -21,6 +22,14 @@ inline std::uint8_t PrimitiveTypeMask(std::string_view Type) {
     return 0;
 }
 
+inline std::optional<std::size_t> ScriptObject::GetArrayIndex(double Key) const {
+    // Ordered range checks reject NaN and infinity before the integer conversion.
+    if (!(Key >= 0 && Key < static_cast<double>(static_cast<std::ptrdiff_t>(Elements->size())))) return {};
+    const auto Index = static_cast<std::ptrdiff_t>(Key);
+    if (static_cast<double>(Index) != Key) return {};
+    return Index;
+}
+
 struct ObjectShape {
     static constexpr std::size_t MaxFields = 64;
     static constexpr std::size_t MaxTransitions = 32;
@@ -39,14 +48,14 @@ struct FunctionRuntime {
     struct Method {
         const Module* Owner = nullptr;
         std::uint32_t Class = 0;
-        const Value* Target = nullptr;
+        const VmValue* Target = nullptr;
         const NativeClassBase* NativeClass = nullptr;
-        Value NativeTarget;
+        VmValue NativeTarget;
         bool Array = false;
     };
     std::vector<Field> FieldCache;
     std::vector<Method> MethodCache;
-    std::vector<Value*> GlobalCache;
+    std::vector<VmValue*> GlobalCache;
 };
 
 class FunctionObject : public NativeObject {
@@ -59,6 +68,7 @@ public:
     const bool WritesParameters;
     // Set only for functions installed in permanent VM constant tables.
     const bool Rooted;
+    bool RegisteredForGc = false;
     FunctionObject(const FunctionObject&) = delete;
     FunctionObject& operator=(const FunctionObject&) = delete;
     static FunctionObject* FromObject(Object* Input) noexcept {
@@ -79,12 +89,12 @@ struct ModuleInstance {
     std::shared_ptr<Module> Source;
     std::shared_ptr<const std::vector<std::uint8_t>> Identity;
     std::shared_ptr<Module> Program;
-    std::vector<Value> ConstantValues;
-    std::unordered_map<std::string, Value> Globals;
+    std::vector<VmValue> ConstantValues;
+    std::unordered_map<std::string, VmValue> Globals;
     std::unordered_set<std::string> Exports;
-    std::shared_ptr<NativeObject> Namespace;
+    VmValue Namespace;
     State Initialization = State::Loaded;
-    Value InitializationError;
+    VmValue InitializationError;
 };
 
 class ModuleNamespace final : public NativeObject {
@@ -102,14 +112,13 @@ struct Frame {
     enum class Continuation { Result, Discard, MethodField, IndexSetter };
     Continuation OnReturn = Continuation::Result;
     std::uint16_t ResultRegister = 0;
-    Value SetterInput;
+    VmValue SetterInput;
     std::shared_ptr<bool> ReferenceLifetime;
     const FunctionObject* FunctionPtr = nullptr;
-    std::shared_ptr<FunctionObject> OwnedFunction;
-    void SetFunction(const Value& Target, bool ForceOwnership = false) {
-        FunctionPtr = static_cast<const FunctionObject*>(Target.AsObject());
-        if (ForceOwnership || !FunctionPtr->Rooted)
-            OwnedFunction = std::static_pointer_cast<FunctionObject>(Target.AsNativeObject());
+    // Only a collection during an unrooted call needs to acquire ownership.
+    std::shared_ptr<NativeObject> OwnedFunction;
+    void SetFunction(VmValue Target) {
+        FunctionPtr = static_cast<const FunctionObject*>(Target.AsNativeObject());
     }
     ModuleInstance* Instance = nullptr;
     std::size_t Pc = 0;
@@ -119,8 +128,8 @@ struct Frame {
     std::size_t LocalCount = 0;
     std::size_t Extent = 0;
     std::size_t ValueBase = 0;
-    std::vector<Value> Arguments;
-    std::span<const Value> OriginalArguments(std::span<const Value> Values) const {
+    std::vector<VmValue> Arguments;
+    std::span<const VmValue> OriginalArguments(std::span<const VmValue> Values) const {
         if (!Arguments.empty()) return Arguments;
         return Values.subspan(LocalsBase, ArgumentCount);
     }
@@ -143,6 +152,8 @@ public:
     const Frame& back() const { return *Top; }
     Frame& operator[](std::size_t Index) { return Slots[Index]; }
     const Frame& operator[](std::size_t Index) const { return Slots[Index]; }
+    auto begin() { return Slots.begin(); }
+    auto end() { return Slots.begin() + Depth; }
     auto begin() const { return Slots.begin(); }
     auto end() const { return Slots.begin() + Depth; }
 
@@ -154,12 +165,11 @@ public:
     }
 
     // Slots beyond the active window stay constructed and null until reused.
-    static void Clear(std::vector<Value>& Values, std::size_t First, std::size_t End) {
-        for (auto I = First; I < End; ++I)
-            if (Values[I].Type != ValueType::Null) Values[I].Reset();
+    static void Clear(std::vector<VmValue>& Values, std::size_t First, std::size_t End) {
+        if (First < End) std::fill(Values.begin() + First, Values.begin() + End, VmValue::Null());
     }
-    void Leave(std::vector<Value>& Values) {
-        Top->SetterInput.Reset();
+    void Leave(std::vector<VmValue>& Values) {
+        Top->SetterInput = {};
         Top->OnReturn = Frame::Continuation::Result;
         Top->ReferenceLifetime.reset();
         Clear(Values, Top->ValueBase, Top->Extent);
@@ -183,11 +193,9 @@ private:
 
 struct ExecutionState {
     ExecutionState() { Values.reserve(512); }
-    std::vector<Value> Values;
-    std::vector<Value> CallArguments;
+    std::vector<VmValue> Values;
+    std::vector<VmValue> CallArguments;
     FrameStack Frames;
-
-
 };
 
 } // namespace Feather

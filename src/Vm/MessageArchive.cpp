@@ -25,9 +25,9 @@ public:
         for (std::size_t I = 0; I < Objects.size(); ++I) {
             if (!Objects[I].IsScriptObject()) continue;
             const auto* Object = Objects[I].AsScriptObject();
-            for (const auto& Data : Object->Slots) Track(Source, Data);
-            for (const auto& [_, Data] : Object->Members) Track(Source, Data);
-            for (const auto& Element : Object->GetArrayElements()) Track(Source, Element);
+            for (const auto& Data : Object->Slots) Track(Source, Vm::ExportValue(Data));
+            for (const auto& [_, Data] : Object->Members) Track(Source, Vm::ExportValue(Data));
+            if (Object->Elements) for (auto Element : *Object->Elements) Track(Source, Vm::ExportValue(Element));
         }
 
         auto Format = MessageFormat;
@@ -40,22 +40,22 @@ public:
             if (!Item.IsScriptObject()) continue;
             const auto* Object = Item.AsScriptObject();
             if (Object->IsArray()) {
-                const auto Elements = Object->GetArrayElements();
+                const auto& Elements = *Object->Elements;
                 WriteCount(Elements.size());
-                for (const auto& Element : Elements) WriteValue(Source, Element);
+                for (const auto& Element : Elements) WriteValue(Source, Vm::ExportValue(Element));
             } else if (Object->Shape) {
                 WriteCount(Object->Shape->FieldSlots.size());
                 for (const auto& [Key, Slot] : Object->Shape->FieldSlots) {
                     WriteValue(Source, Key.Type == ValueType::String ? Value::String(Key.Text)
                                                                    : Value::Number(Key.Number));
-                    WriteValue(Source, Object->Slots[Slot]);
+                    WriteValue(Source, Vm::ExportValue(Object->Slots[Slot]));
                 }
             } else {
                 WriteCount(Object->Members.size());
                 for (const auto& [Key, Data] : Object->Members) {
                     WriteValue(Source, Key.Type == ValueType::String ? Value::String(Key.Text)
                                                                    : Value::Number(Key.Number));
-                    WriteValue(Source, Data);
+                    WriteValue(Source, Vm::ExportValue(Data));
                 }
             }
         }

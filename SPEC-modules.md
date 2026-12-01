@@ -183,7 +183,7 @@ Meson 调用 `feather export-native <模块名> <动态库> <输出.fdecl>` 生�
 | `AppendArray(value)` | 追加一个值。 |
 | `RemoveArrayAt(index)` | 按零基索引删除，越界返回 `false`。 |
 | `GetArrayLength()` | 读取当前元素数量。 |
-| `GetArrayElements()` | 获取只读元素视图。数组修改后应重新获取视图。 |
+| `GetArrayElement(index)` / `ExportArrayElements()` | 读取单个元素或导出整个数组的快照。 |
 
 宿主跨 GC 持有数组时使用 `RootHandle`。数组和其中的脚本对象遵守原有的 VM 所有权约束。
 

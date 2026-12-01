@@ -187,7 +187,7 @@ struct DebugTarget::Impl final {
     std::shared_ptr<ExpressionPlan> CompileExpressionPlan(
         const VmDebugContext& Context, std::size_t FrameId, std::string_view Expression) {
         if (Expression.empty()) throw std::invalid_argument("expression must not be empty");
-        auto Frame = Context.GetFrame(FrameId);
+        auto Frame = Context.GetFrame(FrameId, false);
         auto Plan = std::make_shared<ExpressionPlan>();
         std::vector<std::string> Names;
         std::unordered_set<std::string> SeenNames;
@@ -315,7 +315,7 @@ struct DebugTarget::Impl final {
         Json::Array Frames;
         Frames.reserve(Context.GetFrameCount());
         for (std::size_t I = 0; I < Context.GetFrameCount(); ++I)
-            Frames.emplace_back(SourceFields(Context.GetFrame(I)));
+            Frames.emplace_back(SourceFields(Context.GetFrame(I, false)));
         return {{"frames", Json(std::move(Frames))}, {"stopId", Json(StopId)}};
     }
 
@@ -549,7 +549,7 @@ struct DebugTarget::Impl final {
             if (Command.Method == "Debugger.stepInto") NextStep = Step::Into;
             else if (Command.Method == "Debugger.stepOver") NextStep = Step::Over;
             else if (Command.Method == "Debugger.stepOut") NextStep = Step::Out;
-            auto Frame = Context.GetFrame(0);
+            auto Frame = Context.GetFrame(0, false);
             std::uint64_t OldStop;
             std::deque<PendingCommand> Cancelled;
             {
@@ -597,7 +597,7 @@ struct DebugTarget::Impl final {
     }
 
     void SafePoint(const VmDebugContext& Context) {
-        auto Frame = Context.GetFrame(0);
+        auto Frame = Context.GetFrame(0, false);
         auto Current = Key(Frame);
         std::string Reason;
         std::string Condition;
@@ -686,7 +686,7 @@ struct DebugTarget::Impl final {
 
     void ErrorPoint(const VmDebugContext& Context, const Value& ErrorValue,
                     DebugErrorOrigin Origin) {
-        auto Frame = Context.GetFrame(0);
+        auto Frame = Context.GetFrame(0, false);
         Json::Object ErrorSummary;
         std::uint64_t CurrentStop;
         {

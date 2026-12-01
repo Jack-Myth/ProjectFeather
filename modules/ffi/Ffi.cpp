@@ -255,7 +255,7 @@ private:
         }
         std::vector<Slot> Slots(Args.size());
         std::vector<void*> Addresses(Args.size());
-        std::unordered_map<Value*, size_t> Refs;
+        std::map<LocalReference::CellId, size_t> Refs;
         std::unordered_map<ScriptObject*, size_t> Buffers;
         for (size_t I = 0; I < Args.size(); ++I) {
             auto& Slot = Slots[I];
@@ -269,11 +269,12 @@ private:
                 Slot.Argument.Put(As<Pointer>(Entry)->Address);
             } else if (S.ByRef) {
                 auto* R = As<Ref>(V);
-                auto* Cell = R ? &R->Val : LocalReference::Resolve(V);
-                Require(Cell, "ByRef parameter requires a reference");
+                auto* Local = LocalReference::Resolve(V);
+                Require(R || Local, "ByRef parameter requires a reference");
+                auto Cell = R ? LocalReference::CellId{reinterpret_cast<std::uintptr_t>(R), 0} : Local->Identity();
                 auto [It, Fresh] = Refs.emplace(Cell, I);
                 Require(Params[It->second].Base == S.Base, "aliased Ref has conflicting types");
-                if (Fresh) WriteScalar(Slot.Pointee, S.Base, *Cell);
+                if (Fresh) WriteScalar(Slot.Pointee, S.Base, R ? R->Val : Local->Get());
                 Slot.Argument.Put(&Slots[It->second].Pointee.Data[0]);
             } else if (S.Base == Kind::Buffer) {
                 Require(V.IsScriptObject() && V.AsScriptObject()->IsArray(), "Param requires a byte array");
@@ -282,7 +283,8 @@ private:
                 auto [It, Fresh] = Buffers.emplace(Array, I);
                 if (Fresh) {
                     Slot.Bytes.reserve(S.Size);
-                    for (auto& Element : Array->GetArrayElements()) {
+                    for (size_t J = 0; J < S.Size; ++J) {
+                        auto Element = Array->GetArrayElement(J);
                         Require(Element.GetType() == ValueType::Byte, "Param array contains a non-byte");
                         Slot.Bytes.push_back(Element.AsByte());
                     }
@@ -299,11 +301,16 @@ private:
         }
         Scalar Output;
         ffi_call(&Cif, FFI_FN(Entry), Output.Data, Addresses.data());
-        for (auto [R, Index] : Refs) {
+        for (auto [_, Index] : Refs) {
+            auto* R = As<Ref>(Args[Index]);
+            auto* Local = LocalReference::Resolve(Args[Index]);
+            auto Previous = R ? R->Val : Local->Get();
             const auto& Data = Slots[Index].Pointee;
-            if (Params[Index].Base == Kind::Ptr && As<Pointer>(*R) &&
-                As<Pointer>(*R)->Address == Data.Get<void*>()) continue;
-            *R = ReadScalar(Data, Params[Index].Base, Objects, Library);
+            if (Params[Index].Base == Kind::Ptr && As<Pointer>(Previous) &&
+                As<Pointer>(Previous)->Address == Data.Get<void*>()) continue;
+            auto Updated = ReadScalar(Data, Params[Index].Base, Objects, Library);
+            if (R) R->Assign(Updated);
+            else Local->Set(Updated);
         }
         for (auto [Array, Index] : Buffers) {
             const auto& Bytes = Slots[Index].Bytes;

@@ -66,75 +66,88 @@ std::size_t ScriptObject::KeyHash::operator()(const Key& Input) const {
     double Normalized = Input.Number == 0 ? 0 : Input.Number;
     return std::hash<std::uint64_t>{}(std::bit_cast<std::uint64_t>(Normalized));
 }
-std::optional<ScriptObject::Key> ScriptObject::ConvertKey(const Value& Input) {
-    if (Input.GetType() == ValueType::String)
-        return Key{ValueType::String, Input.AsString()};
-    if (Input.IsNumeric() && !std::isnan(Input.AsNumber()))
-        return Key{ValueType::Number, {}, Input.AsNumber() == 0 ? 0 : Input.AsNumber()};
+ScriptObject::LookupKey::LookupKey(const Value& Input)
+    : Type(Input.GetType()), Text(Type == ValueType::String ? std::string_view(Input.AsString()) : std::string_view{}),
+      Number(Input.IsNumeric() ? Input.AsNumber() : std::numeric_limits<double>::quiet_NaN()) {}
+ScriptObject::LookupKey::LookupKey(VmValue Input)
+    : Type(Input.ValueTypeTag()), Text(Input.IsString() ? std::string_view(Input.AsString()) : std::string_view{}),
+      Number(Input.IsNumeric() ? Input.NumericValue() : std::numeric_limits<double>::quiet_NaN()) {}
+std::optional<ScriptObject::Key> ScriptObject::LookupKey::ToKey() const {
+    if (Type == ValueType::String) return Key{Type, std::string(Text)};
+    if (!std::isnan(Number)) return Key{ValueType::Number, {}, Number};
     return std::nullopt;
 }
 std::optional<Value> ScriptObject::GetRaw(const Value& Input) const {
+    auto Result = GetFieldValue(LookupKey(Input));
+    if (!Result) return std::nullopt;
+    return Vm::ExportValue(*Result);
+}
+std::optional<VmValue> ScriptObject::GetFieldValue(const LookupKey& Input) const {
     if (Elements) {
-        if (Input.GetType() == ValueType::String) {
-            if (Input.AsString() == "Length")
-                return Value::Number(static_cast<double>(GetArrayLength()));
-            return GetArrayMethod(Input.AsString());
+        if (Input.Type == ValueType::String) {
+            if (Input.Text == "Length")
+                return VmValue::FromNumberRaw(static_cast<double>(GetArrayLength()));
+            if (auto Method = GetArrayMethod(Input.Text)) return Owner->ImportValue(*Method);
+            return std::nullopt;
         }
-        const auto Index = GetArrayIndex(Input);
+        const auto Index = GetArrayIndex(Input.Number);
         if (!Index) return std::nullopt;
         return (*Elements)[*Index];
     }
     if (Shape) {
-        if (Input.GetType() == ValueType::String) {
-            auto Found = Shape->FieldSlots.find(std::string_view(Input.AsString()));
+        if (Input.Type == ValueType::String) {
+            auto Found = Shape->FieldSlots.find(Input.Text);
             if (Found == Shape->FieldSlots.end()) return std::nullopt;
             return Slots[Found->second];
         }
-        auto Key = ConvertKey(Input);
+        auto Key = Input.ToKey();
         if (!Key) return std::nullopt;
         auto Found = Shape->FieldSlots.find(*Key);
         if (Found == Shape->FieldSlots.end()) return std::nullopt;
         return Slots[Found->second];
     }
-    if (Input.GetType() == ValueType::String) {
-        auto Found = Members.find(std::string_view(Input.AsString()));
+    if (Input.Type == ValueType::String) {
+        auto Found = Members.find(Input.Text);
         if (Found == Members.end()) return std::nullopt;
         return Found->second;
     }
-    auto Key = ConvertKey(Input);
+    auto Key = Input.ToKey();
     if (!Key) return std::nullopt;
     auto Found = Members.find(*Key);
     if (Found == Members.end()) return std::nullopt;
     return Found->second;
 }
 Value ScriptObject::SetRaw(const Value& InputKey, const Value& Input) {
+    return Vm::ExportValue(SetFieldValue(LookupKey(InputKey), Owner->ImportValue(Input)));
+}
+VmValue ScriptObject::SetFieldValue(const LookupKey& InputKey, VmValue Input) {
     if (ClassModule) {
-        if (InputKey.GetType() != ValueType::String) return Value::Error("expected class field name");
-        auto Slot = Shape->FieldSlots.find(std::string_view(InputKey.AsString()));
-        if (Slot == Shape->FieldSlots.end()) return Value::Error("undeclared class field");
+        if (InputKey.Type != ValueType::String) return Owner->ImportValue(Value::Error("expected class field name"));
+        auto Slot = Shape->FieldSlots.find(InputKey.Text);
+        if (Slot == Shape->FieldSlots.end()) return Owner->ImportValue(Value::Error("undeclared class field"));
         const auto& Field = ClassModule->Classes[ClassIndex].Fields[Slot->second];
-        if (!ClassModule->Accepts(Field.Type, Input)) return Value::Error("expected " + Field.Type);
+        if (!ClassModule->Accepts(Field.Type, Vm::ExportValue(Input))) return Owner->ImportValue(Value::Error("expected " + Field.Type));
         Slots[Slot->second] = Input;
         return Input;
     }
     if (Elements) {
-        if (InputKey.GetType() == ValueType::String) return Value::Error("array members are read-only");
-        const auto Index = GetArrayIndex(InputKey);
-        if (!Index) return Value::Error("invalid array index");
+        if (InputKey.Type == ValueType::String) return Owner->ImportValue(Value::Error("array members are read-only"));
+        const auto Index = GetArrayIndex(InputKey.Number);
+        if (!Index) return Owner->ImportValue(Value::Error("invalid array index"));
         (*Elements)[*Index] = Input;
         return Input;
     }
     if (Shape) {
-        if (InputKey.GetType() == ValueType::String) {
-            if (const auto Found = Shape->FieldSlots.find(std::string_view(InputKey.AsString()));
+        if (InputKey.Type == ValueType::String) {
+            if (const auto Found = Shape->FieldSlots.find(InputKey.Text);
                 Found != Shape->FieldSlots.end()) {
                 Slots[Found->second] = Input;
                 return Input;
             }
         }
-        auto Key = ConvertKey(InputKey);
-        if (!Key) return Value::Error("invalid ScriptObject key");
-        if (InputKey.GetType() != ValueType::String) {
+        auto Key = InputKey.ToKey();
+        if (!Key) return Owner->ImportValue(Value::Error("invalid ScriptObject key"));
+        if (InputKey.Type != ValueType::String) {
             if (const auto Found = Shape->FieldSlots.find(*Key);
                 Found != Shape->FieldSlots.end()) {
                 Slots[Found->second] = Input;
@@ -164,19 +177,15 @@ Value ScriptObject::SetRaw(const Value& InputKey, const Value& Input) {
         Slots.push_back(Input);
         return Input;
     }
-    auto Key = ConvertKey(InputKey);
-    if (!Key) return Value::Error("invalid ScriptObject key");
+    auto Key = InputKey.ToKey();
+    if (!Key) return Owner->ImportValue(Value::Error("invalid ScriptObject key"));
     Members.insert_or_assign(std::move(*Key), Input);
     return Input;
-}
-std::optional<std::size_t> ScriptObject::GetArrayIndex(const Value& Key) const {
-    if (!Key.IsNumeric()) return std::nullopt;
-    return GetArrayIndex(Key.AsNumber());
 }
 
 void ScriptObject::AppendArray(const Value& Input) {
     if (!Elements) throw std::logic_error("AppendArray requires an array");
-    Elements->push_back(Input);
+    Elements->push_back(Owner->ImportValue(Input));
 }
 
 bool ScriptObject::RemoveArrayAt(std::size_t Index) {
@@ -189,6 +198,17 @@ bool ScriptObject::RemoveArrayAt(std::size_t Index) {
 std::size_t ScriptObject::GetArrayLength() const {
     if (!Elements) throw std::logic_error("GetArrayLength requires an array");
     return Elements->size();
+}
+
+Value ScriptObject::GetArrayElement(std::size_t Index) const {
+    if (!Elements) throw std::logic_error("GetArrayElement requires an array");
+    return Vm::ExportValue(Elements->at(Index));
+}
+std::vector<Value> ScriptObject::ExportArrayElements() const {
+    std::vector<Value> Result;
+    Result.reserve(GetArrayLength());
+    for (auto Element : *Elements) Result.push_back(Vm::ExportValue(Element));
+    return Result;
 }
 
 Value ErrorObject::GetMember(const Value& Key) {

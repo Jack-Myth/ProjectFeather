@@ -56,8 +56,8 @@ public:
         Check(Arguments.size() == 1 && Arguments.front().IsScriptObject(), "native array argument");
         auto* Array = Arguments.front().AsScriptObject();
         Check(Array->IsArray() && Array->GetArrayLength() == 2, "native array type and length");
-        Check(Array->GetArrayElements()[0].AsNumber() == 20 &&
-              Array->GetArrayElements()[1].AsNumber() == 30, "native array element order");
+        Check(Array->GetArrayElement(0).AsNumber() == 20 &&
+              Array->GetArrayElement(1).AsNumber() == 30, "native array element order");
         Check(!Array->RemoveArrayAt(2) && Array->GetArrayLength() == 2,
               "native invalid removal leaves array intact");
         Check(Array->RemoveArrayAt(0), "native RemoveArrayAt");

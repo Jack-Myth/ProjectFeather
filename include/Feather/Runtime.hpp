@@ -2,6 +2,7 @@
 #include <map>
 #include <any>
 #include <Feather/Export.hpp>
+#include <Feather/Detail/VmValue.hpp>
 
 #include <array>
 #include <cstddef>
@@ -96,34 +97,6 @@ public:
 
 private:
     friend class Vm;
-    friend class FrameStack;
-    bool OwnsStorage() const {
-        return Type == ValueType::String || (Type == ValueType::Object && !ScriptReference);
-    }
-    void Reset() {
-        if (OwnsStorage()) Destroy();
-        Type = ValueType::Null;
-        ScriptReference = Raised = false;
-    }
-    void AssignNumber(double V) {
-        if (Type != ValueType::Number) { Reset(); Type = ValueType::Number; }
-        Data.Numeric = V;
-    }
-    void AssignBool(bool V) {
-        if (Type != ValueType::Bool) { Reset(); Type = ValueType::Bool; }
-        Data.Boolean = V;
-    }
-    void Assign(const Value& V) {
-        if (V.Type == ValueType::Number) AssignNumber(V.Data.Numeric);
-        else if (V.Type == ValueType::Bool) AssignBool(V.Data.Boolean);
-        else if (V.IsScriptObject()) {
-            auto* Script = V.Data.Script;
-            Reset();
-            Type = ValueType::Object;
-            ScriptReference = true;
-            Data.Script = Script;
-        } else *this = V;
-    }
     explicit Value(ValueType NewType);
     void Destroy();
     void CopyFrom(const Value& Other);
@@ -234,9 +207,8 @@ public:
     bool RemoveArrayAt(std::size_t Index);
     std::size_t GetArrayLength() const;
     bool IsArray() const noexcept { return static_cast<bool>(Elements); }
-    std::span<const Value> GetArrayElements() const {
-        return Elements ? std::span<const Value>(*Elements) : std::span<const Value>{};
-    }
+    Value GetArrayElement(std::size_t Index) const;
+    std::vector<Value> ExportArrayElements() const;
     const Module* GetClassModule() const { return ClassModule.get(); }
     std::uint32_t GetClassIndex() const { return ClassIndex; }
 private:
@@ -258,25 +230,28 @@ private:
         std::size_t operator()(const Key& Input) const;
         std::size_t operator()(std::string_view Text) const;
     };
-    static std::optional<Key> ConvertKey(const Value& Input);
+    // Lookup borrows the key's text. Only dictionary and shape entries own a copy.
+    struct LookupKey {
+        explicit LookupKey(const Value& Input);
+        explicit LookupKey(VmValue Input);
+        std::optional<Key> ToKey() const;
+        ValueType Type;
+        std::string_view Text;
+        double Number;
+    };
     class ArrayMethod;
-    std::optional<std::size_t> GetArrayIndex(double Key) const {
-        // Ordered range checks reject NaN and infinity before the integer conversion.
-        if (!(Key >= 0 && Key < static_cast<double>(static_cast<std::ptrdiff_t>(Elements->size())))) return {};
-        const auto Index = static_cast<std::ptrdiff_t>(Key);
-        if (static_cast<double>(Index) != Key) return {};
-        return Index;
-    }
-    std::optional<std::size_t> GetArrayIndex(const Value& Key) const;
+    std::optional<std::size_t> GetArrayIndex(double Key) const;
     std::optional<Value> GetArrayMethod(std::string_view Name) const;
+    std::optional<VmValue> GetFieldValue(const LookupKey& Key) const;
+    VmValue SetFieldValue(const LookupKey& Key, VmValue Input);
     Vm* Owner;
     std::shared_ptr<const Module> ClassModule;
     std::uint32_t ClassIndex = 0;
     ObjectShape* Shape = nullptr;
     bool Marked = false;
-    std::vector<Value> Slots;
-    std::unordered_map<Key, Value, KeyHash, std::equal_to<>> Members;
-    std::unique_ptr<std::vector<Value>> Elements;
+    std::vector<VmValue> Slots;
+    std::unordered_map<Key, VmValue, KeyHash, std::equal_to<>> Members;
+    std::unique_ptr<std::vector<VmValue>> Elements;
 };
 
 class FEATHER_API RootHandle final {
@@ -362,7 +337,7 @@ enum class DebugErrorOrigin { Operation, FunctionReturn };
 class FEATHER_API VmDebugContext final {
 public:
     std::size_t GetFrameCount() const;
-    DebugFrameView GetFrame(std::size_t FrameId) const;
+    DebugFrameView GetFrame(std::size_t FrameId, bool IncludeLocals = true) const;
     std::vector<DebugNamedValue> GetGlobals(std::size_t FrameId) const;
     std::vector<DebugProperty> GetProperties(const Value& Input) const;
     Value Evaluate(std::size_t FrameId, const std::shared_ptr<Module>& Program,
@@ -379,6 +354,7 @@ private:
     Vm* Machine;
     ExecutionState* Execution;
     std::optional<std::size_t> TopFramePc;
+    mutable std::map<std::size_t, std::vector<Value>> LocalSnapshots;
 };
 
 // Optional low-level hook implemented by embeddable debugger components.
@@ -538,7 +514,7 @@ public:
     std::vector<std::uint8_t> SerializeArguments(std::span<const Value> Arguments) const;
     // Root returned script objects if retaining them across GC.
     std::vector<Value> DeserializeArguments(std::span<const std::uint8_t> Bytes);
-    Value GetVmModule() const { return BuiltinVmModule; }
+    Value GetVmModule() const { return ExportValue(BuiltinVmModule); }
     const std::vector<std::string>& GetModulePaths() const;
     void SetModulePaths(std::vector<std::string> Paths);
     // Hook returns bool (work done) or Error. One invocation must do bounded, nonblocking work.
@@ -572,6 +548,8 @@ public:
     ScriptObject* CreateScriptObject();
     ScriptObject* CreateInstance(const std::shared_ptr<Module>& Owner, std::uint32_t Index);
     ScriptObject* CreateArray();
+    VmValue ImportValue(const Value& Input);
+    static Value ExportValue(VmValue Input);
     Value GetGlobal(const std::string& Name) const;
     std::optional<SourceLocation> GetErrorLocation(const Value& Input) const;
     // Position of the most recent uncaught execution fault; reset on a new outer run.
@@ -598,6 +576,8 @@ private:
     friend class VmDebugContext;
     friend class MessageValueArchive;
     ScriptObject* AllocateScriptObject();
+    VmNativeBox* BoxNative(const std::shared_ptr<NativeObject>& Native);
+    std::vector<VmValue> BindConstants(const std::shared_ptr<Module>& Owner, bool Rooted);
     void MaybeCollectGarbage() {
         if (CollectionPending)
             CollectGarbageIfSafe();
@@ -623,22 +603,25 @@ private:
     std::unordered_map<NativeTypeId, NativeObjectType*, NativeTypeIdHash> NativeTypes;
     std::shared_ptr<Module> Program;
     std::shared_ptr<Module> SourceProgram;
-    std::vector<Value> ConstantValues;
+    std::vector<VmValue> ConstantValues;
     std::vector<std::unique_ptr<ObjectShape>> Shapes;
     std::map<std::pair<std::shared_ptr<Module>, std::uint32_t>, std::unique_ptr<ObjectShape>> ClassShapes;
     ObjectShape* RootShape = nullptr;
     std::vector<std::unique_ptr<ScriptObject>> ScriptHeap;
     std::unordered_set<ScriptObject*> ScriptObjects;
-    Value BuiltinImport;
-    Value BuiltinGetType;
-    const Value* FindScriptMethod(const ScriptObject& Object, const std::string& Name,
+    std::vector<std::unique_ptr<VmString>> StringHeap;
+    std::unordered_map<const NativeObject*, VmNativeBox> NativeHeap;
+    std::size_t NextWrapperSweep = 1024;
+    VmValue BuiltinImport;
+    VmValue BuiltinGetType;
+    const VmValue* FindScriptMethod(const ScriptObject& Object, const std::string& Name,
                                   std::uint32_t* FunctionConstant = nullptr) const;
-    const Value* FindSiteMethod(const Frame& Current, std::size_t Pc, const ScriptObject& Receiver,
+    const VmValue* FindSiteMethod(const Frame& Current, std::size_t Pc, const ScriptObject& Receiver,
                                 const std::string& Name);
-    Value BuiltinArray;
-    Value BuiltinByteBuffer;
-    Value BuiltinVmModule;
-    std::unordered_map<std::string, Value> Globals;
+    VmValue BuiltinArray;
+    VmValue BuiltinByteBuffer;
+    VmValue BuiltinVmModule;
+    std::unordered_map<std::string, VmValue> Globals;
     std::unordered_map<std::string, std::shared_ptr<ModuleInstance>> LoadedModules;
     std::unordered_map<const Module*, std::shared_ptr<ModuleInstance>> ModuleByProgram;
     struct ErrorOrigin {

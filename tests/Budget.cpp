@@ -148,14 +148,14 @@ void CheckLocalIndices() {
     auto Run = [&](const char* Name, Value Index) {
         return Machine.Run(Program.Functions.at(Name), {Value::FromScript(Array), Index});
     };
-    Check(Run("grow", Value::Byte(0)).AsBool() && Array->GetArrayElements()[0].AsBool(),
+    Check(Run("grow", Value::Byte(0)).AsBool() && Array->GetArrayElement(0).AsBool(),
           "store must allow a slot created by the RHS");
     Check(Run("shrink", Value::Number(0)).IsError() && Array->GetArrayLength() == 0,
           "store must check array bounds after the RHS");
     Array->AppendArray(Value{});
     Array->AppendArray(Value{});
     Check(Run("rebind", Value::Number(0)).AsNumber() == 1 &&
-          Array->GetArrayElements()[0].AsNumber() == 1, "store lost its original index");
+          Array->GetArrayElement(0).AsNumber() == 1, "store lost its original index");
     auto Write = [&](ScriptObject* Target, Value Index, Value Input) {
         return Machine.Run(Program.Functions.at("write"), {Value::FromScript(Target), Index, Input});
     };
@@ -176,7 +176,7 @@ void CheckLocalIndices() {
     auto* Source = Machine.CreateArray();
     Source->AppendArray(Value::String("copied"));
     Check(Call("copy", {Target, Zero, Value::FromScript(Source), Zero}).AsString() == "copied" &&
-          Array->GetArrayElements()[0].AsString() == "copied", "copy between distinct arrays");
+          Array->GetArrayElement(0).AsString() == "copied", "copy between distinct arrays");
     Check(Call("store", {Dictionary, One, Value::Byte(31)}).AsByte() == 31 &&
           Call("copy", {Target, Zero, Dictionary, One}).AsByte() == 31 &&
           Call("copy", {Dictionary, Zero, Target, One}).AsNumber() == 9,
@@ -445,16 +445,16 @@ void CheckRegisterLoops() {
         auto Merge = Program.Functions.at("merge");
         Check(Machine.Run(Merge, {V,S,N(0),N(2),N(2),N(0),N(4)}).AsNumber() == 4, "merge loop");
         for (unsigned I = 0; I < 4; ++I)
-            Check(S.AsScriptObject()->GetArrayElements()[I].AsNumber() == I, "merge output");
+            Check(S.AsScriptObject()->GetArrayElement(I).AsNumber() == I, "merge output");
         auto Flags = Array({Value::Bool(false),Value::Bool(true),Value::Bool(false)});
         auto P = Array({N(0),N(1),N(2)}), C = Array({N(1),{},{}});
         Check(Machine.Run(Program.Functions.at("row"), {Flags,Flags,P,C,N(1),N(1),N(3)}).AsNumber() == 3 &&
-              C.AsScriptObject()->GetArrayElements()[1].AsNumber() == 0 &&
-              C.AsScriptObject()->GetArrayElements()[2].AsNumber() == 1, "edit row with aliased input sequences");
+              C.AsScriptObject()->GetArrayElement(1).AsNumber() == 0 &&
+              C.AsScriptObject()->GetArrayElement(2).AsNumber() == 1, "edit row with aliased input sequences");
         auto Alias = Array({N(3),N(4),N(1),N(2)});
         Check(Machine.Run(Merge, {Alias,Alias,N(0),N(2),N(2),N(0),N(4)}).AsNumber() == 4 &&
-              Alias.AsScriptObject()->GetArrayElements()[1].AsNumber() == 1 &&
-              Alias.AsScriptObject()->GetArrayElements()[2].AsNumber() == 1, "aliased array copy");
+              Alias.AsScriptObject()->GetArrayElement(1).AsNumber() == 1 &&
+              Alias.AsScriptObject()->GetArrayElement(2).AsNumber() == 1, "aliased array copy");
 
         Check(Machine.Run(Program.Functions.at("protected_loop"), {N(0), N(4)}).AsNumber() == 4, "protected loop");
     }

@@ -100,10 +100,13 @@ struct ThreadGroup {
         case Operation::Post: {
             if (Args.size() < 2 || Args.size() > 3)
                 return Value::Error("threads.Post expects a target thread ID, function and optional arguments");
+            std::vector<Value> Elements;
             auto Arguments = Args.subspan(2);
             if (!Arguments.empty() && Arguments.front().IsScriptObject() &&
-                Arguments.front().AsScriptObject()->IsArray())
-                Arguments = Arguments.front().AsScriptObject()->GetArrayElements();
+                Arguments.front().AsScriptObject()->IsArray()) {
+                Elements = Arguments.front().AsScriptObject()->ExportArrayElements();
+                Arguments = Elements;
+            }
             Group.Post(ThreadId(Args[0]), Pack(Args[1], Arguments));
             return Value::Bool(true);
         }

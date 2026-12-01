@@ -1,5 +1,6 @@
 #include <Feather/Compiler.hpp>
 #include <Feather/ByteBuffer.hpp>
+#include "../src/Vm/VmValue.hpp"
 
 #include <iostream>
 #include <memory>
@@ -73,7 +74,7 @@ void CyclesAndRoots() {
     auto Array = Machine.CreateArray();
     auto EmptyBytes = Machine.GetGcStatistics().EstimatedScriptBytes;
     for (int I = 0; I < 256; ++I) Array->AppendArray(Value::Number(I));
-    Check(Machine.GetGcStatistics().EstimatedScriptBytes >= EmptyBytes + 256 * sizeof(Value),
+    Check(Machine.GetGcStatistics().EstimatedScriptBytes >= EmptyBytes + 256 * sizeof(VmValue),
           "array storage missing from GC statistics");
     Machine.CollectGarbage();
 
@@ -102,6 +103,7 @@ void NativeVisibilityAndBoundaries() {
     auto Foreign = std::make_unique<Vm>(Program());
     auto ForeignScript = Foreign->CreateScriptObject();
     Reject([&] { Machine.ValidateOwnedValue(Value::FromScript(ForeignScript)); }, "host validation accepted a foreign object");
+    Reject([&] { Machine.SetGlobal("foreign", Value::FromScript(ForeignScript)); }, "imported a foreign script pointer");
     Native->SetGcVisibleMember("foreign", Value::FromScript(ForeignScript));
     Reject([&] { Machine.CollectGarbage(); }, "foreign native GC member accepted");
     Native->RemoveGcVisibleMember("foreign");
@@ -145,13 +147,47 @@ void NativeRegistryChurn() {
     auto Result = Machine.Run(Source.Functions.at("read"), {Buffer, Value::Number(100'000)});
     Check(Result.AsByte() == 'x', "buffer read failed during registry churn");
     const auto After = Machine.GetGcStatistics();
-    Check(After.CollectionCount == Before.CollectionCount, "registry churn triggered script GC");
+    Check(After.CollectionCount > Before.CollectionCount, "native box churn missed automatic GC");
     Check(After.NativeRegistryEntries <= Before.NativeRegistryEntries + 1024,
           "short-lived native method registrations accumulated");
     Check(Machine.CollectGarbage() == 0, "registry pruning lost a live native root");
     Native.reset();
     Check(Machine.CollectGarbage() == 1, "expired native registration retained a script object");
 }
+void BoxedValues() {
+    auto Source = Compile("def negate(x) { return -x; } def multiply(x, y) { return x * y; }");
+    Vm Machine(Source.Program);
+    constexpr std::uint64_t Canonical = 0x7ff8'0000'0000'0000ULL;
+    for (auto Bits : {0x7ff0'0000'0000'0001ULL, 0xfff0'0000'0000'0001ULL,
+                      0xfff8'0000'0000'0000ULL, 0xfffc'0000'0000'1234ULL,
+                      0xfffe'0000'0000'1234ULL, 0xffff'ffff'ffff'ffffULL}) {
+        auto NaN = Value::Number(std::bit_cast<double>(Bits));
+        auto Boxed = Machine.ImportValue(NaN);
+        Check(Boxed.IsNumber() && Boxed.Bits == Canonical && !Boxed.Equals(Boxed), "NaN ingress");
+        auto Negated = Machine.Run(Source.Functions.at("negate"), {NaN});
+        Check(std::bit_cast<std::uint64_t>(Negated.AsNumber()) == Canonical, "NaN numeric store");
+    }
+    auto Infinity = Value::Number(std::numeric_limits<double>::infinity());
+    auto Product = Machine.Run(Source.Functions.at("multiply"), {Infinity, Value::Number(0)});
+    Check(std::bit_cast<std::uint64_t>(Product.AsNumber()) == Canonical, "arithmetic NaN store");
+    auto Zero = VmValue::FromNumber(-0.0);
+    Check(std::signbit(Zero.AsNumber()) && !Zero.IsTruthy(), "negative zero");
+
+    auto Text = Value::String("shared text");
+    auto Exported = Machine.ExportValue(Machine.ImportValue(Text));
+    Check(&Text.AsString() == &Exported.AsString(), "export copied the string");
+    auto Error = Value::Error("failed");
+    auto Raised = Machine.ImportValue(Error);
+    auto Ordinary = Machine.ImportValue(Value::FromObject(Error.AsNativeObject()));
+    Check(Raised.IsRaised() && !Ordinary.IsRaised() && Raised.NativeBox() == Ordinary.NativeBox(),
+          "raised and ordinary error must share a box");
+
+    std::weak_ptr<const std::string> Dead = Machine.ImportValue(Value::String("temporary")).StringBox()->Text;
+    for (unsigned I = 0; I < 1024; ++I) Machine.ImportValue(Value::String("garbage"));
+    Machine.Run(Source.Functions.at("negate"), {Value::Number(1)});
+    Check(Dead.expired() && Exported.AsString() == "shared text", "string-only collection");
+}
+
 void GlobalRoots() {
     auto ModuleValue = std::make_shared<Module>();
     auto Name = ModuleValue->AddString("saved");
@@ -267,7 +303,7 @@ int main() {
     try {
         CyclesAndRoots(); NativeVisibilityAndBoundaries(); GlobalRoots();
         AutomaticCollection(); CollectionPendingAtThreshold(); NativeCollectionDeferral();
-        FatalAllocationPath(); NativeRegistryChurn();
+        FatalAllocationPath(); NativeRegistryChurn(); BoxedValues();
         std::cout << "M3 tests passed\n";
         return 0;
     } catch (const std::exception& Failure) {

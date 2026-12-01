@@ -1,26 +1,56 @@
 #pragma once
-
-#include <Feather/Runtime.hpp>
+#include "VmValue.hpp"
 
 namespace Feather {
-// A live frame keeps its slot indices across value stack reallocations.
+// Frame registers may relocate. Always resolve the index at the time of access.
 class LocalReference final : public NativeObject {
 public:
     LocalReference(std::weak_ptr<bool> Lifetime, std::vector<Value>& Values, std::size_t Slot)
-        : Lifetime(std::move(Lifetime)), Values(&Values), Slot(Slot) {}
+        : Lifetime(std::move(Lifetime)), Host(&Values), Slot(Slot) {}
+    LocalReference(std::weak_ptr<bool> Lifetime, Vm& Owner, std::vector<VmValue>& Values, std::size_t Slot)
+        : Lifetime(std::move(Lifetime)), Owner(&Owner), Registers(&Values), Slot(Slot) {}
     ObjectType GetObjectType() const override { return ObjectType::Host; }
-    static Value* Resolve(const Value& Input) {
-        if (Input.GetType() != ValueType::Object) return nullptr;
-        auto* Ref = dynamic_cast<LocalReference*>(Input.AsObject());
-        return Ref && !Ref->Lifetime.expired() ? &(*Ref->Values)[Ref->Slot] : nullptr;
+    static LocalReference* Resolve(const Value& V) {
+        return V.GetType() == ValueType::Object ? Live(V.AsObject()) : nullptr;
     }
-    static const Value& Read(const Value& V) {
-        if (auto* Slot = Resolve(V)) return *Slot;
+    static LocalReference* Resolve(VmValue V) {
+        return V.IsNativeObject() ? Live(V.AsNativeObject()) : nullptr;
+    }
+    static Value Read(const Value& V) {
+        if (auto* Ref = Resolve(V)) return Ref->Get();
         return V;
     }
+    Value Get() const { return Host ? (*Host)[Slot] : Vm::ExportValue((*Registers)[Slot]); }
+    void Set(const Value& V) {
+        if (Host) (*Host)[Slot] = V;
+        else (*Registers)[Slot] = Owner->ImportValue(V);
+    }
+    VmValue Load(Vm& Machine) const {
+        CheckOwner(Machine);
+        return Host ? Machine.ImportValue((*Host)[Slot]) : (*Registers)[Slot];
+    }
+    void Store(Vm& Machine, VmValue V) {
+        CheckOwner(Machine);
+        if (Host) (*Host)[Slot] = Vm::ExportValue(V);
+        else (*Registers)[Slot] = V;
+    }
+    using CellId = std::pair<std::uintptr_t, std::size_t>;
+    CellId Identity() const {
+        auto Storage = Host ? static_cast<const void*>(Host) : static_cast<const void*>(Registers);
+        return {reinterpret_cast<std::uintptr_t>(Storage), Slot};
+    }
 private:
+    void CheckOwner(const Vm& Machine) const {
+        if (Owner && Owner != &Machine) throw std::invalid_argument("local reference belongs to another VM");
+    }
+    static LocalReference* Live(Object* O) {
+        auto* Ref = dynamic_cast<LocalReference*>(O);
+        return Ref && !Ref->Lifetime.expired() ? Ref : nullptr;
+    }
     std::weak_ptr<bool> Lifetime;
-    std::vector<Value>* Values;
+    Vm* Owner = nullptr;
+    std::vector<Value>* Host = nullptr;
+    std::vector<VmValue>* Registers = nullptr;
     std::size_t Slot;
 };
 }
