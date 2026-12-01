@@ -86,8 +86,8 @@ int main(int Argc, char** Argv) {
                 var a = object();
                 a[byte(0)] = global;
                 a.field = pass();
-                a[1] = pass(a[0]);
-                return pass(a[byte(1)]);
+                a[1] = pass(a[0] as byte);
+                return pass(a[byte(1)] as byte);
             }
         )");
         // A host-created byte constant must use one payload byte, too.

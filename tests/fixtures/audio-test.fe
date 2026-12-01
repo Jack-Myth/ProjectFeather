@@ -8,7 +8,7 @@ def Record(self, event, sound) {
     self.Events = self.Events + event;
 }
 
-def Exercise(path) {
+def Exercise(path: string) {
     var sound = audio.Open(path);
     var receiver = object();
     receiver.Sound = sound;

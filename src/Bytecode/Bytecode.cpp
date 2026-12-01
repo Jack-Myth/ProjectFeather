@@ -106,7 +106,7 @@ void VerifyFunction(const Module& Program, const FunctionPrototype& Function) {
             if (Current.Operand >= Program.Classes.size() || Program.Classes[Current.Operand].Interface)
                 Invalid("invalid constructor type");
             Current.Produces = 1; break;
-        case Op::RequireType: case Op::ResolveMethod: case Op::CheckType:
+        case Op::MakeCallback: case Op::ResolveMethod: case Op::CheckType:
             if (Current.Operand >= Program.Constants.size() || Program.Constants[Current.Operand].Type != Constant::Kind::String)
                 Invalid("invalid member or type name");
             Current.Consumes = 1; Current.Produces = Current.Code == Op::ResolveMethod ? 2 : 1; break;

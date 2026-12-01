@@ -20,3 +20,6 @@ option('audio', type : 'boolean', value : true,
 
 option('ffi', type : 'feature', value : 'auto',
   description : 'Enable foreign function declarations and FFI utilities on Windows x64')
+
+option('type_contracts', type : 'feature', value : 'auto',
+  description : 'Check script call contracts in the VM (auto enables checks in debug builds)')

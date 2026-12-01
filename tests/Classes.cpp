@@ -20,6 +20,7 @@ int main() {
             }
             def Apply(target: Damageable): number { return target.Hit(3); }
             def Make() { return Boss(); }
+            def Ignore(n: number): number { return 42; }
             def Read(target: Enemy): number { return target.health; }
             def MapRoundtrip() {
                 var m = Map();
@@ -57,8 +58,13 @@ int main() {
                 Worker.Run(Program.Functions.at("Apply"), {Copy[0]}).AsNumber() != 14 ||
                 Copy[2].AsScriptObject()->GetRaw(Value::String("next"))->AsObject() != Copy[2].AsObject())
                 throw std::runtime_error("class or map lost identity during message transfer");
-            if (!Worker.Run(Program.Functions.at("Read"), {Value::Number(0)}).IsError() ||
-                !Copy[0].AsScriptObject()->SetRaw(Value::String("health"), Value::Bool(true)).IsError())
+            auto Ignored = Worker.Run(Program.Functions.at("Ignore"), {Value::String("bad host argument")});
+#ifdef FEATHER_TYPE_CONTRACTS
+            if (!Ignored.IsError()) throw std::runtime_error("unchecked host argument in contract build");
+#else
+            if (Ignored.AsNumber() != 42) throw std::runtime_error("unexpected host argument check");
+#endif
+            if (!Copy[0].AsScriptObject()->SetRaw(Value::String("health"), Value::Bool(true)).IsError())
                 throw std::runtime_error("missing runtime type check");
         }
         auto Refs = Compile(R"(
@@ -161,6 +167,10 @@ int main() {
             "def Bad(x: Map) {}",
             "class Map {} var m = Map(); m[0] = 1;",
             "def Bad(x: Typo) {}",
+            "def F(): dynamic { return 3; } def Bad(): number { return F(); }",
+            "def F(x) { return x; } def Bad(): number { return F(3); }",
+            "def Bad(): number {}",
+            "def Bad(x: bool): number { if (x) { return 3; } }",
             "def Bad(path) { var plugin = import(path); plugin.Go(); }",
             "def Get(): dynamic { return 1; } def Bad() { Get()(); }"
         }) {

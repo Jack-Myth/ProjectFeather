@@ -4,7 +4,7 @@ var done = false;
 var failure: dynamic = null;
 def Echo(event) {
     if (event.Kind == "data") {
-        network.SendTo(event.Socket, event.Data, event.Address, event.Port);
+        network.SendTo(event.Socket as network.Socket, event.Data as ByteBuffer, event.Address as string, event.Port as number);
     } else { failure = event.Error; done = true; }
 }
 def Received(event) {
@@ -22,7 +22,7 @@ def main() {
     network.OnReceive(server, Echo);
     network.OnReceive(client, Received);
     network.SendTo(client, network.Buffer(byte(0), byte(255)),
-                   "127.0.0.1", network.LocalAddress(server).Port);
+                   "127.0.0.1", network.LocalAddress(server).Port as number);
     var attempts = 0;
     while (done == false) {
         time.Sleep(0.02); // VM idle dispatches both receive callbacks.

@@ -9,6 +9,10 @@ project(
   ],
 )
 
+if get_option('type_contracts').enable_auto_if(get_option('buildtype') == 'debug').enabled()
+  add_project_arguments('-DFEATHER_TYPE_CONTRACTS=1', language : 'cpp')
+endif
+
 FfiEnabled = get_option('ffi').require(
   host_machine.system() == 'windows' and host_machine.cpu_family() == 'x86_64',
   error_message : 'FFI requires Windows x64').allowed()

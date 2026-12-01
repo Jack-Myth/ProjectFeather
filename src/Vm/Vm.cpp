@@ -1494,6 +1494,22 @@ Value Vm::Execute(ExecutionState& Execution) {
             if (Input.IsError()) Raise(std::move(Input), Origin);
             PushPrimitive(std::move(Input));
         };
+#ifdef FEATHER_TYPE_CONTRACTS
+        if (InstructionStart == 0) {
+            const auto& Body = Current.Function->GetBody();
+            for (std::size_t I = 0; I < Body.ParameterTypes.size(); ++I) {
+                std::string_view Type = Body.ParameterTypes[I];
+                const Value* Arg = &Current.Locals[I];
+                if (Type.starts_with("ffi ")) continue; // The ABI marshaler validates foreign arguments.
+                if (Type.starts_with("byref ")) {
+                    Type.remove_prefix(6);
+                    Arg = LocalReference::Resolve(*Arg);
+                }
+                if (!Arg || !FrameOwner->Accepts(Type, *Arg))
+                    Raise(Value::Error("expected argument " + std::to_string(I + 1) + " of type " + std::string(Type)), DebugErrorOrigin::Operation);
+            }
+        }
+#endif
         auto DispatchCall = [&](auto&& Self, Value Target, std::vector<Value>&& Args,
                                 unsigned Depth) -> void {
             if (Depth >= 64) {
@@ -1853,15 +1869,17 @@ Value Vm::Execute(ExecutionState& Execution) {
 #else
             throw std::runtime_error("FFI is disabled in this build");
 #endif
-        case Op::RequireType: case Op::CheckType: {
-            const auto& Expected = FrameConstants[ReadU32(Code, Current.Pc)].AsString();
+        case Op::MakeCallback: {
 #ifdef FEATHER_ENABLE_FFI
-            if (Foreign::IsCallback(Expected)) {
-                auto Input = Pop();
-                Push(Foreign::CallbackAddress(*this, Input, Expected));
-                break;
-            }
+            const auto& Expected = FrameConstants[ReadU32(Code, Current.Pc)].AsString();
+            Push(Foreign::CallbackAddress(*this, Pop(), Expected));
+            break;
+#else
+            throw std::runtime_error("FFI is disabled");
 #endif
+        }
+        case Op::CheckType: {
+            const auto& Expected = FrameConstants[ReadU32(Code, Current.Pc)].AsString();
             if (!FrameOwner->Accepts(Expected, Current.Stack.back())) {
                 Pop();
                 Raise(Value::Error("expected " + Expected), DebugErrorOrigin::Operation);
@@ -1870,6 +1888,11 @@ Value Vm::Execute(ExecutionState& Execution) {
         }
         case Op::Return: {
             auto Result = Pop();
+#ifdef FEATHER_TYPE_CONTRACTS
+            const auto& Type = Current.Function->GetBody().ReturnType;
+            if (!FrameOwner->Accepts(Type, Result))
+                Raise(Value::Error("expected return type " + Type), DebugErrorOrigin::Operation);
+#endif
             bool Setter = Current.IndexSetter;
             Frames.Leave();
             if (Setter) {

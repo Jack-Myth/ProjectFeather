@@ -373,7 +373,7 @@ enum class Op : std::uint8_t {
     NewObject, GetMember, SetMember, Add, Sub, Mul, Div, Negate, Equal, Less,
     Jump, JumpIf, Call, Return, ToByte,
     AddToLocal, AddConstToLocal, AddConst, SubConst, MulConst, GetField, StoreLocal, NotEqual,
-    NewInstance, ResolveMethod, CheckType, MethodRef, RequireType, ClassValue, GetCallField, ForeignFunction, FfiBind, LocalRef = FfiBind + 2, ReadRef, WriteRef,
+    NewInstance, ResolveMethod, CheckType, MethodRef, MakeCallback, ClassValue, GetCallField, ForeignFunction, FfiBind, LocalRef = FfiBind + 2, ReadRef, WriteRef,
     PrepareCallField, CallField, Try, Throw, MakeError
 };
 

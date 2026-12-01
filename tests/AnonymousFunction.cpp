@@ -69,7 +69,7 @@ int main() {
                 var other = array();
                 other.Add(42);
                 var remove = other.Remove;
-                other = null;
+                other = array();
                 var code = @{ var i = 0; while(i < 200) { var temp = object(); i = i + 1; } };
                 code();
                 if (remove(42) != true) { return byte(-1); }

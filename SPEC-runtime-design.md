@@ -394,3 +394,5 @@ C++ 宿主通过 `Value::FromObject(std::shared_ptr<NativeObject>)` 传入原生
 脚本转换见 [byte 转换](SPEC-syntax.md#byte-转换)。C++ `Value::Byte(double)` 越界或收到非整数时抛 `invalid_argument`。`AsByte()` 仅接受 byte，`AsNumber()` 可无损读取 byte，`IsNumeric()` 接受两类数值。
 
 ByteBuffer 的每个元素占 1 字节。数组的连续 Value 槽、栈槽和对象字段仍有 Value 的 tag 与对齐开销。
+
+脚本调用的参数和返回类型由编译器检查，C++ 宿主负责遵守签名。Meson 的 `type_contracts` 选项控制 VM 对脚本函数入口和返回值的调试检查，默认仅在 debug 构建启用。显式 `as` 在 Release 仍会检查实际值。

@@ -224,13 +224,15 @@ class ClassAnalysis {
         if (Foreign::IsCallback(Expected) && Actual.starts_with("(")) return SameType(Foreign::CallbackScript(Expected), Actual);
 #endif
         if ((Expected == "pointer" || Expected == "ByteBuffer") && Actual == "null") return true;
-        if ((Actual == "null" && Types.contains(Expected)) || Expected.empty() || Actual.empty() || SameType(Expected, Actual) || Expected == "dynamic") return true;
+        if ((Actual == "null" && Types.contains(Expected)) || Expected.empty() || SameType(Expected, Actual) || Expected == "dynamic") return true;
         auto It = Types.find(Actual);
         if (It == Types.end()) return false;
         const auto& Parents = Program.Classes[It->second.Index].Supertypes;
         return std::any_of(Parents.begin(), Parents.end(), [&](const auto& P){ return SameType(P, Expected); });
     }
     void Check(const Token& At, const std::string& Expected, const std::string& Actual) {
+        if (!Expected.empty() && Expected != "dynamic" && (Actual.empty() || Actual == "dynamic"))
+            Fail(At, "expected " + Expected + ", use an explicit as " + Expected + " cast");
         if (!Assignable(Expected, Actual)) Fail(At, "expected " + Expected + ", got " + Actual);
     }
     std::string Lookup(const std::string& Name) {
@@ -402,10 +404,10 @@ class ClassAnalysis {
                 N.Children.push_back(std::move(Init));
             }
             if (!N.Children.empty() && N.Children[0]->Kind == NodeKind::Import) Actual = "module:" + N.Name;
-            Check(N.At, N.Type, Actual);
+            if (!N.Children.empty()) Check(N.At, N.Type, Actual);
             if (!N.Children.empty() && !N.Type.empty() && N.Type != "dynamic" &&
-                (Actual.empty() || (N.Type.starts_with("callback(") && N.Type != Actual)))
-                N.Children[0]->RequiredType = N.Type;
+                N.Type.starts_with("callback(") && N.Type != Actual)
+                N.Children[0]->CallbackType = N.Type;
             (Scopes.empty() ? Globals : Scopes.back())[N.Name] = N.Type.empty() ? (Actual == "null" ? std::string{} : Actual) : N.Type;
             return {};
         }
@@ -430,6 +432,8 @@ class ClassAnalysis {
         if (N.Kind == NodeKind::Return) {
             auto Actual = N.Children.empty() ? std::string("void") : AnalyzeAs(*N.Children[0], ReturnType);
             Check(N.At, ReturnType, Actual);
+            if (ReturnType.starts_with("callback(") && Actual != ReturnType)
+                N.Children[0]->CallbackType = ReturnType;
             if (Inferred) {
                 if (Actual.empty() || Actual == "null") Inferred->Ambiguous = true;
                 else if (!Inferred->Type) Inferred->Type = Actual;
@@ -444,8 +448,8 @@ class ClassAnalysis {
                 Fail(Left.At, "invalid assignment target");
             auto Value = AnalyzeAs(*N.Children[1], Target);
             Check(N.At, Target, Value);
-            if ((Value.empty() || (Target.starts_with("callback(") && Value != Target)) && !Target.empty() && Target != "dynamic" && !Target.starts_with("&"))
-                N.Children[1]->RequiredType = Target;
+            if (Target.starts_with("callback(") && Value != Target)
+                N.Children[1]->CallbackType = Target;
             return Value;
         }
         bool Call = N.Kind == NodeKind::Call;
@@ -460,6 +464,11 @@ class ClassAnalysis {
             }
             if (Target == "dynamic" || Target.starts_with("&")) Fail(N.At, "explicit cast or Invoke required");
             bool Shadowed = Globals.contains(Name) || std::any_of(Scopes.begin(), Scopes.end(), [&](const auto& S){ return S.contains(Name); });
+            if (!Shadowed && !Functions.contains(Name) && Name == "array" && N.Children.size() == 1) return "Array";
+            if (!Shadowed && !Functions.contains(Name) && Name == "get_type" && N.Children.size() == 2) {
+                Analyze(*N.Children[1]);
+                return "string";
+            }
             if (!Shadowed && !Functions.contains(Name) && Name == "Error") {
                 if (N.Children.size() != 2 || N.Children[1]->ByRef) Fail(N.At, "Error expects one message");
                 Check(N.At, "string", Analyze(*N.Children[1]));
@@ -547,7 +556,6 @@ class ClassAnalysis {
                             [&](const auto& Field) { return !SameType(Field.second, Result); }))
                         Result = "dynamic";
                     if (Writing) return Result;
-                    if (!Result.empty() && Result != "dynamic") Member->RequiredType = Result;
                     return Call ? CallResult(N, Result) : Result;
                 }
                 auto& M = Method->second;
@@ -614,7 +622,7 @@ class ClassAnalysis {
     }
     static bool EndsInReturn(const Node& N) {
         if (N.Kind == NodeKind::Return || N.Kind == NodeKind::Throw) return true;
-        if (N.Kind == NodeKind::Block) return !N.Children.empty() && EndsInReturn(*N.Children.back());
+        if (N.Kind == NodeKind::Block) return std::any_of(N.Children.begin(), N.Children.end(), [](const auto& S){ return EndsInReturn(*S); });
         if (N.Kind == NodeKind::If) return N.Children.size() == 3 && EndsInReturn(*N.Children[1]) && EndsInReturn(*N.Children[2]);
         if (N.Kind == NodeKind::Try) return EndsInReturn(*N.Children[0]) && EndsInReturn(*N.Children[1]);
         return false;
@@ -644,6 +652,9 @@ class ClassAnalysis {
         for (std::size_t I = 0; I < F.Parameters.size(); ++I) Scopes.back()[F.Parameters[I]] = F.ParameterTypes[I];
         Analyze(*F.Body);
         Scopes.pop_back();
+        if (!NativeDeclarations && F.ForeignSignature.empty() && !F.ReturnType.empty() &&
+            F.ReturnType != "void" && F.ReturnType != "dynamic" && !EndsInReturn(*F.Body))
+            Fail(F.At, "missing return for " + F.ReturnType);
         if (Inferred && !Result.Ambiguous && Result.Type && EndsInReturn(*F.Body))
             F.ReturnType = *Result.Type;
         Inferred = Enclosing;
@@ -778,6 +789,7 @@ public:
         for (auto& C : Ast.Classes) {
             if (C.Interface) continue;
             for (auto& M : C.Methods) {
+                if (C.ImportedBodies.contains(M.Name) || C.NativeModule) continue;
                 Scopes.emplace_back();
                 if (!M.Static) Scopes.back()["this"] = C.At.Text;
                 Body(M);

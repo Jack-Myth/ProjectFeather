@@ -4,7 +4,7 @@ var pending: ByteBuffer = null;
 var done = false;
 var failure: dynamic = null;
 def Echo(event) {
-    if (event.Kind == "data") { pending = event.Data; }
+    if (event.Kind == "data") { pending = event.Data as ByteBuffer; }
     else { done = true; throw Error("connectionEnded"); }
 }
 def Received(event) {
@@ -19,7 +19,7 @@ def main() {
     network.Bind(listener, "127.0.0.1", 0);
     network.Listen(listener);
     var client = network.CreateTcp();
-    if (network.Connect(client, "127.0.0.1", network.LocalAddress(listener).Port) == false) {
+    if (network.Connect(client, "127.0.0.1", network.LocalAddress(listener).Port as number) == false) {
         network.Poll(client, false, true, 1000);
         if (network.FinishConnect(client) != true) {
             network.Close(client); network.Close(listener); throw Error("connectFailed");

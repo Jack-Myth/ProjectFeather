@@ -217,7 +217,7 @@ struct Node {
     std::unique_ptr<FunctionAst> Function;
     Value Literal;
     bool ByRef = false, CheckedRef = false;
-    std::string Type, RequiredType;
+    std::string Type, CallbackType;
     std::uint32_t Index = 0;
     TokenKind Operator = TokenKind::End;
     std::vector<std::unique_ptr<Node>> Children;
@@ -851,15 +851,12 @@ public:
             return;
         }
 #endif
-        ReturnType = Function.ReturnType;
         for (std::size_t I = 0; I < Function.ParameterTypes.size(); ++I) {
             const auto& Type = Function.ParameterTypes[I];
-            if ((Type.empty() || Type == "dynamic") && !RefSlots.contains(static_cast<std::uint32_t>(I))) continue;
+            if (!Type.starts_with("callback(") || RefSlots.contains(static_cast<std::uint32_t>(I))) continue;
             ReadLocal(static_cast<std::uint32_t>(I));
-            EmitU32(Op::RequireType, StringConstant(Type));
-            if (Type.starts_with("callback(") && !RefSlots.contains(static_cast<std::uint32_t>(I)))
-                EmitU32(Op::StoreLocal, static_cast<std::uint32_t>(I));
-            else Emit(Op::Pop);
+            EmitU32(Op::MakeCallback, StringConstant(Type));
+            EmitU32(Op::StoreLocal, static_cast<std::uint32_t>(I));
         }
         for (const auto& Statement : Function.Body->Children) EmitStatement(*Statement, false);
         BreakableGuard Synthetic(CurrentBreakable, false);
@@ -868,12 +865,6 @@ public:
     void EmitReturn(const Node* Expression) {
         if (Expression) EmitExpression(*Expression);
         else Emit(Op::Null);
-        if (!ReturnType.empty() && ReturnType != "dynamic") {
-            const bool CheckedCast = Expression && Expression->Kind == NodeKind::Cast && Expression->Type == ReturnType;
-            const bool KnownLiteral = (!Expression || Expression->Kind == NodeKind::Literal) &&
-                Program.Accepts(ReturnType, Expression ? Expression->Literal : Value{});
-            if (!CheckedCast && !KnownLiteral) EmitU32(Op::RequireType, StringConstant(ReturnType));
-        }
         Emit(Op::Return);
     }
     void EmitInitializer(const ProgramAst& Ast,
@@ -1123,7 +1114,7 @@ private:
     }
     void EmitExpression(const Node& Expression) {
         EmitValue(Expression);
-        if (!Expression.RequiredType.empty()) EmitU32(Op::RequireType, StringConstant(Expression.RequiredType));
+        if (!Expression.CallbackType.empty()) EmitU32(Op::MakeCallback, StringConstant(Expression.CallbackType));
     }
     void EmitValue(const Node& Expression) {
         DepthGuard Guard(Depth, Expression.At);
@@ -1137,7 +1128,7 @@ private:
             break;
         case NodeKind::Construct: EmitU32(Op::NewInstance, Expression.Index); break;
         case NodeKind::Cast:
-            EmitExpression(*Expression.Children[0]); EmitU32(Op::CheckType, StringConstant(Expression.Type)); break;
+            EmitExpression(*Expression.Children[0]); EmitU32(Expression.Type.starts_with("callback(") ? Op::MakeCallback : Op::CheckType, StringConstant(Expression.Type)); break;
         case NodeKind::ForeignFunction: EmitU32(Op::ForeignFunction, Expression.Index); break;
         case NodeKind::FunctionRef: EmitU32(Op::Const, Expression.Index); break;
         case NodeKind::MethodRef: EmitU32(Op::MethodRef, Expression.Index); break;
@@ -1200,13 +1191,12 @@ private:
             const auto& Target = *Expression.Children.front();
             const bool DotCall = Target.Kind == NodeKind::Member && Target.At.Kind == TokenKind::Dot;
             // The prepared target needs one more stack slot than a bound callable.
-            const bool Direct = DotCall && Target.RequiredType.empty() &&
+            const bool Direct = DotCall &&
                 Expression.Children.size() <= std::numeric_limits<std::uint16_t>::max();
             if (DotCall) {
                 EmitExpression(*Target.Children[0]);
                 SourceGuard Source(CurrentAt, Target.At);
                 EmitU32(Direct ? Op::PrepareCallField : Op::GetCallField, ConstantFor(Target.Children[1]->Literal, Target.At));
-                if (!Target.RequiredType.empty()) EmitU32(Op::RequireType, StringConstant(Target.RequiredType));
             } else EmitExpression(Target);
             for (std::size_t I = 1; I < Expression.Children.size(); ++I) EmitArgument(*Expression.Children[I]);
             EmitU16(Direct ? Op::CallField : Op::Call, static_cast<std::uint16_t>(Expression.Children.size() - 1));
@@ -1265,7 +1255,6 @@ private:
     Module& Program;
     ConstantIndices& Indices;
     Token At;
-    std::string ReturnType;
     const Token* CurrentAt;
     bool CurrentBreakable = true;
     Builder Code;

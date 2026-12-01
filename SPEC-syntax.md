@@ -59,7 +59,7 @@ def Example(): number {
 - 类支持一个父类和多个显式接口。成员名称唯一。首次实现接口使用 `def`，覆盖继承方法使用 `override def`，参数类型、返回类型和默认实参须一致。父类已有的方法可以满足接口。
 - 使用 `ClassName()` 创建实例。第一版提供无参构造和字面量字段初始化。基础类型字段默认分别为零、空字符串或 false，类和接口引用可以为 null。实例字段在类声明中确定。
 - 实例调用自动提供 `this`。保存方法时使用 `ClassName.Method`，通过 `ref.Invoke(receiver, ...)` 调用。引用保留虚派发。静态方法按普通函数调用。
-- 参数、字段、局部变量和返回值接受类型标注。显式标注 `dynamic` 的值使用 `as` 检查类型后才能访问成员。
+- 参数、字段、局部变量和返回值接受类型标注。将 `dynamic` 或类型未知的表达式用于具体类型的参数、赋值或返回值时，必须显式使用 `as T`。例如 `F()` 返回 `dynamic` 时，返回 `number` 的函数应写 `return F() as number;`。转换失败会抛出可捕获的 Error。
 - 模块可以 `export class` 或 `export interface`。例如顶层声明 `import combat from "./combat";` 后可以写 `class Boss extend combat.Enemy`，或在形参位置写 `target: combat.Damageable`。CLI 从相对路径读取源码或字节码声明；顶层初始化按运行时导入顺序执行。嵌入宿主可以向 `Compile` 提供声明解析器。
 
 ## 词法

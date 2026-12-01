@@ -15,7 +15,7 @@
 | 字段 | 编码 | 含义 |
 |---|---|---|
 | magic | 8 bytes | `46 54 48 52 42 43 00 00`（`FTHRBC` 加两个零字节） |
-| format version | u16 | 9 |
+| format version | u16 | 10 |
 | instruction version | u16 | 取程序所需的最高版本。基础指令为 8，直接成员调用为 9，异常处理为 10。 |
 | payload size | u32 | 后续负载的精确字节数 |
 | source size | u64 | 源文件字节数，计入 payload size；无源文件大小信息时为 UINT64_MAX |

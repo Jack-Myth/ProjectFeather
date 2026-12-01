@@ -7,7 +7,7 @@ def Buffer() {
     return values;
 }
 
-def NextValue(x) {
+def NextValue(x: number): number {
     var value = x * 3 + 1;
     while (65535 < value) {
         value = value - 65536;
@@ -63,13 +63,13 @@ def MergeSort() {
     var checksum = 0;
     i = 1;
     while (i < 4097) {
-        checksum = checksum + i * values[i];
+        checksum = checksum + i * (values[i] as number);
         i = i + 1;
     }
     return checksum;
 }
 
-def Sequence(seed) {
+def Sequence(seed: number) {
     var values = Buffer();
     var i = 1;
     while (i < 257) {
@@ -80,7 +80,7 @@ def Sequence(seed) {
     return values;
 }
 
-def EditDistance() {
+def EditDistance(): number {
     var a = Sequence(17);
     var b = Sequence(43);
     var previous = Buffer();
@@ -116,7 +116,7 @@ def EditDistance() {
         current = swap;
         i = i + 1;
     }
-    return previous[256];
+    return previous[256] as number;
 }
 
 def Advance(p) {
@@ -168,12 +168,12 @@ class Particle {
     }
 }
 
-def ParticleChecksum(items) {
+def ParticleChecksum(items: Array): number {
     var checksum = 0;
     var i = 1;
     while (i < 257) {
         var p = items[i];
-        checksum = checksum + i * (p.x + 257 * p.y + 11 * p.vx + p.vy);
+        checksum = checksum + i * ((p.x as number) + 257 * (p.y as number) + 11 * (p.vx as number) + (p.vy as number));
         i = i + 1;
     }
     return checksum;
@@ -227,7 +227,7 @@ def ParticleMethods() {
     return ParticleChecksum(items);
 }
 
-def Measure(name, run) {
+def Measure(name: string, run: ()->number) {
     var start = time.Monotonic();
     var i = 0;
     var result = 0;

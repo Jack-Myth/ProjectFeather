@@ -1,4 +1,5 @@
 #include <Feather/Compiler.hpp>
+#include <Feather/Import.hpp>
 
 #include <algorithm>
 #include <array>
@@ -43,6 +44,7 @@ public:
 int main() {
     try {
         auto Program = Compile(R"(
+            import child;
             export def arithmetic() {
                 var i = 0;
                 while (i < 500000) { i = i + 1; }
@@ -93,7 +95,7 @@ int main() {
                 var items = array();
                 items.Add(Counter());
                 var i = 0;
-                while (i < 200000) { increment_void(items[0]); i = i + 1; }
+                while (i < 200000) { increment_void(items[0] as Counter); i = i + 1; }
                 return items[0].width;
             }
             def array_method_calls() {
@@ -113,9 +115,9 @@ int main() {
         )");
         Vm Machine(Program.Program);
         Program.LoadInto(Machine, "child");
+        RegisterModuleImport(Machine, [&](std::string_view, std::string_view) { return Machine.GetModuleNamespace("child"); });
         if (Program.InitializeModule(Machine, "child").IsError() || Program.Initialize(Machine).IsError())
             throw std::runtime_error("benchmark initialization failed");
-        Machine.SetGlobal("child", Machine.GetModuleNamespace("child"));
 
         std::cout << std::fixed << std::setprecision(3) << "workload,median_ms,max_ms\n";
         for (int Count : {16, 256, 2048}) {

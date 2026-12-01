@@ -349,7 +349,7 @@ int main() {
         Check(Recursive.Run(Recursion.Functions.at("fact"), {Value::Number(5)}).AsNumber() == 120,
               "recursive call");
 
-        auto HostCall = Compile("def apply(x) { return double(x); }", {}, {{"double", "(number)->number"}});
+        auto HostCall = Compile("def apply(x: number) { return double(x); }", {}, {{"double", "(number)->number"}});
         Vm Hosted(HostCall.Program);
         Hosted.RegisterNativeFunction("double", std::make_shared<DoubleNative>());
         HostCall.Initialize(Hosted);
