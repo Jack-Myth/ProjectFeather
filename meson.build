@@ -41,6 +41,7 @@ FeatherSources = files(
   'src/Bytecode/SymbolImage.cpp',
   'src/Vm/Vm.cpp',
   'src/Vm/Optimize.cpp',
+  'src/Vm/RegisterCode.cpp',
   'src/Vm/Gc.cpp',
   'src/Embed/NativeModuleBuilder.cpp',
   'src/Embed/NativeClass.cpp',

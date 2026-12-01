@@ -1,5 +1,8 @@
 #include <Feather/Compiler.hpp>
 #include "../src/Vm/Internal.hpp"
+#include "../src/Vm/Optimize.hpp"
+#include "../src/Vm/RegisterCode.hpp"
+#include <algorithm>
 #include <cmath>
 
 #include <iostream>
@@ -409,6 +412,166 @@ void CheckFieldUpdates() {
           "debugger skipped public field update instructions");
 }
 
+void CheckFieldBranches() {
+    auto Program = Compile(R"(
+        class Particle { var x: number = 0; }
+        def make() { return Particle(); }
+        def low(p) { if (p.x < 0) { return true; } return false; }
+        def high(p) { if (255 < p.x) { return true; } return false; }
+    )");
+    const auto X = Value::String("x");
+    Vm Machine(Program.Program);
+    const auto Plain = Value::FromScript(Machine.CreateScriptObject());
+    const auto Particle = Machine.Run(Program.Functions.at("make"));
+    for (auto Name : {"low", "high"}) {
+        const auto Entry = Program.Functions.at(Name);
+        const bool Low = std::string_view(Name) == "low";
+        auto TestNumbers = [&](const Value& Receiver) {
+            for (int XValue : {-1, 0, 255, 256}) {
+                Receiver.AsScriptObject()->SetRaw(X, Value::Number(XValue));
+                Check(Machine.Run(Entry, {Receiver}).AsBool() == (Low ? XValue < 0 : XValue > 255),
+                      "field branch used the wrong slot or comparison");
+            }
+        };
+        TestNumbers(Plain);
+        TestNumbers(Particle);
+        auto Changed = Value::FromScript(Machine.CreateScriptObject());
+        Changed.AsScriptObject()->SetRaw(Value::String("other"), Value::Number(99));
+        TestNumbers(Changed);
+        for (auto Bad : {Value::String("256"), Value{}}) {
+            Changed.AsScriptObject()->SetRaw(X, Bad);
+            auto Error = Machine.Run(Entry, {Changed});
+            Check(Error.IsError() && Machine.GetErrorLocation(Error).has_value(), "invalid field comparison");
+        }
+        auto Raised = Value::Error("field");
+        Changed.AsScriptObject()->SetRaw(X, Raised);
+        Check(Machine.Run(Entry, {Changed}).Equals(Raised), "raised field lost its identity");
+        for (unsigned I = 0; I < 80; ++I) Changed.AsScriptObject()->SetRaw(Value::Number(I), Value{});
+        TestNumbers(Changed);
+        for (unsigned Limit = 1; Limit <= 5; ++Limit) {
+            Vm Limited(Program.Program, 100, Limit);
+            auto Object = Value::FromScript(Limited.CreateScriptObject());
+            Object.AsScriptObject()->SetRaw(X, Value::Number(Low ? -1 : 256));
+            auto Run = [&] { return Limited.Run(Entry, {Object}); };
+            if (Limit < 5) BudgetExceeded(Run, "field branch skipped a charge");
+            else Check(Run().AsBool(), "field branch overcharged");
+        }
+        Plain.AsScriptObject()->SetRaw(X, Value::Number(Low ? -1 : 256));
+        auto Debug = std::make_shared<CountSteps>();
+        Machine.SetDebugController(Debug);
+        Check(Machine.Run(Entry, {Plain}).AsBool() && Debug->Count == 7, "debugger skipped field branch PCs");
+        Machine.SetDebugController({});
+    }
+}
+
+class EchoArgument final : public NativeObject {
+public:
+    ObjectType GetObjectType() const override { return ObjectType::Host; }
+    bool IsCallable() const override { return true; }
+    Value Call(const std::vector<Value>& Arguments) override { return Arguments.at(0); }
+};
+
+void CheckIndexedCalls() {
+    auto Program = Compile(R"(
+        def work(x) { return x; }
+        def alternate(x) { return 19; }
+        def read(a,i) { return work(a[i]); }
+        def offset(a,i) { return work(a[i-1]); }
+        def fixed(a) { return work(a[0]); }
+        class Item {}
+        def item() { return Item(); }
+        def checked(a) { return work(a[0] as Item); }
+    )");
+    // A constant getter allows setup with budgets too small to run the module initializer.
+    Builder Code;
+    Code.EmitU32(Op::Const, Program.Functions.at("work"));
+    Code.Emit(Op::Return);
+    auto Getter = std::make_shared<FunctionPrototype>();
+    Getter->Code = std::move(Code).Finish();
+    auto Get = Program.Program->AddFunction(Getter);
+    const auto Entry = Program.Functions.at("read");
+    auto Zero = Value::Number(0), Answer = Value::Number(42);
+    for (unsigned Limit = 2; Limit <= 6; ++Limit) {
+        Vm Limited(Program.Program, 100, Limit);
+        Limited.SetGlobal("work", Limited.Run(Get));
+        auto Array = Value::FromScript(Limited.CreateArray());
+        Array.AsScriptObject()->AppendArray(Answer);
+        auto Run = [&] { return Limited.Run(Entry, {Array, Zero}); };
+        if (Limit < 6) BudgetExceeded(Run, "indexed call skipped a charge");
+        else Check(Run().Equals(Answer), "indexed call overcharged");
+    }
+    for (unsigned Limit = 3; Limit <= 7; ++Limit) {
+        Vm Limited(Program.Program, 100, Limit);
+        Limited.SetGlobal("work", Limited.Run(Get));
+        auto Array = Value::FromScript(Limited.CreateArray());
+        auto Item = Limited.Run(Program.Functions.at("item"));
+        Array.AsScriptObject()->AppendArray(Item);
+        auto Run = [&] { return Limited.Run(Program.Functions.at("checked"), {Array}); };
+        if (Limit < 7) BudgetExceeded(Run, "checked indexed call skipped a charge");
+        else Check(Run().Equals(Item), "checked indexed call overcharged");
+    }
+    Vm Machine(Program.Program);
+    Check(!Program.Initialize(Machine).IsError(), "indexed call initializer");
+    auto Array = Value::FromScript(Machine.CreateArray());
+    Array.AsScriptObject()->AppendArray(Answer);
+    auto Run = [&] { return Machine.Run(Entry, {Array, Zero}); };
+    Check(Run().Equals(Answer) && Machine.Run(Program.Functions.at("fixed"), {Array}).Equals(Answer) &&
+          Machine.Run(Program.Functions.at("offset"), {Array, Value::Number(1)}).Equals(Answer), "indexed arguments");
+    Machine.SetGlobal("work", Machine.GetGlobal("alternate"));
+    Check(Run().AsNumber() == 19, "stale indexed callee after rebinding");
+    Machine.SetGlobal("work", Value::FromObject(std::make_shared<EchoArgument>()));
+    Check(Run().Equals(Answer), "native indexed call fallback");
+    Machine.SetGlobal("work", Zero);
+    Check(Run().IsError(), "non-callable indexed call");
+    Machine.SetGlobal("work", Machine.Run(Get));
+    auto Object = Value::FromScript(Machine.CreateScriptObject());
+    Object.AsScriptObject()->SetRaw(Zero, Answer);
+    Check(Machine.Run(Entry, {Object, Zero}).Equals(Answer), "object index fallback");
+    auto BadCast = Machine.Run(Program.Functions.at("checked"), {Array});
+    Check(BadCast.IsError() && Machine.GetErrorLocation(BadCast).has_value(), "indexed call skipped its cast");
+    auto Oob = Machine.Run(Entry, {Array, Value::Number(1)});
+    Check(Oob.IsError() && Machine.GetErrorLocation(Oob).has_value(), "out-of-bounds indexed argument");
+    auto Raised = Value::Error("element");
+    Array.AsScriptObject()->SetRaw(Zero, Raised);
+    auto Error = Run();
+    Check(Error.IsError() && Error.Equals(Raised) && Machine.GetErrorLocation(Error).has_value(), "raised array element");
+    Array.AsScriptObject()->SetRaw(Zero, Answer);
+    auto Debug = std::make_shared<CountSteps>();
+    Machine.SetDebugController(Debug);
+    Check(Run().Equals(Answer) && Debug->Count == 8, "debugger skipped indexed call PCs");
+}
+
+void CheckFusionEntries() {
+    auto Program = Compile(R"(
+        def low(p) { if (p.x < 0) { return true; } return false; }
+        def high(p) { if (255 < p.x) { return true; } return false; }
+        def work(x) { return x; }
+        def read(a,i) { return work(a[i-1]); }
+        class Item {}
+        def checked(a) { return work(a[0] as Item); }
+    )");
+    auto Verify = [&](const char* Name, Op Tag, std::initializer_list<unsigned> Interior) {
+        const auto& Source = *Program.Program->Constants[Program.Functions.at(Name)].Function;
+        auto Body = Source;
+        OptimizeFunction(Body, *Program.Program);
+        Check(static_cast<Op>(Body.Code.front()) == Tag, "expected fusion at function entry");
+        for (auto Target : Interior) {
+            // Add an incoming edge to each interior public PC in the optimizer's input.
+            Body = Source;
+            Builder Edge;
+            Edge.EmitU32(Op::Jump, static_cast<std::uint32_t>(Target - Body.Code.size() - JumpSize));
+            auto Jump = std::move(Edge).Finish();
+            Body.Code.insert(Body.Code.end(), Jump.begin(), Jump.end());
+            OptimizeFunction(Body, *Program.Program);
+            Check(static_cast<Op>(Body.Code.front()) != Tag, "fusion crossed an interior jump target");
+        }
+    };
+    Verify("low", BranchLocalField, {5, 10, 15, 16, 21});
+    Verify("high", BranchLocalField, {5, 10, 15, 16, 21});
+    Verify("read", CallGlobalIndex, {5, 10, 15, 20, 21});
+    Verify("checked", CallGlobalIndex, {5, 10, 15, 16, 21});
+}
+
 class FrameLifetimeProbe final : public NativeObject {
 public:
     explicit FrameLifetimeProbe(Vm& Machine) : Machine(Machine) {}
@@ -535,6 +698,233 @@ void CheckDiscardReturn() {
           "debugger skipped call or caller Pop");
 }
 
+void CheckRegisterLoopBoundaries() {
+    Module Program;
+    auto Add = [&](Builder Code, unsigned Slots) {
+        auto Body = std::make_shared<FunctionPrototype>();
+        Body->Code = std::move(Code).Finish();
+        Body->LocalCount = Slots;
+        return Program.AddFunction(Body);
+    };
+    // A verified loop can carry an operand across every trip.
+    Builder Stack;
+    Stack.Emit(Op::Null);
+    auto Start = Stack.Offset();
+    Stack.EmitU32(Op::GetLocal, 0);
+    auto Done = Stack.EmitJump(Op::JumpIf);
+    auto Back = Stack.EmitJump(Op::Jump);
+    Stack.PatchJump(Back, Start);
+    Stack.PatchJump(Done, Stack.Offset());
+    Stack.Emit(Op::Return);
+    Add(std::move(Stack), 1);
+    for (auto Slot : {255u, 256u}) {
+        Builder Code;
+        Code.EmitU32(Op::GetLocal, 0);
+        Done = Code.EmitJump(Op::JumpIf);
+        Code.Emit(Op::True);
+        Code.EmitU32(Op::StoreLocal, Slot);
+        Back = Code.EmitJump(Op::Jump);
+        Code.PatchJump(Back, 0);
+        Code.PatchJump(Done, Code.Offset());
+        Code.Emit(Op::Null);
+        Code.Emit(Op::Return);
+        auto Id = Add(std::move(Code), Slot + 1);
+        auto Regions = BuildRegisterRegions(Program);
+        Check(!Regions.contains(0) && Regions.contains(Id) == (Slot == 255), "register eligibility boundary");
+    }
+    // A forward edge may land on the jump of an otherwise fusible increment/backedge.
+    // Such a loop must keep its public entry points.
+    Builder Interior;
+    Interior.EmitU32(Op::GetLocal, 0);
+    auto SkipIncrement = Interior.EmitJump(Op::JumpIf);
+    Interior.EmitU32(Op::AddConstToLocal, Program.AddNumber(1) << 16);
+    Interior.PatchJump(SkipIncrement, Interior.Offset());
+    Back = Interior.EmitJump(Op::Jump);
+    Interior.PatchJump(Back, 0);
+    auto Id = Add(std::move(Interior), 1);
+    Check(!BuildRegisterRegions(Program).contains(Id), "branch entered the middle of a fused increment");
+}
+
+void CheckRegisterLoops() {
+    auto Source = Compile(R"(
+        def merge(v,s,a,b,middle,out,stop) {
+            var start = out;
+            while (out < stop) {
+                var take = false;
+                if (b == stop) { take = true; }
+                else { if (a < middle) { take = v[a] < v[b]; } }
+                if (take) { s[out] = v[a]; a = a + 1; }
+                else { s[out] = v[b]; b = b + 1; }
+                out = out + 1;
+            }
+            return out;
+        }
+        def row(a,b,p,c,i,j,end) {
+            var start = j;
+            while (j < end) {
+                var best = p[j-1];
+                if ((a[i] == b[j]) == false) { best = best + 1; }
+                var del = p[j] + 1;
+                if (del < best) { best = del; }
+                var ins = c[j-1] + 1;
+                if (ins < best) { best = ins; }
+                c[j] = best;
+                j = j + 1;
+            }
+            return j;
+        }
+        def access(a,k,i,n,v) {
+            var start = i;
+            while (i < n) {
+                v = a[k];
+                i = i + 1;
+            }
+            return v;
+        }
+        def update(a,i,n,v) {
+            var start = i;
+            while (i < n) {
+                a[i] = v;
+                v = v + 1;
+                i = i + 1;
+            }
+            return v;
+        }
+        def protected_loop(i,n) {
+            try { while (i < n) { i = i + 1; } } catch (e) { return e; }
+            return i;
+        }
+        def scan(a,i,n,v) {
+            var start = i;
+            while (i < n) { v = a[i]; i = i + 1; }
+            return v;
+        }
+    )");
+    auto Image = SerializeProgram(Source);
+    for (bool Loaded : {false, true}) {
+        auto Program = Loaded ? DeserializeProgram(Image) : Source;
+        auto Regions = BuildRegisterRegions(*Program.Program);
+        auto Region = [&](const char* Name) -> const RegRegion& {
+            const auto& List = Regions.at(Program.Functions.at(Name));
+            Check(List.size() == 1, "expected a complete register loop");
+            return List.front();
+        };
+        Check(!Regions.contains(Program.Functions.at("protected_loop")), "lowered protected loop");
+        auto HasOp = [](const RegRegion& R, RegOp Op) {
+            return std::any_of(R.Code.begin(), R.Code.end(), [Op](auto Inst) { return Inst.Op == Op; });
+        };
+        Check(HasOp(Region("merge"), RegOp::ArrayCmpLt) && HasOp(Region("merge"), RegOp::ArrayCopy) &&
+              HasOp(Region("row"), RegOp::ArrayCmpNeqJmp) && HasOp(Region("row"), RegOp::ArrayGetAddConst) &&
+              HasOp(Region("row"), RegOp::AddConstJmp), "missing register loop operations");
+        Vm Machine(Program.Program);
+        auto Array = [&](std::initializer_list<Value> Items) {
+            auto V = Value::FromScript(Machine.CreateArray());
+            for (const auto& Item : Items) V.AsScriptObject()->AppendArray(Item);
+            return V;
+        };
+        auto N = Value::Number;
+        auto V = Array({N(1),N(3),N(0),N(2)}), S = Array({{},{},{},{}});
+        auto Merge = Program.Functions.at("merge");
+        Check(Machine.Run(Merge, {V,S,N(0),N(2),N(2),N(0),N(4)}).AsNumber() == 4, "merge loop");
+        for (unsigned I = 0; I < 4; ++I)
+            Check(S.AsScriptObject()->GetArrayElements()[I].AsNumber() == I, "merge output");
+        auto Flags = Array({Value::Bool(false),Value::Bool(true),Value::Bool(false)});
+        auto P = Array({N(0),N(1),N(2)}), C = Array({N(1),{},{}});
+        Check(Machine.Run(Program.Functions.at("row"), {Flags,Flags,P,C,N(1),N(1),N(3)}).AsNumber() == 3 &&
+              C.AsScriptObject()->GetArrayElements()[1].AsNumber() == 0 &&
+              C.AsScriptObject()->GetArrayElements()[2].AsNumber() == 1, "edit row with aliased input sequences");
+        auto Alias = Array({N(3),N(4),N(1),N(2)});
+        Check(Machine.Run(Merge, {Alias,Alias,N(0),N(2),N(2),N(0),N(4)}).AsNumber() == 4 &&
+              Alias.AsScriptObject()->GetArrayElements()[1].AsNumber() == 1 &&
+              Alias.AsScriptObject()->GetArrayElements()[2].AsNumber() == 1, "aliased array copy");
+
+        auto Access = Program.Functions.at("access");
+        auto& Read = Region("access");
+        auto PcOf = [](const RegRegion& R, RegOp Op) {
+            auto It = std::find_if(R.Code.begin(), R.Code.end(), [Op](auto Inst) { return Inst.Op == Op; });
+            Check(It != R.Code.end(), "register op missing");
+            return R.BailoutPc[It - R.Code.begin()];
+        };
+        const auto ReadPc = PcOf(Read, RegOp::ArrayGet);
+        auto Object = Value::FromScript(Machine.CreateScriptObject());
+        Object.AsScriptObject()->SetRaw(N(0), N(7));
+        auto Raised = Value::Error("register operand");
+        auto Data = Array({N(7),Value::Byte(2),Raised});
+        auto CheckRead = [&](Value Receiver, Value Key, bool Fault) {
+            std::vector<Value> Slots{Receiver,Key,N(1),N(3),Value::String("original")};
+            Check(ExecuteRegisterRegion(Read, Slots.data(), false) == ReadPc &&
+                  Slots[2].AsNumber() == 1 && Slots[4].AsString() == "original", "partial array read on bailout");
+            auto Result = Machine.Run(Access, Slots);
+            Machine.SetDebugController(std::make_shared<CountSteps>());
+            auto Expected = Machine.Run(Access, Slots);
+            Machine.SetDebugController({});
+            Check(Result.IsError() == Fault && Expected.IsError() == Fault, "register bailout error state");
+            if (Fault) {
+                auto ErrorText = [](const Value& Error) { return static_cast<ErrorObject*>(Error.AsObject())->GetMessage(); };
+                Check(ErrorText(Result) == ErrorText(Expected), "register bailout error message");
+                auto Location = Machine.GetErrorLocation(Result), Other = Machine.GetErrorLocation(Expected);
+                Check(Location.has_value() == Other.has_value() && (!Location || Location->ByteOffset == Other->ByteOffset),
+                      "register bailout error location");
+            } else Check(Result.Equals(Expected) && Result.GetType() == Expected.GetType(), "register bailout result");
+        };
+        CheckRead(Object, N(0), false);
+        for (double Bad : {3., -1., .5, std::numeric_limits<double>::infinity(),
+                           std::numeric_limits<double>::quiet_NaN()}) CheckRead(Data, N(Bad), true);
+        CheckRead(Data, Value::Byte(0), false);
+        CheckRead(Data, N(1), false);
+        CheckRead(Data, N(2), true);
+        CheckRead(Data, Value::Error("raised key"), true);
+
+        auto Native = std::make_shared<EchoArgument>();
+        std::weak_ptr<NativeObject> Lifetime = Native;
+        std::vector<Value> Owned{Data,N(0),N(0),N(2),Value::FromObject(std::move(Native))};
+        Check(ExecuteRegisterRegion(Read, Owned.data(), false) == Read.BailoutPc.back() &&
+              Lifetime.expired() && Owned[4].AsNumber() == 7, "register overwrite retained native owner");
+        // The first iteration uses public dispatch. The second read faults inside
+        // the register region after it has passed the header and selected its body.
+        auto ElementError = Value::Error("second element");
+        auto Faulting = Array({N(4),ElementError});
+        auto Scan = Program.Functions.at("scan");
+        auto Fault = Machine.Run(Scan, {Faulting,N(0),N(2),{}});
+        Check(Fault.IsError() && Fault.Equals(ElementError), "late guard lost raised element");
+        auto Location = Machine.GetErrorLocation(Fault);
+        auto Observer = std::make_shared<CountSteps>();
+        Machine.SetDebugController(Observer);
+        Fault = Machine.Run(Scan, {Array({N(4),Value::Error("second element")}),N(0),N(2),{}});
+        Machine.SetDebugController({});
+        auto PublicLocation = Machine.GetErrorLocation(Fault);
+        Check(Fault.IsError() && Location.has_value() == PublicLocation.has_value() &&
+              (!Location || Location->ByteOffset == PublicLocation->ByteOffset), "late bailout changed fault PC");
+
+        const auto& Update = Region("update");
+        auto Empty = Array({{},{},{}});
+        std::vector<Value> Slots{Empty,N(1),N(3),Value::String("mixed")};
+        Check(ExecuteRegisterRegion(Update, Slots.data(), false) == PcOf(Update, RegOp::AddConst) &&
+              Slots[1].AsNumber() == 1 && Empty.AsScriptObject()->GetArrayElements()[1].AsString() == "mixed",
+              "mixed addition replayed a committed array write");
+        auto Updated = Machine.Run(Program.Functions.at("update"), Slots);
+        Machine.SetDebugController(std::make_shared<CountSteps>());
+        auto Expected = Machine.Run(Program.Functions.at("update"), Slots);
+        Machine.SetDebugController({});
+        Check(Updated.IsError() == Expected.IsError() && (Updated.IsError() || Updated.Equals(Expected)),
+              "mixed addition fallback");
+        Slots[3] = Raised;
+        Check(ExecuteRegisterRegion(Update, Slots.data(), false) == PcOf(Update, RegOp::ArraySet) &&
+              Empty.AsScriptObject()->GetArrayElements()[1].AsString() == "mixed", "committed raised local");
+        Slots[3] = N(8);
+        Check(ExecuteRegisterRegion(Update, Slots.data(), true) == PcOf(Update, RegOp::AddConstJmp) &&
+              Slots[1].AsNumber() == 1 && Slots[3].AsNumber() == 9, "pending collection lost backedge state");
+        auto Debug = std::make_shared<CountSteps>();
+        Machine.SetDebugController(Debug);
+        Check(Machine.Run(Access, {Data,N(0),N(0),N(3),{}}).AsNumber() == 7 && Debug->Count == 39,
+              "debugger skipped register-loop bytecode");
+        Vm Limited(Program.Program, 100, 20);
+        auto Single = Value::FromScript(Limited.CreateArray());
+        Single.AsScriptObject()->AppendArray(N(7));
+        BudgetExceeded([&] { Limited.Run(Access, {Single,N(0),N(0),N(100),{}}); }, "register loop bypassed finite budget");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -548,9 +938,14 @@ int main() {
         CheckLocalFields();
         CheckLocalIndices();
         CheckFieldUpdates();
+        CheckFieldBranches();
+        CheckIndexedCalls();
+        CheckFusionEntries();
         CheckFrameLifetimes();
         CheckZeroArgMethodBudget();
         CheckDiscardReturn();
+        CheckRegisterLoopBoundaries();
+        CheckRegisterLoops();
         auto Loop = Compile("def spin() { while (true) { } } def answer() { return 42; }");
         Vm Limited(Loop.Program, std::numeric_limits<std::size_t>::max(), 40);
         Check(!Loop.Initialize(Limited).IsError(), "initializer should fit its budget");

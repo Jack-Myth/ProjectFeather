@@ -96,6 +96,7 @@ public:
 
 private:
     friend class Vm;
+    friend struct RegisterValues;
     explicit Value(ValueType NewType);
     void Destroy();
     void CopyFrom(const Value& Other);
@@ -213,6 +214,7 @@ public:
     std::uint32_t GetClassIndex() const { return ClassIndex; }
 private:
     friend class Vm;
+    friend struct RegisterValues;
     friend class VmDebugContext;
     friend class MessageValueArchive;
     friend struct ObjectShape;
@@ -577,10 +579,15 @@ private:
     bool TryCallArrayMethod(Frame& Current, std::vector<Value>& Values, ScriptObject& Receiver, const std::vector<Value>& Constants,
                             std::size_t& FaultPc);
     bool TryStoreLocalMember(Frame& Current, std::vector<Value>& Values);
+    std::size_t ExecuteRegisterBackedge(const Frame& Current, std::vector<Value>& Values, std::size_t OperandPc);
     bool TryUpdateLocalField(Frame& Current, std::vector<Value>& Values, ScriptObject& Receiver, const std::vector<Value>& Constants);
+    static bool NumericKey(const struct ArrayKey& Key, const Value& Source, double& Number);
     const Value* TryLocalIndex(Frame& Current, std::vector<Value>& Values, const std::vector<Value>& Constants);
     bool TryEnterStackCall(ExecutionState& Execution, std::size_t ResumePc, std::size_t Count, bool HasPlaceholder);
     bool TryEnterZeroArgMethod(ExecutionState& Execution, Op Prepare, std::size_t& Site, std::size_t CallPc, const Value& Key);
+    const Value* TryFieldBranch(Frame& Current, std::vector<Value>& Values, const std::vector<Value>& Constants,
+                                std::size_t& FaultPc);
+    bool TryEnterIndexedCall(ExecutionState& Execution, const Value*& Target, std::size_t& FaultPc);
     bool TryEnterSlotCall(ExecutionState& Execution, const Value*& Target);
     void ReachDebugSafePoint(ExecutionState& Execution);
     void ReachDebugError(ExecutionState& Execution, const Value& Error,

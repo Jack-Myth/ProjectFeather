@@ -141,6 +141,48 @@ void MatchArrayConsumer(const Code& Bytes, const Module& Program, std::size_t Li
     }
 }
 
+void TagPlan(Code& Bytes, std::size_t Pc, Op Tag, std::uint32_t Id) {
+    Bytes[Pc] = static_cast<std::uint8_t>(Tag);
+    for (unsigned I = 0; I < sizeof(Id); ++I)
+        Bytes[Pc + 1 + I] = static_cast<std::uint8_t>(Id >> (8 * I));
+}
+
+void MatchIndexedCall(Code& Bytes, std::size_t GlobalPc, std::size_t Limit, const ArrayIndexPlan& Array, SlotPlan& Plan) {
+    auto CallPc = Array.AccessEnd;
+    std::optional<std::uint32_t> CheckedType;
+    if (CallPc < Limit && At(Bytes, CallPc) == Op::CheckType) {
+        CheckedType = Operand(Bytes, CallPc);
+        CallPc += LoadSize;
+    }
+    if (CallPc + 3 > Limit || At(Bytes, CallPc) != Op::Call || Bytes[CallPc + 1] != 1 ||
+        Bytes[CallPc + 2] != 0 || Plan.IndexedCalls.size() > UINT32_MAX) return;
+    const auto Id = static_cast<std::uint32_t>(Plan.IndexedCalls.size());
+    Plan.IndexedCalls.push_back({Operand(Bytes, GlobalPc), Array.Key, CheckedType, CallPc});
+    TagPlan(Bytes, GlobalPc, CallGlobalIndex, Id);
+}
+
+bool MatchFieldBranch(Code& Bytes, std::size_t Pc, std::size_t Limit, const Module& Program, SlotPlan& Plan) {
+    const auto Less = Pc + 3 * LoadSize;
+    const auto End = Less + 1 + 2 * JumpSize;
+    if (End > Limit || At(Bytes, Less) != BranchLess || Plan.FieldBranches.size() > UINT32_MAX) return false;
+    const bool ConstantFirst = At(Bytes, Pc) == Op::Const;
+    const auto Local = Pc + (ConstantFirst ? LoadSize : 0);
+    const auto Field = Local + LoadSize;
+    const auto Literal = ConstantFirst ? Pc : Field + LoadSize;
+    if (At(Bytes, Local) != Op::GetLocal || At(Bytes, Field) != Op::GetField || At(Bytes, Literal) != Op::Const)
+        return false;
+    const auto Id = Operand(Bytes, Literal);
+    const auto& Constant = Program.Constants[Id];
+    if (Constant.Type != Constant::Kind::Number && Constant.Type != Constant::Kind::Byte) return false;
+    const auto PlanId = static_cast<std::uint32_t>(Plan.FieldBranches.size());
+    Plan.FieldBranches.push_back({Operand(Bytes, Local), Operand(Bytes, Field), Id,
+        Constant.Type == Constant::Kind::Number ? Constant.Numeric : Constant.ByteValue,
+        ConstantFirst, End, JumpTarget(Bytes, Less + 1 + JumpSize)});
+    if (ConstantFirst) Bytes[Local] = static_cast<std::uint8_t>(ReadLocalField);
+    TagPlan(Bytes, Pc, BranchLocalField, PlanId);
+    return true;
+}
+
 bool MatchBlock(const Code& Bytes, std::size_t Start, const Module& Program, SlotBlock& Block) {
     auto Pc = Start + LoadSize;
     if (Pc == Bytes.size()) return false;
@@ -234,6 +276,13 @@ SlotPlan OptimizeFunction(FunctionPrototype& Body, const Module& Program) {
     std::size_t LoadStart = 0;
     for (std::size_t Pc = 0; Pc < Bytes.size();) {
         const auto Instruction = static_cast<Op>(Bytes[Pc] & 0x7f);
+        if (Instruction == Op::GetLocal || Instruction == Op::Const) {
+            const auto Entry = std::upper_bound(Targets.begin(), Targets.end(), Pc);
+            if (MatchFieldBranch(Bytes, Pc, Entry == Targets.end() ? Bytes.size() : *Entry, Program, Plan)) {
+                LoadStart = Pc = Plan.FieldBranches.back().TruePc;
+                continue;
+            }
+        }
         if (Instruction == Op::GetLocal && Bytes.size() - Pc > LoadSize) {
             const auto Next = Pc + LoadSize;
             const auto Entry = std::upper_bound(Targets.begin(), Targets.end(), Pc);
@@ -263,6 +312,9 @@ SlotPlan OptimizeFunction(FunctionPrototype& Body, const Module& Program) {
                     Bytes[Pc] = static_cast<std::uint8_t>(Read ? ReadLocalIndex : PrepareLocalIndex);
                     for (unsigned I = 0; I < sizeof(Id); ++I)
                         Bytes[Pc + 1 + I] = static_cast<std::uint8_t>(Id >> (8 * I));
+                    if (Read && Pc == LoadStart + LoadSize && At(Bytes, LoadStart) == Op::GetGlobal &&
+                        !std::binary_search(Targets.begin(), Targets.end(), Pc))
+                        MatchIndexedCall(Bytes, LoadStart, Limit, Array, Plan);
                     if (Read) {
                         LoadStart = Pc = Array.AccessEnd;
                         continue;

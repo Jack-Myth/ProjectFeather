@@ -71,7 +71,28 @@ struct ArrayIndexPlan {
     bool Discard;
 };
 
+constexpr auto BranchLocalField = static_cast<Op>(0x80 | static_cast<unsigned>(Op::JumpIf));
+constexpr auto CallGlobalIndex = static_cast<Op>(0x80 | static_cast<unsigned>(Op::GetGlobal));
+
+struct FieldBranchPlan {
+    std::uint32_t Receiver, Field, Constant;
+    double Threshold;
+    bool ConstantFirst;
+    std::size_t TruePc, FalsePc;
+    mutable const ObjectShape* Shape = nullptr;
+    mutable std::uint32_t Slot = 0;
+};
+
+struct IndexedCallPlan {
+    std::uint32_t Global;
+    ArrayKey Key;
+    std::optional<std::uint32_t> CheckedType;
+    std::size_t CallPc;
+};
+
 struct SlotPlan {
+    std::vector<IndexedCallPlan> IndexedCalls;
+    std::vector<FieldBranchPlan> FieldBranches;
     std::vector<std::pair<std::size_t, std::size_t>> Handlers;
     bool WritesParameters = false;
     std::vector<SlotBlock> Blocks;

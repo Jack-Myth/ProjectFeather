@@ -11,6 +11,7 @@
 #include <Feather/Runtime.hpp>
 #include <Feather/Utf8.hpp>
 #include "InstructionWidth.hpp"
+#include "VerifiedCode.hpp"
 
 #include <algorithm>
 #include <unordered_set>
@@ -32,17 +33,10 @@ std::uint32_t ReadU32(const std::vector<std::uint8_t>& Code, std::size_t At) {
     for (unsigned I = 0; I < 4; ++I) Result |= std::uint32_t(Code[At + I]) << (I * 8);
     return Result;
 }
-struct Instruction {
-    Op Code;
-    std::size_t Start;
-    std::size_t End;
-    std::uint32_t Operand = 0;
-    int Consumes = 0;
-    int Produces = 0;
-};
 [[noreturn]] void Invalid(const char* Message) { throw std::invalid_argument(Message); }
 
-void VerifyFunction(const Module& Program, const FunctionPrototype& Function) {
+void VerifyFunction(const Module& Program, const FunctionPrototype& Function, std::size_t ConstantId,
+                    const LoopVisitor& Visit) {
     if (Function.Code.empty() || Function.Code.size() > MaxCode) Invalid("invalid function code size");
     if (Function.ParameterCount > Function.LocalCount || Function.LocalCount > MaxStack ||
         Function.Defaults.size() != Function.ParameterCount) Invalid("invalid function locals or defaults");
@@ -52,7 +46,8 @@ void VerifyFunction(const Module& Program, const FunctionPrototype& Function) {
         if (Default->GetType() == ValueType::Object)
             Invalid("default must be a primitive constant");
     }
-    std::vector<Instruction> Instructions;
+    std::vector<VerifiedInstruction> Instructions;
+    bool HasLoop = false;
     const auto& Code = Function.Code;
     // PCs are byte offsets bounded by MaxCode; a dense table avoids one
     // allocation per instruction and still distinguishes operand bytes.
@@ -62,7 +57,7 @@ void VerifyFunction(const Module& Program, const FunctionPrototype& Function) {
         return Pc < Indices.size() && Indices[Pc] != NotInstruction;
     };
     for (std::size_t Pc = 0; Pc < Code.size();) {
-        Instruction Current{static_cast<Op>(Code[Pc]), Pc, Pc + 1};
+        VerifiedInstruction Current{static_cast<Op>(Code[Pc]), Pc, Pc + 1};
         const auto Width = OperandWidth(Current.Code);
         if (Code.size() - Pc - 1 < Width) Invalid("truncated instruction");
         Current.End += Width;
@@ -177,6 +172,7 @@ void VerifyFunction(const Module& Program, const FunctionPrototype& Function) {
         if (Branch.Code != Op::Jump && Branch.Code != Op::JumpIf && Branch.Code != Op::Try) continue;
         auto Target = static_cast<std::int64_t>(Branch.End) + std::bit_cast<std::int32_t>(Branch.Operand);
         if (!IsInstruction(static_cast<std::size_t>(Target))) Invalid("invalid jump target");
+        HasLoop |= Branch.Code == Op::Jump && Target <= static_cast<std::int64_t>(Branch.Start);
         if (Branch.Code != Op::Try) continue;
         if (Target <= static_cast<std::int64_t>(Branch.End)) Invalid("invalid catch target");
         const auto Index = Indices[static_cast<std::size_t>(Target)];
@@ -211,6 +207,7 @@ void VerifyFunction(const Module& Program, const FunctionPrototype& Function) {
             Enqueue(Index + 1);
         }
     }
+    if (HasLoop && Visit) Visit(ConstantId, Instructions, Heights);
 }
 } // namespace
 
@@ -335,6 +332,12 @@ std::uint16_t Module::RequiredInstructionVersion() const {
 }
 
 void Module::Validate() const {
+    ValidateModule(*this, {});
+}
+
+void ValidateModule(const Module& Program, const LoopVisitor& Visit) {
+    const auto& Classes = Program.Classes;
+    const auto& Constants = Program.Constants;
     if (Classes.size() > MaxConstants) Invalid("invalid class table");
     std::unordered_set<std::string> Names;
     for (const auto& Type : Classes) {
@@ -354,7 +357,7 @@ void Module::Validate() const {
         if (Item.Type == Constant::Kind::String) ValidateUtf8(Item.Text);
         if (Item.Type == Constant::Kind::Function) {
             if (!Item.Function) Invalid("null function prototype");
-            VerifyFunction(*this, *Item.Function);
+            VerifyFunction(Program, *Item.Function, &Item - Constants.data(), Visit);
         }
     }
 }
