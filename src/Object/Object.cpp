@@ -171,11 +171,7 @@ Value ScriptObject::SetRaw(const Value& InputKey, const Value& Input) {
 }
 std::optional<std::size_t> ScriptObject::GetArrayIndex(const Value& Key) const {
     if (!Key.IsNumeric()) return std::nullopt;
-    const double Index = Key.AsNumber();
-    if (!std::isfinite(Index) || Index < 0 || Index >= static_cast<double>(Elements->size()) ||
-        std::trunc(Index) != Index)
-        return std::nullopt;
-    return static_cast<std::size_t>(Index);
+    return GetArrayIndex(Key.AsNumber());
 }
 
 void ScriptObject::AppendArray(const Value& Input) {

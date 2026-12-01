@@ -246,15 +246,10 @@ bool Module::Accepts(std::string_view Type, const Value& Input) const {
         return Foreign::MatchesCallback(Input, Type) || Accepts(Foreign::CallbackScript(Type), Input);
     if (Type == "pointer") return Foreign::IsPointer(Input);
 #endif
-    if (Type == "dynamic" || Type.empty()) return true;
+    if (auto Mask = PrimitiveTypeMask(Type)) return (Mask & TypeBit(Input.GetType())) != 0;
     if (Type == "Error") return Input.GetType() == ValueType::Object && Input.GetObjectType() == ObjectType::Error;
-    if (Type == "number") return Input.GetType() == ValueType::Number;
     if (Type == "Array") return Input.IsScriptObject() && Input.AsScriptObject()->IsArray();
     if (Type == "ByteBuffer") return Input.GetType() == ValueType::Null || ByteBufferData(Input);
-    if (Type == "byte") return Input.GetType() == ValueType::Byte;
-    if (Type == "bool") return Input.GetType() == ValueType::Bool;
-    if (Type == "string") return Input.GetType() == ValueType::String;
-    if (Type == "void" || Type == "null") return Input.GetType() == ValueType::Null;
     auto Identity = [](const Module* Owner, std::string_view Name) -> std::pair<const Module*, std::string_view> {
         for (unsigned I = 0; I < 256; ++I) {
             auto It = Owner->LinkedTypes.find(std::string(Name));

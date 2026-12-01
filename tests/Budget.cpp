@@ -52,6 +52,81 @@ void CheckCompareBranchBudget() {
     Check(SerializeProgram(Branch) == Original, "branch preparation modified the source program");
 }
 
+void CheckEqualityAndMoves() {
+    auto Program = Compile(R"(
+        def same(a,b) { if (a == b) { return true; } return false; }
+        def different(a,b) { if (a != b) { return true; } return false; }
+        def inverted(a,b) { if ((a == b) == false) { return true; } return false; }
+        def numeric(a) { if (a == 7) { return true; } return false; }
+        def isFalse(a) { if (a == false) { return true; } return false; }
+        def present(a) { if (a != null) { return true; } return false; }
+        def text(a) { if (a != "seven") { return true; } return false; }
+        def move(x,y) { x = y; return x; }
+        def indexed(a,i,b,j) { if ((a[i] == b[j]) == false) { return true; } return false; }
+    )");
+    // Each slot block dispatches once, followed by a result load and Return.
+    Vm Exact(Program.Program, 100, 3), Short(Program.Program, 100, 2);
+    auto Run = [&](const char* Name, std::vector<Value> Args) {
+        return Exact.Run(Program.Functions.at(Name), Args);
+    };
+    auto Object = Value::FromObject(std::make_shared<ErrorObject>("ordinary caught error"));
+    auto Other = Value::FromObject(std::make_shared<ErrorObject>("ordinary caught error"));
+    std::vector<Value> Values{Value{}, Value::Bool(false), Value::Bool(true), Value::Byte(7),
+                              Value::Number(0), Value::Number(7), Value::String("seven"), Object, Other};
+    for (const auto& A : Values) {
+        Check(Run("move", {Value{}, A}).Equals(A), "local copy lost value or identity");
+        Check(Run("numeric", {A}).AsBool() == A.Equals(Value::Number(7)), "constant equality");
+        Check(Run("isFalse", {A}).AsBool() == A.Equals(Value::Bool(false)), "boolean literal equality");
+        Check(Run("present", {A}).AsBool() != A.Equals(Value{}), "null literal inequality");
+        Check(Run("text", {A}).AsBool() != A.Equals(Value::String("seven")), "constant inequality");
+        for (const auto& B : Values) {
+            Check(Run("same", {A, B}).AsBool() == A.Equals(B), "local equality");
+            Check(Run("different", {A, B}).AsBool() != A.Equals(B), "local inequality");
+            Check(Run("inverted", {A, B}).AsBool() != A.Equals(B), "inverted local equality");
+        }
+    }
+    auto Error = Value::Error("operand");
+    auto IsOperandError = [&](const Value& Result) { return Result.IsError() && Result.Equals(Error); };
+    for (auto Name : {"different", "inverted", "same"}) {
+        Check(IsOperandError(Run(Name, {Error, Object})), "lost left operand error");
+        Check(IsOperandError(Run(Name, {Object, Error})), "lost right operand error");
+    }
+    Check(IsOperandError(Run("move", {Value{}, Error})), "local copy swallowed error");
+    BudgetExceeded([&] { Short.Run(Program.Functions.at("move"), {Value{}, Object}); },
+                   "local copy lost a dispatch charge");
+
+    // Two indexed loads, the inverted equality branch, a literal and Return.
+    Vm Indexed(Program.Program, 100, 5);
+    auto* Items = Indexed.CreateArray();
+    Items->AppendArray(Value{});
+    Items->AppendArray(Value{});
+    const auto Key = Value::Number(0), OtherKey = Value::Number(1);
+    auto ItemsValue = Value::FromScript(Items);
+    for (const auto& A : Values) {
+        Items->SetRaw(Key, A);
+        for (const auto& B : Values) {
+            Items->SetRaw(OtherKey, B);
+            Check(Indexed.Run(Program.Functions.at("indexed"), {ItemsValue, Key, ItemsValue, OtherKey}).AsBool()
+                      != A.Equals(B), "indexed inverted equality missed its dispatch budget or result");
+        }
+    }
+
+    struct StepCounter final : VmDebugController {
+        unsigned Steps = 0;
+        void OnSafePoint(const VmDebugContext&) override { ++Steps; }
+        void OnError(const VmDebugContext&, const Value&, DebugErrorOrigin) override {}
+        void OnExecutionFinished(bool) override {}
+    };
+    Vm Debugged(Program.Program);
+    auto Counter = std::make_shared<StepCounter>();
+    Debugged.SetDebugController(Counter);
+    Check(!Debugged.Run(Program.Functions.at("inverted"), {Object, Object}).AsBool() &&
+          Counter->Steps == 9, "debugger skipped comparison, false literal, or branch instructions");
+    Counter->Steps = 0;
+    Check(Debugged.Run(Program.Functions.at("move"), {Value{}, Object}).Equals(Object) &&
+          Counter->Steps == 4, "debugger skipped local copy instructions");
+}
+
 void CheckNumericAssignment() {
     auto Program = Compile("def adjust(x) { x = x * 2 + 1; return x; }");
     const auto Entry = Program.Functions.at("adjust");
@@ -186,16 +261,26 @@ void CheckLocalIndices() {
         def grow(a,i) { return a[i] = a.Add(9); }
         def shrink(a,i) { return a[i] = a.RemoveAt(i); }
         def rebind(a,i) { return a[i] = (i = 1); }
+        def load(a,i) { var x = a[i]; return x; }
+        def previous(a,i) { var x = a[i-1]; return x; }
+        def plus(a,i) { var x = a[i]+1; return x; }
+        def minus(a,i) { var x = a[i]-1; return x; }
+        def concat(a,i) { var x = a[i]+"1"; return x; }
+        def store(a,i,v) { a[i] = v; return a[i]; }
+        def chain(a,i,v) { var x = a[i] = v; return x; }
+        def copy(a,i,b,j) { a[i] = b[j]; return a[i]; }
     )");
     const auto Update = Program.Functions.at("update");
-    for (std::size_t Limit : {4u, 5u}) {
+    for (std::size_t Limit = 1; Limit <= 5; ++Limit) {
         Vm Machine(Program.Program, 100, Limit);
         auto* Array = Machine.CreateArray();
         Array->AppendArray(Value::Number(42));
         Array->AppendArray(Value{});
         auto Run = [&] { return Machine.Run(Update, {Value::FromScript(Array), Value::Number(1)}); };
-        if (Limit == 4) BudgetExceeded(Run, "array update skipped a dispatch charge");
+        if (Limit < 5) BudgetExceeded(Run, "array update skipped a dispatch charge");
         else Check(Run().AsNumber() == 42, "array update exceeded its fused budget");
+        Check((Array->GetArrayElements()[1].GetType() == ValueType::Null) == (Limit < 3),
+              "array copy committed on the wrong instruction charge");
     }
     Vm Machine(Program.Program);
     auto* Array = Machine.CreateArray();
@@ -219,10 +304,42 @@ void CheckLocalIndices() {
     Check(Write(Object, Value::Number(6), Value::Number(23)).AsNumber() == 23 &&
           Machine.Run(Program.Functions.at("read"), {Value::FromScript(Object), Value::Number(7)}).AsNumber() == 23,
           "non-array index operations must replay the generic path");
-    for (auto Key : {Value::Number(-1), Value::Number(0.5), Value::Number(2),
+    const auto Zero = Value::Number(0), One = Value::Number(1);
+    const auto Target = Value::FromScript(Array), Dictionary = Value::FromScript(Object);
+    auto Call = [&](const char* Name, std::vector<Value> Args) {
+        return Machine.Run(Program.Functions.at(Name), Args);
+    };
+    Check(Run("load", One).AsNumber() == 9 && Run("previous", One).AsNumber() == 1 &&
+          Run("plus", One).AsNumber() == 10 && Run("minus", One).AsNumber() == 8,
+          "array read consumers lost their index or arithmetic constant");
+    auto* Source = Machine.CreateArray();
+    Source->AppendArray(Value::String("copied"));
+    Check(Call("copy", {Target, Zero, Value::FromScript(Source), Zero}).AsString() == "copied" &&
+          Array->GetArrayElements()[0].AsString() == "copied", "copy between distinct arrays");
+    Check(Call("store", {Dictionary, One, Value::Byte(31)}).AsByte() == 31 &&
+          Call("copy", {Target, Zero, Dictionary, One}).AsByte() == 31 &&
+          Call("copy", {Dictionary, Zero, Target, One}).AsNumber() == 9,
+          "copy must replay dictionary reads and writes independently");
+    Check(Run("plus", Zero).AsNumber() == 32, "byte element must promote on addition");
+    Check(Call("chain", {Target, Zero, Value::String("x")}).AsString() == "x" &&
+          Run("concat", Zero).AsString() == "x1" && Run("plus", Zero).IsError(),
+          "chained assignment and string addition must preserve public semantics");
+    const auto Raised = Value::Error("array element error");
+    Array->AppendArray(Raised);
+    const auto ErrorIndex = Value::Number(2);
+    for (auto Result : {Run("load", ErrorIndex), Run("plus", ErrorIndex),
+                        Call("copy", {Target, One, Target, ErrorIndex}),
+                        Call("store", {Target, One, Raised})})
+        Check(Result.IsError() && Result.AsObject() == Raised.AsObject() &&
+              Machine.GetErrorLocation(Result).has_value(), "array consumer swallowed a raised error");
+    Check(Run("load", One).AsNumber() == 9, "failed array stores changed the destination");
+    Call("store", {Target, Zero, One});
+    for (auto Key : {Value::Number(-1), Value::Number(0.5), Value::Number(3),
+                     Value::Number(std::numeric_limits<double>::infinity()),
                      Value::Number(std::numeric_limits<double>::quiet_NaN()), Value::Bool(false)}) {
-        auto Error = Run("read", Key);
-        Check(Error.IsError() && Machine.GetErrorLocation(Error).has_value(), "invalid array read lost its origin");
+        for (auto Error : {Run("load", Key), Call("store", {Target, Key, One}),
+                           Call("copy", {Target, One, Target, Key})})
+            Check(Error.IsError() && Machine.GetErrorLocation(Error).has_value(), "invalid index lost its origin");
     }
     auto Debug = std::make_shared<CountSteps>();
     Machine.SetDebugController(Debug);
@@ -230,17 +347,105 @@ void CheckLocalIndices() {
           "debugger must observe every instruction of an array update");
 }
 
+void CheckFieldUpdates() {
+    auto Program = Compile(R"(
+        class Particle { var x: number = 10; var vx: number = 2; }
+        class Octet { var x: byte = byte(10); var vx: number = 2; }
+        var particle = Particle(); var octet = Octet();
+        def add(p) { p.x = p.x + p.vx; return p.x; }
+        def sub(p) { p.x = p.x - p.vx; return p.x; }
+    )");
+    const auto Add = Program.Functions.at("add");
+    const auto X = Value::String("x"), Vx = Value::String("vx");
+    for (unsigned Limit = 1; Limit <= 7; ++Limit) {
+        Vm Machine(Program.Program, 100, Limit);
+        auto* Object = Machine.CreateScriptObject();
+        const auto Target = Value::FromScript(Object);
+        Object->SetRaw(Vx, Value::Number(2));
+        for (int Pass = 0; Pass < 2; ++Pass) {
+            Object->SetRaw(X, Value::Number(10));
+            auto Run = [&] { return Machine.Run(Add, {Target}); };
+            if (Limit < 7) BudgetExceeded(Run, "field update lost a dispatch charge");
+            else Check(Run().AsNumber() == 12, "field update exceeded its budget");
+            Check(Object->GetRaw(X)->AsNumber() == (Limit < 5 ? 10 : 12),
+                  "field update committed at the wrong budget boundary");
+        }
+    }
+    Vm Machine(Program.Program);
+    Check(!Program.Initialize(Machine).IsError(), "field test initializer");
+    const auto Target = Machine.GetGlobal("particle");
+    for (int Pass = 0; Pass < 2; ++Pass) {
+        Check(Machine.Run(Add, {Target}).AsNumber() == 12 &&
+              Machine.Run(Program.Functions.at("sub"), {Target}).AsNumber() == 10, "class field add/sub");
+    }
+    auto Octet = Machine.GetGlobal("octet");
+    Check(Machine.Run(Add, {Octet}).IsError() && Octet.AsScriptObject()->GetRaw(X)->AsByte() == 10,
+          "number assigned to byte field");
+    auto* Object = Machine.CreateScriptObject();
+    auto Run = [&] { return Machine.Run(Add, {Value::FromScript(Object)}); };
+    Object->SetRaw(Vx, Value::Number(2));
+    Object->SetRaw(X, Value::Byte(3));
+    Check(Run().GetType() == ValueType::Number && Run().AsNumber() == 7, "byte promotion");
+    Object->SetRaw(Value::String("extra"), Value{});
+    Check(Run().AsNumber() == 9, "shape transition");
+    Object->SetRaw(X, Value::String("ab"));
+    Object->SetRaw(Vx, Value::String("cd"));
+    Check(Run().AsString() == "abcd", "string field concatenation");
+    auto Error = Value::Error("source field");
+    Object->SetRaw(Vx, Error);
+    auto Raised = Run();
+    Check(Raised.IsError() && Raised.Equals(Error) && Machine.GetErrorLocation(Raised).has_value() &&
+          Object->GetRaw(X)->AsString() == "abcd", "raised field error or origin lost");
+    for (unsigned I = 0; I < 80; ++I) Object->SetRaw(Value::Number(I), Value{});
+    Object->SetRaw(X, Value::Number(5));
+    Object->SetRaw(Vx, Value::Number(8));
+    Check(Run().AsNumber() == 13, "dictionary-backed field update");
+    for (auto Bad : {Value{}, Value::Bool(false)})
+        Check(Machine.Run(Add, {Bad}).IsError(), "invalid field receiver");
+    auto Debug = std::make_shared<CountSteps>();
+    Machine.SetDebugController(Debug);
+    Check(Machine.Run(Add, {Target}).AsNumber() == 12 && Debug->Count == 12,
+          "debugger skipped public field update instructions");
+}
+
+void CheckDiscardReturn() {
+    auto Program = Compile("def value() { return 9; } def run(f) { f(); return 42; }");
+    Builder Code;
+    Code.EmitU32(Op::Const, Program.Functions.at("value"));
+    Code.Emit(Op::Return);
+    auto Getter = std::make_shared<FunctionPrototype>();
+    Getter->Code = std::move(Code).Finish();
+    const auto Get = Program.Program->AddFunction(Getter);
+    // Slot call, callee constant and return, caller Pop, constant and return.
+    for (unsigned Limit = 3; Limit <= 6; ++Limit) {
+        Vm Machine(Program.Program, 100, Limit);
+        auto Target = Machine.Run(Get);
+        auto Run = [&] { return Machine.Run(Program.Functions.at("run"), {Target}); };
+        if (Limit < 6) BudgetExceeded(Run, "discarded return skipped its Pop charge");
+        else Check(Run().AsNumber() == 42, "discarded return exceeded its budget");
+    }
+    Vm Machine(Program.Program);
+    auto Target = Machine.Run(Get);
+    auto Debug = std::make_shared<CountSteps>();
+    Machine.SetDebugController(Debug);
+    Check(Machine.Run(Program.Functions.at("run"), {Target}).AsNumber() == 42 && Debug->Count == 7,
+          "debugger skipped call or caller Pop");
+}
+
 } // namespace
 
 int main() {
     try {
         CheckCompareBranchBudget();
+        CheckEqualityAndMoves();
         CheckNumericAssignment();
         CheckEntryInsideAssignment();
         CheckBinaryAssignment();
         CheckSlotCall();
         CheckLocalFields();
         CheckLocalIndices();
+        CheckFieldUpdates();
+        CheckDiscardReturn();
         auto Loop = Compile("def spin() { while (true) { } } def answer() { return 42; }");
         Vm Limited(Loop.Program, std::numeric_limits<std::size_t>::max(), 40);
         Check(!Loop.Initialize(Limited).IsError(), "initializer should fit its budget");

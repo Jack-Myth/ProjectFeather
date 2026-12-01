@@ -232,6 +232,13 @@ private:
     };
     static std::optional<Key> ConvertKey(const Value& Input);
     class ArrayMethod;
+    std::optional<std::size_t> GetArrayIndex(double Key) const {
+        // Ordered range checks reject NaN and infinity before the integer conversion.
+        if (!(Key >= 0 && Key < static_cast<double>(Elements->size()))) return {};
+        const auto Index = static_cast<std::size_t>(Key);
+        if (static_cast<double>(Index) != Key) return {};
+        return Index;
+    }
     std::optional<std::size_t> GetArrayIndex(const Value& Key) const;
     std::optional<Value> GetArrayMethod(std::string_view Name) const;
     Vm* Owner;
@@ -570,8 +577,8 @@ private:
     bool TryCallArrayMethod(Frame& Current, ScriptObject& Receiver, const std::vector<Value>& Constants,
                             std::size_t& FaultPc);
     bool TryStoreLocalMember(Frame& Current);
-    bool TryLocalIndex(Frame& Current, Op Instruction, const Value& Receiver,
-                       const std::vector<Value>& Constants);
+    bool TryUpdateLocalField(Frame& Current, ScriptObject& Receiver, const std::vector<Value>& Constants);
+    const Value* TryLocalIndex(Frame& Current, const std::vector<Value>& Constants);
     bool TryEnterSlotCall(ExecutionState& Execution, const Value*& Target);
     void ReachDebugSafePoint(ExecutionState& Execution);
     void ReachDebugError(ExecutionState& Execution, const Value& Error,
@@ -591,13 +598,31 @@ private:
         std::size_t Pc = 0;
         const ObjectShape* Shape = nullptr;
         std::uint32_t Slot = 0;
+        std::uint8_t AcceptedTypes = 0;
     };
     std::array<FieldCacheEntry, 1024> FieldCaches{};
+    struct FieldUpdateEntry : FieldCacheEntry {
+        std::uint32_t SourceSlot = 0;
+    };
+    struct MethodCacheEntry {
+        const Object* Function = nullptr;
+        std::size_t Pc = 0;
+        const Module* Owner = nullptr;
+        std::uint32_t ClassIndex = 0;
+        std::uint32_t FunctionConstant = 0;
+    };
+    using FieldUpdateTable = std::array<FieldUpdateEntry, 512>;
+    using MethodCacheTable = std::array<MethodCacheEntry, 512>;
+    std::unique_ptr<FieldUpdateTable> FieldUpdates;
+    std::unique_ptr<MethodCacheTable> MethodCaches;
     std::vector<std::unique_ptr<ScriptObject>> ScriptHeap;
     std::unordered_set<ScriptObject*> ScriptObjects;
     Value BuiltinImport;
     Value BuiltinGetType;
-    const Value* FindScriptMethod(const ScriptObject& Object, const std::string& Name) const;
+    const Value* FindScriptMethod(const ScriptObject& Object, const std::string& Name,
+                                  std::uint32_t* FunctionConstant = nullptr) const;
+    const Value* FindSiteMethod(const Frame& Current, std::size_t Pc, const ScriptObject& Receiver,
+                                const std::string& Name);
     Value BuiltinArray;
     Value BuiltinByteBuffer;
     Value BuiltinVmModule;

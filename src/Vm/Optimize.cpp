@@ -67,18 +67,112 @@ std::optional<std::size_t> LocalStoreEnd(const Code& Bytes, std::size_t Pc) {
     return {};
 }
 
+bool IsOffset(Op Instruction) {
+    return Instruction == Op::AddConst || Instruction == Op::SubConst;
+}
+
+bool MatchesFieldUpdate(const Code& Bytes, std::size_t Pc, std::size_t Limit) {
+    if (Limit - Pc < FieldUpdateSize) return false;
+    const auto Receiver = Operand(Bytes, Pc);
+    const auto Arithmetic = At(Bytes, Pc + 6 * LoadSize);
+    return At(Bytes, Pc + 2 * LoadSize) == Op::GetLocal && Operand(Bytes, Pc + 2 * LoadSize) == Receiver &&
+           At(Bytes, Pc + 3 * LoadSize) == Op::GetField &&
+           Operand(Bytes, Pc + LoadSize) == Operand(Bytes, Pc + 3 * LoadSize) &&
+           At(Bytes, Pc + 4 * LoadSize) == Op::GetLocal && Operand(Bytes, Pc + 4 * LoadSize) == Receiver &&
+           At(Bytes, Pc + 5 * LoadSize) == Op::GetField &&
+           (Arithmetic == Op::Add || Arithmetic == Op::Sub) &&
+           At(Bytes, Pc + 6 * LoadSize + 1) == Op::SetMember &&
+           At(Bytes, Pc + 6 * LoadSize + 2) == Op::Pop;
+}
+
+double SignedConstant(const Code& Bytes, std::size_t Pc, const Module& Program) {
+    const double Number = Program.Constants[Operand(Bytes, Pc)].Numeric;
+    return At(Bytes, Pc) == Op::SubConst ? -Number : Number;
+}
+
+bool DecodeArrayKey(const Code& Bytes, std::size_t& Pc, const Module& Program, ArrayKey& Key) {
+    if (Bytes.size() - Pc <= LoadSize || At(Bytes, Pc) != Op::GetLocal) return false;
+    Key.ArraySlot = Operand(Bytes, Pc);
+    Pc += LoadSize;
+    Key.Constant = At(Bytes, Pc) == Op::Const;
+    if (!Key.Constant && At(Bytes, Pc) != Op::GetLocal) return false;
+    Key.KeyId = Operand(Bytes, Pc);
+    if (Key.Constant) {
+        const auto Type = Program.Constants[Key.KeyId].Type;
+        if (Type != Constant::Kind::Number && Type != Constant::Kind::Byte) return false;
+    }
+    Pc += LoadSize;
+    Key.Adjusted = Pc < Bytes.size() && IsOffset(At(Bytes, Pc));
+    if (Key.Adjusted) {
+        Key.Delta = SignedConstant(Bytes, Pc, Program);
+        Pc += LoadSize;
+    }
+    return true;
+}
+
+void MatchArrayConsumer(const Code& Bytes, const Module& Program, std::size_t Limit,
+                        std::optional<std::size_t> Store, ArrayIndexPlan& Plan) {
+    auto Pc = Plan.AccessEnd;
+    if (!Store) {
+        const bool Add = Pc < Limit && IsOffset(At(Bytes, Pc));
+        if (Add) {
+            Plan.Addend = SignedConstant(Bytes, Pc, Program);
+            Pc += LoadSize;
+        }
+        if (Pc >= Limit || At(Bytes, Pc) != Op::StoreLocal) return;
+        Plan.Operation = Add ? ArrayIndexPlan::Kind::AddToLocal : ArrayIndexPlan::Kind::ReadToLocal;
+        Plan.Local = Operand(Bytes, Pc);
+        Plan.ResumePc = Pc + LoadSize;
+        Plan.ExtraCharges = Add ? 2 : 1;
+    } else {
+        if (At(Bytes, Pc) != Op::GetLocal) return;
+        if (Pc + LoadSize == *Store) {
+            Plan.Operation = ArrayIndexPlan::Kind::WriteLocal;
+            Plan.Local = Operand(Bytes, Pc);
+        } else {
+            if (!DecodeArrayKey(Bytes, Pc, Program, Plan.Source) ||
+                Pc + 1 != *Store || At(Bytes, Pc) != Op::GetMember) return;
+            Plan.Operation = ArrayIndexPlan::Kind::CopyElement;
+        }
+        Plan.Discard = *Store + 1 < Bytes.size() && At(Bytes, *Store + 1) == Op::Pop;
+        Plan.ResumePc = *Store + 1 + Plan.Discard;
+        // The existing member store also consumes its trailing Pop.
+        Plan.ExtraCharges = 2;
+    }
+}
+
 bool MatchBlock(const Code& Bytes, std::size_t Start, const Module& Program, SlotBlock& Block) {
     auto Pc = Start + LoadSize;
     if (Pc == Bytes.size()) return false;
     Block.Source = Operand(Bytes, Start);
     auto Next = At(Bytes, Pc);
-    if (Next == Op::GetLocal || Next == Op::Const) {
-        Block.Operand = Operand(Bytes, Pc);
-        Pc += LoadSize;
+    if (Next == Op::StoreLocal) {
+        Block.Operation = SlotBlock::Kind::MoveLocal;
+        Block.Destination = Operand(Bytes, Pc);
+        Block.EndPc = Pc + LoadSize;
+        return true;
+    }
+    const bool Literal = Next == Op::True || Next == Op::False || Next == Op::Null;
+    if (Next == Op::GetLocal || Next == Op::Const || Literal) {
+        Block.Operand = Literal ? static_cast<std::uint32_t>(Next) : Operand(Bytes, Pc);
+        Pc += Literal ? 1 : LoadSize;
         if (Pc == Bytes.size()) return false;
-        if (Next == Op::Const && Program.Constants[Block.Operand].Type != Constant::Kind::Number)
-            return false;
         const auto Binary = At(Bytes, Pc);
+        if (Binary == BranchEqual || Binary == BranchNotEqual) {
+            Block.Operation = Literal ? SlotBlock::Kind::CompareEqualLiteral :
+                Next == Op::GetLocal ? SlotBlock::Kind::CompareEqualLocal : SlotBlock::Kind::CompareEqualConstant;
+            bool Negated = Binary == BranchNotEqual;
+            if (At(Bytes, Pc + 1) == Op::False) {
+                Negated = !Negated;
+                Pc += 2;
+            }
+            Block.BinaryOp = Negated ? Op::NotEqual : Op::Equal;
+            Block.EndPc = Pc + 1 + 2 * JumpSize;
+            Block.FalsePc = JumpTarget(Bytes, Pc + 1 + JumpSize);
+            return true;
+        }
+        if (Literal || (Next == Op::Const && Program.Constants[Block.Operand].Type != Constant::Kind::Number))
+            return false;
         if (Binary == Op::Add || Binary == Op::Sub || Binary == Op::Mul || Binary == Op::Div) {
             ++Pc;
             const auto StoreEnd = LocalStoreEnd(Bytes, Pc);
@@ -123,10 +217,16 @@ SlotPlan OptimizeFunction(FunctionPrototype& Body, const Module& Program) {
         if (Instruction == Op::Try) Plan.Handlers.emplace_back(Pc + JumpSize, JumpTarget(Bytes, Pc));
         if (Instruction == Op::Jump || Instruction == Op::JumpIf || Instruction == Op::Try)
             Targets.push_back(JumpTarget(Bytes, Pc));
-        if ((Instruction == Op::Less || Instruction == Op::Equal) && Bytes.size()-Pc > 2*JumpSize &&
-            At(Bytes, Pc+1) == Op::JumpIf && At(Bytes, Pc+1+JumpSize) == Op::Jump &&
-            Operand(Bytes, Pc+1) == JumpSize) {
-            Bytes[Pc] = static_cast<std::uint8_t>(Instruction == Op::Less ? BranchLess : BranchEqual);
+        if (Instruction == Op::Less || Instruction == Op::Equal || Instruction == Op::NotEqual) {
+            auto Jump = Pc + 1;
+            // An equality result is always boolean. Preserve both interior PCs for debug replay.
+            if (Instruction != Op::Less && Bytes.size() - Jump >= 2 &&
+                At(Bytes, Jump) == Op::False && At(Bytes, Jump + 1) == Op::Equal)
+                Jump += 2;
+            if (Bytes.size() - Jump >= 2 * JumpSize && At(Bytes, Jump) == Op::JumpIf &&
+                At(Bytes, Jump + JumpSize) == Op::Jump && Operand(Bytes, Jump) == JumpSize)
+                Bytes[Pc] = static_cast<std::uint8_t>(Instruction == Op::Less ? BranchLess :
+                    Instruction == Op::Equal ? BranchEqual : BranchNotEqual);
         }
         Pc += 1 + OperandWidth(Instruction);
     }
@@ -146,23 +246,36 @@ SlotPlan OptimizeFunction(FunctionPrototype& Body, const Module& Program) {
             if (KeyOp == Op::GetLocal || KeyOp == Op::Const) {
                 const bool Field = KeyOp == Op::Const &&
                     Program.Constants[Operand(Bytes, Next)].Type == Constant::Kind::String;
-                const bool Index = KeyOp == Op::GetLocal ||
-                    Program.Constants[Operand(Bytes, Next)].Type == Constant::Kind::Number ||
-                    Program.Constants[Operand(Bytes, Next)].Type == Constant::Kind::Byte;
-                auto AfterKey = Next + LoadSize;
-                if (Index && AfterKey < Bytes.size() &&
-                    (At(Bytes, AfterKey) == Op::SubConst || At(Bytes, AfterKey) == Op::AddConst))
-                    AfterKey += LoadSize;
-                if (Index && AfterKey < Bytes.size() && At(Bytes, AfterKey) == Op::GetMember &&
-                    (Entry == Targets.end() || *Entry > AfterKey)) {
-                    Bytes[Pc] = static_cast<std::uint8_t>(ReadLocalIndex);
-                    LoadStart = Pc = AfterKey + 1;
-                    continue;
+                auto AfterKey = Pc;
+                ArrayIndexPlan Array{};
+                const bool Index = DecodeArrayKey(Bytes, AfterKey, Program, Array.Key);
+                if (Field) AfterKey = Next + LoadSize;
+                const auto Limit = Entry == Targets.end() ? Bytes.size() : *Entry;
+                const bool Read = Index && AfterKey < Limit && At(Bytes, AfterKey) == Op::GetMember;
+                auto Store = !Read && (Field || Index) ? MemberStore(Bytes, AfterKey) : std::nullopt;
+                if (Store && *Store >= Limit) Store.reset();
+                if (Index && (Read || Store) && Plan.Arrays.size() <= UINT32_MAX) {
+                    Array.Operation = Read ? ArrayIndexPlan::Kind::Read : ArrayIndexPlan::Kind::Prepare;
+                    Array.AccessEnd = AfterKey + Read;
+                    MatchArrayConsumer(Bytes, Program, Limit, Store, Array);
+                    const auto Id = static_cast<std::uint32_t>(Plan.Arrays.size());
+                    Plan.Arrays.push_back(Array);
+                    Bytes[Pc] = static_cast<std::uint8_t>(Read ? ReadLocalIndex : PrepareLocalIndex);
+                    for (unsigned I = 0; I < sizeof(Id); ++I)
+                        Bytes[Pc + 1 + I] = static_cast<std::uint8_t>(Id >> (8 * I));
+                    if (Read) {
+                        LoadStart = Pc = Array.AccessEnd;
+                        continue;
+                    }
+                } else if (Field && Store) {
+                    Bytes[Pc] = static_cast<std::uint8_t>(MatchesFieldUpdate(Bytes, Pc, Limit)
+                        ? UpdateLocalField : PrepareLocalField);
+                } else {
+                    Store.reset();
                 }
-                auto Store = (Field || Index) ? MemberStore(Bytes, AfterKey) : std::nullopt;
-                if (Store && (Entry == Targets.end() || *Entry > *Store)) {
-                    Bytes[Pc] = static_cast<std::uint8_t>(Field ? PrepareLocalField : PrepareLocalIndex);
+                if (Store) {
                     Bytes[*Store] = static_cast<std::uint8_t>(StoreLocalMember);
+                    if (KeyOp == Op::GetLocal) Plan.ComputedKeyStores.push_back(*Store + 1);
                     LoadStart = Pc = AfterKey;
                     continue;
                 }
@@ -216,6 +329,8 @@ SlotPlan OptimizeFunction(FunctionPrototype& Body, const Module& Program) {
         Pc += 1 + OperandWidth(Instruction);
         if (Instruction != Op::GetLocal && Instruction != Op::GetGlobal) LoadStart = Pc;
     }
+    // An outer assignment can be discovered before its nested RHS store.
+    std::sort(Plan.ComputedKeyStores.begin(), Plan.ComputedKeyStores.end());
     return Plan;
 }
 

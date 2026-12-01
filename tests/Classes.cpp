@@ -4,8 +4,125 @@
 
 using namespace Feather;
 
+static void CheckClassStores() {
+    auto Program = Compile(R"(
+        class Numeric { var x: number = 0; var y: number = 0; }
+        class Flag { var x: bool = false; }
+        class Text { var x: string = ""; }
+        class Octet { var x: byte = byte(0); }
+        class Box { var x: dynamic = null; }
+        class Link { var x: Numeric = null; }
+        class Empty {}
+        var num = Numeric(); var flag = Flag(); var text = Text(); var octet = Octet();
+        var box = Box(); var link = Link(); var empty = Empty();
+        def Store(obj, value) { obj.x = value; return obj.x; }
+        def Chain(obj, value) { var a: dynamic = null; a = obj.x = value; return a; }
+        def Indexed(obj, key, value) { obj[key] = value; }
+    )");
+    Vm Machine(Program.Program);
+    if (Program.Initialize(Machine).IsError()) throw std::runtime_error("class store initialization failed");
+    const auto X = Value::String("x");
+    const auto Num = Machine.GetGlobal("num");
+    const auto OrdinaryError = Value::FromObject(std::make_shared<ErrorObject>("ordinary"));
+    for (auto Setter : {"Store", "Chain"}) {
+        auto Write = [&](const Value& Target, const Value& Input) {
+            return Machine.Run(Program.Functions.at(Setter), {Target, Input});
+        };
+        auto Check = [&](const Value& Target, const Value& Input) {
+            auto Result = Write(Target, Input);
+            auto Stored = Target.AsScriptObject()->GetRaw(X);
+            if (Result.IsError() || Result.GetType() != Input.GetType() || !Result.Equals(Input) ||
+                !Stored || Stored->GetType() != Input.GetType() || !Stored->Equals(Input))
+                throw std::runtime_error("incorrect class field or assignment result");
+        };
+        auto Reject = [&](const Value& Target, const Value& Input, const char* Message) {
+            auto Before = Target.AsScriptObject()->GetRaw(X);
+            auto Result = Write(Target, Input);
+            auto After = Target.AsScriptObject()->GetRaw(X);
+            if (!Result.IsError() || static_cast<ErrorObject*>(Result.AsObject())->GetMessage() != Message ||
+                Before.has_value() != After.has_value() || (Before && !Before->Equals(*After)))
+                throw std::runtime_error("incorrect class store error or field modified");
+        };
+        Check(Num, Value::Number(1));
+        Check(Num, Value::Number(2));
+        Reject(Num, Value::Byte(2), "expected number");
+        Reject(Num, Value{}, "expected number");
+        auto Octet = Machine.GetGlobal("octet");
+        Check(Octet, Value::Byte(1));
+        Check(Octet, Value::Byte(2));
+        Reject(Octet, Value::Number(3), "expected byte");
+        auto Flag = Machine.GetGlobal("flag");
+        Check(Flag, Value::Bool(true));
+        Check(Flag, Value::Bool(false));
+        auto Text = Machine.GetGlobal("text");
+        Check(Text, Value::String("first"));
+        Check(Text, Value::String("second"));
+        auto Box = Machine.GetGlobal("box");
+        Check(Box, Value{});
+        Check(Box, OrdinaryError);
+        Reject(Box, Value::Error("raised"), "raised");
+        auto Link = Machine.GetGlobal("link");
+        Check(Link, Num);
+        Check(Link, Value{});
+        Reject(Link, Box, "expected Numeric");
+        Reject(Machine.GetGlobal("empty"), Value::Number(1), "undeclared class field");
+    }
+    auto Indexed = Program.Functions.at("Indexed");
+    auto Y = Value::String("y");
+    if (Machine.Run(Indexed, {Num, X, Value::Number(3)}).IsError() ||
+        Machine.Run(Indexed, {Num, Y, Value::Number(4)}).IsError() ||
+        !Machine.Run(Indexed, {Num, Value::String("missing"), Value::Number(5)}).IsError() ||
+        !Machine.Run(Indexed, {Num, Value::Number(0), Value::Number(5)}).IsError() ||
+        Num.AsScriptObject()->GetRaw(X)->AsNumber() != 3 || Num.AsScriptObject()->GetRaw(Y)->AsNumber() != 4)
+        throw std::runtime_error("computed class key reused a different field's slot");
+}
+
+static void CheckMethodCache() {
+    auto Program = Compile(R"(
+        class Base { def Read(): number { return 11; } }
+        class Child extend Base { override def Read(): number { return 22; } }
+        var baseItem = Base(); var childItem = Child();
+        def typed(p: Base) { return p.Read(); }
+        def indexed(a: Array) { return a[0].Read(); }
+        def plain() { return 33; }
+        def makePlain() { var p = object(); p.Read = plain; return p; }
+    )");
+    Vm Machine(Program.Program);
+    if (Program.Initialize(Machine).IsError()) throw std::runtime_error("method cache initializer");
+    auto* Array = Machine.CreateArray();
+    auto Root = Machine.AddToRoot(Value::FromScript(Array));
+    Array->AppendArray(Value{});
+    auto Indexed = [&](const Value& Target) {
+        Array->SetRaw(Value::Number(0), Target);
+        return Machine.Run(Program.Functions.at("indexed"), {Value::FromScript(Array)});
+    };
+    for (auto Name : {"baseItem", "baseItem", "childItem", "childItem", "baseItem"}) {
+        auto Target = Machine.GetGlobal(Name);
+        auto Expected = std::string_view(Name) == "baseItem" ? 11 : 22;
+        if (Machine.Run(Program.Functions.at("typed"), {Target}).AsNumber() != Expected ||
+            Indexed(Target).AsNumber() != Expected)
+            throw std::runtime_error("method cache lost virtual override");
+    }
+    if (Indexed(Machine.Run(Program.Functions.at("makePlain"))).AsNumber() != 33 ||
+        Indexed(Machine.GetGlobal("childItem")).AsNumber() != 22)
+        throw std::runtime_error("method cache lost callable field or receiver");
+    auto Other = Compile(R"(
+        class Other { def Read(): number { return 44; } }
+        var item = Other();
+    )");
+    Other.LoadInto(Machine, "other");
+    if (Other.InitializeModule(Machine, "other").IsError() ||
+        Indexed(Machine.GetGlobal("baseItem")).AsNumber() != 11 ||
+        Indexed(Machine.GetModuleGlobal("other", "item")).AsNumber() != 44 ||
+        Indexed(Machine.GetModuleGlobal("other", "item")).AsNumber() != 44 ||
+        Indexed(Machine.GetGlobal("baseItem")).AsNumber() != 11)
+        throw std::runtime_error("method cache confused class indices across modules");
+}
+
 int main() {
     try {
+        CheckClassStores();
+        CheckMethodCache();
         auto Source = Compile(R"(
             class Map { var next: Map; def Size(): number { return 7; } }
             interface Damageable { def Hit(n: number): number; }

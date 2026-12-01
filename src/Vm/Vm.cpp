@@ -412,7 +412,7 @@ std::vector<Value> BindConstants(const std::shared_ptr<Module>& Program) {
         case Constant::Kind::String: Values.push_back(Value::String(Item.Text)); break;
         case Constant::Kind::Function: {
             auto Plan = OptimizeFunction(*Item.Function, *Program);
-            if (Plan.Blocks.empty() && Plan.Calls.empty() && Plan.Handlers.empty())
+            if (Plan.Arrays.empty() && Plan.Blocks.empty() && Plan.Calls.empty() && Plan.Handlers.empty() && Plan.ComputedKeyStores.empty())
                 Values.push_back(Value::FromObject(std::make_shared<FunctionObject>(Program, Item.Function, Plan.WritesParameters)));
             else
                 Values.push_back(Value::FromObject(std::make_shared<OptimizedFunction>(Program, Item.Function, std::move(Plan))));
@@ -977,12 +977,14 @@ ScriptFunctionAddress Vm::GetFunctionAddress(const Value& Input) const {
     return Address;
 }
 
-const Value* Vm::FindScriptMethod(const ScriptObject& Object, const std::string& Name) const {
+const Value* Vm::FindScriptMethod(const ScriptObject& Object, const std::string& Name,
+                                  std::uint32_t* FunctionConstant) const {
     auto* Owner = Object.GetClassModule();
     if (!Owner) return nullptr;
     const auto& Methods = Owner->Classes[Object.GetClassIndex()].Methods;
     auto It = Methods.find(Name);
     if (It == Methods.end()) return nullptr;
+    if (FunctionConstant) *FunctionConstant = It->second;
     const auto& Constants = Owner == Program.get() ? ConstantValues : ModuleByProgram.at(Owner)->ConstantValues;
     return &Constants[It->second];
 }
@@ -1166,6 +1168,61 @@ std::size_t FieldCacheIndex(const Object* Function, std::size_t Pc) noexcept {
     return ((Address >> 4) ^ (Pc * static_cast<std::size_t>(0x9e3779b9u))) & 1023u;
 }
 
+FEATHER_VM_NOINLINE const Value* Vm::FindSiteMethod(const Frame& Current, std::size_t Pc,
+                                                    const ScriptObject& Receiver, const std::string& Name) {
+    const auto* Owner = Receiver.GetClassModule();
+    if (!Owner) return nullptr;
+    // Debug expression functions can be temporary.
+    if (DebugController) return FindScriptMethod(Receiver, Name);
+    const auto Class = Receiver.GetClassIndex();
+    if (!MethodCaches) MethodCaches = std::make_unique<MethodCacheTable>();
+    auto& Entry = (*MethodCaches)[FieldCacheIndex(Current.Function.get(), Pc) % MethodCaches->size()];
+    if (Entry.Function == Current.Function.get() && Entry.Pc == Pc && Entry.Owner == Owner &&
+        Entry.ClassIndex == Class) {
+        const auto& Constants = Owner == Program.get() ? ConstantValues : ModuleByProgram.at(Owner)->ConstantValues;
+        return &Constants[Entry.FunctionConstant];
+    }
+    std::uint32_t Constant;
+    auto* Method = FindScriptMethod(Receiver, Name, &Constant);
+    if (Method) Entry = {Current.Function.get(), Pc, Owner, Class, Constant};
+    return Method;
+}
+
+FEATHER_VM_NOINLINE bool Vm::TryUpdateLocalField(Frame& Current, ScriptObject& Receiver,
+                                                const std::vector<Value>& Constants) {
+    // Prepare was charged by dispatch. Both reads, arithmetic and store/discard cost four more.
+    constexpr unsigned Charges = 4;
+    if (!Receiver.Shape || InstructionsRemaining < Charges ||
+        Current.Stack.size() > MaxOperandStackSize - 5) return false;
+    const auto Pc = Current.Pc - FieldLoadSize;
+    const auto& Code = Current.Function->GetBody().Code;
+    if (!FieldUpdates) FieldUpdates = std::make_unique<FieldUpdateTable>();
+    auto& Entry = (*FieldUpdates)[FieldCacheIndex(Current.Function.get(), Pc) % FieldUpdates->size()];
+    if (Entry.Function != Current.Function.get() || Entry.Pc != Pc || Entry.Shape != Receiver.Shape) {
+        auto DstPc = Pc + FieldLoadSize + 1;
+        auto SrcPc = Pc + 5 * FieldLoadSize + 1;
+        const auto& Slots = Receiver.Shape->FieldSlots;
+        const auto Dst = Slots.find(std::string_view(Constants[ReadU32(Code, DstPc)].AsString()));
+        const auto Src = Slots.find(std::string_view(Constants[ReadU32(Code, SrcPc)].AsString()));
+        if (Dst != Slots.end() && Src != Slots.end()) {
+            const auto* Owner = Receiver.GetClassModule();
+            const auto Mask = Owner ? PrimitiveTypeMask(Owner->Classes[Receiver.GetClassIndex()].Fields[Dst->second].Type)
+                                    : std::uint8_t{UINT8_MAX};
+            Entry = {{Current.Function.get(), Pc, Receiver.Shape, Dst->second, Mask}, Src->second};
+        }
+        return false;
+    }
+    auto& Dst = Receiver.Slots[Entry.Slot];
+    const auto& Src = Receiver.Slots[Entry.SourceSlot];
+    if (Dst.Type != ValueType::Number || Src.Type != ValueType::Number || Dst.Raised || Src.Raised ||
+        !(Entry.AcceptedTypes & TypeBit(ValueType::Number))) return false;
+    if (static_cast<Op>(Code[Pc + 6 * FieldLoadSize]) == Op::Add) Dst.Data.Numeric += Src.Data.Numeric;
+    else Dst.Data.Numeric -= Src.Data.Numeric;
+    InstructionsRemaining -= Charges;
+    Current.Pc = Pc + FieldUpdateSize;
+    return true;
+}
+
 template<bool Direct>
 FEATHER_VM_NOINLINE bool Vm::TryLoadLocalField(Frame& Current, Op Instruction, const Value& Receiver,
                                               const std::vector<Value>& Constants, std::size_t& FaultPc) {
@@ -1176,7 +1233,8 @@ FEATHER_VM_NOINLINE bool Vm::TryLoadLocalField(Frame& Current, Op Instruction, c
         if (Instruction != ReadLocalField) return false;
         return TryCallArrayMethod(Current, *Object, Constants, FaultPc);
     }
-    if (Instruction == PrepareLocalField) {
+    if (Instruction == PrepareLocalField || Instruction == UpdateLocalField) {
+        if (Instruction == UpdateLocalField && TryUpdateLocalField(Current, *Object, Constants)) return true;
         auto Resume = Current.Pc + 1;
         const auto& Key = Constants[ReadU32(Current.Function->GetBody().Code, Resume)];
         // Keep the original receiver and key rooted across arbitrary RHS calls.
@@ -1266,43 +1324,73 @@ bool Vm::TryCallArrayMethod(Frame& Current, ScriptObject& Receiver,
     return true;
 }
 
-FEATHER_VM_NOINLINE bool Vm::TryLocalIndex(Frame& Current, Op Instruction, const Value& Receiver,
-                                          const std::vector<Value>& Constants) {
-    if (DebugController || !Receiver.IsScriptObject() || Current.Stack.size() > MaxOperandStackSize - 2)
-        return false;
-    auto* Array = Receiver.AsScriptObject();
-    if (!Array->IsArray()) return false;
-    const auto& Code = Current.Function->GetBody().Code;
-    auto Pc = Current.Pc;
-    const auto KeyOp = static_cast<Op>(Code[Pc++]);
-    const auto Id = ReadU32(Code, Pc);
-    const auto& Source = KeyOp == Op::GetLocal ? Current.Locals[Id] : Constants[Id];
-    if (!Source.IsNumeric()) return false;
-    const auto Adjustment = static_cast<Op>(Code[Pc]);
-    Value Adjusted;
-    const Value* Key = &Source;
-    if (Adjustment == Op::SubConst || Adjustment == Op::AddConst) {
-        // Replay byte arithmetic through its normal promotion path.
-        if (Source.GetType() != ValueType::Number) return false;
-        ++Pc;
-        const auto Delta = Constants[ReadU32(Code, Pc)].AsNumber();
-        Adjusted = Value::Number(Adjustment == Op::SubConst ? Source.AsNumber() - Delta : Source.AsNumber() + Delta);
-        Key = &Adjusted;
-    }
-    if (Instruction == ReadLocalIndex) {
-        const auto Index = Array->GetArrayIndex(*Key);
-        if (!Index) return false;
+FEATHER_VM_NOINLINE const Value* Vm::TryLocalIndex(Frame& Current, const std::vector<Value>& Constants) {
+    const auto& Function = static_cast<const OptimizedFunction&>(*Current.Function);
+    const auto& Plan = Function.Plan.Arrays[ReadU32(Function.GetBody().Code, Current.Pc)];
+    const auto& Receiver = Current.Locals[Plan.Key.ArraySlot];
+    if (DebugController || !Receiver.IsScriptObject() || !Receiver.Data.Script->IsArray() ||
+        Current.Stack.size() > MaxOperandStackSize - 2) return &Receiver;
+
+    auto KeyValue = [&](const ArrayKey& Key) -> const Value& {
+        return Key.Constant ? Constants[Key.KeyId] : Current.Locals[Key.KeyId];
+    };
+    auto NumericKey = [](const ArrayKey& Key, const Value& Source, double& Number) {
+        if (Source.Type == ValueType::Number) {
+            Number = Key.Adjusted ? Source.Data.Numeric + Key.Delta : Source.Data.Numeric;
+            return true;
+        }
+        if (Source.Type != ValueType::Byte || Key.Adjusted) return false;
+        Number = Source.Data.ByteValue;
+        return true;
+    };
+    const auto& Key = KeyValue(Plan.Key);
+    double Number;
+    if (!NumericKey(Plan.Key, Key, Number)) return &Receiver;
+    auto* Array = Receiver.Data.Script;
+    using Kind = ArrayIndexPlan::Kind;
+    if (Plan.Operation == Kind::Read || Plan.Operation == Kind::ReadToLocal || Plan.Operation == Kind::AddToLocal) {
+        const auto Index = Array->GetArrayIndex(Number);
+        if (!Index) return &Receiver;
         const auto& Result = (*Array->Elements)[*Index];
-        if (Result.IsError()) return false;
-        Current.Stack.push_back(Result);
-        ++Pc; // GetMember
+        if (Result.Raised) return &Receiver;
+        if (Plan.Operation == Kind::Read || InstructionsRemaining < Plan.ExtraCharges ||
+            (Plan.Operation == Kind::AddToLocal && Result.Type != ValueType::Number)) {
+            Current.Stack.push_back(Result);
+            Current.Pc = Plan.AccessEnd;
+            return nullptr;
+        }
+        auto& Destination = Current.Locals[Plan.Local];
+        if (Plan.Operation == Kind::ReadToLocal) Destination = Result;
+        else Destination = Value::Number(Result.Data.Numeric + Plan.Addend);
     } else {
-        // Snapshot the key, but validate bounds at the store: the RHS can resize the array.
-        Current.Stack.push_back(Receiver);
-        Current.Stack.push_back(*Key);
+        const Value* Input = nullptr;
+        if (InstructionsRemaining >= Plan.ExtraCharges) {
+            if (Plan.Operation == Kind::WriteLocal && Current.Stack.size() <= MaxOperandStackSize - 3)
+                Input = &Current.Locals[Plan.Local];
+            if (Plan.Operation == Kind::CopyElement && Current.Stack.size() <= MaxOperandStackSize - 4) {
+                const auto& Source = Current.Locals[Plan.Source.ArraySlot];
+                double SourceKey;
+                if (Source.IsScriptObject() && Source.Data.Script->IsArray() &&
+                    NumericKey(Plan.Source, KeyValue(Plan.Source), SourceKey)) {
+                    if (auto Index = Source.Data.Script->GetArrayIndex(SourceKey))
+                        Input = &(*Source.Data.Script->Elements)[*Index];
+                }
+            }
+        }
+        const auto Index = Input && !Input->Raised ? Array->GetArrayIndex(Number) : std::nullopt;
+        if (!Index) {
+            // Snapshot the receiver and key across RHS effects or a partial budget.
+            Current.Stack.push_back(Receiver);
+            Current.Stack.push_back(Plan.Key.Adjusted ? Value::Number(Number) : Key);
+            Current.Pc = Plan.AccessEnd;
+            return nullptr;
+        }
+        (*Array->Elements)[*Index] = *Input;
+        if (!Plan.Discard) Current.Stack.push_back(*Input);
     }
-    Current.Pc = Pc;
-    return true;
+    InstructionsRemaining -= Plan.ExtraCharges;
+    Current.Pc = Plan.ResumePc;
+    return nullptr;
 }
 
 FEATHER_VM_NOINLINE bool Vm::TryStoreLocalMember(Frame& Current) {
@@ -1311,26 +1399,32 @@ FEATHER_VM_NOINLINE bool Vm::TryStoreLocalMember(Frame& Current) {
     const auto& Receiver = Stack[Base];
     const auto& Key = Stack[Base + 1];
     auto& Input = Stack.back();
-    if (DebugController || !Receiver.IsScriptObject())
+    if (DebugController || !Receiver.IsScriptObject() || Input.IsError())
         return false;
     auto* Object = Receiver.AsScriptObject();
-    if (Object->GetClassModule()) return false;
     if (Object->IsArray()) {
         const auto Index = Object->GetArrayIndex(Key);
         if (!Index) return false;
         (*Object->Elements)[*Index] = Input;
     } else if (Object->Shape) {
         auto& Entry = FieldCaches[FieldCacheIndex(Current.Function.get(), Current.Pc)];
-        if (Entry.Function == Current.Function.get() && Entry.Pc == Current.Pc &&
-            Entry.Shape == Object->Shape) {
-            Object->Slots[Entry.Slot] = Input;
-        } else {
+        if (Entry.Function != Current.Function.get() || Entry.Pc != Current.Pc ||
+            Entry.Shape != Object->Shape) {
             if (Key.GetType() != ValueType::String) return false;
+            // A computed key can name different slots at this PC. Only cache constant keys.
+            if (const auto* Fn = dynamic_cast<const OptimizedFunction*>(Current.Function.get())) {
+                const auto& Stores = Fn->Plan.ComputedKeyStores;
+                if (std::binary_search(Stores.begin(), Stores.end(), Current.Pc)) return false;
+            }
             auto Found = Object->Shape->FieldSlots.find(std::string_view(Key.AsString()));
             if (Found == Object->Shape->FieldSlots.end()) return false;
-            Entry = {Current.Function.get(), Current.Pc, Object->Shape, Found->second};
-            Object->Slots[Found->second] = Input;
+            const auto* Owner = Object->GetClassModule();
+            const auto Mask = Owner ? PrimitiveTypeMask(Owner->Classes[Object->GetClassIndex()].Fields[Found->second].Type)
+                                    : std::uint8_t{UINT8_MAX};
+            Entry = {Current.Function.get(), Current.Pc, Object->Shape, Found->second, Mask};
         }
+        if (!(Entry.AcceptedTypes & TypeBit(Input.GetType()))) return false;
+        Object->Slots[Entry.Slot] = Input;
     } else {
         if (Key.GetType() != ValueType::String) return false;
         auto Found = Object->Members.find(std::string_view(Key.AsString()));
@@ -1569,44 +1663,70 @@ Value Vm::Execute(ExecutionState& Execution) {
             const auto& Plan = static_cast<const OptimizedFunction&>(*Current.Function).Plan;
             const auto& Block = Plan.Blocks[ReadU32(Code, Current.Pc)];
             const auto& Source = Current.Locals[Block.Source];
-            if (!DebugController && Source.GetType() == ValueType::Number) {
-                if (Block.Operation == SlotBlock::Kind::Arithmetic) {
-                    if (Current.Stack.size() < MaxOperandStackSize &&
-                        Current.Locals[Block.Operand].GetType() == ValueType::Number) {
-                        double Result = Source.Data.Numeric;
-                        for (std::size_t I = 0; I < Block.StepCount; ++I) {
-                            const auto& Step = Plan.Steps[Block.FirstStep + I];
-                            const double Right = FrameConstants[Step.Constant].Data.Numeric;
-                            switch (Step.Operation) {
-                            case Op::MulConst: Result *= Right; break;
-                            case Op::AddConst: Result += Right; break;
-                            case Op::SubConst: Result -= Right; break;
-                            default: throw std::logic_error("invalid optimized arithmetic operation");
-                            }
-                        }
-                        Current.Locals[Block.Operand].Data.Numeric = Result;
-                        Current.Pc = Block.EndPc;
-                        break;
+            if (!DebugController) {
+                // MatchBlock validates the numeric constant when preparing a less-than loop guard.
+                if (Block.Operation == SlotBlock::Kind::CompareConstant && Source.Type == ValueType::Number &&
+                    Current.Stack.size() <= MaxOperandStackSize - 2) {
+                    Current.Pc = Source.Data.Numeric < FrameConstants[Block.Operand].Data.Numeric ?
+                        Block.EndPc : Block.FalsePc;
+                    break;
+                }
+                switch (Block.Operation) {
+                case SlotBlock::Kind::CompareConstant:
+                    break;
+                case SlotBlock::Kind::CompareLocal: {
+                    const auto& Right = Current.Locals[Block.Operand];
+                    if (Source.Type != ValueType::Number || Right.Type != ValueType::Number ||
+                        Current.Stack.size() > MaxOperandStackSize - 2) break;
+                    Current.Pc = Source.Data.Numeric < Right.Data.Numeric ? Block.EndPc : Block.FalsePc;
+                    continue;
+                }
+                case SlotBlock::Kind::CompareEqualLiteral: {
+                    if (Source.IsError() || Current.Stack.size() > MaxOperandStackSize - 2) break;
+                    const auto Literal = static_cast<Op>(Block.Operand);
+                    const bool Matches = Literal == Op::Null ? Source.Type == ValueType::Null :
+                        Source.Type == ValueType::Bool && Source.Data.Boolean == (Literal == Op::True);
+                    Current.Pc = Matches != (Block.BinaryOp == Op::NotEqual) ? Block.EndPc : Block.FalsePc;
+                    continue;
+                }
+                case SlotBlock::Kind::CompareEqualConstant:
+                case SlotBlock::Kind::CompareEqualLocal: {
+                    const auto& Right = Block.Operation == SlotBlock::Kind::CompareEqualConstant ?
+                        FrameConstants[Block.Operand] : Current.Locals[Block.Operand];
+                    if (Source.IsError() || Right.IsError() || Current.Stack.size() > MaxOperandStackSize - 2) break;
+                    const bool Taken = Equal(Source, Right) != (Block.BinaryOp == Op::NotEqual);
+                    Current.Pc = Taken ? Block.EndPc : Block.FalsePc;
+                    continue;
+                }
+                case SlotBlock::Kind::MoveLocal:
+                    if (Source.IsError() || Current.Stack.size() >= MaxOperandStackSize) break;
+                    Current.Locals[Block.Destination] = Source;
+                    Current.Pc = Block.EndPc;
+                    continue;
+                case SlotBlock::Kind::Arithmetic: {
+                    if (Source.Type != ValueType::Number || Current.Stack.size() >= MaxOperandStackSize ||
+                        Current.Locals[Block.Operand].Type != ValueType::Number) break;
+                    double Result = Source.Data.Numeric;
+                    for (std::size_t I = 0; I < Block.StepCount; ++I) {
+                        const auto& Step = Plan.Steps[Block.FirstStep + I];
+                        const double Right = FrameConstants[Step.Constant].Data.Numeric;
+                        Result = ArithmeticResult(Step.Operation, Result, Right);
                     }
-                } else if (Current.Stack.size() <= MaxOperandStackSize - 2) {
-                    const auto& Right = (Block.Operation == SlotBlock::Kind::CompareLocal ||
-                                         Block.Operation == SlotBlock::Kind::BinaryLocal) ?
+                    Current.Locals[Block.Operand].Data.Numeric = Result;
+                    Current.Pc = Block.EndPc;
+                    continue;
+                }
+                case SlotBlock::Kind::BinaryLocal:
+                case SlotBlock::Kind::BinaryConstant: {
+                    const auto& Right = Block.Operation == SlotBlock::Kind::BinaryLocal ?
                         Current.Locals[Block.Operand] : FrameConstants[Block.Operand];
-                    if (Right.GetType() == ValueType::Number) {
-                        if (Block.Operation == SlotBlock::Kind::CompareLocal ||
-                            Block.Operation == SlotBlock::Kind::CompareConstant) {
-                            const bool Taken = Source.Data.Numeric < Right.Data.Numeric;
-                            Current.Pc = Taken ? Block.EndPc : Block.FalsePc;
-                            break;
-                        }
-                        auto& Destination = Current.Locals[Block.Destination];
-                        if (Destination.GetType() == ValueType::Number) {
-                            Destination.Data.Numeric = ArithmeticResult(Block.BinaryOp, Source.Data.Numeric,
-                                                                       Right.Data.Numeric);
-                            Current.Pc = Block.EndPc;
-                            break;
-                        }
-                    }
+                    auto& Destination = Current.Locals[Block.Destination];
+                    if (Source.Type != ValueType::Number || Right.Type != ValueType::Number ||
+                        Destination.Type != ValueType::Number || Current.Stack.size() > MaxOperandStackSize - 2) break;
+                    Destination.Data.Numeric = ArithmeticResult(Block.BinaryOp, Source.Data.Numeric, Right.Data.Numeric);
+                    Current.Pc = Block.EndPc;
+                    continue;
+                }
                 }
             }
             // Replay the original GetLocal; subsequent instructions still have their original PCs.
@@ -1732,21 +1852,19 @@ Value Vm::Execute(ExecutionState& Execution) {
             Current.Stack.pop_back();
             break;
         }
-        case Op::NotEqual: {
-            auto Right = Pop();
-            auto Left = Pop();
-            Push(Value::Bool(!Equal(Left, Right)));
-            break;
-        }
-        case BranchEqual: case BranchLess: {
-            Instruction = Instruction == BranchLess ? Op::Less : Op::Equal;
-            if (!DebugController) {
+        case BranchEqual: case BranchNotEqual: case BranchLess: {
+            Instruction = static_cast<Op>(static_cast<unsigned>(Instruction) & 0x7f);
+            if (!DebugController && Current.Stack.size() >= 2) {
                 const auto Size = Current.Stack.size();
                 const auto& Left = Current.Stack[Size - 2];
                 const auto& Right = Current.Stack[Size - 1];
-                if (Left.IsNumeric() && Right.IsNumeric()) {
-                    const double A = Left.AsNumber(), B = Right.AsNumber();
-                    const bool Taken = Instruction == Op::Less ? A < B : A == B;
+                if (Instruction != Op::Less || (Left.IsNumeric() && Right.IsNumeric())) {
+                    bool Taken = Instruction == Op::Less ? Left.AsNumber() < Right.AsNumber() :
+                        Equal(Left, Right) != (Instruction == Op::NotEqual);
+                    if (Code[Current.Pc] == static_cast<std::uint8_t>(Op::False)) {
+                        Taken = !Taken;
+                        Current.Pc += 2; // False, Equal
+                    }
                     Current.Stack.pop_back();
                     Current.Stack.pop_back();
                     Current.Pc += JumpSize; // JumpIf skips the unconditional jump when true.
@@ -1761,7 +1879,7 @@ Value Vm::Execute(ExecutionState& Execution) {
             }
             [[fallthrough]];
         }
-        case Op::Equal: case Op::Less: {
+        case Op::NotEqual: case Op::Equal: case Op::Less: {
             const auto Size = Current.Stack.size();
             if (Size >= 2 && Current.Stack[Size - 2].IsNumeric() &&
                 Current.Stack[Size - 1].IsNumeric()) {
@@ -1769,12 +1887,16 @@ Value Vm::Execute(ExecutionState& Execution) {
                 const double B = Current.Stack[Size - 1].AsNumber();
                 // Numeric/bool results cannot need ownership or Error hooks;
                 // replacing two values with one also cannot exceed the stack limit.
-                Current.Stack[Size - 2] = Value::Bool(Instruction == Op::Equal ? A == B : A < B);
+                Current.Stack[Size - 2] = Value::Bool(Instruction == Op::Less ? A < B :
+                                                      (A == B) != (Instruction == Op::NotEqual));
                 Current.Stack.pop_back();
                 break;
             }
             auto Right = Pop(); auto Left = Pop();
-            if (Instruction == Op::Equal) { Push(Value::Bool(Equal(Left, Right))); break; }
+            if (Instruction != Op::Less) {
+                Push(Value::Bool(Equal(Left, Right) != (Instruction == Op::NotEqual)));
+                break;
+            }
             Push(Value::Error("invalid operands"), DebugErrorOrigin::Operation);
             break;
         }
@@ -1911,6 +2033,11 @@ Value Vm::Execute(ExecutionState& Execution) {
             const auto& Bytes = Caller.Function->GetBody().Code;
             if (!DebugController && Caller.Pc < Bytes.size()) {
                 const auto Resume = static_cast<Op>(Bytes[Caller.Pc]);
+                if (Resume == Op::Pop && InstructionsRemaining) {
+                    --InstructionsRemaining;
+                    ++Caller.Pc;
+                    break;
+                }
                 if (Resume == Op::StoreLocal || Resume == ReturnDestination) {
                     ++Caller.Pc;
                     const auto Slot = ReadU32(Bytes, Caller.Pc);
@@ -1955,7 +2082,7 @@ Value Vm::Execute(ExecutionState& Execution) {
             auto Receiver = Pop();
             Value Target;
             if (Receiver.IsScriptObject()) {
-                if (auto* Method = FindScriptMethod(*Receiver.AsScriptObject(), Name)) Target = *Method;
+                if (auto* Method = FindSiteMethod(Current, InstructionStart, *Receiver.AsScriptObject(), Name)) Target = *Method;
             } else if (Receiver.GetType() == ValueType::Object) {
                 if (auto* Type = Receiver.AsNativeObject()->GetInstanceClass()) Target = Type->FindMethod(Name);
             }
@@ -1991,7 +2118,8 @@ Value Vm::Execute(ExecutionState& Execution) {
                     if (Key.GetType() == ValueType::String) {
                         const auto& Name = Key.AsString();
                         const auto& Layout = Owner->Classes[Script->GetClassIndex()];
-                        if (auto* Method = FindScriptMethod(*Script, Name)) {
+                        if (auto* Method = Direct ? FindSiteMethod(Current, InstructionStart, *Script, Name)
+                                                  : FindScriptMethod(*Script, Name)) {
                             if ((Direct || Instruction == Op::GetCallField) && !Name.starts_with("meta:"))
                                 PushMethod(*Method);
                             else Push(Value::Error("method requires a method call"), DebugErrorOrigin::Operation);
@@ -2029,8 +2157,7 @@ Value Vm::Execute(ExecutionState& Execution) {
         }
         default:
             if (Instruction == ReadLocalIndex || Instruction == PrepareLocalIndex) {
-                const auto& Receiver = Current.Locals[ReadU32(Code, Current.Pc)];
-                if (!TryLocalIndex(Current, Instruction, Receiver, FrameConstants)) Push(Receiver);
+                if (auto* Receiver = TryLocalIndex(Current, FrameConstants)) Push(*Receiver);
                 break;
             }
             if (Instruction == ReadLocalCallField) {
@@ -2038,7 +2165,7 @@ Value Vm::Execute(ExecutionState& Execution) {
                 if (!TryLoadLocalField<true>(Current, ReadLocalField, Receiver, FrameConstants, FaultPc)) Push(Receiver);
                 break;
             }
-            if (Instruction == ReadLocalField || Instruction == PrepareLocalField) {
+            if (Instruction == ReadLocalField || Instruction == PrepareLocalField || Instruction == UpdateLocalField) {
                 const auto& Receiver = Current.Locals[ReadU32(Code, Current.Pc)];
                 if (!TryLoadLocalField(Current, Instruction, Receiver, FrameConstants, FaultPc))
                     Push(Receiver); // Replay GetLocal; the next instruction retains its original PC.
