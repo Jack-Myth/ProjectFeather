@@ -1,5 +1,6 @@
 #include <Feather/Compiler.hpp>
 
+#include <cmath>
 #include <iostream>
 #include <stdexcept>
 #include <vector>
@@ -41,6 +42,10 @@ void CheckRegisterInstructions() {
         def different(x, y) { return x != y; }
         def increment(x) { x = x + 1; return x; }
         def score(o) { return (o.value * 3 + 4) - 2; }
+        def scale(x) { return 0.5 * x; }
+        def fib(n) { if (n < 2) { return n; } return fib(n - 1) + fib(n - 2); }
+        def snapshot(x) { return x + (x = 8); }
+        def recover(x, y) { try { x = (x + 1) * y; } catch (e) { return x; } return x; }
     )");
     auto HasOp = [&](const char* Name, Op Expected) {
         const auto& Body = *Source.Program->Constants.at(Source.Functions.at(Name)).Function;
@@ -52,10 +57,25 @@ void CheckRegisterInstructions() {
           HasOp("score", Op::GetField) && HasOp("score", Op::MulConst) &&
           HasOp("score", Op::AddConst) && HasOp("score", Op::SubConst), "optimized opcodes missing");
     Check(HasOp("different", Op::NotEqual), "compiler did not emit NotEqual");
+    Check(HasOp("scale", Op::MulConst) && !HasOp("scale", Op::LoadConst), "literal-left multiplication bytecode");
+    Check(Source.Program->Constants.at(Source.Functions.at("fib")).Function->MaxRegisters == 4, "fib temporary reuse");
     auto Bytes = SerializeProgram(Source);
     auto Loaded = DeserializeProgram(Bytes);
     AttachSymbols(Loaded, SerializeSymbols(Source));
     Vm Machine(Loaded.Program);
+    Loaded.Initialize(Machine);
+    const auto Scale = Loaded.Functions.at("scale");
+    Check(Machine.Run(Scale, {Value::Byte(5)}).AsNumber() == 2.5 &&
+          std::signbit(Machine.Run(Scale, {Value::Number(-0.0)}).AsNumber()), "literal-left numeric promotion");
+    auto BadProduct = Machine.Run(Scale, {Value::String("5")});
+    Check(BadProduct.IsError() && static_cast<ErrorObject*>(BadProduct.AsObject())->GetMessage() == "invalid operands",
+          "literal-left multiplication accepted a string");
+    auto Raised = Value::Error("operand failed");
+    Check(Machine.Run(Scale, {Raised}).Equals(Raised), "multiplication changed the operand error");
+    Check(Machine.Run(Loaded.Functions.at("fib"), {Value::Number(8)}).AsNumber() == 21 &&
+          Machine.Run(Loaded.Functions.at("snapshot"), {Value::Number(3)}).AsNumber() == 11 &&
+          Machine.Run(Loaded.Functions.at("recover"), {Value::Number(3), Value::String("bad")}).AsNumber() == 3,
+          "binary destination reuse changed evaluation or exposed a partial assignment");
     const auto Different = Loaded.Functions.at("different");
     Check(!Machine.Run(Different, {Value::Byte(3), Value::Number(3)}).AsBool(), "NotEqual numeric promotion");
     Check(Machine.Run(Different, {Value::String("3"), Value::Number(3)}).AsBool(), "NotEqual mixed types");

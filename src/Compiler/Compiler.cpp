@@ -1054,10 +1054,12 @@ private:
         auto Slot = FindLocal(N.Name);
         return Slot && !RefSlots.contains(*Slot) ? Slot : std::nullopt;
     }
-    unsigned Operand(const Node& N, bool Borrow = true, bool ClearTemps = true) {
+    unsigned Operand(const Node& N, bool Borrow = true, bool ClearTemps = true,
+                     std::optional<unsigned> Destination = {}) {
         if (Borrow && N.At.Line == CurrentAt->Line)
             if (auto L = PlainLocal(N)) return *L;
-        auto Temp = Reserve();
+        // Only a private temporary can hold a partial result across a mutation or throw.
+        auto Temp = Destination && *Destination >= LocalCount ? *Destination : Reserve();
         EmitExpr(N, Temp, ClearTemps);
         return Temp;
     }
@@ -1376,9 +1378,14 @@ private:
         }
         case NodeKind::Call: case NodeKind::VirtualCall: EmitCall(N, Dst); break;
         case NodeKind::Binary: {
-            const auto& Right = *N.Children[1];
-            auto B = Operand(*N.Children[0], CanDefer(*N.Children[0], Right));
-            bool K = Right.Kind == NodeKind::Literal && Right.Literal.GetType() == ValueType::Number &&
+            auto NumberLiteral = [](const Node& E) {
+                return E.Kind == NodeKind::Literal && E.CallbackType.empty() && E.Literal.GetType() == ValueType::Number;
+            };
+            const bool Commute = N.Operator == TokenKind::Star && NumberLiteral(*N.Children[0]);
+            const auto& Left = *N.Children[Commute ? 1 : 0];
+            const auto& Right = *N.Children[Commute ? 0 : 1];
+            auto B = Operand(Left, CanDefer(Left, Right), true, Dst);
+            bool K = NumberLiteral(Right) &&
                      (N.Operator == TokenKind::Plus || N.Operator == TokenKind::Minus || N.Operator == TokenKind::Star);
             auto C = K ? ConstantFor(Right.Literal, Right.At) : Operand(Right);
             Op O;

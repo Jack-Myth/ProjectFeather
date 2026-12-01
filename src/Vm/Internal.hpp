@@ -60,7 +60,7 @@ struct FunctionRuntime {
     // Each instruction uses its site for either a field slot or a checked type.
     struct ShapeSite {
         const ObjectShape* Shape = nullptr;
-        std::uint32_t Slot = 0;
+        std::uint32_t Index = UINT32_MAX; // Field slot or index into CastShapes.
         std::uint8_t AcceptedTypes = 0;
     };
     struct MethodEntry {
@@ -84,6 +84,7 @@ struct FunctionRuntime {
     };
     static_assert(sizeof(Method) == 64);
     mutable std::vector<ShapeSite> ShapeCache;
+    mutable std::vector<std::array<const ObjectShape*, 4>> CastShapes;
     mutable std::vector<Method> MethodCache;
     mutable std::vector<VmValue*> GlobalCache;
 };

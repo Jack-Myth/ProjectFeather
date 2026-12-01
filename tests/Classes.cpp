@@ -84,6 +84,8 @@ static void CheckMethodCache() {
         class Child extend Base { override def Read(): number { return 22; } }
         var baseItem = Base(); var childItem = Child();
         def throughInterface(p: Reader) { return p.Read(); }
+        def asReader(p) { return p as Reader; }
+        def asBase(p) { return p as Base; }
         def typed(p: Base) { return p.Read(); }
         def indexed(a: Array) { return a[0].Read(); }
         def plain() { return 33; }
@@ -100,6 +102,9 @@ static void CheckMethodCache() {
     };
     for (auto Name : {"baseItem", "baseItem", "childItem", "childItem", "baseItem"}) {
         auto Target = Machine.GetGlobal(Name);
+        for (auto Cast : {"asReader", "asBase"})
+            if (!Machine.Run(Program.Functions.at(Cast), {Target}).Equals(Target))
+                throw std::runtime_error("local interface or base cast failed");
         auto Expected = std::string_view(Name) == "baseItem" ? 11 : 22;
         if (Machine.Run(Program.Functions.at("typed"), {Target}).AsNumber() != Expected ||
             Machine.Run(Program.Functions.at("throughInterface"), {Target}).AsNumber() != Expected ||
@@ -114,8 +119,9 @@ static void CheckMethodCache() {
     if (!Result.IsError() || !Result.Equals(Error) || !Machine.GetErrorLocation(Result))
         throw std::runtime_error("indexed method call swallowed raised receiver");
     auto Other = Compile(R"(
-        class Other { def Read(): number { return 44; } }
-        var item = Other();
+        interface Reader { def Read(): number; }
+        class Base implement Reader { def Read(): number { return 44; } }
+        var item = Base();
     )");
     Other.LoadInto(Machine, "other");
     if (Other.InitializeModule(Machine, "other").IsError() ||
@@ -124,6 +130,12 @@ static void CheckMethodCache() {
         Indexed(Machine.GetModuleGlobal("other", "item")).AsNumber() != 44 ||
         Indexed(Machine.GetGlobal("baseItem")).AsNumber() != 11)
         throw std::runtime_error("method cache confused class indices across modules");
+    for (auto Cast : {"asReader", "asBase"}) {
+        auto Foreign = Machine.GetModuleGlobal("other", "item");
+        if (!Machine.Run(Program.Functions.at(Cast), {Foreign}).IsError() ||
+            !Machine.Run(Program.Functions.at(Cast), {Value::FromScript(Array)}).IsError())
+            throw std::runtime_error("warmed cast accepted a foreign class or an unshaped array");
+    }
 }
 
 static void CheckClassDefaultsAfterGc() {

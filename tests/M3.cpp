@@ -189,9 +189,35 @@ void BoxedValues() {
           "raised and ordinary error must share a box");
 
     std::weak_ptr<const std::string> Dead = Machine.ImportValue(Value::String("temporary")).StringBox()->Text;
-    for (unsigned I = 0; I < 1024; ++I) Machine.ImportValue(Value::String("garbage"));
+    for (unsigned I = 0; I < 1024; ++I) Machine.ImportValue(Value::String(std::to_string(I)));
     Machine.Run(Source.Functions.at("negate"), {Value::Number(1)});
     Check(Dead.expired() && Exported.AsString() == "shared text", "string-only collection");
+}
+
+void ShortStringReuse() {
+    auto Source = Compile("def join(a, b) { return a + b; }");
+    Vm Machine(Source.Program);
+    const auto Join = Source.Functions.at("join");
+    // Use all 32 bytes, including an embedded zero, and split at different positions.
+    std::string Key(32, 'x');
+    Key[15] = '\0';
+    Machine.SetGlobal("key", Value::String(Key));
+    auto Interned = Machine.ImportValue(Value::String(Key));
+    std::weak_ptr<const std::string> Lifetime = Interned.StringBox()->Text;
+    auto Before = Machine.GetGcStatistics().CollectionCount;
+    for (unsigned I = 0; I < 2048; ++I) {
+        auto Split = I % (Key.size() + 1);
+        auto Joined = Machine.Run(Join, {Value::String(Key.substr(0, Split)), Value::String(Key.substr(Split))});
+        Check(&Joined.AsString() == Interned.StringBox()->Text.get(), "short concatenation missed reuse");
+    }
+    Check(Machine.GetGcStatistics().CollectionCount == Before, "repeated concatenation scheduled GC");
+    Machine.CollectGarbage();
+    Check(Machine.ImportValue(Value::String(Key)).StringBox() == Interned.StringBox(), "GC lost a live interned string");
+    Machine.SetGlobal("key", {});
+    Machine.CollectGarbage();
+    Check(Lifetime.expired(), "short-string pool retained an unreachable string");
+    Check(Machine.Run(Join, {Value::String(Key), Value::String("x")}).AsString() == Key + "x",
+          "concatenation above the reuse limit");
 }
 
 void GlobalRoots() {
@@ -309,7 +335,7 @@ int main() {
     try {
         CyclesAndRoots(); NativeVisibilityAndBoundaries(); GlobalRoots();
         AutomaticCollection(); CollectionPendingAtThreshold(); NativeCollectionDeferral();
-        FatalAllocationPath(); NativeRegistryChurn(); BoxedValues();
+        FatalAllocationPath(); NativeRegistryChurn(); BoxedValues(); ShortStringReuse();
         std::cout << "M3 tests passed\n";
         return 0;
     } catch (const std::exception& Failure) {

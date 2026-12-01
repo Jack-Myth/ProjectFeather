@@ -251,6 +251,7 @@ private:
         double Number;
     };
     class ArrayMethod;
+    void AppendArrayValue(VmValue Input) { Elements->push_back(Input); }
     std::optional<std::size_t> GetArrayIndex(double Key) const;
     std::optional<Value> GetArrayMethod(std::string_view Name) const;
     std::optional<VmValue> GetFieldValue(const LookupKey& Key) const;
@@ -592,7 +593,10 @@ private:
     friend class VmDebugContext;
     friend class MessageValueArchive;
     ScriptObject* AllocateScriptObject();
-    VmValue BoxString(std::shared_ptr<const std::string> Text);
+    static constexpr std::size_t ShortStringLength = 32;
+    static constexpr std::size_t ShortStringCapacity = 4096;
+    VmValue BoxString(std::string_view Text, const std::shared_ptr<const std::string>& Storage = {});
+    VmValue ConcatStrings(const std::string& Left, const std::string& Right);
     VmNativeBox* BoxNative(const std::shared_ptr<NativeObject>& Native, ModuleInstance* Instance = nullptr);
     void BindConstants(const std::shared_ptr<Module>& Owner, bool Rooted, ModuleInstance* Instance = nullptr);
     void MaybeCollectGarbage() {
@@ -630,6 +634,7 @@ private:
     ObjectShape* RootShape = nullptr;
     std::vector<std::unique_ptr<ScriptObject>> ScriptHeap;
     std::vector<std::unique_ptr<VmString>> StringHeap;
+    std::unordered_multimap<std::size_t, VmString*> ShortStrings;
     std::unordered_map<const NativeObject*, VmNativeBox> NativeHeap;
     std::size_t NextWrapperSweep = 1024;
     VmValue BuiltinImport;

@@ -451,9 +451,18 @@ public:
         return std::nullopt;
     }
 
+    static bool TryPreparedAdd(Vm& Machine, const VmValue* Window, unsigned ArgumentCount) {
+        if (ArgumentCount != 1 || !Window[0].IsNativeObject() || !Window[0].NativeBox()->PreparedArrayAdd ||
+            !Window[1].IsScriptObject()) return false;
+        auto& Receiver = *Window[1].AsScriptObject();
+        if (Receiver.Owner != &Machine || !Receiver.IsArray()) return false;
+        Receiver.AppendArrayValue(Window[2]);
+        return true;
+    }
+
     static Value Invoke(ScriptObject& Receiver, Operation Action, VmValue Input) {
         if (Action == Operation::Add) {
-            Receiver.Elements->push_back(Input);
+            Receiver.AppendArrayValue(Input);
             return Value::Bool(true);
         }
         if (Action == Operation::RemoveAt) {
@@ -556,12 +565,30 @@ VmNativeBox* Vm::BoxNative(const std::shared_ptr<NativeObject>& Native, ModuleIn
     return &It->second;
 }
 
-VmValue Vm::BoxString(std::shared_ptr<const std::string> Text) {
-    auto Box = std::make_unique<VmString>(std::move(Text));
+VmValue Vm::BoxString(std::string_view Text, const std::shared_ptr<const std::string>& Storage) {
+    const auto Hash = std::hash<std::string_view>{}(Text);
+    const bool Short = Text.size() <= ShortStringLength;
+    if (Short) {
+        auto [It, End] = ShortStrings.equal_range(Hash);
+        for (; It != End; ++It)
+            if (*It->second->Text == Text) return VmValue::FromString(It->second);
+    }
+    auto Box = std::make_unique<VmString>(Storage ? Storage : std::make_shared<const std::string>(Text), Hash);
     auto Result = VmValue::FromString(Box.get());
     StringHeap.push_back(std::move(Box));
     if (StringHeap.size() + NativeHeap.size() >= NextWrapperSweep) CollectionPending = true;
+    if (Short && ShortStrings.size() < ShortStringCapacity) ShortStrings.emplace(Hash, Result.StringBox());
     return Result;
+}
+
+VmValue Vm::ConcatStrings(const std::string& Left, const std::string& Right) {
+    if (Left.size() <= ShortStringLength && Right.size() <= ShortStringLength - Left.size()) {
+        char Buffer[ShortStringLength];
+        std::copy(Right.begin(), Right.end(), std::copy(Left.begin(), Left.end(), Buffer));
+        return BoxString({Buffer, Left.size() + Right.size()});
+    }
+    auto Joined = std::make_shared<const std::string>(Left + Right);
+    return BoxString(*Joined, Joined);
 }
 
 VmValue Vm::ImportValue(const Value& Input) {
@@ -570,7 +597,7 @@ VmValue Vm::ImportValue(const Value& Input) {
     case ValueType::Byte: return VmValue::FromByte(Input.Data.ByteValue);
     case ValueType::Null: return {};
     case ValueType::Bool: return VmValue::FromBool(Input.Data.Boolean);
-    case ValueType::String: return BoxString(Input.Data.Text);
+    case ValueType::String: return BoxString(*Input.Data.Text, Input.Data.Text);
     case ValueType::Object: {
         ValidateOwnedValue(Input);
         if (Input.IsScriptObject()) return VmValue::FromScript(Input.AsScriptObject());
@@ -1304,6 +1331,7 @@ struct Vm::Dispatch {
     void CallSlow(const Instruction& I, std::size_t Base, std::size_t First, std::size_t Count,
                   Continuation Action, VmValue Callable);
     void Rare(const Instruction& I);
+    void RememberLocalCast(FunctionRuntime::ShapeSite& Site, const std::string& Expected, const ScriptObject& Object);
     template<Op Operation>
     void Arithmetic(const Instruction& I, VmValue* Registers, const VmValue* Constants) {
         constexpr bool Immediate = Operation == Op::AddConst || Operation == Op::SubConst || Operation == Op::MulConst;
@@ -1404,6 +1432,24 @@ void Vm::Dispatch::MemberCall(VmValue Target, std::initializer_list<VmValue> Arg
     if (Values.size() < Base + Args.size()) Values.resize(Base + Args.size());
     std::copy(Args.begin(), Args.end(), Values.begin() + Base);
     Enter(*Target.NativeBox()->Script, Base, Base, Args.size(), Action, Dst, Action == Continuation::IndexSetter ? &Setter : nullptr);
+}
+
+void Vm::Dispatch::RememberLocalCast(FunctionRuntime::ShapeSite& Site, const std::string& Expected, const ScriptObject& Object) {
+    const auto& Owner = Context->Function->GetOwner();
+    if (!Object.Shape || Object.GetClassModule() != Owner.get()) return;
+    // A match through an imported alias could change on the next binding.
+    const auto& Class = Owner->Classes[Object.GetClassIndex()];
+    if (Class.Name != Expected && std::ranges::find(Class.Supertypes, Expected) == Class.Supertypes.end()) return;
+    auto& Shapes = Context->CastShapes;
+    if (Site.Index == UINT32_MAX) {
+        if (std::ranges::none_of(Owner->Classes, [&](const auto& C) { return C.Name == Expected && C.ImportAlias.empty(); }))
+            return;
+        Shapes.emplace_back();
+        Site.Index = static_cast<std::uint32_t>(Shapes.size() - 1);
+    }
+    auto& Accepted = Shapes[Site.Index];
+    std::move_backward(Accepted.begin(), Accepted.end() - 1, Accepted.end());
+    Accepted.front() = Object.Shape;
 }
 
 FEATHER_NOINLINE void Vm::Dispatch::Rare(const Instruction& I) {
@@ -1513,15 +1559,8 @@ FEATHER_NOINLINE void Vm::Dispatch::Rare(const Instruction& I) {
         const auto& Owner = Context->Function->GetOwner();
         if (!Owner->Accepts(Expected, Machine.ExportValue(Input)))
             Raise(Value::Error("expected " + Expected), DebugErrorOrigin::Operation);
-        // Local class identities cannot be rebound by importing a module.
-        if (Input.IsScriptObject()) {
-            auto* Object = Input.AsScriptObject();
-            if (Object->GetClassModule() == Owner.get()) {
-                auto Index = Object->GetClassIndex();
-                const auto& Class = Owner->Classes[Index];
-                if (Class.Name == Expected && Class.ImportAlias.empty()) Site.Shape = Object->Shape;
-            }
-        }
+        if (!Site.AcceptedTypes && Input.IsScriptObject())
+            RememberLocalCast(Site, Expected, *Input.AsScriptObject());
         break;
     }
     case Op::NewInstance: {
@@ -1678,6 +1717,7 @@ FEATHER_NOINLINE void Vm::Dispatch::MemberSlow(const Instruction& I) {
             if (Methods.empty()) Methods.resize(Context->Body->Code.size());
             auto& Cache = Methods[SitePc()];
             auto Target = Machine.ImportValue(Value::FromObject(std::make_shared<ScriptObject::ArrayMethod::Prepared>(Machine, *Op)));
+            Target.NativeBox()->PreparedArrayAdd = *Op == ScriptObject::ArrayMethod::Operation::Add;
             Cache.Insert(&FunctionRuntime::Method::ArrayReceiver, Target);
             if (I.A + 1u != I.BC.B) R[I.A + 1] = Receiver;
             R[I.A] = Target;
@@ -1691,7 +1731,7 @@ FEATHER_NOINLINE void Vm::Dispatch::MemberSlow(const Instruction& I) {
         if (Fields.empty()) Fields.resize(Context->Body->Code.size());
         Cache = &Fields[SitePc()];
         if (Method && !Virtual && Cache->Shape == Object.Shape) {
-            FieldResult(Object.Slots[Cache->Slot]);
+            FieldResult(Object.Slots[Cache->Index]);
             return;
         }
     }
@@ -1744,7 +1784,7 @@ FEATHER_NOINLINE void Vm::Dispatch::ArithmeticSlow(const Instruction& I, VmValue
     if (Left.IsNumeric() && Right.IsNumeric())
         R[I.A] = VmValue::FromNumber(ArithmeticResult(I.Code, Left.NumericValue(), Right.NumericValue()));
     else if (I.Code == Op::Add && Left.IsString() && Right.IsString())
-        R[I.A] = Machine.BoxString(std::make_shared<const std::string>(Left.AsString() + Right.AsString()));
+        R[I.A] = Machine.ConcatStrings(Left.AsString(), Right.AsString());
     else Raise(Value::Error("invalid operands"));
 }
 
@@ -1833,10 +1873,12 @@ ResumeFrame:
             auto Input = Checked(Registers[I.A]);
             if (!Runtime.ShapeCache.empty()) {
                 const auto& Site = Runtime.ShapeCache[SitePc()];
-                if (Input.IsScriptObject()) {
-                    if (Site.Shape && Site.Shape == Input.AsScriptObject()->Shape) break;
-                }
                 if (Site.AcceptedTypes & TypeBit(Input.ValueTypeTag())) break;
+                if (Site.Index != UINT32_MAX && Input.IsScriptObject()) {
+                    const auto* Shape = Input.AsScriptObject()->Shape;
+                    const auto& Accepted = Runtime.CastShapes[Site.Index];
+                    if (Shape && std::ranges::find(Accepted, Shape) != Accepted.end()) break;
+                }
             }
             Rare(I);
             break;
@@ -1902,6 +1944,11 @@ ResumeFrame:
                 Enter(*Callable.NativeBox()->Script, Base, First, Count, Action, I.A);
                 goto ResumeFrame;
             }
+            if (Prepared && ScriptObject::ArrayMethod::TryPreparedAdd(Machine, Window, I.BC.C)) {
+                FrameStack::Clear(Values, Base, Current->Extent());
+                if (!I.Flags) Registers[I.A] = VmValue::FromBool(true);
+                break;
+            }
             Pc = SitePc() + 1;
             CallSlow(I, Base, First, Count, Action, Callable);
             goto ResumeFrame;
@@ -1918,9 +1965,14 @@ ResumeFrame:
             if (Frames.empty()) return FinishRun(Finished, Returned, OuterRun);
             SyncFrame();
             ++Pc;
-            FrameStack::Clear(Values, Finished.ReturnBase(), Current->Extent());
+            auto Base = Finished.ReturnBase();
+            if (Finished.Flags == 0) {
+                R[Finished.ResultRegister] = Returned;
+                // Call results are at or below the start of the consumed window.
+                if (Current->LocalsBase + Finished.ResultRegister == Base) ++Base;
+            }
+            FrameStack::Clear(Values, Base, Current->Extent());
             if (Finished.Flags & Frame::SlowReturnMask) ReturnSlow(Finished, Returned);
-            else if (!(Finished.Flags & Frame::DiscardResult)) R[Finished.ResultRegister] = Returned;
             goto ResumeFrame;
         }
         case Op::MinAssign: {
@@ -1964,7 +2016,7 @@ ResumeFrame:
                 const auto& Cache = Fields[SitePc()];
                 auto& Object = *Receiver.AsScriptObject();
                 if (Cache.Shape && Object.Shape == Cache.Shape) {
-                    auto& Slot = Object.Slots[Cache.Slot];
+                    auto& Slot = Object.Slots[Cache.Index];
                     if (Instruction == Op::GetField) { Registers[I.A] = Checked(Slot); break; }
                     if (Cache.AcceptedTypes & TypeBit(Registers[I.A].ValueTypeTag())) { Slot = Checked(Registers[I.A]); break; }
                 }

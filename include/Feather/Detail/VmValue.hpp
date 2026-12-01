@@ -13,6 +13,7 @@ struct FunctionRuntime;
 struct VmNativeBox {
     std::shared_ptr<NativeObject> Object;
     const FunctionRuntime* Script = nullptr;
+    bool PreparedArrayAdd = false;
     bool Marked = false;
 };
 

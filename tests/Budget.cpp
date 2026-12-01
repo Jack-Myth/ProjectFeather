@@ -687,6 +687,35 @@ void CheckPreparedLookup() {
     }
 }
 
+void CheckPreparedArrayAdd() {
+    auto Source = Compile(R"(
+        def append(a, x) { return a.Add(x); }
+        def discard(a, x) { a.Add(x); }
+        def missing(a) { return a.Add(); }
+        def extra(a) { return a.Add(1, 2); }
+        def echo(x) { return x; }
+        def field() { var o = object(); o.Add = echo; return o; }
+    )");
+    Vm Machine(Source.Program);
+    Source.Initialize(Machine);
+    auto Array = Value::FromScript(Machine.CreateArray());
+    auto Root = Machine.AddToRoot(Array);
+    auto Item = Value::String("item");
+    auto Append = Source.Functions.at("append");
+    Check(Machine.Run(Append, {Array, Item}).AsBool() &&
+          Machine.Run(Source.Functions.at("discard"), {Array, Array}).GetType() == ValueType::Null &&
+          Array.AsScriptObject()->GetArrayElement(0).Equals(Item) &&
+          Array.AsScriptObject()->GetArrayElement(1).Equals(Array), "prepared append result or stored value");
+    for (auto Name : {"missing", "extra"}) {
+        auto Error = Machine.Run(Source.Functions.at(Name), {Array});
+        Check(Error.IsError() && static_cast<ErrorObject*>(Error.AsObject())->GetMessage() ==
+              "array method expects exactly one argument", "prepared append arity fallback");
+    }
+    auto Field = Machine.Run(Source.Functions.at("field"));
+    Check(Machine.Run(Append, {Field, Item}).Equals(Item) && Array.AsScriptObject()->GetArrayLength() == 2,
+          "prepared append intercepted a callable field");
+}
+
 void CheckProtectedCall() {
     auto Source = Compile(R"(
         def fault() {} var seen = 0;
@@ -827,6 +856,7 @@ int main() {
         CheckCallWindows();
         CheckRegisterLoops();
         CheckPreparedLookup();
+        CheckPreparedArrayAdd();
         CheckProtectedCall();
         CheckEqualityAndMoves();
         CheckLocalFields();

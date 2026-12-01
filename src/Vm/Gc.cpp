@@ -147,6 +147,7 @@ std::size_t Vm::CollectGarbageImpl() {
             for (const auto& [_, Entry] : Native->GcVisibleMembers) MarkPublic(Entry);
         }
     }
+    std::erase_if(ShortStrings, [](const auto& Entry) { return !Entry.second->Marked; });
     std::erase_if(StringHeap, [](const auto& Entry) { return !Entry->Marked; });
     std::erase_if(NativeHeap, [](const auto& Entry) { return !Entry.second.Marked; });
     std::erase_if(NativeRegistry, [](const auto& Entry) { return Entry.expired(); });

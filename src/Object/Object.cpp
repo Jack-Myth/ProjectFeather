@@ -213,7 +213,7 @@ VmValue ScriptObject::SetFieldValue(const LookupKey& InputKey, VmValue Input) {
 
 void ScriptObject::AppendArray(const Value& Input) {
     if (!Elements) throw std::logic_error("AppendArray requires an array");
-    Elements->push_back(Owner->ImportValue(Input));
+    AppendArrayValue(Owner->ImportValue(Input));
 }
 
 bool ScriptObject::RemoveArrayAt(std::size_t Index) {
