@@ -63,6 +63,13 @@ int main() {
             def later() {
                 >inside \//not-comment // ignored
             }
+            typedef Predicate = (number) -> bool;
+            def positive(n: number): bool { return n > 0; }
+            def inlineGreater(): bool {
+                >=quick text
+                var predicate: Predicate = positive;
+                return predicate(1);
+            }
             def literal() { return "//"; }
             def callHost() { return hostEcho("called"); }
             def readHost() { return hostObject.value; }
@@ -88,6 +95,9 @@ int main() {
         Check(Events.size() == 6 &&
               Events.back() == Event{"__quick_operator_right_angle_bucket", "inside //not-comment"},
               "block quick operator or escaped comment");
+        Check(Machine.Run(Compiled.Functions.at("inlineGreater")).AsBool() &&
+              Events.back() == Event{"__quick_operator_right_angle_bucket", "=quick text"},
+              "line-leading >=, inline > or function type arrow");
         Check(Machine.Run(Compiled.Functions.at("literal")).AsString() == "//",
               "normal string comments changed");
         Check(Machine.Run(Compiled.Functions.at("callHost")).AsString() == "called",

@@ -72,7 +72,7 @@ function indexSource(source) {
       if (word(i + 2) === 'from') {
         try { binding.path = JSON.parse(word(i + 3)); } catch { }
       } else binding.path = binding.name;
-    } else if (w === 'type' && current === root && identifier.test(word(i + 1) || '') && word(i + 2) === '=') {
+    } else if (w === 'typedef' && current === root && identifier.test(word(i + 1) || '') && word(i + 2) === '=') {
       const rhs = parseType(i + 3);
       if (rhs) {
         const alias = declare(i + 1, 'type');

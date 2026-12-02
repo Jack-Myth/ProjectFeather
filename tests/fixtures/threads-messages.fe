@@ -1,3 +1,4 @@
+import type;
 import threads;
 import jobs from "./threads-jobs.fe";
 var steps = 0;
@@ -22,12 +23,12 @@ export def CheckThreadId(expected) {
 export def Step(expected, result) {
     if (jobs.value != 42) { return byte(-1); }
     if (steps != expected) { return byte(-1); }
-    if (get_type(result) != "byte") { return byte(-1); }
+    if (type.Of(result).Name != "byte") { return byte(-1); }
     steps = steps + 1;
     if (steps == 2) {
         var mainId = threads.GetMainThread();
         var currentId = threads.Current();
-        if (get_type(currentId) != "number") { return byte(-1); }
+        if (type.Of(currentId).Name != "number") { return byte(-1); }
         if (mainId == currentId) { return byte(-1); }
         return threads.Post(mainId, Reply, result);
     }

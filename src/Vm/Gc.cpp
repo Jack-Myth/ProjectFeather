@@ -86,7 +86,7 @@ std::size_t Vm::CollectGarbageImpl() {
             if (SeenNative.insert(Box->Object.get()).second) NativeWork.push_back(Box->Object);
         }
     };
-    for (auto Builtin : {BuiltinImport, BuiltinGetType, BuiltinArray, BuiltinByteBuffer, BuiltinVmModule})
+    for (auto Builtin : {BuiltinImport, BuiltinTypeModule, BuiltinArray, BuiltinByteBuffer, BuiltinVmModule})
         MarkValue(Builtin);
     for (const auto& Entry : ConstantValues) MarkValue(Entry);
     for (const auto& [_, Layout] : ClassLayouts)

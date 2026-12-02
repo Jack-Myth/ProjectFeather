@@ -3,7 +3,7 @@
 
 namespace Feather::Bytecode {
 enum class Form { ABC, ABx, AsBx };
-enum class Role { Zero, Destination, Register, Constant, Boolean, Temporary, String, Numeric, Jump, ShortJump, ConcreteClass, PairDestination, Window, Immediate, Function, Class, Local, ImportedClass };
+enum class Role { Zero, Destination, Register, Constant, Boolean, Temporary, String, Numeric, Jump, ShortJump, ConcreteClass, PairDestination, Window, Immediate, Function, Class, Local, ImportedClass, Enum };
 enum class Flow { Next, Jump, Branch, Exit };
 struct Descriptor {
     Form Layout;
@@ -64,6 +64,9 @@ inline constexpr Descriptor Instructions[] = {
     {Form::ABC, Role::Destination, Role::Register, Role::Register, UINT8_MAX, Flow::Next}, // GetIndexOffset
     {Form::ABC, Role::Destination, Role::Register, Role::Zero, 0, Flow::Next}, // MinAssign
     {Form::ABC, Role::Zero, Role::Zero, Role::Zero, 0, Flow::Exit}, // ReturnNull
+    {Form::ABx, Role::Destination, Role::String, Role::Zero, 0, Flow::Next}, // IsType
+    {Form::ABx, Role::Destination, Role::Enum, Role::Zero, 0, Flow::Next}, // EnumValue
+    {Form::ABC, Role::Destination, Role::Register, Role::Register, 0, Flow::Next}, // LessEqual
 };
 inline const Descriptor& Describe(Op Code) {
     const auto Index = static_cast<unsigned>(Code);

@@ -27,7 +27,7 @@ enum class TokenKind {
     Import, Try, Catch, Throw, Declare, ByRef, Continue, Null,
     True, False, Byte, Object, LeftParen, RightParen, LeftBrace, RightBrace,
     LeftBracket, RightBracket, Comma, Dot, Semicolon, Assign, Equal, NotEqual,
-    Arrow, TypeAlias, Less, Plus, Minus, Star, Slash, QuickHash, QuickDollar,
+    Arrow, Is, Enum, TypeAlias, Less, LessEqual, Greater, GreaterEqual, Plus, Minus, Star, Slash, QuickHash, QuickDollar,
     QuickAmpersand, QuickRightAngle, At
 };
 struct Token {
@@ -106,7 +106,7 @@ public:
                     {"class", TokenKind::Class}, {"interface", TokenKind::Interface}, {"this", TokenKind::This}, {"dynamic", TokenKind::Dynamic},
                     {"extend", TokenKind::Extend}, {"implement", TokenKind::Implement},
                     {"static", TokenKind::Static}, {"override", TokenKind::Override}, {"as", TokenKind::As},
-                    {"type", TokenKind::TypeAlias}, {"declare", TokenKind::Declare}, {"byref", TokenKind::ByRef},
+                    {"typedef", TokenKind::TypeAlias}, {"enum", TokenKind::Enum}, {"is", TokenKind::Is}, {"declare", TokenKind::Declare}, {"byref", TokenKind::ByRef},
                     {"def", TokenKind::Def}, {"var", TokenKind::Var},
                     {"import", TokenKind::Import}, {"export", TokenKind::Export}, {"return", TokenKind::Return},
                     {"try", TokenKind::Try}, {"catch", TokenKind::Catch}, {"throw", TokenKind::Throw},
@@ -172,7 +172,12 @@ public:
                 case ',': Start.Kind = TokenKind::Comma; break;
                 case '.': Start.Kind = TokenKind::Dot; break;
                 case ';': Start.Kind = TokenKind::Semicolon; break;
-                case '<': Start.Kind = TokenKind::Less; break;
+                case '<': case '>':
+                    if (Position < Input.size() && Input[Position] == '=') {
+                        Advance();
+                        Start.Kind = C == '<' ? TokenKind::LessEqual : TokenKind::GreaterEqual;
+                    } else Start.Kind = C == '<' ? TokenKind::Less : TokenKind::Greater;
+                    break;
                 case '+': Start.Kind = TokenKind::Plus; break;
                 case '-':
                     if (Position < Input.size() && Input[Position] == '>') { Advance(); Start.Kind = TokenKind::Arrow; }
@@ -261,6 +266,7 @@ struct ClassAst {
 struct ProgramAst {
     std::vector<std::pair<Token, std::string>> Aliases;
     std::vector<Token> QualifiedTypeReferences;
+    std::vector<std::pair<Token, EnumLayout>> Enums;
     std::vector<ClassAst> Classes;
     std::vector<FunctionAst> Functions;
     std::vector<NodePtr> Statements;
@@ -317,6 +323,27 @@ public:
                 Import->Name = Path.Text;
                 Binding->Children.push_back(std::move(Import));
                 Result.Statements.push_back(std::move(Binding));
+            } else if (Match(TokenKind::Enum)) {
+                auto Name = Expect(TokenKind::Name, "expected enum name");
+                if (!Declared.insert(Name.Text).second) Fail(Name, "duplicate global declaration");
+                EnumLayout Layout{Name.Text};
+                Expect(TokenKind::LeftBrace, "expected '{'");
+                std::unordered_set<std::string> Members;
+                double Next = 0;
+                do {
+                    auto Member = Expect(TokenKind::Name, "expected enum member");
+                    if (!Members.insert(Member.Text).second) Fail(Member, "duplicate enum member");
+                    if (Match(TokenKind::Assign)) {
+                        if (!Check(TokenKind::Number) && !Check(TokenKind::Minus)) Fail(Peek(), "expected integer literal");
+                        Next = ParseLiteral().AsNumber();
+                    }
+                    if (Next < INT32_MIN || Next > INT32_MAX || Next != std::trunc(Next))
+                        Fail(Member, "enum value must be a signed 32-bit integer");
+                    Layout.Entries.push_back({Member.Text, static_cast<std::int32_t>(Next++)});
+                } while (Match(TokenKind::Comma) && !Check(TokenKind::RightBrace));
+                Expect(TokenKind::RightBrace, "expected '}'");
+                if (Exported) Result.Exports.push_back(Name.Text);
+                Result.Enums.emplace_back(Name, std::move(Layout));
             } else if (Match(TokenKind::TypeAlias)) {
                 if (Exported) Fail(Previous(), "type aliases are local to the module");
                 auto Name = Expect(TokenKind::Name, "expected alias name");
@@ -396,7 +423,7 @@ private:
             if (Length + F.Result.size() > 65536) Fail(Peek(), "function type too large");
             return F.Text();
         }
-        if (Match(TokenKind::Byte) || Match(TokenKind::Dynamic)) return Previous().Text;
+        if (Match(TokenKind::Byte) || Match(TokenKind::Null) || Match(TokenKind::Dynamic)) return Previous().Text;
         auto Name = Expect(TokenKind::Name, "expected type name");
         if (Match(TokenKind::Dot)) {
             Name.Text += "." + Expect(TokenKind::Name, "expected qualified type name").Text;
@@ -702,7 +729,7 @@ private:
     NodePtr ParseEquality() {
         return ParseBinary(&Parser::ParseComparison, {TokenKind::Equal, TokenKind::NotEqual});
     }
-    NodePtr ParseComparison() { return ParseBinary(&Parser::ParseTerm, {TokenKind::Less}); }
+    NodePtr ParseComparison() { return ParseBinary(&Parser::ParseTerm, {TokenKind::Less, TokenKind::LessEqual, TokenKind::Greater, TokenKind::GreaterEqual}); }
     NodePtr ParseTerm() { return ParseBinary(&Parser::ParseFactor, {TokenKind::Plus, TokenKind::Minus}); }
     NodePtr ParseFactor() { return ParseBinary(&Parser::ParseUnary, {TokenKind::Star, TokenKind::Slash}); }
     NodePtr ParseBinary(NodePtr (Parser::*Operand)(), std::initializer_list<TokenKind> Operators) {
@@ -749,7 +776,7 @@ private:
                 Result->Children.push_back(std::move(Left));
                 Result->Children.push_back(ParseExpression());
                 Expect(TokenKind::RightBracket, "expected ']'"); Left = std::move(Result);
-            } else if (Match(TokenKind::As)) {
+            } else if (Match(TokenKind::As) || Match(TokenKind::Is)) {
                 auto Cast = Make(NodeKind::Cast, Previous());
                 Cast->Type = TypeName(); Cast->Children.push_back(std::move(Left)); Left = std::move(Cast);
             } else return Left;
@@ -880,10 +907,14 @@ public:
             auto Temp = Reserve();
             ABx(Load, Temp, Id);
             ABx(Op::SetGlobal, Temp, StringConstant(Name));
-            Owning[Temp] = Load == Op::ClassValue;
+            Owning[Temp] = Load == Op::ClassValue || Load == Op::EnumValue;
             Release(Temp);
         };
         for (const auto& F : Ast.Functions) Define(F.At, F.Name, Op::LoadConst, Functions.at(F.Name));
+        for (unsigned I = 0; I < Ast.Enums.size(); ++I) {
+            const auto& [At, E] = Ast.Enums[I];
+            if (E.ImportAlias.empty()) Define(At, E.Name, Op::EnumValue, I);
+        }
         for (unsigned I = 0; I < Ast.Classes.size(); ++I) {
             const auto& C = Ast.Classes[I];
             if (C.Alias.empty()) Define(C.At, C.At.Text, Op::ClassValue, I);
@@ -1370,8 +1401,8 @@ private:
         case NodeKind::Cast: {
             auto Temp = Dst >= LocalCount ? Dst : Reserve();
             EmitExpr(*N.Children[0], Temp);
-            ABx(N.Type.starts_with("callback(") ? Op::MakeCallback : Op::CheckType, Temp, StringConstant(N.Type));
-            const bool Owns = N.Type != "number" && N.Type != "bool" && N.Type != "byte";
+            ABx(N.At.Kind == TokenKind::Is ? Op::IsType : N.Type.starts_with("callback(") ? Op::MakeCallback : Op::CheckType, Temp, StringConstant(N.Type));
+            const bool Owns = N.At.Kind != TokenKind::Is && N.Type != "number" && N.Type != "bool" && N.Type != "byte";
             Owning[Temp] = Owns;
             if (Dst != Temp) ABC(Op::Move, Dst, Temp);
             return Owns;
@@ -1394,7 +1425,10 @@ private:
             case TokenKind::Minus: O = K ? Op::SubConst : Op::Sub; break;
             case TokenKind::Star: O = K ? Op::MulConst : Op::Mul; break;
             case TokenKind::Slash: O = Op::Div; break;
+            case TokenKind::Greater: std::swap(B, C); [[fallthrough]];
             case TokenKind::Less: O = Op::Less; break;
+            case TokenKind::GreaterEqual: std::swap(B, C); [[fallthrough]];
+            case TokenKind::LessEqual: O = Op::LessEqual; break;
             case TokenKind::Equal: O = Op::Equal; break;
             case TokenKind::NotEqual: O = Op::NotEqual; break;
             default: Fail(N.At, "invalid binary operator");
@@ -1522,7 +1556,7 @@ static CompiledProgram CompileUnit(std::string_view Source, const DeclarationRes
     Result.Initializer = Result.Program->AddFunction(Initializer);
     ConstantIndices Indices;
     ClassAnalysis Analyzer(Ast, *Result.Program, Native.has_value());
-    if (Resolve) Analyzer.Import(Resolve);
+    Analyzer.Import(Resolve);
     Analyzer.Run(Indices, HostGlobals);
     for (const auto& Function : Ast.Functions) {
         auto Prototype = Result.Program->Constants[Result.Functions.at(Function.Name)].Function;
@@ -1535,7 +1569,7 @@ static CompiledProgram CompileUnit(std::string_view Source, const DeclarationRes
     Output.FinishFrame(*Initializer);
     try { Result.Program->Validate(); }
     catch (const std::exception& Error) { Fail(Start, std::string("generated bytecode invalid: ") + Error.what()); }
-    if (!Result.Program->Classes.empty()) Result.Program->SourceIdentity = Module::Fingerprint(SerializeProgram(Result));
+    if (!Result.Program->Classes.empty() || !Result.Program->Enums.empty()) Result.Program->SourceIdentity = Module::Fingerprint(SerializeProgram(Result));
     return Result;
 }
 

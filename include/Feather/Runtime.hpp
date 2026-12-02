@@ -144,6 +144,7 @@ private:
 class FEATHER_API NativeObject : public Object {
 public:
     NativeObjectType* GetNativeObjectType() const noexcept { return Type; }
+    virtual NativeClassBase* GetRepresentedClass() const { return nullptr; }
     NativeClassBase* GetInstanceClass() const noexcept;
     virtual bool IsCallable() const { return false; }
     virtual Value Call(const std::vector<Value>& Arguments);
@@ -214,6 +215,7 @@ public:
     bool IsArray() const noexcept { return static_cast<bool>(Elements); }
     Value GetArrayElement(std::size_t Index) const;
     std::vector<Value> ExportArrayElements() const;
+    const std::shared_ptr<const Module>& GetClassOwner() const { return ClassModule; }
     const Module* GetClassModule() const { return ClassModule.get(); }
     std::uint32_t GetClassIndex() const { return ClassIndex; }
 private:
@@ -400,7 +402,7 @@ enum class Op : std::uint8_t {
     JumpIfFalse, JumpIfTrue, BranchLess, BranchLessConst, BranchEqual, BranchNotEqual,
     NewObject, NewInstance, GetField, SetField, GetIndex, SetIndex, ResolveMethod, Call,
     CallMethod, MethodRef, ClassValue, Return, LocalRef, ReadRef, WriteRef, CheckType,
-    MakeCallback, ForeignFunction, FfiBind, Throw, MakeError, IncrementBranchLessConst, GetIndexOffset, MinAssign, ReturnNull
+    MakeCallback, ForeignFunction, FfiBind, Throw, MakeError, IncrementBranchLessConst, GetIndexOffset, MinAssign, ReturnNull, IsType, EnumValue, LessEqual
 };
 
 struct Instruction {
@@ -453,6 +455,16 @@ struct ClassField {
     std::string Type;
     Value Default;
 };
+struct EnumEntry {
+    std::string Name;
+    std::int32_t Value;
+};
+struct EnumLayout {
+    std::string Name;
+    std::vector<EnumEntry> Entries;
+    std::string ImportAlias, ImportName, DefinitionPath, DefinitionName;
+    std::uint64_t ImportFingerprint = 0;
+};
 struct ClassLayout {
     std::string Name;
     bool Interface = false;
@@ -468,10 +480,11 @@ struct ClassLayout {
 
 class FEATHER_API Module final {
 public:
+    std::vector<EnumLayout> Enums;
     std::vector<ClassLayout> Classes;
     std::optional<std::uint64_t> SourceIdentity;
     // VM-local links are installed when the corresponding import is initialized.
-    std::unordered_map<std::string, std::pair<std::weak_ptr<Module>, std::uint32_t>> LinkedTypes;
+    std::unordered_map<std::string, std::pair<std::weak_ptr<Module>, std::uint32_t>> LinkedTypes, LinkedEnums;
     std::vector<Constant> Constants;
     std::uint32_t AddNumber(double Input);
     std::uint32_t AddByte(double Input);
@@ -531,6 +544,8 @@ public:
     std::vector<std::uint8_t> SerializeArguments(std::span<const Value> Arguments) const;
     // Root returned script objects if retaining them across GC.
     std::vector<Value> DeserializeArguments(std::span<const std::uint8_t> Bytes);
+    Value GetFunctionConstant(const Module& Owner, std::uint32_t Index) const;
+    Value GetTypeModule() const { return ExportValue(BuiltinTypeModule); }
     Value GetVmModule() const { return ExportValue(BuiltinVmModule); }
     const std::vector<std::string>& GetModulePaths() const;
     void SetModulePaths(std::vector<std::string> Paths);
@@ -563,7 +578,7 @@ public:
     }
     bool IsBuiltFrom(const std::shared_ptr<Module>& Source) const { return SourceProgram == Source; }
     ScriptObject* CreateScriptObject();
-    ScriptObject* CreateInstance(const std::shared_ptr<Module>& Owner, std::uint32_t Index);
+    ScriptObject* CreateInstance(const std::shared_ptr<const Module>& Owner, std::uint32_t Index);
     ScriptObject* CreateArray();
     VmValue ImportValue(const Value& Input);
     static Value ExportValue(VmValue Input);
@@ -630,7 +645,7 @@ private:
         std::unique_ptr<ObjectShape> Shape;
         std::vector<VmValue> Defaults;
     };
-    std::map<std::pair<std::shared_ptr<Module>, std::uint32_t>, ClassLayout> ClassLayouts;
+    std::map<std::pair<std::shared_ptr<const Module>, std::uint32_t>, ClassLayout> ClassLayouts;
     ObjectShape* RootShape = nullptr;
     std::vector<std::unique_ptr<ScriptObject>> ScriptHeap;
     std::vector<std::unique_ptr<VmString>> StringHeap;
@@ -638,7 +653,7 @@ private:
     std::unordered_map<const NativeObject*, VmNativeBox> NativeHeap;
     std::size_t NextWrapperSweep = 1024;
     VmValue BuiltinImport;
-    VmValue BuiltinGetType;
+    VmValue BuiltinTypeModule;
     const VmValue* FindScriptMethod(const ScriptObject& Object, const std::string& Name,
                                   std::uint32_t* FunctionConstant = nullptr) const;
     const VmValue* FindSiteMethod(const Frame& Current, std::size_t Pc, const ScriptObject& Receiver,

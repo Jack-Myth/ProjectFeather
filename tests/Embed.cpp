@@ -28,7 +28,7 @@ public:
 void CheckReentrantArguments() {
     auto Program = Compile(R"(
         import host;
-        def inner(x) { get_type(x); return x; }
+        def inner(x) { array(); return x; }
         def outer() { return host.reenter(3, 19, null, "retained"); }
     )");
     Vm Machine(Program.Program);

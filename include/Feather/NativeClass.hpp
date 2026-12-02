@@ -72,6 +72,7 @@ private:
 class FEATHER_API NativeClassBase : public NativeObjectType {
 public:
     NativeClassBase(Vm& Machine, NativeModuleGuid Module, std::string Name);
+    NativeClassBase* GetParent() const { return Parent.get(); }
     void Method(std::string Name, NativeSignature Signature, NativeBinding::Callback Body);
     const std::map<std::string,NativeBinding>& GetMethods() const { return Methods; }
 protected:

@@ -4,15 +4,15 @@
 
 ## 命名约定
 
-语言自带的全局操作使用小写和下划线，例如 `array()`、`get_type(value)`。入口 `main` 和快捷行处理函数 `__quick_operator_*` 使用语言指定的拼写。模块名小写。库函数、脚本具名函数及公开方法使用 PascalCase，例如 `vm.GetArgumentCount()`、`items.RemoveAt(0)`。局部变量和参数使用 lowerCamelCase，公开属性沿用 PascalCase。普通标识符的命名是风格约定。
+语言自带的全局操作使用小写和下划线，例如 `array()`。入口 `main` 和快捷行处理函数 `__quick_operator_*` 使用语言指定的拼写。模块名小写。库函数、脚本具名函数及公开方法使用 PascalCase，例如 `vm.GetArgumentCount()`、`items.RemoveAt(0)`。局部变量和参数使用 lowerCamelCase，公开属性沿用 PascalCase。普通标识符的命名是风格约定。
 
 ## 函数类型与类型别名
 
-`type 名称 = 类型;` 在模块顶层声明编译期别名。别名可以引用稍后声明的别名。编译器拒绝循环引用，导出的函数签名在字节码中保存展开后的类型。
+`typedef 名称 = 类型;` 在模块顶层声明编译期别名。别名可以引用稍后声明的别名。编译器拒绝循环引用，导出的函数签名在字节码中保存展开后的类型。
 
 ```feather
-type Score = number;
-type Transform = (value: Score) -> Score;
+typedef Score = number;
+typedef Transform = (value: Score) -> Score;
 
 def Double(n: number): number { return n * 2; }
 def Apply(f: Transform, n: Score): Score { return f(n); }
@@ -82,7 +82,7 @@ def Example(): number {
 | `&` | `__quick_operator_ampersand(text);` |
 | `>` | `__quick_operator_right_angle_bucket(text);` |
 
-快捷行是调用语句，复用普通 `GetGlobal` 和带 Discard 标志的 `Call` 指令；四个目标都是普通全局可调用值，编译器不创建或访问 `Env`。成功结果按普通表达式语句规则丢弃，抛出的 Error 继续传播。编译结果用 `UsesQuickOperators` 标记该程序缺少同名顶层函数，需要宿主提供对应的 `__quick_operator_…` 函数，磁盘格式保留此标记。前缀只在物理行首的第一个非空白字符位置有效；同一行已有其他 token 后再写前缀是语法错误。
+快捷行是调用语句，复用普通 `GetGlobal` 和带 Discard 标志的 `Call` 指令；四个目标都是普通全局可调用值，编译器不创建或访问 `Env`。成功结果按普通表达式语句规则丢弃，抛出的 Error 继续传播。编译结果用 `UsesQuickOperators` 标记该程序缺少同名顶层函数，需要宿主提供对应的 `__quick_operator_…` 函数，磁盘格式保留此标记。前缀只在物理行首的第一个非空白字符位置有效；同一行已有其他 token 后，`>` 和 `>=` 按普通比较运算符解析。
 
 ## 文法
 
@@ -103,7 +103,7 @@ statement     = "var" IDENT [ "=" expression ] ";"
 expression    = assignment ;
 assignment    = equality [ "=" assignment ] ;
 equality      = comparison { ( "==" | "!=" ) comparison } ;
-comparison    = term { "<" term } ;
+comparison    = term { ( "<" | "<=" | ">" | ">=" ) term } ;
 term          = factor { ( "+" | "-" ) factor } ;
 factor        = unary { ( "*" | "/" ) unary } ;
 unary         = "-" unary | postfix ;
@@ -125,13 +125,14 @@ literal       = "null" | "true" | "false" | NUMBER | STRING ;
 - 编译结果包含一个模块、初始化函数索引、声明函数名到常量索引的映射及导出名表。宿主可用此模块构造主 VM，或调用 `CompiledProgram::LoadInto(vm, id)` 装入已有 VM，再以 `InitializeModule(vm, id)` 初始化；后者只执行顶层代码一次。主模块的 `Initialize(vm)` 接口仍可重复执行顶层代码。初始化先将所有声明函数写入所属模块的全局表，再按源码顺序执行顶层语句。因此函数可相互递归，顶层语句可调用任意声明函数。宿主随后可按映射索引调用函数。装入多个模块后的运行契约见 [SPEC-modules.md](SPEC-modules.md#文件模块)。
 - `if` 和 `while` 条件使用 VM 的真值规则；`else` 只接块。`object()` 编译为 `NewObject`。没有隐式分号、闭包、方法 `this` 绑定、逻辑短路运算或浮点字面量 `NaN`/`Infinity`。
 - `break` 和 `continue` 只允许出现在 `while` 循环体内，并作用于词法上最近的外层循环。`break` 跳到该循环之后，`continue` 跳回该循环的条件求值处；两者均以 `JUMP` 降级，不增加 ISA opcode。即使循环位于顶层，这些语句也不能跨越函数边界。
+- `<`、`<=`、`>`、`>=` 同级且左结合，优先级低于加减、高于相等比较。操作数从左到右求值，结果为 bool。number 和 byte 可混合比较，byte 无损提升为 number。任一侧为 NaN 时四种比较均为 false。正零与负零相等。
 - `!=` 与 `==` 具有相同优先级并左结合，其结果严格等于对应 `==` 结果的布尔取反。编译器可直接生成 `NotEqual` 或条件分支 `BranchNotEqual`。
 
 ## 诊断与边界
 
 词法或语法错误、非法赋值目标、重复声明、过多形参/实参/常量/局部槽位、超过 256 层嵌套及字节码校验失败，均使编译失败，不产生可执行的部分模块。诊断至少包含源码字节偏移及行列；行列按 UTF-8 字节计数。编译器生成的每个函数最终由 `Module::Validate()` 校验。
 
-编译成功时，内存函数原型可附带每条指令起始 PC 对应的源码字节偏移与行列，供 VM 查询 Error 来源。表达式操作一般对应运算符或调用符号；跨函数、跨模块返回保持原 Error 的来源。当前 v12 `.fbc` 不保存位置表，可由独立 `.fbs` 提供。
+编译成功时，内存函数原型可附带每条指令起始 PC 对应的源码字节偏移与行列，供 VM 查询 Error 来源。表达式操作一般对应运算符或调用符号；跨函数、跨模块返回保持原 Error 的来源。当前 v13 `.fbc` 不保存位置表，可由独立 `.fbs` 提供。
 
 ## byte 转换
 
@@ -141,16 +142,12 @@ literal       = "null" | "true" | "false" | NUMBER | STRING ;
 
 ### 类型查询
 
-每个脚本模块默认提供普通全局函数 `get_type(value)`，必须恰好传入一个参数。
-它返回 `null`、`bool`、`byte`、`number`、`string`、`ScriptObject`、`Array`、`Function`、
-`Error` 或 `NativeObject` 字符串。具名脚本实例返回声明的类名，原生函数属于 `NativeObject`。该名称不是关键字，可在当前模块内遮蔽。
+`value is Type` 按运行时值返回 bool，与 `as` 具有相同优先级，支持函数签名、类型别名及导入的限定名。null 只匹配 null。使用 `import type;` 和 `type.Of(value).Name` 查询运行时类型名。
 
-```feather
-var value = byte(256);
-if (get_type(value) == "Error") {
-    // value.message 提供错误消息。
-}
-```
+## 枚举
+
+`export enum State { Idle = -1, Busy, Done = 10, }` 声明名义类型。成员值为有符号 32 位整数字面量，省略时从零开始或取上一项加一。允许末尾逗号及同值别名，成员名唯一且至少有一项。枚举没有底层类型标注。
+同一枚举类型的成员按底层整数值支持 `==`、`!=`、`<`、`<=`、`>`、`>=`，同值别名相等。不同枚举之间、枚举与 number 或 byte 之间不能直接比较。`State.Busy as number` 取得底层数值，`n as State` 检查数值是否属于已声明的成员，失败产生 Error。枚举字段默认取首项；可显式指定成员或有效的整数字面量。导入后使用 `m.State` 和 `m.State.Busy`。
 
 ## 匿名函数
 
@@ -164,7 +161,7 @@ var result = answer();
 
 ## Arrays
 
-`array()` returns an empty, zero-indexed array. `a[i] = value` replaces an existing element and returns the assigned value. Both reads and writes outside the array bounds return Error. Named members, including `Length`, are read-only; unknown members return Error. Indices must be finite non-negative integers. Arrays can hold any Feather value and `get_type(a)` returns `"Array"`. Ordinary `object()` values use numeric keys as properties.
+`array()` returns an empty, zero-indexed array. `a[i] = value` replaces an existing element and returns the assigned value. Both reads and writes outside the array bounds return Error. Named members, including `Length`, are read-only; unknown members return Error. Indices must be finite non-negative integers. Arrays can hold any Feather value and `a is Array` returns true. Ordinary `object()` values use numeric keys as properties.
 
 - `a.Add(value)` appends an element and returns `true`.
 - `a.Remove(value)` removes the first element that compares equal under `==`. It returns `true` when it removes an element and `false` otherwise.

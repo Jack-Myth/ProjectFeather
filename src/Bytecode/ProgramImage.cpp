@@ -13,7 +13,7 @@ namespace Feather {
 namespace {
 
 constexpr std::uint8_t Magic[8] = {'F', 'T', 'H', 'R', 'R', 'G', 0, 0};
-constexpr std::uint16_t FormatVersion = 12;
+constexpr std::uint16_t FormatVersion = 13;
 constexpr std::size_t HeaderSize = 16;
 constexpr std::uint32_t MaxEntries = 65'536;
 
@@ -233,6 +233,13 @@ std::vector<std::uint8_t> SerializeProgram(const CompiledProgram& Input, std::si
             for (const auto& [Name, Function] : *Table) { Output.String(Name); Output.U32(Function); }
         }
     }
+    Output.U32(static_cast<std::uint32_t>(Input.Program->Enums.size()));
+    for (const auto& E : Input.Program->Enums) {
+        Output.String(E.Name); Output.String(E.ImportAlias); Output.String(E.ImportName); Output.U64(E.ImportFingerprint);
+        Output.String(E.DefinitionPath); Output.String(E.DefinitionName);
+        Output.U32(static_cast<std::uint32_t>(E.Entries.size()));
+        for (const auto& Entry : E.Entries) { Output.String(Entry.Name); Output.U32(std::bit_cast<std::uint32_t>(Entry.Value)); }
+    }
     auto PayloadSize = Output.Size() - HeaderSize;
     if (PayloadSize > std::numeric_limits<std::uint32_t>::max()) Invalid("bytecode artifact too large");
     Output.PatchU32(12, static_cast<std::uint32_t>(PayloadSize));
@@ -348,9 +355,15 @@ CompiledProgram DeserializeProgram(std::span<const std::uint8_t> Bytes, std::siz
             }
         }
     }
+    for (auto N = CountEntries(); N; --N) {
+        auto& E = Result.Program->Enums.emplace_back();
+        E.Name = Input.String(); E.ImportAlias = Input.String(); E.ImportName = Input.String(); E.ImportFingerprint = Input.U64();
+        E.DefinitionPath = Input.String(); E.DefinitionName = Input.String();
+        for (auto M = CountEntries(); M; --M) E.Entries.push_back({Input.String(), std::bit_cast<std::int32_t>(Input.U32())});
+    }
     if (!Input.Done()) Invalid("trailing bytecode data");
     ValidateProgram(Result);
-    if (!Result.Program->Classes.empty()) Result.Program->SourceIdentity = Module::Fingerprint(SerializeProgram(Result, MaxBytes));
+    if (!Result.Program->Classes.empty() || !Result.Program->Enums.empty()) Result.Program->SourceIdentity = Module::Fingerprint(SerializeProgram(Result, MaxBytes));
     return Result;
 }
 

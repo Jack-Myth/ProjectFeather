@@ -1,3 +1,4 @@
+import type;
 import math from "./math";
 import mathAgain from "./math.fe";
 import util from "./util";
@@ -28,9 +29,14 @@ def main() {
     var checked = opaque as time.Clock;
     var reset = time.Clock.Reset;
     reset.Invoke(checked);
-    if (get_type(clock) != "Clock") { return 1 + "native class identity"; }
+    if (type.Of(clock).Name != "Clock") { return 1 + "native class identity"; }
+    var clockType = type.From(time.Clock);
+    if (clockType != type.Of(clock)) { return 1 + "native descriptor identity"; }
+    if (clockType.IsNative != true) { return 1 + "native kind"; }
+    if (type.Is(clock, clockType) == false) { return 1 + "native type predicate"; }
+    clockType.GetMethod("Reset").Invoke(clock, array());
     if (time.Sleep(0) != null) { return 1 + "native sleep"; }
     var delta = clock.Tick();
-    if (get_type(delta) != "number") { return 1 + "native clock"; }
+    if (type.Of(delta).Name != "number") { return 1 + "native clock"; }
     if (delta < 0) { return 1 + "negative clock delta"; }
 }

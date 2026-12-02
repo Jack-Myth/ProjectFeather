@@ -78,6 +78,9 @@ void VerifyFunction(const Module& Program, const FunctionPrototype& Function) {
                 if (Target < 0 || Target >= static_cast<std::int64_t>(Code.size())) Invalid("invalid jump target");
                 break;
             }
+            case Role::Enum:
+                if (Index >= Program.Enums.size() || !Program.Enums[Index].ImportAlias.empty()) Invalid("invalid enum operand");
+                break;
             case Role::Immediate: break;
             }
         };
@@ -173,15 +176,31 @@ bool Module::Accepts(std::string_view Type, const Value& Input) const {
 #endif
     if (auto Mask = PrimitiveTypeMask(Type)) return (Mask & TypeBit(Input.GetType())) != 0;
     if (Type == "Error") return Input.GetType() == ValueType::Object && Input.GetObjectType() == ObjectType::Error;
+    if (Type == "Function") return Input.GetType() == ValueType::Object && Input.GetObjectType() == ObjectType::Function;
+    for (const auto& E : Enums) if (E.Name == Type) {
+        const auto* Definition = &E;
+        const Module* Owner = this;
+        std::shared_ptr<Module> Dependency;
+        for (unsigned Depth = 0; !Definition->ImportAlias.empty(); ++Depth) {
+            auto It = Owner->LinkedEnums.find(Definition->Name);
+            if (Depth >= 256 || It == Owner->LinkedEnums.end() || !(Dependency = It->second.first.lock())) return false;
+            Owner = Dependency.get();
+            Definition = &Owner->Enums.at(It->second.second);
+        }
+        return Input.GetType() == ValueType::Number && std::ranges::any_of(Definition->Entries,
+            [&](const auto& Entry) { return Entry.Value == Input.AsNumber(); });
+    }
     if (Type == "Array") return Input.IsScriptObject() && Input.AsScriptObject()->IsArray();
     if (Type == "ByteBuffer") return Input.GetType() == ValueType::Null || ByteBufferData(Input);
-    auto Identity = [](const Module* Owner, std::string_view Name) -> std::pair<const Module*, std::string_view> {
+    auto Identity = [](const Module* Owner, std::string_view Name, bool Enum = false) -> std::pair<const Module*, std::string_view> {
         for (unsigned I = 0; I < 256; ++I) {
-            auto It = Owner->LinkedTypes.find(std::string(Name));
-            if (It == Owner->LinkedTypes.end()) return {Owner, Name};
+            const auto& Links = Enum ? Owner->LinkedEnums : Owner->LinkedTypes;
+            auto It = Links.find(std::string(Name));
+            if (It == Links.end()) return {Owner, Name};
             auto Linked = It->second.first.lock();
             if (!Linked) break;
-            Owner = Linked.get(); Name = Owner->Classes[It->second.second].Name;
+            Owner = Linked.get();
+            Name = Enum ? Owner->Enums[It->second.second].Name : Owner->Classes[It->second.second].Name;
         }
         return {nullptr, {}};
     };
@@ -213,6 +232,12 @@ bool Module::Accepts(std::string_view Type, const Value& Input) const {
         std::string_view Remaining = ActualType;
         while (!Type.empty() && !Remaining.empty()) {
             auto Expected = TakeTypeToken(Type), Found = TakeTypeToken(Remaining);
+            bool ExpectedEnum = std::ranges::find(Enums, Expected, &EnumLayout::Name) != Enums.end();
+            bool FoundEnum = std::ranges::find(Owner->Enums, Found, &EnumLayout::Name) != Owner->Enums.end();
+            if (ExpectedEnum || FoundEnum) {
+                if (!ExpectedEnum || !FoundEnum || Identity(this,Expected,true) != Identity(Owner,Found,true)) return false;
+                continue;
+            }
             const auto Class = [](const Module* M, std::string_view Name) {
                 return std::find_if(M->Classes.begin(), M->Classes.end(), [&](const auto& C) { return C.Name == Name; });
             };
@@ -228,6 +253,7 @@ bool Module::Accepts(std::string_view Type, const Value& Input) const {
     if (Input.GetType() == ValueType::Null) return std::any_of(Classes.begin(), Classes.end(), [&](const auto& C){ return C.Name == Type; });
     if (!Input.IsScriptObject()) {
         if (Input.GetType() != ValueType::Object) return false;
+        if (Input.GetObjectType() != ObjectType::Host) return false;
         auto* Native = Input.AsNativeObject()->GetInstanceClass();
         if (!Native) return false;
         return std::any_of(Classes.begin(), Classes.end(), [&](const auto& C) {
@@ -250,6 +276,17 @@ void Module::Validate() const {
     const auto& Constants = Program.Constants;
     if (Classes.size() > MaxConstants) Invalid("invalid class table");
     std::unordered_set<std::string> Names;
+    if (Enums.size() > MaxConstants) Invalid("invalid enum table");
+    for (const auto& E : Enums) {
+        for (const auto* S : {&E.Name, &E.ImportAlias, &E.ImportName, &E.DefinitionPath, &E.DefinitionName}) ValidateUtf8(*S);
+        if (E.Name.empty() || !Names.insert(E.Name).second || E.ImportAlias.empty() != E.ImportName.empty() ||
+            E.Entries.empty() || E.Entries.size() > MaxConstants) Invalid("invalid enum declaration");
+        std::unordered_set<std::string> Members;
+        for (const auto& Entry : E.Entries) {
+            ValidateUtf8(Entry.Name);
+            if (Entry.Name.empty() || !Members.insert(Entry.Name).second) Invalid("invalid enum member");
+        }
+    }
     for (const auto& Type : Classes) {
         for (const auto* Text : {&Type.Name, &Type.ImportAlias, &Type.ImportName, &Type.DefinitionPath, &Type.DefinitionName})
             ValidateUtf8(*Text);

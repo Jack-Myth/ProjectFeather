@@ -1,5 +1,6 @@
+import type;
 import render2d;
 
 def main() {
-    if (get_type(render2d.IsOpen) != "NativeObject") { return byte(-1); }
+    if (type.Of(render2d.IsOpen).Name != "NativeObject") { return byte(-1); }
 }

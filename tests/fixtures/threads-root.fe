@@ -1,3 +1,4 @@
+import type;
 import stdio;
 import threads;
 import jobs from "./threads-jobs.fe";
@@ -53,7 +54,7 @@ def main() {
     var first = threads.Start(jobs.Init, 41);
     var second = threads.Start(jobs.Init, 41);
     var own = threads.Start(RootInit, 0);
-    if (get_type(first) != "number") { return byte(-1); }
+    if (type.Of(first).Name != "number") { return byte(-1); }
     if (first == second) { return byte(-1); }
     if (threads.Post(first, messages.CheckThreadId, first) != true) { return byte(-1); }
     if (threads.Post(second, messages.CheckThreadId, second) != true) { return byte(-1); }
@@ -93,7 +94,7 @@ def main() {
     if (threads.Pump(1) != 1) { return byte(-1); }
     if (messages.replies != 1) { return byte(-1); }
     var mainId = threads.GetMainThread();
-    if (get_type(mainId) != "number") { return byte(-1); }
+    if (type.Of(mainId).Name != "number") { return byte(-1); }
     if (mainId != threads.Current()) { return byte(-1); }
     if (mainId < 1) { return byte(-1); }
     {

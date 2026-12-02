@@ -81,7 +81,7 @@
           }
         },
         {
-          "match": "\\b(class|interface|type)\\s+([A-Za-z_]\\w*)",
+          "match": "\\b(class|interface|typedef|enum)\\s+([A-Za-z_]\\w*)",
           "captures": {
             "1": {
               "name": "storage.type.feather"
@@ -130,7 +130,7 @@
       "patterns": [
         {
           "name": "keyword.control.feather",
-          "match": "\\b(?:declare|import|from|byref|class|interface|extend|implement|override|static|this|dynamic|as|export|try|catch|throw|return|if|else|while|break|continue)\\b"
+          "match": "\\b(?:declare|import|from|byref|class|interface|extend|implement|override|static|this|dynamic|as|is|export|try|catch|throw|return|if|else|while|break|continue)\\b"
         },
         {
           "name": "constant.language.feather",
@@ -138,7 +138,7 @@
         },
         {
           "name": "support.function.feather",
-          "match": "\\b(?:object|byte|array|get_type)\\b(?=\\s*\\()"
+          "match": "\\b(?:object|byte|array)\\b(?=\\s*\\()"
         }
       ]
     },

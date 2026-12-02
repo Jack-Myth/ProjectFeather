@@ -103,6 +103,7 @@ private:
 };
 class ClassObject final : public NativeObject {
 public:
+    NativeClassBase* GetRepresentedClass() const override { return Owner.get(); }
     explicit ClassObject(std::shared_ptr<NativeClassBase> Owner) : NativeObject(*Owner), Owner(std::move(Owner)) {}
     ObjectType GetObjectType() const override { return ObjectType::Host; }
     Value GetMember(const Value& Key) override {

@@ -30,10 +30,58 @@ Value Call(Value Object, const char* Name, std::vector<Value> Arguments = {}) {
 Value Member(Value Object, const char* Name) {
     return dynamic_cast<NativeObject*>(Object.AsObject())->GetMember(Value::String(Name));
 }
+void TestOrderedComparisons() {
+    struct Operator { std::string Token; bool Less, Equal, Greater; };
+    for (const Operator& Op : {Operator{"<", true, false, false}, {"<=", true, true, false},
+                               {">", false, false, true}, {">=", false, true, true}}) {
+        const auto& T = Op.Token;
+        auto Source = Compile("enum E { High = 7, Low = -2, Alias = -2 } "
+            "var trace = 0; "
+            "def mark(n: number): number { trace = trace * 10 + n; return n; } "
+            "def order() { if (mark(1) " + T + " mark(2)) { return trace; } return trace; } "
+            "def cmp(a: number, b: number): bool { return a " + T + " b; } "
+            "def branch(a: number, b: number): bool { if (a " + T + " b) { return true; } return false; } "
+            "def enums(a: E, b: E): bool { return a " + T + " b; } "
+            "def low() { return enums(E.Low, E.High); } "
+            "def high() { return enums(E.High, E.Low); } "
+            "def alias() { return enums(E.Alias, E.Low); }");
+        auto Bytes = SerializeProgram(Source);
+        auto Loaded = DeserializeProgram(Bytes);
+        Check(SerializeProgram(Loaded) == Bytes, "ordered comparison round-trip");
+        Vm Machine(Loaded.Program);
+        Loaded.Initialize(Machine);
+        auto Run = [&](const char* Name) { return Machine.Run(Loaded.Functions.at(Name)); };
+        Check(Run("order").AsNumber() == 12, "comparison operand evaluation order");
+        Check(Run("low").AsBool() == Op.Less && Run("high").AsBool() == Op.Greater &&
+              Run("alias").AsBool() == Op.Equal, "enum ordering");
+        double NaN = std::numeric_limits<double>::quiet_NaN();
+        for (auto Name : {"cmp", "branch"}) {
+            auto Compare = [&](double A, double B) {
+                return Machine.Run(Loaded.Functions.at(Name), {Value::Number(A), Value::Number(B)}).AsBool();
+            };
+            Check(Compare(0.0, -0.0) == Op.Equal && Compare(-0.0, 0.0) == Op.Equal, "signed zero ordering");
+            Check(!Compare(NaN, 1) && !Compare(1, NaN) && !Compare(NaN, NaN), "NaN ordering");
+        }
+        Check(Evaluate("byte(254) " + T + " 254.5").AsBool() == Op.Less &&
+              Evaluate("254.5 " + T + " byte(254)").AsBool() == Op.Greater &&
+              Evaluate("byte(255) " + T + " byte(255)").AsBool() == Op.Equal, "byte ordering");
+        for (const std::string Bad : {"false", "null", "object()", "\"1\""}) {
+            Check(Evaluate(Bad + T + "1").IsError() && Evaluate("1" + T + Bad).IsError(), "invalid ordering");
+        }
+        for (const std::string Other : {"F.A", "1", "byte(1)"}) {
+            const std::string Prefix = "enum E { A } enum F { A } var x = ";
+            Reject([&] { Compile(Prefix + "E.A" + T + Other + ";"); }, "invalid enum comparison accepted");
+            Reject([&] { Compile(Prefix + Other + T + "E.A;"); }, "invalid reversed enum comparison accepted");
+        }
+    }
+    Check(Evaluate("1 + 2 >= 3 == true").AsBool(), "comparison precedence");
+    Check(Evaluate("1 < 2 <= 3").IsError(), "comparison associativity");
+}
 } // namespace
 
 int main(int Argc, char** Argv) {
     try {
+        TestOrderedComparisons();
         static_assert(sizeof(std::uint8_t) == 1);
         for (unsigned I = 0; I < 256; ++I) {
             auto Original = Value::Byte(I);
@@ -51,7 +99,7 @@ int main(int Argc, char** Argv) {
         Check(Evaluate("ByteBuffer(3).Get(2)").AsByte() == 0, "new buffer was not zero filled");
         Check(Evaluate("ByteBuffer(0).Length").AsNumber() == 0, "empty buffer length");
         Check(Evaluate("ByteBuffer(-1)").IsError(), "negative buffer length accepted");
-        Check(Evaluate("get_type(ByteBuffer(2))").AsString() == "ByteBuffer", "buffer identity");
+        Check(Evaluate("ByteBuffer(2) is ByteBuffer").AsBool(), "buffer identity");
         Check(Evaluate("byte(0)").AsByte() == 0, "zero conversion");
         Check(Evaluate("byte(255)").AsByte() == 255, "255 conversion");
         Check(Evaluate("byte(byte(128))").AsByte() == 128, "idempotent conversion");

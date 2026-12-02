@@ -210,7 +210,7 @@ struct DebugTarget::Impl final {
         GlobalDeclarations Globals;
         for (const auto& [Name, Data] : Context.GetGlobals(FrameId)) {
             if (Expression.find(Name) == std::string_view::npos || SeenNames.contains(Name) ||
-                Name == "#" || Name == "import" || Name == "get_type" || Name == "ByteBuffer" || Name == "array") continue;
+                Name == "#" || Name == "import" || Name == "ByteBuffer" || Name == "array") continue;
             switch (Data.GetType()) {
             case ValueType::Number: Globals[Name] = "number"; break;
             case ValueType::Bool: Globals[Name] = "bool"; break;

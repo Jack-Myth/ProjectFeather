@@ -108,7 +108,7 @@ int main() {
 
         auto Arguments = Compile(R"(
             import vm;
-            var target = get_type;
+            var target = vm.GetArgument;
             def probe(a: dynamic = 10, extra: dynamic = null) {
                 var argc = vm.GetArgumentCount;
                 var argv = vm.GetArgument;
@@ -167,7 +167,7 @@ int main() {
                 target = probe;
                 var result = call_target(a,b);
                 if (result != b) { return false; }
-                target = get_type;
+                target = vm.GetArgument;
                 try { call_target(a,b); } catch (err) { return true; }
                 return false;
             }
@@ -281,7 +281,7 @@ int main() {
             def inspect(a: dynamic = 10) {
                 if (vm.GetArgumentCount() == 0) { return a; }
                 if (invoke(vm.GetArgumentCount, array()) != 3) { return false; }
-                if (get_type(a) != "null") { return false; }
+                if ((a is null) == false) { return false; }
                 if (vm.GetArgument(1) != 7) { return false; }
                 return vm.GetArgument(2);
             }

@@ -1,29 +1,154 @@
 #include <Feather/Compiler.hpp>
+#include <Feather/Import.hpp>
 #include <iostream>
 #include <stdexcept>
 using namespace Feather;
 void Check(bool Good, const char* Message) {
     if (!Good) throw std::runtime_error(Message);
 }
+void CheckReflectedModules() {
+    auto Model = Compile(R"(
+        export enum State { Idle = -7, Running, Done = 10, Alias = 10, }
+        export interface Work { def Next(n: number): number; }
+        export class Base { var state: State; }
+        export class Worker extend Base implement Work {
+            var initial: State = State.Running;
+            def Next(n: number): number { return n + 1; }
+            static def Answer(): number { return 42; }
+        }
+        export def Echo(s: State): State { return s; }
+        export def Idle(): State { return State.Idle; }
+    )");
+    const auto& Folded = Model.Program->Constants[Model.Functions.at("Idle")].Function->Code;
+    Check(Folded.size() == 2 && Folded[0].Code == Op::LoadConst && Folded[1].Code == Op::Return,
+          "enum member did not compile to a constant");
+    auto Resolve = [&](std::string_view Spec) -> std::optional<CompiledProgram> {
+        if (Spec == "model") return Model;
+        return {};
+    };
+    auto Mirror = Compile(R"(
+        import type;
+        import model;
+        export def WorkerType() { return type.From(model.Worker); }
+        export def StateType() { return type.From(model.State); }
+        export def WorkType() { return type.From(model.Work); }
+    )", Resolve);
+    auto Root = Compile(R"(
+        import type;
+        import a from "model";
+        import b from "model";
+        import mirror;
+        typedef Callback = (a.State)->a.State;
+        def main() {
+            var s: b.State = a.State.Running;
+            if (s != b.State.Running) { return 1; }
+            if ((s as number) != -6) { return 2; }
+            if ((10 as a.State) != a.State.Done) { return 3; }
+            try { 99 as a.State; return 4; } catch (err) {}
+            if (null is a.State) { return 5; }
+            if (null is a.Worker) { return 6; }
+            if (null is a.Work) { return 7; }
+            if (null is ByteBuffer) { return 8; }
+            if ((null is null) == false) { return 9; }
+            if ((a.Echo is Callback) == false) { return 10; }
+            var e = type.From(a.State);
+            if (e != type.From(b.State)) { return 11; }
+            if (e.GetEnumValue("Running") != -6) { return 12; }
+            if (e.GetEnumName(10) != "Done") { return 13; }
+            var entries = e.GetEnumEntries();
+            var first = entries[0];
+            entries.RemoveAt(0);
+            if (first != e.GetEnumEntries()[0]) { return 14; }
+            if (first.Value != -7) { return 15; }
+            var t = type.From(a.Worker);
+            var obj = t.CreateInstance();
+            if (type.Of(obj) != type.From(b.Worker)) { return 16; }
+            if (t.Base != type.From(a.Base)) { return 17; }
+            if (t.GetInterfaces()[0] != type.From(a.Work)) { return 18; }
+            if (type.Is(obj, a.Work) == false) { return 19; }
+            if (type.Is(null, a.Base)) { return 20; }
+            var f = t.GetField("state");
+            if (f.Type != e) { return 21; }
+            if (f.Get(obj) != -7) { return 22; }
+            try { f.Set(obj, 9); return 23; } catch (err) {}
+            f.Set(obj, 10);
+            if (f.Get(obj) != 10) { return 24; }
+            if (t.GetField("initial").Get(obj) != -6) { return 25; }
+            var m = t.GetMethod("Next");
+            if (m != t.GetMethods()[0]) { return 26; }
+            var args = array(); args.Add(8);
+            if (m.Invoke(obj, args) != 9) { return 27; }
+            if (m.ParameterTypeNames[0] != "number") { return 28; }
+            if (t.GetStaticMethods()[0].Invoke(null, array()) != 42) { return 29; }
+            if (type.From(t) != t) { return 30; }
+            if (type.Of(s) != type.Number) { return 31; }
+            if (t.IsAssignableTo(a.Work) == false) { return 32; }
+            if ((true is bool) == false) { return 33; }
+            if ((byte(0) is byte) == false) { return 34; }
+            if (byte(0) is number) { return 35; }
+            if ((3 is number) == false) { return 36; }
+            if (("x" is string) == false) { return 37; }
+            if ((array() is Array) == false) { return 38; }
+            if ((ByteBuffer(1) is ByteBuffer) == false) { return 39; }
+            if ((a.Echo is Function) == false) { return 40; }
+            if (a.Echo is (number)->number) { return 41; }
+            if ((Error("x") is Error) == false) { return 42; }
+            if ((10 is a.State) == false) { return 43; }
+            if (9 is a.State) { return 44; }
+            if (byte(10) is a.State) { return 45; }
+            if (type.Is(null, type.Null) == false) { return 46; }
+            if (e.GetEnumName(99) != null) { return 47; }
+            try { first.Name = "changed"; return 48; } catch (err) {}
+            try { type.From(1); return 49; } catch (err) {}
+            try { e.CreateInstance(); return 50; } catch (err) {}
+            try { f.Get(array()); return 51; } catch (err) {}
+            if (mirror.WorkerType() != t) { return 52; }
+            if (mirror.StateType() != e) { return 53; }
+            if (mirror.WorkType() != type.From(b.Work)) { return 54; }
+            return 0;
+        }
+    )", [&](std::string_view Spec) -> std::optional<CompiledProgram> {
+        if (Spec == "mirror") return Mirror;
+        return Resolve(Spec);
+    });
+    Root = DeserializeProgram(SerializeProgram(Root));
+    Model = DeserializeProgram(SerializeProgram(Model));
+    Vm Machine(Root.Program);
+    Model.LoadInto(Machine, "model");
+    Mirror.LoadInto(Machine, "mirror");
+    RegisterModuleImport(Machine, [&](auto, auto Spec) {
+        return Spec == "type" ? Machine.GetTypeModule() : Machine.GetModuleNamespace(Spec);
+    });
+    Check(!Model.InitializeModule(Machine, "model").IsError(), "model initializer failed");
+    Check(!Mirror.InitializeModule(Machine, "mirror").IsError(), "mirror initializer failed");
+    Check(!Root.Initialize(Machine).IsError(), "reflection import failed");
+    auto Result = Machine.Run(Root.Functions.at("main"));
+    if (Result.IsError()) throw std::runtime_error(Result.AsNativeObject()->GetMember(Value::String("message")).AsString());
+    if (Result.AsNumber() != 0) throw std::runtime_error("reflection check " + std::to_string(Result.AsNumber()));
+}
+
 int main() {
     try {
+        CheckReflectedModules();
         auto Program = Compile(R"(
-            var alias = get_type;
+            import type;
+            var alias = type.Of;
             def f() { return null; }
-            def inspect(v) { return alias(v); }
+            def inspect(v) { return alias(v).Name; }
             def main() {
                 var r = object();
-                r[0] = get_type(null); r[1] = get_type(false);
-                r[2] = get_type(byte(255)); r[3] = get_type(255);
-                r[4] = get_type("hello"); r[5] = get_type(object());
-                r[6] = get_type(f); try { byte(256); } catch (err) { r[7] = get_type(err); }
-                r[8] = get_type(get_type); try { get_type(); } catch (err) { r[9] = get_type(err); }
-                try { get_type(1, 2); } catch (err) { r[10] = get_type(err); }
-                r[11] = get_type(byte(1) + byte(2));
+                r[0] = type.Of(null).Name; r[1] = type.Of(false).Name;
+                r[2] = type.Of(byte(255)).Name; r[3] = type.Of(255).Name;
+                r[4] = type.Of("hello").Name; r[5] = type.Of(object()).Name;
+                r[6] = type.Of(f).Name; try { byte(256); } catch (err) { r[7] = type.Of(err).Name; }
+                r[8] = type.Of(type.Of).Name; try { alias().Name; } catch (err) { r[9] = type.Of(err).Name; }
+                try { alias(1, 2).Name; } catch (err) { r[10] = type.Of(err).Name; }
+                r[11] = type.Of(byte(1) + byte(2)).Name;
                 return r;
             }
         )");
         Vm Machine(Program.Program);
+        RegisterModuleImport(Machine, [&](auto, auto) { return Machine.GetTypeModule(); });
         Program.Initialize(Machine);
         auto Result = Machine.Run(Program.Functions.at("main"));
         auto Root = Machine.AddToRoot(Result);
@@ -33,10 +158,10 @@ int main() {
             auto Item = Result.AsScriptObject()->GetRaw(Value::Number(I));
             Check(Item && Item->AsString() == Expected[I], "type name mismatch");
         }
-        Machine.SetGlobal("get_type", Value::Number(7));
+        Machine.SetGlobal("type", Value::Number(7));
         Check(Machine.Run(Program.Functions.at("inspect"), {Value::Byte(0)}).AsString() == "byte",
               "first-class builtin alias");
-        auto Child = Compile("export def inspect() { return get_type(byte(1)); }");
+        auto Child = Compile("import type; export def inspect() { return type.Of(byte(1)).Name; }");
         Child.LoadInto(Machine, "child");
         Child.InitializeModule(Machine, "child");
         auto Fn = Machine.GetModuleGlobal("child", "inspect");
@@ -53,9 +178,10 @@ int main() {
         Check(Machine.Call(Fn, {}).AsString() == "byte", "module builtin isolated from root shadow");
         auto Loaded = DeserializeProgram(SerializeProgram(Program));
         Vm BytecodeMachine(Loaded.Program);
+        RegisterModuleImport(BytecodeMachine, [&](auto, auto) { return BytecodeMachine.GetTypeModule(); });
         Loaded.Initialize(BytecodeMachine);
         Check(!BytecodeMachine.Run(Loaded.Functions.at("main")).IsError(), "bytecode builtin");
-        std::cout << "get_type passed\n";
+        std::cout << "type module passed\n";
         return 0;
     } catch (const std::exception& Error) {
         std::cerr << Error.what() << '\n'; return 1;

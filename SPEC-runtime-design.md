@@ -88,7 +88,7 @@ C++ 宿主通过 `Value::FromObject(std::shared_ptr<NativeObject>)` 传入原生
         Function 只能落在"不可再分解"的 NativeObject 一侧
 - **每个 object 都有一个 Type 标记，标识其是 ScriptObject 还是
       NativeObject**（具体到 NativeObject 还需能区分其种类，如 Function /
-      宿主对象 / Error，用于虚函数分派与 `get_type()`）
+      宿主对象 / Error，用于虚函数分派与 运行时类型查询）
 
 ### 1.5 三个基础原语操作（调用 / 取成员 / 写成员）
 
@@ -211,7 +211,7 @@ C++ 宿主通过 `Value::FromObject(std::shared_ptr<NativeObject>)` 传入原生
 
 ### 5.2 错误处理
 
-> 已实现：每个 VM 脚本模块默认提供 `get_type(v)`。它接收恰好一个值，返回字符串 `null`、`bool`、`byte`、`number`、`string`、`ScriptObject`、`Array`、`Function`、`Error` 或 `NativeObject`；参数数量不符返回 Error。原生可调用对象仍为 `NativeObject`，元对象不会改变 ScriptObject 的类型。函数可赋值、传参；模块内可遮蔽该全局名，不影响其他模块。
+枚举值在寄存器中使用 number 表示，同模块成员读取折叠为常量。运行时枚举类型检查按成员值匹配。类型描述符按 VM 缓存，脚本类、接口及枚举按链接后的定义模块和表索引标识，原生类按 VM 内注册类型标识。反射数组每次返回新容器，数组元素共享只读元数据对象。
 
 脚本创建的 Error 是普通对象，可以返回、比较并读取 message。throw 指令和失败的运算会抛出 Error，转入最内层匹配的 catch；跨调用传播时保留首次故障的源码位置。catch 绑定接收普通 Error，再次 throw 可继续传播。
 
@@ -249,8 +249,8 @@ C++ 宿主通过 `Value::FromObject(std::shared_ptr<NativeObject>)` 传入原生
       字节内容比较，object 按对象身份比较；不同顶层类型返回 false，但 byte/number 按无损数值提升后比较。
       NaN 不等于任何数，`+0` 等于 `-0`。
 - 源码 `a != b` 是 `a == b` 结果的布尔取反；编译器生成 `NotEqual`，其 NaN、跨类型和对象身份比较规则与 `Equal` 一致。
-- `Less` 对 number/byte 数值组合有定义；NaN 参与时返回 false，其余
-      类型组合生成新 Error。初版不支持字符串排序。
+- `Less` 和 `LessEqual` 对 number/byte 无损提升后分别执行 `<` 和 `<=`。源码 `>` 和 `>=` 先从左到右求值，再交换指令的源寄存器。任一操作数为 NaN 时四种比较均返回 false。正负零之间严格比较为 false，非严格比较为 true。非数值操作数抛出 Error。
+- 编译器仅允许同一枚举类型的成员直接比较，运行时按底层有符号整数的精确 number 值排序，同值别名相等。
 - `Add` 对 number/byte 数值组合执行 IEEE 754 双精度加法，对 string/string
       执行字节拼接；不做隐式转换。`Sub`、`Mul`、`Div`、`Negate` 接受 number 或 byte，
       结果采用 IEEE 754 双精度；除以零可得到无穷大或 NaN，不生成 Error。

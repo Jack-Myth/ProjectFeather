@@ -375,10 +375,10 @@ def Finished(self, sound) {
 
 def main() {
     var sound = audio.Open("music.opus");
-    if (get_type(sound) == "Error") { return sound; }
+    if (sound is Error) { return sound; }
     sound.OnFinished = delegate.Create(Finished, "播放结束");
     var result = sound.Play();
-    if (get_type(result) == "Error") { return result; }
+    if (result is Error) { return result; }
     time.Sleep(sound.Duration + 0.2);
     return sound.Close();
 }
@@ -524,3 +524,11 @@ def main() { return EnumSystemLocalesEx(Visit, 0, 0, null); }
 ### text 二进制编解码
 
 `text.Encode(string, encoding)` 返回ByteBuffer，`text.Decode(buffer, encoding)` 解码整个缓冲区，保留内嵌 NUL。`text.UTF8` 和 `text.UTF16LE` 均按指定编码直接转换，不额外添加 BOM。EncodeZ 拒绝内嵌 NUL 并追加一个零码元，DecodeZ 在边界内按码元寻找终止符。非法编码序列、缺失终止符均返回 Error。
+
+## 内建 type 模块
+
+使用 `import type;`。`type.Of(value)` 返回运行时类型描述符（枚举成员的运行时类型是 number）。`type.From(target)` 接受脚本类、接口、枚举命名空间、原生类及描述符，其他目标产生 Error。`type.Is(value, target)` 使用相同的目标形式，null 只匹配 type.Null。模块提供 Null、Bool、Byte、Number、String、Array、Object、Function、Error、ByteBuffer、NativeObject 描述符。
+
+描述符提供 Name、Kind、Base、IsClass、IsInterface、IsEnum、IsNative、IsPrimitive。IsAssignableTo 检查类型兼容性，GetInterfaces 枚举实现的接口。GetFields、GetMethods、GetStaticMethods 返回成员列表，GetField(name)、GetMethod(name) 返回实例成员或 null。CreateInstance() 构造具体脚本类实例。
+
+字段记录提供 Name、TypeName、Type 和 Get(instance)、Set(instance, value)。方法记录提供 Name、IsStatic、ReturnTypeName、ParameterTypeNames、ParameterCount 和 Invoke(receiver, argsArray)，静态方法可传 null 接收者。GetEnumEntries() 返回声明顺序的 Name、Value 记录；GetEnumName(value) 返回首个匹配项，GetEnumValue(name) 返回数值，未找到时均返回 null。

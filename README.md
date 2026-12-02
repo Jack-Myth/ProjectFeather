@@ -18,7 +18,6 @@ Windows Release 脚本会启用三级优化、LTO 与 `NDEBUG`，并在构建后
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1 -Jobs 1
-powershell -ExecutionPolicy Bypass -File scripts\collect-dist.ps1
 ```
 
 如需 MSVC x64 的 PGO + LTO 构建，可在 PowerShell 中运行以下脚本。脚本用 mixed、extended 和运行时基准训练三个命令行工具及 `runtime-bench`，合并各自的配置数据后重新链接并测试，默认输出到 `build/release-pgo/`。支持 `-BuildDirectory`、`-WithoutDebugger`、`-WithoutFfi` 和 `-Jobs`，可用 `-SkipTests` 跳过最后的测试。
@@ -27,7 +26,13 @@ powershell -ExecutionPolicy Bypass -File scripts\collect-dist.ps1
 powershell -ExecutionPolicy Bypass -File scripts\build-pgo.ps1
 ```
 
-收集脚本默认将 `build/release` 的运行程序与 Native 模块复制到 `dist/`，同时写入校验清单。可用 `-BuildDirectory` 和 `-OutputDirectory` 指定其他目录。重新收集时，脚本校验新包后直接替换上次生成的输出。应用脚本、图片、字体及目标机器所需的 MSVC/UCRT 运行库需自行准备。
+构建完成后，运行 `scripts\collect-dist.ps1` 会将已有的 `build/release` 和 `build/release-pgo` 分别收集到 `dist/release/` 和 `dist/release-pgo/`。只构建一种时只收集该版本。每个目录都有独立的运行程序、模块和 SHA-256 清单。脚本拒绝收集 PGO 训练阶段的构建。
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\collect-dist.ps1
+```
+
+单独指定 `-OutputDirectory` 可更换两个发行包的父目录。单独指定 `-BuildDirectory` 可收集自定义构建，脚本根据 Meson 的 PGO 配置选择发行子目录。同时指定两者时，发行包直接写入指定的输出目录。重新收集会替换对应的旧包，已有清单的旧版平铺输出会自动迁移到新布局。应用脚本、图片、字体及目标机器所需的 MSVC/UCRT 运行库需自行准备。
 
 ## 性能基准
 

@@ -118,6 +118,7 @@ void ModuleLoader::InstallImport() {
 }
 
 Value ModuleLoader::Resolve(std::string_view Caller, std::string_view Specifier) {
+    if (Specifier == "type") return Machine.GetTypeModule();
     if (Specifier == "vm") return Machine.GetVmModule();
     if (!Specifier.starts_with("./") && !Specifier.starts_with("../")) {
         if (!BareName(Specifier)) return Value::Error("invalid module name: " + std::string(Specifier));

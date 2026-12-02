@@ -16,7 +16,9 @@ const KEYWORDS = [
   ['else', 'Alternative branch'],
   ['while', 'Loop while a condition is true'],
   ['break', 'Exit the nearest loop'],
-  ['type', 'Declare a compile-time type alias'],
+  ['typedef', 'Declare a compile-time type alias'],
+  ['enum', 'Declare an enumeration'],
+  ['is', 'Test the runtime type of a value'],
   ['class', 'Declare a class'],
   ['interface', 'Declare a method contract'],
   ['extend', 'Specify the parent class'],
@@ -35,7 +37,6 @@ const KEYWORDS = [
 const BUILTINS = [
   ['Error', 'Construct an Error from a message string'],
   ['array', 'Create an empty array'],
-  ['get_type', 'Get the type of a value'],
   ['ByteBuffer', 'Allocate a fixed-size, zero-filled byte buffer'],
   ['byte', 'Convert an integer in [0, 255] to an unsigned byte'],
   ['object', 'Create a new object']

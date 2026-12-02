@@ -20,6 +20,7 @@ class ClassAnalysis {
     std::map<std::string, Type> Types;
     std::unordered_map<std::string, FunctionAst*> Functions;
     std::map<std::string, FunctionAst> ImportedFunctions;
+    std::map<std::string, const EnumLayout*> Enums;
     Scope Globals, ImportedValues;
     std::unordered_set<std::string> PublicTypes, TypeAliases;
     std::vector<Scope> Scopes;
@@ -58,6 +59,11 @@ class ClassAnalysis {
             for (std::size_t I = 0; I < Left.Parameters.size(); ++I)
                 if (!SameType(Left.Parameters[I], Right.Parameters[I])) return false;
             return true;
+        }
+        if (Enums.contains(A) && Enums.contains(B)) {
+            const auto& L = *Enums.at(A);
+            const auto& R = *Enums.at(B);
+            return !L.DefinitionPath.empty() && L.DefinitionPath == R.DefinitionPath && L.DefinitionName == R.DefinitionName;
         }
         auto L = Types.find(A), R = Types.find(B);
         if (L == Types.end() || R == Types.end()) return false;
@@ -137,8 +143,10 @@ class ClassAnalysis {
         for (const auto& F : Decl.Fields) {
             if (T.Fields.contains(F->Name) || T.Methods.contains(F->Name)) Fail(F->At, "duplicate inherited field");
             Value Default;
+            std::string InitialType;
             if (!F->Children.empty()) {
                 auto& Init = *F->Children.front();
+                if (Init.Kind == NodeKind::Member) InitialType = Analyze(Init);
                 if (Init.Kind == NodeKind::Unary && Init.Children[0]->Kind == NodeKind::Literal &&
                     Init.Children[0]->Literal.IsNumeric()) {
                     Init.Literal = Value::Number(-Init.Children[0]->Literal.AsNumber()); Init.Kind = NodeKind::Literal;
@@ -152,6 +160,7 @@ class ClassAnalysis {
                 Default = F->Children.front()->Literal;
             }
             if (F->Children.empty()) {
+                if (Enums.contains(F->Type)) Default = Value::Number(Enums.at(F->Type)->Entries.front().Value);
                 if (F->Type == "number") Default = Value::Number(0);
                 if (F->Type == "bool") Default = Value::Bool(false);
                 if (F->Type == "byte") Default = Value::Byte(0);
@@ -159,8 +168,11 @@ class ClassAnalysis {
             }
             if (F->Type.empty() && Default.GetType() == ValueType::Null)
                 Fail(F->At, "cannot infer field type for " + F->Name);
-            auto Name = F->Type.empty() ? LiteralType(Default) : F->Type;
-            if (!F->Children.empty() && Name != "dynamic" && Name != LiteralType(Default) && !(Default.GetType() == ValueType::Null && (Types.contains(Name) || Name == "ByteBuffer")))
+            if (InitialType.empty()) InitialType = LiteralType(Default);
+            auto Name = F->Type.empty() ? InitialType : F->Type;
+            if (Enums.contains(Name) && InitialType == "number" && std::ranges::any_of(Enums.at(Name)->Entries,
+                [&](const auto& Entry) { return Entry.Value == Default.AsNumber(); })) InitialType = Name;
+            if (!F->Children.empty() && Name != "dynamic" && !SameType(Name, InitialType) && !(Default.GetType() == ValueType::Null && (Types.contains(Name) || Name == "ByteBuffer")))
                 Fail(F->At, "field initializer type mismatch");
             T.Fields.emplace(F->Name, Name);
             Layout.Fields.push_back({F->Name, Name, std::move(Default)});
@@ -240,6 +252,7 @@ class ClassAnalysis {
         for (auto S = Scopes.rbegin(); S != Scopes.rend(); ++S)
             if (auto It = S->find(Name); It != S->end()) return It->second;
         if (auto It = Globals.find(Name); It != Globals.end()) return It->second;
+        if (Enums.contains(Name)) return "#" + Name;
         if (Types.contains(Name)) return "#" + Name;
         if (auto It = Functions.find(Name); It != Functions.end()) {
             auto& Function = *It->second;
@@ -288,7 +301,7 @@ class ClassAnalysis {
         if (Foreign::IsCallback(Name) || Name == "pointer") return;
 #endif
         if (Name.empty() || Name == "dynamic" || Name == "number" || Name == "byte" ||
-            Name == "Error" || Name == "Array" || Name == "string" || Name == "ByteBuffer" || Name == "bool" || Types.contains(Name) || (AllowVoid && Name == "void")) return;
+            Enums.contains(Name) || Name == "Function" || Name == "null" || Name == "Error" || Name == "Array" || Name == "string" || Name == "ByteBuffer" || Name == "bool" || Types.contains(Name) || (AllowVoid && Name == "void")) return;
         Fail(At, "unknown type " + Name);
     }
     static bool Typed(const FunctionAst& F) {
@@ -362,7 +375,7 @@ class ClassAnalysis {
     }
     std::string Analyze(Node& N, bool Writing = false) {
         DepthGuard Guard(Depth, N.At);
-        if (N.Kind == NodeKind::Literal) return LiteralType(N.Literal);
+        if (N.Kind == NodeKind::Literal) return N.Type.empty() ? LiteralType(N.Literal) : N.Type;
         if (N.Kind == NodeKind::Name) {
             if (N.Name == "this" && Lookup("this").empty()) Fail(N.At, "this requires an instance method");
             if (TypeAliases.contains(N.Name) && !std::any_of(Scopes.begin(), Scopes.end(), [&](const auto& S) { return S.contains(N.Name); }))
@@ -371,7 +384,7 @@ class ClassAnalysis {
             if (!Type.empty() || Globals.contains(N.Name) || Functions.contains(N.Name) ||
                 std::any_of(Scopes.begin(), Scopes.end(), [&](const auto& S){ return S.contains(N.Name); }))
                 return Type;
-            if (N.Name == "array" || N.Name == "get_type" || N.Name == "ByteBuffer" || N.Name == "Error")
+            if (N.Name == "array" || N.Name == "ByteBuffer" || N.Name == "Error")
                 return Type;
             if (N.Name == "__quick_operator_hash" || N.Name == "__quick_operator_dollar" ||
                 N.Name == "__quick_operator_ampersand" || N.Name == "__quick_operator_right_angle_bucket")
@@ -383,12 +396,12 @@ class ClassAnalysis {
             ValidateType(N.At, N.Type);
             auto Source = Analyze(*N.Children[0]);
 #ifdef FEATHER_ENABLE_FFI
-            if (Foreign::IsCallback(N.Type) && Source != "dynamic") Check(N.At, N.Type, Source);
+            if (N.At.Kind != TokenKind::Is && Foreign::IsCallback(N.Type) && Source != "dynamic") Check(N.At, N.Type, Source);
 #endif
-            return N.Type;
+            return N.At.Kind == TokenKind::Is ? "bool" : N.Type;
         }
         if (N.Kind == NodeKind::Var) {
-            if (N.Name == "this" || N.Name == "dynamic" || Types.contains(N.Name)) Fail(N.At, "reserved variable name");
+            if (N.Name == "this" || N.Name == "dynamic" || Enums.contains(N.Name) || Types.contains(N.Name)) Fail(N.At, "reserved variable name");
             ValidateType(N.At, N.Type);
             std::string Actual;
             if (!N.Children.empty()) Actual = AnalyzeAs(*N.Children[0], N.Type);
@@ -396,7 +409,8 @@ class ClassAnalysis {
                 Fail(N.At, "cannot infer variable type for " + N.Name);
             if (!N.Type.empty() && N.Children.empty() && N.Type != "dynamic" && !Types.contains(N.Type)) {
                 auto Init = Make(NodeKind::Literal, N.At);
-                if (N.Type == "bool") Init->Literal = Value::Bool(false);
+                if (Enums.contains(N.Type)) Init->Literal = Value::Number(Enums.at(N.Type)->Entries.front().Value);
+                else if (N.Type == "bool") Init->Literal = Value::Bool(false);
                 else if (N.Type == "number") Init->Literal = Value::Number(0);
                 else if (N.Type == "byte") Init->Literal = Value::Byte(0);
                 else if (N.Type == "string") Init->Literal = Value::String("");
@@ -458,6 +472,7 @@ class ClassAnalysis {
             auto& Name = N.Children[0]->Name;
             auto Target = Lookup(Name);
             if (Target.starts_with("#")) {
+                if (Enums.contains(Target.substr(1))) Fail(N.At, "enum is not callable");
                 auto& T = Types.at(Target.substr(1));
                 if (T.Ast->NativeModule || T.Ast->Interface || N.Children.size() != 1) Fail(N.At, "invalid constructor call");
                 if (T.Ast->Alias.empty()) { N.Kind = NodeKind::Construct; N.Index = T.Index; }
@@ -466,10 +481,6 @@ class ClassAnalysis {
             if (Target == "dynamic" || Target.starts_with("&")) Fail(N.At, "explicit cast or Invoke required");
             bool Shadowed = Globals.contains(Name) || std::any_of(Scopes.begin(), Scopes.end(), [&](const auto& S){ return S.contains(Name); });
             if (!Shadowed && !Functions.contains(Name) && Name == "array" && N.Children.size() == 1) return "Array";
-            if (!Shadowed && !Functions.contains(Name) && Name == "get_type" && N.Children.size() == 2) {
-                Analyze(*N.Children[1]);
-                return "string";
-            }
             if (!Shadowed && !Functions.contains(Name) && Name == "Error") {
                 if (N.Children.size() != 2 || N.Children[1]->ByRef) Fail(N.At, "Error expects one message");
                 Check(N.At, "string", Analyze(*N.Children[1]));
@@ -505,6 +516,7 @@ class ClassAnalysis {
                     }
                     if (PublicTypes.contains(Qualified)) {
                         if (!Call) return "#" + Qualified;
+                        if (Enums.contains(Qualified)) Fail(N.At, "enum is not callable");
                         auto& T = Types.at(Qualified);
                         if (T.Ast->NativeModule || T.Ast->Interface || N.Children.size() != 1) Fail(N.At, "invalid constructor call");
                         return Qualified;
@@ -515,6 +527,18 @@ class ClassAnalysis {
             bool Qualified = Owner.starts_with("#");
             auto It = Types.find(Qualified ? Owner.substr(1) : Owner);
             auto& Key = *Member->Children[1];
+            if (Qualified && Enums.contains(Owner.substr(1))) {
+                const auto& E = *Enums.at(Owner.substr(1));
+                if (Call || Writing || Key.Kind != NodeKind::Literal || Key.Literal.GetType() != ValueType::String)
+                    Fail(Key.At, "expected read-only enum member");
+                auto Entry = std::ranges::find(E.Entries, Key.Literal.AsString(), &EnumEntry::Name);
+                if (Entry == E.Entries.end()) Fail(Key.At, "unknown enum member");
+                Member->Kind = NodeKind::Literal;
+                Member->Literal = Value::Number(Entry->Value);
+                Member->Type = E.Name;
+                Member->Children.clear();
+                return E.Name;
+            }
             if (Owner == "Error") {
                 if (Writing || Call || Key.Kind != NodeKind::Literal || Key.Literal.GetType() != ValueType::String ||
                     Key.Literal.AsString() != "message") Fail(Key.At, "Error exposes only its read-only message");
@@ -612,8 +636,15 @@ class ClassAnalysis {
         if (N.Kind == NodeKind::Binary || N.Kind == NodeKind::Unary) {
             auto Left = Analyze(*N.Children[0]);
             auto Right = N.Children.size() == 2 ? Analyze(*N.Children[1]) : Left;
+            bool Comparison = N.Operator == TokenKind::Equal || N.Operator == TokenKind::NotEqual ||
+                              N.Operator == TokenKind::Less || N.Operator == TokenKind::LessEqual ||
+                              N.Operator == TokenKind::Greater || N.Operator == TokenKind::GreaterEqual;
+            if (Enums.contains(Left) || Enums.contains(Right)) {
+                if (!Comparison || !SameType(Left, Right))
+                    Fail(N.At, "enum operands require comparison between members of the same enum");
+            }
             if (Left == "dynamic" || Right == "dynamic") Fail(N.At, "cast dynamic before applying an operator");
-            if (N.Operator == TokenKind::Equal || N.Operator == TokenKind::NotEqual || N.Operator == TokenKind::Less) return "bool";
+            if (Comparison) return "bool";
             if ((Left == "number" || Left == "byte") && (Right == "number" || Right == "byte")) return "number";
             if (N.Operator == TokenKind::Plus && Left == "string" && Right == "string") return "string";
             return {};
@@ -668,12 +699,27 @@ public:
             if (S->Kind != NodeKind::Var || S->Children.empty()) continue;
             const auto& Import = *S->Children[0];
             if (Import.Kind != NodeKind::Import) continue;
+            if (Import.Name == "type") {
+                for (std::string Name : {"Of", "From", "Is"}) {
+                    auto& Function = ImportedFunctions[S->Name + "." + Name];
+                    Function.Parameters = Name == "Is" ? std::vector<std::string>{"value","target"} :
+                        std::vector<std::string>{"value"};
+                    Function.ParameterTypes.resize(Function.Parameters.size(), "dynamic");
+                    Function.Defaults.resize(Function.Parameters.size());
+                    if (Name == "Is") Function.ReturnType = "bool";
+                }
+                for (auto Name : {"Null","Bool","Byte","Number","String","Array","Object","Function","Error","ByteBuffer","NativeObject"})
+                    ImportedValues.emplace(S->Name + "." + Name, "");
+                continue;
+            }
+            if (!Resolve) continue;
             auto Dependency = Resolve(Import.Name);
             if (!Dependency) continue;
             auto Fingerprint = Module::Fingerprint(SerializeProgram(*Dependency));
             const auto& Module = *Dependency->Program;
             auto Qualify = [&](const std::string& Name) {
                 return MapTypeNames(Name, [&](const std::string& Part) {
+                    for (const auto& E : Module.Enums) if (E.Name == Part) return S->Name + "." + Part;
                     for (const auto& T : Module.Classes) if (T.Name == Part) return S->Name + "." + Part;
                     return Part;
                 });
@@ -704,6 +750,17 @@ public:
                     if (Type.starts_with("byref ")) { F.ReferenceParameters.insert(F.Parameters.back()); Type = Qualify(Type.substr(6)); }
                     F.ParameterTypes.push_back(Type);
                 }
+            }
+            for (auto E : Module.Enums) {
+                auto Origin = FileModulePath::FromUtf8(Import.Name);
+                if (!E.DefinitionPath.empty()) Origin = Origin.parent_path() / FileModulePath::FromUtf8(E.DefinitionPath);
+                if (Origin.extension() == ".fe" || Origin.extension() == ".fbc") Origin.replace_extension();
+                E.DefinitionPath = FileModulePath::ToUtf8(Origin.lexically_normal());
+                if (E.DefinitionName.empty()) E.DefinitionName = E.Name;
+                E.ImportName = E.Name; E.ImportAlias = S->Name; E.ImportFingerprint = Fingerprint;
+                E.Name = Qualify(E.ImportName);
+                if (std::ranges::find(Dependency->Exports, E.ImportName) != Dependency->Exports.end()) PublicTypes.insert(E.Name);
+                Ast.Enums.emplace_back(S->At, std::move(E));
             }
             for (const auto& T : Module.Classes) {
                 if (Ast.Classes.size() >= 65536) Fail(S->At, "too many imported types");
@@ -746,6 +803,16 @@ public:
         }
     }
     void Run(ConstantIndices& Indices, const GlobalDeclarations& HostGlobals) {
+        for (const auto& [At, E] : Ast.Enums) {
+            if (E.Name == "number" || E.Name == "bool" || E.Name == "string" || E.Name == "Function" ||
+                E.Name == "Array" || E.Name == "Error" || E.Name == "void" || E.Name == "ByteBuffer" || E.Name == "this")
+                Fail(At, "reserved type name");
+            Enums.emplace(E.Name, &E);
+            Program.Enums.push_back(E);
+        }
+        for (const auto& S : Ast.Statements)
+            if (S->Kind == NodeKind::Var && !S->Children.empty() && S->Children.front()->Kind == NodeKind::Import)
+                Globals.emplace(S->Name, "module:" + S->Name);
         for (const auto& Name : Ast.QualifiedTypeReferences)
             if (!PublicTypes.contains(Name.Text)) Fail(Name, "type is not exported: " + Name.Text);
         for (auto& C : Ast.Classes) {
@@ -754,7 +821,7 @@ public:
             Program.Classes.push_back({C.At.Text, C.Interface});
         }
         for (auto& C : Ast.Classes) {
-            if (C.At.Text == "Array" || C.At.Text == "Error" || C.At.Text == "ByteBuffer" || C.At.Text == "this" || C.At.Text == "pointer" || C.At.Text == "dynamic" || C.At.Text == "number" ||
+            if (C.At.Text == "Function" || C.At.Text == "Array" || C.At.Text == "Error" || C.At.Text == "ByteBuffer" || C.At.Text == "this" || C.At.Text == "pointer" || C.At.Text == "dynamic" || C.At.Text == "number" ||
                 C.At.Text == "string" || C.At.Text == "bool" || C.At.Text == "void") Fail(C.At, "reserved type name");
             for (auto& F : C.Fields) ValidateType(F->At, F->Type);
             for (auto& M : C.Methods) {
@@ -775,7 +842,7 @@ public:
             ValidateType(At, Type);
             if (Type.starts_with("(") && FunctionType::Parse(Type).Text() != Type)
                 Fail(At, "invalid host function signature: " + Type);
-            if (Types.contains(Name) || TypeAliases.contains(Name) ||
+            if (Enums.contains(Name) || Types.contains(Name) || TypeAliases.contains(Name) ||
                 std::any_of(Ast.Functions.begin(), Ast.Functions.end(), [&](const auto& F){ return F.Name == Name; }) ||
                 std::any_of(Ast.Statements.begin(), Ast.Statements.end(), [&](const auto& S){ return S->Kind == NodeKind::Var && S->Name == Name; }))
                 Fail(At, "host global conflicts with declaration: " + Name);

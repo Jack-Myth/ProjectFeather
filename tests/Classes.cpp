@@ -266,9 +266,9 @@ int main() {
                 throw std::runtime_error("byref alias or virtual forwarding failed");
         }
         auto Callables = Compile(R"(
-            type Apply = (transform: Transform, number) -> number;
-            type Transform = (number) -> number;
-            type Write = (byref output: number) -> void;
+            typedef Apply = (transform: Transform, number) -> number;
+            typedef Transform = (number) -> number;
+            typedef Write = (byref output: number) -> void;
             class Slot { var fn: Transform; }
             def Twice(x: number) { return x + x; }
             def Run(f: Transform, x: number): number { return f(x); }
@@ -297,19 +297,19 @@ int main() {
             "def F(x=12) { return x; } def Bad(){F(true);}",
             "var unknown = null;",
             "class Unknown { var field; }",
-            "type F=(number)->string; var cb:F=@(x){return x;};",
-            "type F=number; def main(){return F;}",
+            "typedef F=(number)->string; var cb:F=@(x){return x;};",
+            "typedef F=number; def main(){return F;}",
 #ifdef FEATHER_ENABLE_FFI
             "declare def C(int32):int32; declare def Bind(C):void from \"x.dll\"; def F(n:string):number{return 0;} def main(){Bind(F);}",
             "declare def C(byref int32):int32; def F(n:number):number{return n;} var f=F as C;",
             "declare def A(int32):int32; declare def B(float32):float32; def F(n:number):number{return n;} var f=(F as A) as B;",
 #endif
-            "type F=(unknown)->number;",
-            "type A=(B)->void; type B=A;",
+            "typedef F=(unknown)->number;",
+            "typedef A=(B)->void; typedef B=A;",
             "def Twice(x:number):number{return x+x;} def main(){var f=Twice; f(1,2);}",
             "def Twice(x:number):number{return x+x;} def main(){var f=Twice; f(\"oops\");}",
-            "type F=(number)->string; def G(x:number):number{return x;} var f:F=G;",
-            "type F=(byref number)->void; def G(x:number):void{} var f:F=G;",
+            "typedef F=(number)->string; def G(x:number):number{return x;} var f:F=G;",
+            "typedef F=(byref number)->void; def G(x:number):void{} var f:F=G;",
             "def F(byref n: number) {} def G(){var n=1; F(n);}",
             "def F(n: number) {} def G(){var n=1; F(byref n);}",
             "def F(byref n: number) {} var n=1; def G(){F(byref n);}",
@@ -336,6 +336,22 @@ int main() {
             "def Bad(x: Map) {}",
             "class Map {} var m = Map(); m[0] = 1;",
             "def Bad(x: Typo) {}",
+            "type Score = number;",
+            "def Bad(){ return get_type(1); }",
+            "enum Empty {}",
+            "enum E : byte { A }",
+            "enum E { A, A }",
+            "enum E { A = 0.5 }",
+            "enum E { A = -2147483649 }",
+            "enum E { A = 2147483647, B }",
+            "enum E { A } var e: E = 0;",
+            "enum E { A } var n: number = E.A;",
+            "enum E { A } var b: byte = E.A;",
+            "enum E { A } enum F { A } var e: E = F.A;",
+            "enum E { A } var b = E.A == 0;",
+            "enum E { A } var b = E.A + 1;",
+            "enum E { A } class C { var e: E = 9; }",
+            "enum E { A } E.A = 2;",
             "def F(): dynamic { return 3; } def Bad(): number { return F(); }",
             "def F(x) { return x; } def Bad(): number { return F(3); }",
             "def Bad(): number {}",

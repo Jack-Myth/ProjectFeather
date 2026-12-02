@@ -59,7 +59,7 @@ test('providers use unsaved module declarations and invalidate changed documents
   assert.equal(api.provideSignatureHelp(leaf, leaf.text.lastIndexOf('Increment(') + 10)
     .signatures[0].parameters[0].label, 'byref value: number');
 
-  leaf.text = 'type Transform = (value: number, string) -> number; def Use(fn: Transform) { var result = fn(3, "x"); }';
+  leaf.text = 'typedef Transform = (value: number, string) -> number; def Use(fn: Transform) { var result = fn(3, "x"); }';
   leaf.version++;
   const callback = api.provideSignatureHelp(leaf, after('fn(3,'));
   assert.equal(callback.activeParameter, 1);

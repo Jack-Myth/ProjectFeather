@@ -134,10 +134,26 @@ public:
             if (auto It = Members.find(Key.AsString()); It != Members.end()) return It->second;
         return Value::Error("unknown class member");
     }
+    const std::shared_ptr<Module>& GetOwner() const { return Owner; }
+    std::uint32_t GetIndex() const { return Index; }
 private:
     std::shared_ptr<Module> Owner;
     std::uint32_t Index;
     std::unordered_map<std::string, Value> Members;
+};
+
+class EnumNamespace final : public NativeObject {
+public:
+    EnumNamespace(NativeObjectType& Type, std::shared_ptr<Module> Owner, std::uint32_t Index)
+        : NativeObject(Type), Owner(std::move(Owner)), Index(Index) {}
+    ObjectType GetObjectType() const override { return ObjectType::Host; }
+    Value GetMember(const Value& Key) override {
+        if (Key.GetType() == ValueType::String)
+            for (const auto& E : Owner->Enums[Index].Entries) if (E.Name == Key.AsString()) return Value::Number(E.Value);
+        return Value::Error("unknown enum member");
+    }
+    std::shared_ptr<Module> Owner;
+    std::uint32_t Index;
 };
 
 class ImportFunction final : public NativeObject {
@@ -160,37 +176,7 @@ private:
     const std::shared_ptr<ModuleImportCallback>& Resolver;
 };
 
-class GetTypeFunction final : public NativeObject {
-public:
-    explicit GetTypeFunction(NativeObjectType& Type) : NativeObject(Type) {}
-    ObjectType GetObjectType() const override { return ObjectType::Host; }
-    bool IsCallable() const override { return true; }
-    Value Call(const std::vector<Value>& Arguments) override {
-        if (Arguments.size() != 1) return Value::Error("get_type requires exactly one argument");
-        const auto& Input = Arguments.front();
-        switch (Input.GetType()) {
-        case ValueType::Null: return Value::String("null");
-        case ValueType::Bool: return Value::String("bool");
-        case ValueType::Byte: return Value::String("byte");
-        case ValueType::Number: return Value::String("number");
-        case ValueType::String: return Value::String("string");
-        case ValueType::Object:
-            switch (Input.GetObjectType()) {
-            case ObjectType::Script:
-                if (auto* Owner = Input.AsScriptObject()->GetClassModule())
-                    return Value::String(Owner->Classes[Input.AsScriptObject()->GetClassIndex()].Name);
-                return Value::String(Input.AsScriptObject()->IsArray() ? "Array" : "ScriptObject");
-            case ObjectType::Function: return Value::String("Function");
-            case ObjectType::Error: return Value::String("Error");
-            case ObjectType::Host:
-                if (ByteBufferData(Input)) return Value::String("ByteBuffer");
-                if (auto* Type = Input.AsNativeObject()->GetInstanceClass()) return Value::String(Type->GetId().Name);
-                return Value::String("NativeObject");
-            }
-        }
-        return Value::Error("unrecognized value type");
-    }
-};
+#include "Reflection.inc"
 class ModulePathsFunction final : public NativeObject {
 public:
     ModulePathsFunction(NativeObjectType& Type, Vm& Machine, bool Write)
@@ -370,6 +356,7 @@ private:
 std::shared_ptr<Module> FreezeModule(const Module& Source) {
     auto Snapshot = std::make_shared<Module>(Source);
     Snapshot->LinkedTypes.clear();
+    Snapshot->LinkedEnums.clear();
     for (auto& Item : Snapshot->Constants)
         if (Item.Type == Constant::Kind::Function && Item.Function)
             Item.Function = std::make_shared<FunctionPrototype>(*Item.Function);
@@ -780,9 +767,8 @@ Vm::Vm(std::shared_ptr<Module> Input, std::size_t MaxScriptObjects,
     auto& ImportType = CreateNativeObjectType<NativeSingletonType>(CoreBuiltinsGuid, "Import");
     BuiltinImport = ImportValue(Value::FromObject(ImportType.Create<ImportFunction>(*this, ImportCallback)));
     Globals.emplace("#", BuiltinImport);
-    auto& Type = CreateNativeObjectType<NativeSingletonType>(CoreBuiltinsGuid, "get_type");
-    BuiltinGetType = ImportValue(Value::FromObject(Type.Create<GetTypeFunction>()));
-    Globals.emplace("get_type", BuiltinGetType);
+    auto& Reflection = CreateNativeObjectType<NativeSingletonType>(CoreBuiltinsGuid, "type");
+    BuiltinTypeModule = ImportValue(Value::FromObject(Reflection.Create<TypeModule>()));
     auto& ArrayType = CreateNativeObjectType<NativeSingletonType>(CoreBuiltinsGuid, "array");
     BuiltinArray = ImportValue(Value::FromObject(ArrayType.Create<ArrayFunction>(*this)));
     Globals.emplace("array", BuiltinArray);
@@ -827,7 +813,6 @@ void Vm::LoadModule(std::string Id, std::shared_ptr<Module> Source,
     if (LoadedModules.size() >= 65'536) throw std::invalid_argument("too many loaded modules");
     auto Instance = std::make_shared<ModuleInstance>();
     Instance->Globals.emplace("#", BuiltinImport);
-    Instance->Globals.emplace("get_type", BuiltinGetType);
     Instance->Globals.emplace("array", BuiltinArray);
     Instance->Globals.emplace("ByteBuffer", BuiltinByteBuffer);
     Instance->Id = Id;
@@ -891,7 +876,7 @@ ScriptObject* Vm::AllocateScriptObject() {
     return Result;
 }
 ScriptObject* Vm::CreateScriptObject() { return AllocateScriptObject(); }
-ScriptObject* Vm::CreateInstance(const std::shared_ptr<Module>& Owner, std::uint32_t Index) {
+ScriptObject* Vm::CreateInstance(const std::shared_ptr<const Module>& Owner, std::uint32_t Index) {
     if ((Owner != Program && !ModuleByProgram.contains(Owner.get())) || Index >= Owner->Classes.size() ||
         Owner->Classes[Index].Interface || !Owner->Classes[Index].ImportAlias.empty()) throw std::invalid_argument("invalid class construction");
     const auto& Fields = Owner->Classes[Index].Fields;
@@ -1020,6 +1005,12 @@ NativeObjectType* Vm::FindNativeObjectType(const NativeTypeId& Id) const {
     auto Found = NativeTypes.find(Id);
     return Found == NativeTypes.end() ? nullptr : Found->second;
 }
+Value Vm::GetFunctionConstant(const Module& Owner, std::uint32_t Index) const {
+    const auto& Values = &Owner == Program.get() ? ConstantValues : ModuleByProgram.at(&Owner)->ConstantValues;
+    if (Owner.Constants.at(Index).Type != Constant::Kind::Function) throw std::invalid_argument("expected function constant");
+    return ExportValue(Values.at(Index));
+}
+
 Value Vm::Run(std::uint32_t FunctionConstant, const std::vector<Value>& Arguments) {
     if (ActiveRuns == 0) { FaultLocation.reset(); FaultException = {}; FaultObject = nullptr; }
     if (FunctionConstant >= ConstantValues.size() || Program->Constants[FunctionConstant].Type != Constant::Kind::Function)
@@ -1342,11 +1333,12 @@ struct Vm::Dispatch {
         else ArithmeticSlow(I, Left, Right);
     }
     void ArithmeticSlow(const Instruction& I, VmValue Left, VmValue Right);
-    bool LessSlow(VmValue Left, VmValue Right);
+    template<bool Inclusive> bool LessSlow(VmValue Left, VmValue Right);
+    template<bool Inclusive = false>
     FEATHER_FORCEINLINE bool Less(VmValue Left, VmValue Right) {
         if (Left.IsNumber() && Right.IsNumber())
-            return Left.AsNumber() < Right.AsNumber();
-        return LessSlow(Left, Right);
+            return Inclusive ? Left.AsNumber() <= Right.AsNumber() : Left.AsNumber() < Right.AsNumber();
+        return LessSlow<Inclusive>(Left, Right);
     }
     void ReturnSlow(Frame& Finished, VmValue Result);
     Value FinishRun(Frame& Finished, VmValue Result, bool OuterRun);
@@ -1485,13 +1477,22 @@ FEATHER_NOINLINE void Vm::Dispatch::Rare(const Instruction& I) {
         auto Id = I.Bx;
         const auto& Name = Context->Function->GetOwner()->Constants[Id].Text;
         const auto& Value = Checked(R[I.A]);
-        if (!Context->Function->GetOwner()->Classes.empty() && Value.IsNativeObject()) {
+        if ((!Context->Function->GetOwner()->Classes.empty() || !Context->Function->GetOwner()->Enums.empty()) && Value.IsNativeObject()) {
             auto* Namespace = dynamic_cast<ModuleNamespace*>(Value.AsNativeObject());
             if (Namespace) {
                 auto Found = Machine.LoadedModules.find(Namespace->GetModuleId());
                 if (Found == Machine.LoadedModules.end()) throw std::runtime_error("module namespace belongs to another VM");
                 const auto& Dependency = *Found->second;
                 std::optional<std::uint64_t> Fingerprint;
+                for (const auto& E : Context->Function->GetOwner()->Enums) {
+                    if (E.ImportAlias != Name) continue;
+                    if (!Fingerprint && Dependency.Identity) Fingerprint = Module::Fingerprint(*Dependency.Identity);
+                    if (!Fingerprint || *Fingerprint != E.ImportFingerprint) throw std::runtime_error("module changed since compilation: " + Dependency.Id);
+                    const auto& Enums = Dependency.Program->Enums;
+                    auto It = std::ranges::find(Enums, E.ImportName, &EnumLayout::Name);
+                    if (It == Enums.end()) throw std::runtime_error("missing imported enum " + E.ImportName);
+                    Context->Function->GetOwner()->LinkedEnums[E.Name] = {Dependency.Program, static_cast<std::uint32_t>(It - Enums.begin())};
+                }
                 for (const auto& Type : Context->Function->GetOwner()->Classes) {
                     if (Type.ImportAlias != Name) continue;
                     if (!Fingerprint && Dependency.Identity) Fingerprint = Module::Fingerprint(*Dependency.Identity);
@@ -1549,6 +1550,13 @@ FEATHER_NOINLINE void Vm::Dispatch::Rare(const Instruction& I) {
         throw std::runtime_error("FFI is disabled");
 #endif
     }
+    case Op::IsType: {
+        const auto& Expected = Context->Constants[I.Bx].AsString();
+        auto Input = Machine.ExportValue(Checked(R[I.A]));
+        R[I.A] = VmValue::FromBool(Input.GetType() == ValueType::Null ? Expected == "null" :
+            Context->Function->GetOwner()->Accepts(Expected, Input));
+        break;
+    }
     case Op::CheckType: {
         const auto& Expected = Context->Constants[I.Bx].AsString();
         auto Input = Checked(R[I.A]);
@@ -1579,6 +1587,11 @@ FEATHER_NOINLINE void Vm::Dispatch::Rare(const Instruction& I) {
             Owner->Constants[Id].Type != Constant::Kind::Function)
             Store(I.A, Value::Error("unresolved imported method"));
         else Store(I.A, Module->second->ConstantValues[Id]);
+        break;
+    }
+    case Op::EnumValue: {
+        auto& Type = *Machine.BuiltinTypeModule.AsNativeObject()->GetNativeObjectType();
+        Store(I.A, Value::FromObject(std::make_shared<EnumNamespace>(Type, Context->Function->GetOwner(), I.Bx)));
         break;
     }
     case Op::ClassValue: {
@@ -1788,11 +1801,12 @@ FEATHER_NOINLINE void Vm::Dispatch::ArithmeticSlow(const Instruction& I, VmValue
     else Raise(Value::Error("invalid operands"));
 }
 
+template<bool Inclusive>
 FEATHER_NOINLINE bool Vm::Dispatch::LessSlow(VmValue Left, VmValue Right) {
     Checked(Left);
     Checked(Right);
     if (!Left.IsNumeric() || !Right.IsNumeric()) Raise(Value::Error("invalid operands"));
-    return Left.NumericValue() < Right.NumericValue();
+    return Inclusive ? Left.NumericValue() <= Right.NumericValue() : Left.NumericValue() < Right.NumericValue();
 }
 
 FEATHER_NOINLINE void Vm::Dispatch::Observe(bool UnlimitedBudget) {
@@ -1896,6 +1910,7 @@ ResumeFrame:
         case Op::AddConst: Arithmetic<Op::AddConst>(I, Registers, Constants); break;
         case Op::SubConst: Arithmetic<Op::SubConst>(I, Registers, Constants); break;
         case Op::MulConst: Arithmetic<Op::MulConst>(I, Registers, Constants); break;
+        case Op::LessEqual: Registers[I.A] = VmValue::FromBool(Less<true>(Registers[I.BC.B], Registers[I.BC.C])); break;
         case Op::Less: Registers[I.A] = VmValue::FromBool(Less(Registers[I.BC.B], Registers[I.BC.C])); break;
         case Op::Equal: case Op::NotEqual: {
             const auto& Left = Checked(Registers[I.BC.B]);
