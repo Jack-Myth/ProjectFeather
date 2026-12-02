@@ -223,6 +223,7 @@ private:
     friend class VmDebugContext;
     friend class MessageValueArchive;
     friend struct ObjectShape;
+    friend struct NativeObjectLayout;
     friend class Value;
     explicit ScriptObject(Vm* Owner);
     ScriptObject(const ScriptObject&) = delete;
@@ -253,7 +254,7 @@ private:
         double Number;
     };
     class ArrayMethod;
-    void AppendArrayValue(VmValue Input) { Elements->push_back(Input); }
+    void AppendArrayValue(VmValue Input);
     std::optional<std::size_t> GetArrayIndex(double Key) const;
     std::optional<Value> GetArrayMethod(std::string_view Name) const;
     std::optional<VmValue> GetFieldValue(const LookupKey& Key) const;
@@ -264,7 +265,14 @@ private:
     std::uint32_t ClassIndex = 0;
     ObjectShape* Shape = nullptr;
     bool Marked = false;
-    VmValue InlineSlots[7];
+    bool Indexed = false;
+    // Arrays have no shaped fields. Their unused inline storage can expose a
+    // vector-independent data/length pair to native code.
+    struct ArrayStorageView { VmValue* Data; size_t Count; };
+    union {
+        VmValue InlineSlots[7]{};
+        ArrayStorageView ArrayView;
+    };
     std::span<VmValue> Slots{InlineSlots, 0};
     std::unique_ptr<VmValue[]> ExtraSlots;
     std::size_t SlotCapacity = std::size(InlineSlots);
@@ -525,12 +533,18 @@ private:
     std::string Message;
 };
 
+enum class JitMode { Off, Auto, Eager };
+struct VmLifetime;
+
 class FEATHER_API Vm final {
 public:
     explicit Vm(std::shared_ptr<Module> Program,
                 std::size_t MaxScriptObjects = std::numeric_limits<std::size_t>::max(),
                 std::size_t MaxInstructionsPerInvocation = std::numeric_limits<std::size_t>::max());
     ~Vm();
+    void SetJitMode(JitMode Mode);
+    JitMode GetJitMode() const;
+    std::size_t GetJitCompiledFunctionCount() const;
     Vm(const Vm&) = delete;
     Vm& operator=(const Vm&) = delete;
     Vm(Vm&&) = delete;
@@ -602,6 +616,7 @@ public:
     void ValidateOwnedValue(const Value& Input) const;
     std::uint32_t GetNativeCallDepth() const { return ActiveNativeCalls; }
 private:
+    friend struct RuntimeBridge;
     friend class RootHandle;
     friend class ByteBufferLibrary;
     friend class ScriptObject;
@@ -676,7 +691,7 @@ private:
     std::unordered_map<std::uint64_t, Value> HostRoots;
     std::vector<std::weak_ptr<NativeObject>> NativeRegistry;
     std::size_t NextNativeRegistrySweep = 0;
-    std::shared_ptr<int> Lifetime = std::make_shared<int>(0);
+    std::shared_ptr<VmLifetime> Lifetime;
     std::uint64_t NextRootToken = 1;
     std::uint32_t ActiveRuns = 0;
     friend FEATHER_API void RegisterModuleImport(Vm&, ModuleImportCallback);

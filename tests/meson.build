@@ -197,6 +197,19 @@ DelegateTestBytecode = custom_target('delegate-test-bytecode',
   command : [FeatherCompilerCli, '@INPUT@', '-o', '@OUTPUT@'], build_by_default : true)
 test('cli-delegate-bytecode', FeatherVmCli, args : [DelegateTestBytecode], depends : DelegateModuleBytecode)
 
+if JitEnabled
+  JitTests = executable('jit-tests', 'Jit.cpp', dependencies : FeatherDependency)
+  test('jit-equivalence', JitTests)
+  test('jit-workers-eager', FeatherVmCli, args : ['--jit=eager', ThreadArtifacts[0]],
+    depends : ThreadArtifacts + [ThreadsNativeModule, StdioNativeModule])
+  foreach Mode : ['off', 'auto', 'eager']
+    test('jit-source-' + Mode, FeatherCli, args : ['run', '--jit=' + Mode, ExceptionSource])
+    test('jit-bytecode-' + Mode, FeatherVmCli, args : ['--jit=' + Mode, ExceptionBytecode])
+    test('jit-import-' + Mode, FeatherCli,
+      args : ['run', '--jit=' + Mode, meson.current_source_dir() / 'fixtures/oop-main.fe'])
+  endforeach
+endif
+
 if AudioEnabled
   configure_file(input : 'fixtures/audio-test.wav', output : 'audio-test.wav', copy : true)
   configure_file(input : 'fixtures/audio-test.opus', output : 'audio-test.opus', copy : true)
@@ -217,6 +230,10 @@ if FfiEnabled
     command : [FeatherCompilerCli, '@INPUT@', '-o', '@OUTPUT@'])
   test('ffi-source', FeatherCli, args : ['run', FfiSource],
     workdir : meson.current_build_dir(), depends : [FfiFixture, TextNativeModule])
+  if JitEnabled
+    test('jit-ffi-eager', FeatherVmCli, args : ['--jit=eager', FfiBytecode],
+      workdir : meson.current_build_dir(), depends : [FfiFixture, TextNativeModule])
+  endif
   test('ffi-bytecode', FeatherVmCli, args : [FfiBytecode],
     workdir : meson.current_build_dir(), depends : [FfiFixture, TextNativeModule])
 endif

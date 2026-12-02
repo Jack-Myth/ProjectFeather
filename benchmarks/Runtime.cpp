@@ -41,7 +41,7 @@ public:
 };
 }
 
-int main() {
+int main(int ArgCount, char** Arguments) {
     try {
         auto Program = Compile(R"(
             import child;
@@ -114,6 +114,10 @@ int main() {
             }
         )");
         Vm Machine(Program.Program);
+        if (ArgCount == 2 && std::string_view(Arguments[1]) == "--jit=off") Machine.SetJitMode(JitMode::Off);
+        else if (ArgCount == 2 && std::string_view(Arguments[1]) == "--jit=auto") Machine.SetJitMode(JitMode::Auto);
+        else if (ArgCount == 2 && std::string_view(Arguments[1]) == "--jit=eager") Machine.SetJitMode(JitMode::Eager);
+        else if (ArgCount != 1) throw std::invalid_argument("usage: runtime-bench [--jit=off|auto|eager]");
         Program.LoadInto(Machine, "child");
         RegisterModuleImport(Machine, [&](std::string_view, std::string_view) { return Machine.GetModuleNamespace("child"); });
         if (Program.InitializeModule(Machine, "child").IsError() || Program.Initialize(Machine).IsError())

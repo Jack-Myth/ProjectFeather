@@ -22,6 +22,13 @@ inline std::uint8_t PrimitiveTypeMask(std::string_view Type) {
     return 0;
 }
 
+inline void ScriptObject::AppendArrayValue(VmValue Input) {
+    Elements->push_back(Input);
+#if FEATHER_ENABLE_JIT
+    ArrayView = {Elements->data(), Elements->size()};
+#endif
+}
+
 inline std::optional<std::size_t> ScriptObject::GetArrayIndex(double Key) const {
     // Ordered range checks reject NaN and infinity before the integer conversion.
     if (!(Key >= 0 && Key < static_cast<double>(static_cast<std::ptrdiff_t>(Elements->size())))) return {};
@@ -39,8 +46,14 @@ struct ObjectShape {
     std::unordered_map<ScriptObject::Key, ObjectShape*, ScriptObject::KeyHash, std::equal_to<>> Transitions;
 };
 
+namespace Jit { struct NativeFunction; }
 class FunctionObject;
 struct FunctionRuntime {
+#if FEATHER_ENABLE_JIT
+    mutable unsigned Heat = 0;
+    mutable bool CompileAttempted = false;
+    mutable const Jit::NativeFunction* Native = nullptr;
+#endif
     static std::unique_ptr<std::uint64_t[]> AnalyzeRegisters(const FunctionPrototype& Body);
     FunctionRuntime(const FunctionObject* Function, const FunctionPrototype& Body, bool Writes, bool Rooted)
         : Function(Function), Body(&Body), Code(Body.Code.data()), RegisterCount(Body.MaxRegisters),
@@ -221,6 +234,9 @@ private:
 };
 
 struct ExecutionState {
+#if FEATHER_ENABLE_CODEGEN
+    std::exception_ptr NativeException;
+#endif
     ExecutionState() { Values.reserve(512); }
     std::vector<VmValue> Values;
     std::vector<VmValue> CallArguments;

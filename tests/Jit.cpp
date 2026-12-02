@@ -1,0 +1,200 @@
+#include <Feather/Compiler.hpp>
+#include "../src/Codegen/Analysis.hpp"
+#include "../src/Codegen/RuntimeAbi.hpp"
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <iostream>
+
+using namespace Feather;
+
+namespace {
+void Require(bool Good, const char* Reason) {
+    if (!Good) throw std::runtime_error(Reason);
+}
+
+struct DebugTrace final : VmDebugController {
+    std::vector<size_t> Sites;
+    void OnSafePoint(const VmDebugContext& Context) override { Sites.push_back(Context.GetFrame(0, false).Pc); }
+    void OnError(const VmDebugContext&, const Value&, DebugErrorOrigin) override {}
+    void OnExecutionFinished(bool) override {}
+};
+
+void CheckModes(const CompiledProgram& Program) {
+    for (auto Mode : {JitMode::Off, JitMode::Auto, JitMode::Eager}) {
+        Vm Machine(Program.Program, 48);
+        Machine.SetJitMode(Mode);
+        Require(!Program.Initialize(Machine).IsError(), "initializer");
+        auto Run = [&](const char* Name, std::vector<Value> Args = {}) {
+            return Machine.Run(Program.Functions.at(Name), Args);
+        };
+        Require(Run("Loop").AsNumber() == 499500, "loop OSR");
+        Require((Machine.GetJitCompiledFunctionCount() != 0) == (Mode != JitMode::Off), "tier selection");
+        for (unsigned I = 0; I < 40; ++I) {
+            Require(Run("Fib", {Value::Number(9)}).AsNumber() == 34, "recursion");
+            Require(Run("Join", {Value::String("one"), Value::String("two")}).AsString() == "onetwo", "concatenation");
+            Require(Run("Join", {Value::Byte(2), Value::Number(3)}).AsNumber() == 5, "byte arithmetic");
+            Require(Run("Caught").AsString() == "boom", "handler");
+        }
+        Require(Run("Stress").AsNumber() == 512, "GC, array or field update");
+        Require(Machine.GetGcStatistics().CollectionCount > 0, "GC was never triggered");
+        auto Error = Value::Error("passed through");
+        Require(Run("Join", {Error, Value::Number(1)}).Equals(Error), "raised operand identity");
+        auto Uncaught = Run("Fail");
+        Require(Uncaught.IsError() && Machine.GetErrorLocation(Uncaught).has_value(), "missing fault source");
+    }
+}
+
+void CheckNumbers(const CompiledProgram& Program) {
+    Vm Off(Program.Program), Native(Program.Program);
+    Off.SetJitMode(JitMode::Off);
+    Native.SetJitMode(JitMode::Eager);
+    double Values[] = {-0., 0., -1., 3., INFINITY, -INFINITY, NAN};
+    for (double A : Values) for (double B : Values) {
+        for (auto Name : {"Divide", "Math", "Less", "Same", "Different", "Inclusive"}) {
+            const auto Id = Program.Functions.at(Name);
+            std::vector<Value> Args{Value::Number(A), Value::Number(B)};
+            auto Left = Off.Run(Id, Args), Right = Native.Run(Id, Args);
+            bool Same = Left.GetType() == ValueType::Number && Right.GetType() == ValueType::Number ?
+                std::bit_cast<uint64_t>(Left.AsNumber()) == std::bit_cast<uint64_t>(Right.AsNumber()) : Left.Equals(Right);
+            Require(Same, Name);
+        }
+    }
+}
+
+void CheckFusedInstructions() {
+    auto Module = std::make_shared<Feather::Module>();
+    auto AddFunction = [&](Builder Code) {
+        auto Body = std::make_shared<FunctionPrototype>();
+        Body->LocalCount = Body->ParameterCount = 2;
+        Body->Defaults.resize(2);
+        Body->MaxRegisters = 3;
+        Body->Code = std::move(Code).Finish();
+        return Module->AddFunction(Body);
+    };
+    Builder Minimum, Offset;
+    Minimum.ABC(Op::MinAssign, 0, 1);
+    Minimum.ABC(Op::Return, 0);
+    Offset.ABC(Op::GetIndexOffset, 2, 0, 1, UINT8_MAX); // signed offset -1
+    Offset.ABC(Op::Return, 2);
+    const auto Min = AddFunction(std::move(Minimum));
+    const auto Read = AddFunction(std::move(Offset));
+    for (auto Mode : {JitMode::Off, JitMode::Auto, JitMode::Eager}) {
+        Vm Machine(Module);
+        Machine.SetJitMode(Mode);
+        auto* Array = Machine.CreateArray();
+        Array->AppendArray(Value::Number(17));
+        auto Root = Machine.AddToRoot(Value::FromScript(Array));
+        for (unsigned I = 0; I < 36; ++I) {
+            Require(Machine.Run(Min, {Value::Number(4), Value::Number(-2)}).AsNumber() == -2, "numeric minimum");
+            Require(std::signbit(Machine.Run(Min, {Value::Number(-0.), Value::Number(0.)}).AsNumber()), "minimum signed zero");
+            Require(Machine.Run(Min, {Value::Number(1), Value::Number(NAN)}).AsNumber() == 1, "unordered minimum");
+            Require(Machine.Run(Read, {Root.Get(), Value::Number(1)}).AsNumber() == 17, "negative index offset");
+        }
+        Require(Machine.Run(Read, {Root.Get(), Value::Byte(1)}).AsNumber() == 17, "byte index offset");
+        Require(Machine.Run(Read, {Root.Get(), Value::Number(0)}).IsError(), "offset underflow");
+    }
+}
+
+void CheckStorage(const CompiledProgram& Program) {
+    for (auto Mode : {JitMode::Off, JitMode::Auto, JitMode::Eager}) {
+        Vm Machine(Program.Program);
+        Machine.SetJitMode(Mode);
+        const auto Read = Program.Functions.at("Read"), Write = Program.Functions.at("Write");
+        auto* Array = Machine.CreateArray();
+        auto Root = Machine.AddToRoot(Value::FromScript(Array));
+        for (unsigned I = 0; I < 128; ++I) {
+            Array->AppendArray(Value::Number(I));
+            auto Args = std::vector<Value>{Root.Get(), Value::Number(I)};
+            Require(Machine.Run(Read, Args).AsNumber() == I, "relocated array backing");
+            Args.push_back(Value::Number(I + 10));
+            Require(Machine.Run(Write, Args).AsNumber() == I + 10, "indexed overwrite");
+        }
+        Require(Array->RemoveArrayAt(0), "array shrink");
+        for (double Key : {-1., 0.5, 127., 1e150, double(INFINITY), double(NAN)}) {
+            Require(Machine.Run(Read, {Root.Get(), Value::Number(Key)}).IsError(), "invalid index accepted");
+        }
+        Require(Machine.Run(Read, {Root.Get(), Value::Number(-0.)}).AsNumber() == 11, "signed zero index");
+        auto* Object = Machine.CreateScriptObject();
+        auto Held = Machine.AddToRoot(Value::FromScript(Object));
+        auto Field = Program.Functions.at("Field");
+        for (unsigned I = 0; I < 96; ++I) {
+            Object->SetRaw(Value::String("n"), Value::Number(I));
+            Object->SetRaw(Value::String("k" + std::to_string(I)), Value::Number(I));
+            Require(Machine.Run(Field, {Held.Get()}).AsNumber() == I, "shape transition or dictionary");
+        }
+    }
+}
+
+void CheckDebugger(const CompiledProgram& Program) {
+    const auto Id = Program.Functions.at("Loop");
+    Vm Machine(Program.Program);
+    Machine.SetJitMode(JitMode::Eager);
+    Require(Machine.Run(Id).AsNumber() == 499500, "warm before attach");
+    auto Trace = std::make_shared<DebugTrace>();
+    Machine.SetDebugController(Trace);
+    Require(Machine.Run(Id).AsNumber() == 499500, "attached result");
+    auto Observed = std::move(Trace->Sites);
+    Machine.SetJitMode(JitMode::Off);
+    Machine.Run(Id);
+    Require(Observed.size() > 1000 && Trace->Sites == Observed, "debug tracing on warmed code");
+    Vm Budget(Program.Program, 1024, 12);
+    Budget.SetJitMode(JitMode::Eager);
+    try { Budget.Run(Id); }
+    catch (const std::runtime_error& Error) {
+        Require(std::string_view(Error.what()) == "VM instruction budget exceeded", "instruction limit");
+        return;
+    }
+    throw std::runtime_error("native execution bypassed instruction limit");
+}
+}
+
+int main() {
+    try {
+        const auto* Abi = FeatherGetRuntimeAbi();
+        Require(Abi->Version == 1 && Abi->StructSize == sizeof(*Abi) && Abi->ExecuteInstruction && Abi->Safepoint, "runtime ABI");
+        auto Program = Compile(R"(
+            def Loop() { var n = 0; var sum = 0; while (n < 1000) { sum = sum + n; n = n + 1; } return sum; }
+            def Fib(n) { if (n < 2) { return n; } return Fib(n - 1) + Fib(n - 2); }
+            def Join(a,b) { return a + b; }
+            def Divide(a,b) { return a / b; }
+            def Math(a,b) { return -(a * b - a) + b; }
+            def Less(a,b) { if (a < b) { return true; } return false; }
+            def Same(a,b) { return a == b; }
+            def Different(a,b) { if (a != b) { return true; } return false; }
+            def Inclusive(a,b) { return a <= b; }
+            def Read(a,k) { return a[k]; }
+            def Write(a,k,v) { a[k] = v; return a[k]; }
+            def Field(a) { return a.n; }
+            def Fail() { throw Error("boom"); }
+            def Caught() { try { Fail(); } catch (e) { return e.message; } return ""; }
+            class Box { var count: number = 0; }
+            def Stress() {
+                var box = Box();
+                var a = array();
+                a.Add(box);
+                var i = 0;
+                while (i < 512) {
+                    var garbage = object();
+                    garbage.n = i;
+                    box.count = box.count + 1;
+                    a[0] = box;
+                    i = i + 1;
+                }
+                return a[0].count;
+            }
+        )");
+        auto& Body = *Program.Program->Constants[Program.Functions.at("Loop")].Function;
+        Codegen::Analysis Info(Body);
+        Require(Info.Sites.front().Leader && std::ranges::any_of(Info.Sites, [](auto& S){ return S.BackEdge; }), "loop analysis");
+        CheckModes(Program);
+        CheckNumbers(Program);
+        CheckStorage(Program);
+        CheckFusedInstructions();
+        CheckDebugger(Program);
+        return 0;
+    } catch (const std::exception& Error) {
+        std::cerr << Error.what() << '\n';
+        return 1;
+    }
+}

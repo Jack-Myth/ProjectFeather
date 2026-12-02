@@ -26,7 +26,7 @@ ModuleLoader::ModuleLoader(Vm& Machine, const std::filesystem::path& EntryPath,
                            const CompiledProgram* EntryProgram, std::size_t ObjectLimit)
     : Machine(Machine), RootPath(std::filesystem::canonical(EntryPath)),
       RootDirectory(RootPath.parent_path()), Kind(Kind), Native(Native),
-      EntryProgram(EntryProgram), ObjectLimit(ObjectLimit) {
+      EntryProgram(EntryProgram), ObjectLimit(ObjectLimit), WorkerJitMode(Machine.GetJitMode()) {
     Machine.SetModulePaths({PathText(DefaultModulePath())});
 }
 
@@ -35,6 +35,7 @@ void ModuleLoader::RunWorker(std::vector<std::string> Paths, NativeModuleGuid Ow
     if (!EntryProgram) throw std::logic_error("host has no entry program for a worker VM");
     auto WorkerNative = Native.Fork();
     Vm WorkerVm(EntryProgram->Program, ObjectLimit);
+    WorkerVm.SetJitMode(WorkerJitMode);
     auto Loader = std::make_shared<ModuleLoader>(WorkerVm, RootPath, Kind, WorkerNative,
                                                  EntryProgram, ObjectLimit);
     NativeExecutionGuard Guard{*Loader, WorkerNative};

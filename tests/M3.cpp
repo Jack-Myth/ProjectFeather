@@ -299,7 +299,7 @@ void CollectionPendingAtThreshold() {
     Check(Machine.GetGcStatistics().ScriptObjectCount == 1,
           "full live heap lost its pending collection when the threshold was recomputed");
 }
-void CollectionAfterWindowReuse() {
+void CollectionAfterWindowReuse(JitMode Mode) {
     auto Source = Compile("def fresh() { return object(); }");
     auto Ignore = std::make_shared<FunctionPrototype>();
     Ignore->ParameterCount = Ignore->LocalCount = 1;
@@ -324,6 +324,7 @@ void CollectionAfterWindowReuse() {
     Caller->Code = std::move(Calls).Finish();
     auto Id = Source.Program->AddFunction(Caller);
     Vm Machine(Source.Program, 1);
+    Machine.SetJitMode(Mode);
     Check(Machine.Run(Id).IsScriptObject() && Machine.GetGcStatistics().TotalCollectedScriptObjects == 1,
           "retired argument survived collection in a reused register window");
 }
@@ -344,7 +345,7 @@ void NativeCollectionDeferral() {
           Statistics.ScriptObjectCount == 1,
           "native allocations were not collected at the next safe point");
 }
-void SparseRegisterRoots() {
+void SparseRegisterRoots(JitMode Mode) {
     auto ModuleValue = std::make_shared<Module>();
     auto Body = std::make_shared<FunctionPrototype>();
     Builder Code;
@@ -357,6 +358,7 @@ void SparseRegisterRoots() {
     Body->Code = std::move(Code).Finish();
     auto Entry = ModuleValue->AddFunction(Body);
     Vm Machine(ModuleValue, 14);
+    Machine.SetJitMode(Mode);
     Machine.SetGlobal("allocate", Value::FromObject(std::make_shared<AllocateDuringCall>(Machine)));
     auto Result = Machine.Run(Entry);
     Machine.ValidateOwnedValue(Result);
@@ -382,8 +384,12 @@ void FatalAllocationPath() {
 int main() {
     try {
         CyclesAndRoots(); NativeVisibilityAndBoundaries(); GlobalRoots();
-        AutomaticCollection(); CollectionPendingAtThreshold(); CollectionAfterWindowReuse(); NativeCollectionDeferral();
-        SparseRegisterRoots(); FatalAllocationPath(); NativeRegistryChurn(); BoxedValues(); ShortStringReuse();
+        AutomaticCollection(); CollectionPendingAtThreshold(); NativeCollectionDeferral();
+        CollectionAfterWindowReuse(JitMode::Off); SparseRegisterRoots(JitMode::Off);
+#if FEATHER_ENABLE_JIT
+        CollectionAfterWindowReuse(JitMode::Eager); SparseRegisterRoots(JitMode::Eager);
+#endif
+        FatalAllocationPath(); NativeRegistryChurn(); BoxedValues(); ShortStringReuse();
         std::cout << "M3 tests passed\n";
         return 0;
     } catch (const std::exception& Failure) {

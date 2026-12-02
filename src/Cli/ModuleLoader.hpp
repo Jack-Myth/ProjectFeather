@@ -39,6 +39,7 @@ private:
     NativeModules& Native;
     const CompiledProgram* EntryProgram;
     std::size_t ObjectLimit;
+    const JitMode WorkerJitMode;
     std::unordered_map<std::string, CompiledProgram> Cache;
     std::unordered_map<std::string, std::filesystem::path> PathsById;
     NativeModuleGuid WorkerOwner{};

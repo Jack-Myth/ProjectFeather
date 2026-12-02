@@ -51,6 +51,34 @@ FeatherSources = files(
   'src/Embed/Import.cpp',
 )
 
+if get_option('aot').enabled()
+  error('LLVM AOT compilation requires Phase 2')
+endif
+JitEnabled = get_option('jit').require(host_machine.cpu_family() == 'x86_64',
+  error_message : 'The AsmJit backend requires x86-64').allowed()
+CodegenEnabled = JitEnabled or get_option('aot').enabled()
+if CodegenEnabled
+  add_project_arguments('-DFEATHER_ENABLE_CODEGEN=1', language : 'cpp')
+  FeatherSources += files('src/Codegen/Analysis.cpp', 'src/Codegen/RuntimeAbi.cpp')
+endif
+JitLibraries = []
+JitIncludes = []
+JitArguments = []
+if JitEnabled
+  CMake = import('cmake')
+  AsmOptions = CMake.subproject_options()
+  AsmOptions.add_cmake_defines({'ASMJIT_STATIC': true, 'ASMJIT_NO_AARCH64': true,
+    'ASMJIT_NO_COMPILER': true, 'ASMJIT_NO_BUILDER': true, 'ASMJIT_NO_NATVIS': true,
+    'ASMJIT_NO_INSTALL': true, 'ASMJIT_NO_CUSTOM_FLAGS': true, 'CMAKE_POLICY_DEFAULT_CMP0156': 'NEW'})
+  AsmProject = CMake.subproject('asmjit', options : AsmOptions)
+  JitLibraries += AsmProject.target('asmjit')
+  JitIncludes += AsmProject.include_directories('asmjit')
+  JitArguments += ['-DASMJIT_STATIC', '-DASMJIT_NO_AARCH64', '-DASMJIT_NO_COMPILER',
+    '-DASMJIT_NO_BUILDER', '-DASMJIT_NO_UJIT']
+  add_project_arguments('-DFEATHER_ENABLE_JIT=1', language : 'cpp')
+  FeatherSources += files('src/Jit/JitEngine.cpp', 'src/Jit/X64/AsmJitBackend.cpp')
+endif
+
 if FfiEnabled
   FeatherSources += files('modules/ffi/Ffi.cpp', 'modules/ffi/Utilities.cpp')
 endif
@@ -69,7 +97,9 @@ endif
 FeatherRuntime = static_library(
   'feather-runtime',
   FeatherSources,
-  include_directories : include_directories('include'),
+  link_whole : JitLibraries,
+  cpp_args : JitArguments,
+  include_directories : [include_directories('include')] + JitIncludes,
   dependencies : FfiDependencies,
   pic : true,
   install : true,

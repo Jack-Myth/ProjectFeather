@@ -24,8 +24,14 @@ CompiledProgram CompileSourceFile(const std::filesystem::path& SourcePath, std::
 CompiledProgram LoadSourceProgram(const std::filesystem::path& SourcePath);
 #endif
 enum class ModuleFileKind { Source, Bytecode };
+inline JitMode ParseJitMode(const std::filesystem::path& Option) {
+    if (Option == "--jit=off") return JitMode::Off;
+    if (Option == "--jit=auto") return JitMode::Auto;
+    if (Option == "--jit=eager") return JitMode::Eager;
+    throw std::invalid_argument("expected --jit=off, --jit=auto or --jit=eager");
+}
 int RunProgram(const CompiledProgram& Program, const std::filesystem::path& EntryPath,
                ModuleFileKind Kind,
-               std::shared_ptr<VmDebugController> DebugController = {});
+               std::shared_ptr<VmDebugController> DebugController = {}, std::optional<JitMode> Mode = {});
 
 } // namespace Feather::Cli

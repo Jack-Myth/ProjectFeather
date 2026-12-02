@@ -7,6 +7,13 @@
 #include <Feather/Runtime.hpp>
 #include <Feather/Utf8.hpp>
 #include "Internal.hpp"
+#include "../Codegen/RuntimeAbi.hpp"
+#if FEATHER_ENABLE_CODEGEN
+#include "../Codegen/RuntimeBridge.hpp"
+#endif
+#if FEATHER_ENABLE_JIT
+#include "../Jit/JitEngine.hpp"
+#endif
 #include "LocalReference.hpp"
 #include "../Bytecode/Instruction.hpp"
 
@@ -19,6 +26,12 @@
 #include <utility>
 
 namespace Feather {
+struct VmLifetime {
+    int RootAnchor = 0;
+#if FEATHER_ENABLE_JIT
+    Jit::Engine Jit;
+#endif
+};
 // Analyze verified code. Parameters are also the only locals the debugger can
 // inspect in a qualifying frame. A set bit means the physical slot holds the
 // bytecode value. A clear bit represents null regardless of the reused storage.
@@ -554,7 +567,7 @@ public:
         }
     private:
         Vm& Machine;
-        std::weak_ptr<int> Lifetime;
+        std::weak_ptr<void> Lifetime;
         Operation Action;
     };
 
@@ -588,14 +601,14 @@ public:
         auto Found = std::find_if(Elements.begin(), Elements.end(),
             [&](VmValue Entry) { return Entry.Equals(Input); });
         if (Found == Elements.end()) return Value::Bool(false);
-        Elements.erase(Found);
+        Receiver.RemoveArrayAt(static_cast<size_t>(Found - Elements.begin()));
         return Value::Bool(true);
     }
 
 private:
     Value Receiver;
     Vm* Machine;
-    std::weak_ptr<int> Lifetime;
+    std::weak_ptr<void> Lifetime;
     Operation Action;
 };
 
@@ -741,6 +754,31 @@ Value Vm::ExportValue(VmValue Input) {
 
 Vm::~Vm() = default;
 
+void Vm::SetJitMode(JitMode Mode) {
+    if (ActiveRuns || ActiveNativeCalls) throw std::logic_error("change JIT mode while the VM is idle");
+#if FEATHER_ENABLE_JIT
+    Lifetime->Jit.Mode = Mode;
+#else
+    if (Mode != JitMode::Off) throw std::invalid_argument("JIT support is disabled in this build");
+#endif
+}
+
+JitMode Vm::GetJitMode() const {
+#if FEATHER_ENABLE_JIT
+    return Lifetime->Jit.Mode;
+#else
+    return JitMode::Off;
+#endif
+}
+
+size_t Vm::GetJitCompiledFunctionCount() const {
+#if FEATHER_ENABLE_JIT
+    return Lifetime->Jit.Count();
+#else
+    return 0;
+#endif
+}
+
 void Vm::SetDebugController(std::shared_ptr<VmDebugController> Input) {
     if (ActiveRuns != 0 || ActiveNativeCalls != 0)
         throw std::logic_error("debug controller can only be replaced while the VM is idle");
@@ -882,7 +920,7 @@ Value VmDebugContext::SetProperty(const Value& Target, const Value& Key, Value I
 
 Vm::Vm(std::shared_ptr<Module> Input, std::size_t MaxScriptObjects,
        std::size_t MaxInstructionsPerInvocation)
-    : ScriptObjectLimit(MaxScriptObjects), InstructionLimit(MaxInstructionsPerInvocation) {
+    : Lifetime(std::make_shared<VmLifetime>()), ScriptObjectLimit(MaxScriptObjects), InstructionLimit(MaxInstructionsPerInvocation) {
     if (!Input) throw std::invalid_argument("null module");
     if (ScriptObjectLimit == 0) throw std::invalid_argument("ScriptObject limit must be positive");
     if (InstructionLimit == 0) throw std::invalid_argument("instruction limit must be positive");
@@ -1030,6 +1068,10 @@ ScriptObject* Vm::CreateArray() {
     auto* Result = AllocateScriptObject();
     Result->Shape = nullptr;
     Result->Elements = std::move(Elements);
+#if FEATHER_ENABLE_JIT
+    Result->Indexed = true;
+    Result->ArrayView = {nullptr, 0};
+#endif
     return Result;
 }
 bool Vm::OwnsScript(const Value& Input) const {
@@ -1106,7 +1148,7 @@ RootHandle Vm::AddToRoot(Value Input) {
     if (NextRootToken == 0) throw std::overflow_error("RootHandle token space exhausted");
     auto Token = NextRootToken++;
     HostRoots.emplace(Token, std::move(Input));
-    return RootHandle(this, Lifetime, Token);
+    return RootHandle(this, std::shared_ptr<int>(Lifetime, &Lifetime->RootAnchor), Token);
 }
 void Vm::RemoveFromRoot(std::uint64_t Token) {
     if (HostRoots.erase(Token) != 1) throw std::logic_error("RootHandle already released");
@@ -1472,7 +1514,8 @@ struct Vm::Dispatch {
     void ReturnSlow(Frame& Finished, VmValue Result);
     Value FinishRun(Frame& Finished, VmValue Result, bool OuterRun);
     void Observe(bool UnlimitedBudget);
-    Value Run(bool OuterRun);
+    template<bool SingleStep = false, bool UseNative = false>
+    Value Run(bool OuterRun, FeatherStepResult* Step = nullptr);
 };
 
 void Vm::Dispatch::SyncFrame() {
@@ -1576,6 +1619,9 @@ void Vm::Dispatch::RememberLocalCast(FunctionRuntime::ShapeSite& Site, const std
     auto& Accepted = Shapes[Site.Index];
     std::move_backward(Accepted.begin(), Accepted.end() - 1, Accepted.end());
     Accepted.front() = Object.Shape;
+#if FEATHER_ENABLE_JIT
+    Site.Shape = Object.Shape;
+#endif
 }
 
 FEATHER_NOINLINE VmValue* Vm::Dispatch::ResolveGlobal(unsigned Name) {
@@ -2011,17 +2057,60 @@ void Vm::Dispatch::Invoke(const Instruction& I, VmValue Callable, std::size_t Ba
     }
 }
 
-Value Vm::Dispatch::Run(bool OuterRun) {
+template<bool SingleStep, bool UseNative>
+Value Vm::Dispatch::Run(bool OuterRun, FeatherStepResult* Step) {
+    bool Stepped = false;
     const bool UnlimitedBudget = Machine.InstructionsRemaining == std::numeric_limits<std::size_t>::max();
     const bool ObserveDispatch = !UnlimitedBudget || (Machine.DebugController && Machine.DebugCallbackSuppression == 0);
+#if FEATHER_ENABLE_JIT
+    const auto* Abi = UseNative ? FeatherGetRuntimeAbi() : nullptr;
+#endif
 ResumeFrame:
+    if constexpr (SingleStep) {
+        if (Stepped) {
+            *Step = {static_cast<uint32_t>(ResumeIp - Context->Code), FeatherContinue, 0};
+            return {};
+        }
+        Stepped = true;
+    }
     const auto* Ip = ResumeIp;
+#if FEATHER_ENABLE_JIT
+    auto* Native = UseNative ? Context->Native : nullptr;
+    if (UseNative && !Native && Ip == Context->Code) {
+        Fetched = Ip;
+        Native = Machine.Lifetime->Jit.Warm(*Context, &Machine.CollectionPending);
+    }
+#endif
     auto* const Registers = R;
     const auto* Constants = Context->Constants;
     const auto& Runtime = *Context;
     for (;;) {
         Fetched = Ip;
         if (Machine.CollectionPending | ObserveDispatch) Observe(UnlimitedBudget);
+#if FEATHER_ENABLE_JIT
+        VmValue NativeResult;
+        bool Returning = false;
+        if (Native && !Machine.CollectionPending) {
+            const auto Exit = Native->Entries[Ip - Context->Code](Registers, &NativeResult);
+            Returning = (Exit & Jit::NativeReturn) != 0;
+            const auto Pc = Exit & ~Jit::NativeReturn;
+            Fetched = Ip = Context->Code + Pc;
+            Current->SavedIp = Ip + 1;
+            // Calls and returns use the common frame trampoline. All other
+            // exits execute exactly one cold instruction through the C ABI.
+            const auto OpCode = Ip->Code;
+            if (OpCode != Op::Call && OpCode != Op::CallGlobal && OpCode != Op::CallMethod &&
+                OpCode != Op::Return && OpCode != Op::ReturnNull) {
+                FeatherStepResult Next;
+                RuntimeBridge::Helper(*Abi, OpCode)(&Machine, &Execution, Current, Pc, &Next);
+                if (Next.Status == FeatherFault)
+                    std::rethrow_exception(std::exchange(Execution.NativeException, {}));
+                SyncFrame();
+                ResumeIp = Context->Code + Next.NextPc;
+                goto ResumeFrame;
+            }
+        }
+#endif
         const auto& I = *Ip++;
         const auto Instruction = I.Code;
 #ifdef FEATHER_TYPE_CONTRACTS
@@ -2150,7 +2239,11 @@ ResumeFrame:
         }
         case Op::ReturnNull:
         case Op::Return: {
-            auto Returned = Instruction == Op::ReturnNull ? VmValue::Null() : Registers[I.A];
+            auto Returned =
+#if FEATHER_ENABLE_JIT
+                Returning ? NativeResult :
+#endif
+                Instruction == Op::ReturnNull ? VmValue::Null() : Registers[I.A];
             if (Returned.IsRaised()) {
                 Raise(Returned, DebugErrorOrigin::FunctionReturn);
             }
@@ -2163,6 +2256,11 @@ ResumeFrame:
             auto& Finished = *Current;
             Frames.Pop();
             if (Frames.empty()) {
+                if constexpr (SingleStep) {
+                    if (Finished.Flags & Frame::SlowReturnMask) ReleaseExtras(Finished, 1);
+                    *Step = {0, FeatherReturned, Returned.Bits};
+                    return {};
+                }
                 return FinishRun(Finished, Returned, OuterRun);
             }
             SyncFrame();
@@ -2255,8 +2353,50 @@ ResumeFrame:
         }
         default: Rare(I); break;
         }
+        if constexpr (SingleStep) {
+            ResumeIp = Ip;
+            goto ResumeFrame;
+        }
+#if FEATHER_ENABLE_JIT
+        if (UseNative && !Native && Ip <= Fetched) Native = Machine.Lifetime->Jit.Warm(Runtime, &Machine.CollectionPending);
+#endif
     }
 }
+
+#if FEATHER_ENABLE_CODEGEN
+uint32_t RuntimeBridge::Safepoint(Vm& Machine, ExecutionState&, Frame& Frame, uint32_t Pc) {
+    Frame.SavedIp = Frame.Runtime->Code + Pc + 1;
+    Machine.MaybeCollectGarbage();
+    return FeatherContinue;
+}
+
+void RuntimeBridge::Step(Vm& Machine, ExecutionState& Execution, Frame& Frame, uint32_t Pc,
+                         FeatherStepResult& Result, Operation Action) {
+    Frame.SavedIp = Frame.Runtime->Code + Pc + 1;
+    Vm::Dispatch D{Machine, Execution, Execution.Frames, Execution.Values, Execution.CallArguments};
+    D.SyncFrame();
+    D.Fetched = Frame.SavedIp - 1;
+    if (Action == Operation::Step || Machine.DebugController ||
+        Machine.InstructionsRemaining != std::numeric_limits<size_t>::max()
+#ifdef FEATHER_TYPE_CONTRACTS
+        || (Pc == 0 && !Frame.Runtime->Body->ParameterTypes.empty())
+#endif
+    ) {
+        D.ResumeIp = D.Fetched;
+        D.Run<true>(false, &Result);
+        return;
+    }
+    Machine.MaybeCollectGarbage();
+    const auto& I = *D.Fetched;
+    if (Action == Operation::Rare) D.Rare(I);
+    else if (Action == Operation::Member) D.MemberSlow(I);
+    else {
+        const bool Immediate = I.Code == Op::AddConst || I.Code == Op::SubConst || I.Code == Op::MulConst;
+        D.ArithmeticSlow(I, D.R[I.BC.B], Immediate ? D.Context->Constants[I.BC.C] : D.R[I.BC.C]);
+    }
+    Result = {static_cast<uint32_t>(D.ResumeIp - D.Context->Code), FeatherContinue, 0};
+}
+#endif
 
 Value Vm::Execute(ExecutionState& Execution) {
     if (ActiveRuns == 0) {
@@ -2289,6 +2429,11 @@ Value Vm::Execute(ExecutionState& Execution) {
     try {
         for (;;) {
             try {
+#if FEATHER_ENABLE_JIT
+                if (!DebugController && InstructionsRemaining == std::numeric_limits<size_t>::max() &&
+                    Lifetime->Jit.Mode != JitMode::Off)
+                    return D.Run<false, true>(OuterRun);
+#endif
                 return D.Run(OuterRun);
             } catch (ScriptFault& Fault) {
                 CallArguments.clear();

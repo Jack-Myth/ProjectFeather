@@ -30,13 +30,14 @@ void CheckResult(const Value& Result, const char* Stage, const Vm& Machine) {
 } // namespace
 
 int RunProgram(const CompiledProgram& Program, const std::filesystem::path& EntryPath,
-               ModuleFileKind Kind, std::shared_ptr<VmDebugController> DebugController) {
+               ModuleFileKind Kind, std::shared_ptr<VmDebugController> DebugController, std::optional<JitMode> Mode) {
     if (Program.UsesQuickOperators)
         throw std::runtime_error("quick operators require host-provided __quick_operator_ functions");
     constexpr std::size_t MaxCliScriptObjects = 100'000;
     // constexpr std::size_t MaxCliInstructions = 10'000'000;
     NativeModules Native(std::cin, std::cout);
     Vm Machine(Program.Program, MaxCliScriptObjects);
+    if (Mode) Machine.SetJitMode(*Mode);
     Machine.SetDebugController(DebugController);
     auto Loader = std::make_shared<ModuleLoader>(Machine, EntryPath, Kind, Native,
                                                  &Program, MaxCliScriptObjects);
