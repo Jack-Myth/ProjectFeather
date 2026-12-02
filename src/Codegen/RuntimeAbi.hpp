@@ -52,6 +52,7 @@ typedef struct FeatherRuntimeAbi {
     uint32_t (*NewArray)(FeatherVm*, FeatherExecution*, FeatherFrame*, uint32_t Pc, uint32_t Destination);
 #ifdef FEATHER_ENABLE_AOT
     const FeatherObjectOffsets* ObjectOffsets;
+    // Read-only lookup. Never allocates, collects, or enters a frame.
     const void* (*LeafTarget)(const FeatherFrame*, uint64_t Callable, uint32_t Arity);
 #endif
 } FeatherRuntimeAbi;

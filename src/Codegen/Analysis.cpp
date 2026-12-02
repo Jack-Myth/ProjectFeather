@@ -4,6 +4,100 @@
 #include <bit>
 
 namespace Feather::Codegen {
+bool ReplayableLeaf(const FunctionPrototype& Body, const Module& Owner) {
+    // A guard miss can replay the call. After a visible store only infallible clears
+    // and a void return are permitted.
+    const auto& Code = Body.Code;
+    if (Code.empty() || Code.size() > 32 || Body.MaxRegisters > LeafRegisterLimit ||
+        !Body.Handlers.empty() || (Code.back().Code != Op::Return && Code.back().Code != Op::ReturnNull)) return false;
+    bool Committed = false;
+    for (size_t N = 0; N + 1 < Code.size(); ++N) {
+        const auto& I = Code[N];
+        if (Committed && I.Code != Op::Clear) return false;
+        switch (I.Code) {
+        case Op::LoadConst: {
+            auto Kind = Owner.Constants[I.Bx].Type;
+            if (Kind != Constant::Kind::Number && Kind != Constant::Kind::Byte) return false;
+            break;
+        }
+        case Op::SetField: case Op::SetIndex:
+            if (Code.back().Code != Op::ReturnNull) return false;
+            Committed = true;
+            break;
+        case Op::CheckType: case Op::GetField: case Op::GetIndex: case Op::GetIndexOffset: case Op::Clear:
+        case Op::Move: case Op::LoadBool: case Op::LoadNull:
+        case Op::Add: case Op::Sub: case Op::Mul: case Op::Div: case Op::Negate:
+        case Op::AddConst: case Op::SubConst: case Op::MulConst:
+        case Op::Less: case Op::LessEqual: case Op::Equal: case Op::NotEqual: break;
+        default: return false;
+        }
+    }
+    return true;
+}
+
+namespace {
+// All definitions in this subset preserve the numeric representation. A
+// conditional branch can end the trace, but control cannot enter its interior.
+bool RegionOpcode(Op Code) {
+    switch (Code) {
+    case Op::Add: case Op::Sub: case Op::Mul: case Op::Div:
+    case Op::AddConst: case Op::SubConst: case Op::MulConst: case Op::Move:
+    case Op::BranchLess: case Op::BranchLessConst: case Op::IncrementBranchLessConst:
+        return true;
+    default: return false;
+    }
+}
+
+void FindNumericRegions(Analysis& Info, const FunctionPrototype& Body) {
+    std::vector<unsigned> Heat(Body.MaxRegisters);
+    for (uint32_t Pc = 0; Pc < Body.Code.size();) {
+        if (!RegionOpcode(Body.Code[Pc].Code)) { ++Pc; continue; }
+        NumericRegion Region{Pc, Pc, {}, {}};
+        struct Use { unsigned Slot, Count; bool LiveIn, Written; };
+        std::vector<Use> Uses;
+        auto Touch = [&](unsigned Slot, bool Write) {
+            auto It = std::ranges::find(Uses, Slot, &Use::Slot);
+            if (It == Uses.end()) {
+                Uses.push_back({Slot, 1, !Write, Write});
+                if (!Write) Region.Inputs.push_back(Slot);
+            } else {
+                ++It->Count;
+                It->Written |= Write;
+            }
+        };
+        do {
+            const auto& I = Body.Code[Pc];
+            const auto& D = Bytecode::Describe(I.Code);
+            if (D.A == Bytecode::Role::Register || I.Code == Op::IncrementBranchLessConst) Touch(I.A, false);
+            if (D.B == Bytecode::Role::Register) Touch(I.BC.B, false);
+            if (D.C == Bytecode::Role::Register) Touch(I.BC.C, false);
+            if (D.A == Bytecode::Role::Destination) Touch(I.A, true);
+            ++Pc;
+            if (D.Control != Bytecode::Flow::Next) break;
+        } while (Pc < Body.Code.size() && Pc - Region.Begin < 32 &&
+                 !Info.Sites[Pc].Leader && RegionOpcode(Body.Code[Pc].Code));
+        Region.End = Pc;
+        if (Pc - Region.Begin < 2 || std::all_of(Body.Code.begin() + Region.Begin, Body.Code.begin() + Pc,
+            [](const Instruction& I) { return I.Code == Op::Move; })) continue;
+        // A lone field temporary is overwritten by the next heap read. Favor
+        // connected arithmetic uses that can amortize entry and exit copies.
+        for (auto& Use : Uses) Heat[Use.Slot] += Use.Count * (Info.Sites[Pc - 1].BackEdge ? 8u : 1u);
+        std::stable_sort(Uses.begin(), Uses.end(), [](auto& A, auto& B) { return A.Count > B.Count; });
+        for (auto& Use : Uses) {
+            if (Region.Residents.size() == 3) break;
+            Region.Residents.push_back({Use.Slot, Use.LiveIn, Use.Written});
+        }
+        Info.NumericRegions.push_back(std::move(Region));
+    }
+    for (unsigned N = 0; N < 4 && !Heat.empty(); ++N) {
+        auto Hottest = std::ranges::max_element(Heat);
+        if (*Hottest < 2) break;
+        Info.HotRegisters.push_back(static_cast<unsigned>(Hottest - Heat.begin()));
+        *Hottest = 0;
+    }
+}
+}
+
 void RegisterUsage::Include(uint32_t BeginPc, uint32_t EndPc) {
     First = std::min(First, BeginPc);
     Last = std::max(Last, EndPc);
@@ -71,6 +165,7 @@ Analysis::Analysis(const FunctionPrototype& Function)
             Window(Base, Base + Count);
         }
     }
+    FindNumericRegions(*this, Function);
     if (Windows.empty()) return;
     for (uint32_t N = 2; N < Windows.size(); ++N)
         Windows[N].Include(Windows[N / 2].First, Windows[N / 2].Last);

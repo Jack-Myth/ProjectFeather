@@ -49,7 +49,11 @@ struct ObjectShape {
     std::unordered_map<ScriptObject::Key, ObjectShape*, ScriptObject::KeyHash, std::equal_to<>> Transitions;
 };
 
-namespace Jit { struct NativeFunction; }
+namespace Jit {
+struct NativeFunction;
+struct Activation;
+using NativeEntry = uint32_t (*)(VmValue* Registers, Activation* State);
+}
 class FunctionObject;
 struct FunctionRuntime {
 #if FEATHER_ENABLE_AOT
@@ -112,6 +116,9 @@ struct FunctionRuntime {
     mutable std::vector<std::array<const ObjectShape*, 4>> CastShapes;
     mutable std::vector<Method> MethodCache;
     mutable std::vector<VmValue*> GlobalCache;
+#if FEATHER_ENABLE_JIT
+    mutable Jit::NativeEntry LeafEntry = nullptr;
+#endif
 };
 
 class FunctionObject : public NativeObject {
@@ -214,6 +221,7 @@ struct Frame {
 // keep bounded buffer capacity at their depth for the next script call.
 class FrameStack {
 public:
+    static constexpr size_t Limit = 1024;
     FrameStack() = default;
     FrameStack(const FrameStack&) = delete;
     FrameStack& operator=(const FrameStack&) = delete;

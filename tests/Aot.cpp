@@ -55,6 +55,8 @@ void Test(const std::filesystem::path& File) {
                 std::bit_cast<uint64_t>(B.AsNumber()), Name);
         else Check(A.Equals(B), Name);
     };
+    Compare("Recover", {Value::Number(2)});
+    Compare("Recover", {Value::Number(NAN)});
     Compare("Loop");
     Check(Entries > 0, "AOT entry never executed");
     Compare("Fib", {Value::Number(10)});

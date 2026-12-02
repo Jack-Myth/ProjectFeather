@@ -13,6 +13,7 @@ const NativeFunction* Engine::Warm(const FunctionRuntime& Runtime, const bool* C
             Functions.push_back(std::move(Compiled));
             CodeBytes += Functions.back()->Bytes;
             Runtime.Native = Functions.back().get();
+            Runtime.LeafEntry = Runtime.Native->Leaf;
         }
     } catch (const std::bad_alloc&) {
         // Compilation is optional. The bytecode and any warmed ICs remain usable.

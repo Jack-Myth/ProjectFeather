@@ -1,5 +1,6 @@
 #include <Feather/Compiler.hpp>
 #include "../src/Codegen/Analysis.hpp"
+#include "../src/Jit/Backend.hpp"
 #include "../src/Codegen/RuntimeAbi.hpp"
 #include <algorithm>
 #include <bit>
@@ -59,6 +60,103 @@ void CheckNumbers(const CompiledProgram& Program) {
                 std::bit_cast<uint64_t>(Left.AsNumber()) == std::bit_cast<uint64_t>(Right.AsNumber()) : Left.Equals(Right);
             Require(Same, Name);
         }
+    }
+}
+
+void CheckLeafCalls(const CompiledProgram& Program) {
+    Vm Machine(Program.Program);
+    Machine.SetJitMode(JitMode::Eager);
+    Require(!Program.Initialize(Machine).IsError(), "leaf call initializer");
+    auto Run = [&](const char* Name, std::vector<Value> Args) {
+        return Machine.Run(Program.Functions.at(Name), Args);
+    };
+    auto Pair = Machine.GetGlobal("Pair");
+    for (unsigned N = 0; N < 3; ++N) {
+        Require(Run("ApplyGlobal", {}).AsNumber() == 27, "global call arguments");
+        Require(Run("ApplyValue", {Pair}).AsNumber() == 27, "dynamic call arguments");
+        Require(Run("ApplyField", {Pair}).AsNumber() == 27, "callable field omits self");
+        Require(Run("ApplyMethod", {}).AsNumber() == 32, "method prepends self");
+    }
+    Machine.SetGlobal("Pair", Machine.GetGlobal("WithDefault"));
+    Require(Run("ApplyGlobal", {}).AsNumber() == 34, "rebound target and default argument");
+    Vm Reference(Program.Program);
+    Reference.SetJitMode(JitMode::Off);
+    auto Recover = Program.Functions.at("Recover");
+    for (auto D : {0., 2., 3., double(NAN)}) {
+        auto Args = std::vector<Value>{Value::Number(D)};
+        auto Expected = Reference.Run(Recover, Args);
+        Require(std::bit_cast<uint64_t>(Expected.AsNumber()) ==
+                std::bit_cast<uint64_t>(Machine.Run(Recover, Args).AsNumber()), "resident values on division exit");
+    }
+}
+
+void CheckNativeExit() {
+    // Test the machine-code boundary directly. A VM-only result assertion
+    // would also pass if every instruction simply took its cold exit.
+    auto Owner = std::make_shared<Module>();
+    auto Body = std::make_shared<FunctionPrototype>();
+    Body->MaxRegisters = Body->LocalCount = Body->ParameterCount = 3;
+    Body->Defaults.resize(3);
+    Builder Code;
+    Code.ABC(Op::Mul, 0, 0, 1);
+    Code.ABC(Op::Div, 1, 0, 2);
+    Code.ABC(Op::Return, 1);
+    Body->Code = std::move(Code).Finish();
+    FunctionObject Function(Owner, Body, true, true);
+    bool Pending = false;
+    auto Backend = Jit::CreateX64Backend();
+    auto Native = Backend->Compile(Function.Runtime, &Pending, 65536);
+    Require(Native != nullptr, "numeric region compilation");
+    VmValue R[]{VmValue::FromNumber(0), VmValue::FromNumber(-INFINITY), VmValue::FromNumber(0)};
+    Jit::Activation State{{}, 1};
+    Require(Native->Entries[0](R, &State) == 1, "division exit PC");
+    Require(R[0].Bits == VmValue::FromNumber(NAN).Bits && R[1].AsNumber() == -INFINITY,
+            "canonical NaN and pre-division destination at exit");
+    R[0] = VmValue::FromNumber(2);
+    R[1] = VmValue::FromNumber(5);
+    R[2] = VmValue::FromNumber(2);
+    Require(Native->Entries[0](R, &State) == (Jit::NativeReturn | 2u) && State.Result.AsNumber() == 5,
+            "numeric region completes natively");
+}
+
+void CheckNativeLeaf() {
+    auto Owner = std::make_shared<Module>();
+    Owner->AddString("Pair");
+    auto Body = std::make_shared<FunctionPrototype>();
+    Body->MaxRegisters = Body->ParameterCount = Body->LocalCount = 2;
+    Body->Defaults.resize(2);
+    Builder Return;
+    Return.ABC(Op::Return, 1);
+    Body->Code = std::move(Return).Finish();
+    FunctionObject Callee(Owner, Body, false, true);
+    bool Pending = false;
+    auto Backend = Jit::CreateX64Backend();
+    auto Leaf = Backend->Compile(Callee.Runtime, &Pending, 65536);
+    Require(Leaf && Leaf->Leaf, "direct leaf entry");
+    Callee.Runtime.LeafEntry = Leaf->Leaf;
+    VmNativeBox Box;
+    Box.Script = &Callee.Runtime;
+    auto Callable = VmValue::FromNative(&Box);
+    for (auto OpCode : {Op::Call, Op::CallMethod, Op::CallGlobal}) {
+        const bool Global = OpCode == Op::CallGlobal;
+        Builder Call;
+        Call.ABC(OpCode, 0, 0, OpCode == Op::CallMethod ? 1 : 2);
+        Call.ABC(Op::Return, 0);
+        auto CallerBody = std::make_shared<FunctionPrototype>();
+        CallerBody->MaxRegisters = 3;
+        CallerBody->Code = std::move(Call).Finish();
+        Owner->AddFunction(CallerBody);
+        Owner->Validate();
+        FunctionObject Caller(Owner, CallerBody, false, true);
+        Caller.Runtime.GlobalCache = {&Callable, nullptr};
+        auto Native = Backend->Compile(Caller.Runtime, &Pending, 65536);
+        Require(Native != nullptr, "caller compilation");
+        VmValue R[]{Global ? VmValue::Null() : Callable, VmValue::FromNumber(Global ? 7 : 5), VmValue::FromNumber(7)};
+        Jit::Activation State{{}, FrameStack::Limit};
+        Require(Native->Entries[0](R, &State) == 0, "full stack must replay the call");
+        State.FrameDepth = 1;
+        Require(Native->Entries[0](R, &State) == (Jit::NativeReturn | 1u) && State.Result.AsNumber() == 7,
+                "leaf completes without a VM dispatch");
     }
 }
 
@@ -157,6 +255,25 @@ int main() {
             def Loop() { var n = 0; var sum = 0; while (n < 1000) { sum = sum + n; n = n + 1; } return sum; }
             def Fib(n) { if (n < 2) { return n; } return Fib(n - 1) + Fib(n - 2); }
             def Join(a,b) { return a + b; }
+            def Pair(a,b) { return a * 10 + b; }
+            def WithDefault(a,b,c = 7) { return a * 10 + b + c; }
+            def ApplyGlobal() { return Pair(2,7); }
+            def ApplyValue(f) { return f(2,7); }
+            def ApplyField(f) { var holder = object(); holder.fn = f; return holder.fn(2,7); }
+            class Offset { var n = 5; def Pair(a,b) { return this.n + a * 10 + b; } }
+            def ApplyMethod() { var target = Offset(); return target.Pair(2,7); }
+            def Recover(divisor: number) {
+                var n = 0;
+                var sum = 0;
+                try {
+                    while (n < 5) {
+                        sum = sum + n;
+                        sum = sum + 12 / (divisor - n);
+                        n = n + 1;
+                    }
+                } catch (err) { return sum * 10 + n; }
+                return sum;
+            }
             def Divide(a,b) { return a / b; }
             def Math(a,b) { return -(a * b - a) + b; }
             def Less(a,b) { if (a < b) { return true; } return false; }
@@ -187,9 +304,12 @@ int main() {
         auto& Body = *Program.Program->Constants[Program.Functions.at("Loop")].Function;
         Codegen::Analysis Info(Body);
         Require(Info.Sites.front().Leader && std::ranges::any_of(Info.Sites, [](auto& S){ return S.BackEdge; }), "loop analysis");
+        CheckLeafCalls(Program);
         CheckModes(Program);
         CheckNumbers(Program);
         CheckStorage(Program);
+        CheckNativeExit();
+        CheckNativeLeaf();
         CheckFusedInstructions();
         CheckDebugger(Program);
         return 0;

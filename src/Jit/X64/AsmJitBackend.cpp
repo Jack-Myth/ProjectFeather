@@ -30,17 +30,33 @@ public:
     }
 
     void Emit() {
+        // This entry is published only for the actual rooted VM-local target.
+        // The private window already contains exactly SimpleArity arguments.
+        if (Function.SimpleArity != SIZE_MAX &&
+#ifdef FEATHER_TYPE_CONTRACTS
+            Function.Body->ParameterTypes.empty() && Function.Body->ReturnType.empty() &&
+#endif
+            Codegen::ReplayableLeaf(*Function.Body, *Function.Function->GetOwner())) {
+            Leaf = A.new_label();
+            A.bind(Leaf);
+            if (!Function.Initialized) {
+                A.mov(rax, VmValue::NullTag);
+                for (unsigned N = Function.Body->ParameterCount; N < Function.RegisterCount; ++N)
+                    A.mov(Slot(N), rax);
+            }
+        }
+        auto Region = Info.NumericRegions.begin();
         for (Pc = 0; Pc < Entries.size(); ++Pc) {
             A.bind(Entries[Pc]);
 #ifdef FEATHER_TYPE_CONTRACTS
             // The VM validates parameters on every visit to PC zero.
-            if (Pc == 0 && !Function.Body->ParameterTypes.empty()) { A.jmp(Cold()); continue; }
+            if (Pc == 0 && !Function.Body->ParameterTypes.empty()) A.jmp(Cold());
 #endif
-            if (Info.Sites[Pc].LoopHeader) {
-                A.mov(r11, reinterpret_cast<uintptr_t>(CollectionPending));
-                A.cmp(byte_ptr(r11), 0);
-                A.jne(Cold());
+            if (Region != Info.NumericRegions.end() && Region->Begin == Pc) {
+                EmitNumericRegion(*Region++);
+                continue;
             }
+            if (Info.Sites[Pc].LoopHeader) Poll();
             EmitInstruction(Function.Code[Pc]);
         }
         for (Pc = 0; Pc < Exits.size(); ++Pc) {
@@ -49,6 +65,7 @@ public:
             A.ret();
         }
     }
+    Label Leaf;
     std::vector<Label> Entries;
 
 private:
@@ -59,10 +76,95 @@ private:
     std::vector<Label> Exits;
     uint32_t Pc = 0;
 
-    const Label& Cold() const { return Exits[Pc]; }
-    const Label& Target() const { return Entries[Info.Sites[Pc].Target]; }
+    const Codegen::NumericRegion* Active = nullptr;
+    Label RegionTarget;
+    std::vector<std::pair<uint32_t, Label>> Bailouts;
+    Label Cold() {
+        if (!Active) return Exits[Pc];
+        if (Bailouts.empty() || Bailouts.back().first != Pc)
+            Bailouts.emplace_back(Pc, A.new_label());
+        return Bailouts.back().second;
+    }
+    const Label& Target() const { return Active ? RegionTarget : Entries[Info.Sites[Pc].Target]; }
     static Mem Slot(unsigned N) { return qword_ptr(Registers, static_cast<int>(N * sizeof(VmValue))); }
+    void Poll() {
+        A.mov(r11, reinterpret_cast<uintptr_t>(CollectionPending));
+        A.cmp(byte_ptr(r11), 0);
+        A.jne(Cold());
+    }
+    Vec Resident(unsigned N) const {
+        if (Active) for (unsigned K = 0; K < Active->Residents.size(); ++K)
+            if (Active->Residents[K].Slot == N) return xmm(3 + K);
+        return {};
+    }
+    void Canonicalize(Vec X) {
+        auto Done = A.new_label();
+        A.ucomisd(X, X);
+        A.jnp(Done);
+        A.mov(rax, VmValue::FromNumber(std::numeric_limits<double>::quiet_NaN()).Bits);
+        A.movq(X, rax);
+        A.bind(Done);
+    }
+    void WriteDouble(unsigned N, Vec X) {
+        auto Dest = Resident(N);
+        // A guarded live-in can hold raw IEEE NaNs until its next spill.
+        // A write-only temporary might still contain an unrelated boxed value
+        // on an early exit, so keep that location boxed at every write.
+        if (Active && (!Dest.is_valid() || !Active->Residents[Dest.id() - 3].LiveIn)) Canonicalize(X);
+        if (Dest.is_valid()) A.movapd(Dest, X);
+        else A.movq(Slot(N), X);
+    }
+    void Spill() {
+        for (const auto& R : Active->Residents) {
+            if (!R.Written) continue;
+            auto X = Resident(R.Slot);
+            if (R.LiveIn) Canonicalize(X);
+            A.movq(Slot(R.Slot), X);
+        }
+    }
+    void EmitNumericRegion(const Codegen::NumericRegion& Region) {
+        // All live-ins pass the NaN-box tag guard before any write. Every
+        // definition through the back-edge is numeric, so the guard dominates
+        // every iteration. A PC entry in the middle uses its scalar cold step.
+        A.mov(r10, VmValue::NullTag);
+        for (auto N : Region.Inputs) {
+            A.cmp(Slot(N), r10);
+            A.jae(Cold());
+        }
+        Active = &Region;
+        for (auto& R : Region.Residents) A.movq(Resident(R.Slot), Slot(R.Slot));
+        const auto Body = A.new_label(), Taken = A.new_label();
+        auto TargetPc = Info.Sites[Region.End - 1].Target;
+        RegionTarget = TargetPc == Region.Begin ? Body : Taken;
+        A.bind(Body);
+        Bailouts.clear();
+        for (Pc = Region.Begin; Pc < Region.End; ++Pc) {
+            if (Pc != Region.Begin) Entries[Pc] = Exits[Pc];
+            if (Info.Sites[Pc].LoopHeader) Poll();
+            EmitInstruction(Function.Code[Pc]);
+        }
+        Spill();
+        A.jmp(Entries[Region.End]);
+        if (TargetPc != UINT32_MAX && TargetPc != Region.Begin) {
+            A.bind(Taken);
+            Spill();
+            A.jmp(Entries[TargetPc]);
+        }
+        for (auto [FaultPc, Exit] : Bailouts) {
+            A.bind(Exit);
+            Spill();
+            A.jmp(Exits[FaultPc]);
+        }
+        Active = nullptr;
+        Pc = Region.End - 1;
+    }
     void Number(unsigned N, Vec X) {
+        if (Active) {
+            auto Source = Resident(N);
+            if (Source.is_valid()) A.movapd(X, Source);
+            else A.movq(X, Slot(N));
+            return;
+        }
         A.mov(rax, Slot(N));
         A.mov(r10, VmValue::NullTag);
         A.cmp(rax, r10);
@@ -79,10 +181,12 @@ private:
         A.jae(Cold());
     }
     void StoreNumber(unsigned N) {
-        // Replay with the original operands for NaN canonicalization.
-        A.ucomisd(xmm0, xmm0);
-        A.jp(Cold());
-        A.movq(Slot(N), xmm0);
+        if (!Active) {
+            // Replay with the original operands for NaN canonicalization.
+            A.ucomisd(xmm0, xmm0);
+            A.jp(Cold());
+        }
+        WriteDouble(N, xmm0);
     }
     void Receiver(unsigned N) {
         A.mov(r8, Slot(N));
@@ -194,13 +298,16 @@ private:
         } else A.jmp(Cold());
     }
 
-    void Global(const Instruction& I) {
+    void GlobalCell() {
         auto& Cache = Function.GlobalCache;
         if (Cache.empty()) Cache.resize(Entries.size());
         A.mov(r11, reinterpret_cast<uintptr_t>(&Cache[Pc]));
         A.mov(r9, qword_ptr(r11));
         A.test(r9, r9);
         A.jz(Cold());
+    }
+    void Global(const Instruction& I) {
+        GlobalCell();
         if (I.Code == Op::SetGlobal) {
             // Native namespaces may have to (re)bind imported classes/enums.
             A.mov(r10, VmValue::NativeTag);
@@ -208,6 +315,99 @@ private:
             A.jae(Cold());
         }
         AccessSlot(qword_ptr(r9), I.A, I.Code == Op::SetGlobal);
+    }
+
+    // RAX is the boxed callable, R9 is the effective arity.
+    void GuardLeafTarget() {
+        // A full VM stack must take its normal tail-transfer or overflow path.
+        A.cmp(qword_ptr(X64::State, offsetof(Activation, FrameDepth)), FrameStack::Limit);
+        A.jae(Cold());
+        // Reading through the current callable guards identity even after rebinding.
+        A.mov(r10, rax);
+        A.shr(r10, 48);
+        A.cmp(r10d, VmValue::NativeTag >> 48);
+        A.jne(Cold());
+        A.mov(r10, VmValue::Payload);
+        A.and_(rax, r10);
+        A.mov(rax, qword_ptr(rax, offsetof(VmNativeBox, Script)));
+        A.test(rax, rax);
+        A.jz(Cold());
+        A.cmp(r9, qword_ptr(rax, offsetof(FunctionRuntime, SimpleArity)));
+        A.jne(Cold());
+        A.mov(r11, qword_ptr(rax, offsetof(FunctionRuntime, LeafEntry)));
+        A.test(r11, r11);
+        A.jz(Cold());
+    }
+
+    void LeafCall(const Instruction& I, bool Resolved = false) {
+        const bool Method = I.Code == Op::CallMethod, Global = I.Code == Op::CallGlobal;
+        const unsigned Base = Global ? I.A : I.BC.B;
+        if (I.BC.C > Codegen::LeafRegisterLimit || (!Function.Initialized && Function.RegisterCount - Base > 64)) {
+            if (Resolved) A.bind(Entries[Pc]);
+            A.jmp(Cold());
+            return;
+        }
+        auto GuardTarget = A.new_label();
+        if (Resolved) {
+            A.xor_(r8d, r8d);
+            A.mov(r9d, I.BC.C + 1);
+            A.jmp(GuardTarget);
+            // An independent resume may carry a callable field from a cold lookup.
+            A.bind(Entries[Pc]);
+        }
+        if (Global) {
+            GlobalCell();
+            A.mov(rax, qword_ptr(r9));
+        } else A.mov(rax, Slot(Base));
+        A.mov(r9d, I.BC.C + unsigned(Method));
+
+        // Keep explicit arguments at fixed offsets. A method prepends self,
+        // whereas a callable field starts its private window one word later.
+        constexpr int Window = X64::ShadowSpace;
+        if (Method) {
+            A.mov(r10, VmValue::NullTag);
+            A.cmp(rax, r10);
+            A.cmove(rax, Slot(Base + 1));
+            A.sete(r8b);
+            A.movzx(r8d, r8b);
+            A.sub(r9d, r8d);
+        }
+        A.bind(GuardTarget);
+        GuardLeafTarget();
+
+        constexpr int Saved = Window + (Codegen::LeafRegisterLimit + 1) * sizeof(VmValue);
+        constexpr int FrameSize = Saved + 16; // entry RSP is 8 mod 16
+        static_assert(FrameSize % 16 == 8);
+        A.sub(rsp, FrameSize);
+        A.mov(qword_ptr(rsp, Saved), Registers);
+        A.mov(qword_ptr(rsp, Saved + 8), X64::State);
+        if (Method) {
+            A.mov(rax, Slot(Base + 1));
+            A.mov(qword_ptr(rsp, Window), rax);
+        }
+        const unsigned First = Base + unsigned(!Global) + unsigned(Method);
+        for (unsigned N = 0; N < I.BC.C; ++N) {
+            A.mov(rax, Slot(First + N));
+            A.mov(qword_ptr(rsp, Window + 8 * (N + unsigned(Method))), rax);
+        }
+        if (Method) A.lea(Registers, ptr(rsp, r8, 3, Window));
+        else A.lea(Registers, ptr(rsp, Window));
+        // No helper, allocation or poll can observe the private window. A cold
+        // callee exit discards it and replays the original call with its roots.
+        A.call(r11);
+        A.mov(Registers, qword_ptr(rsp, Saved));
+        A.mov(X64::State, qword_ptr(rsp, Saved + 8));
+        A.add(rsp, FrameSize);
+        A.test(eax, eax);
+        A.jns(Cold());
+        if (!Function.Initialized) {
+            A.mov(rax, VmValue::NullTag);
+            for (unsigned N = Base; N < Function.RegisterCount; ++N) A.mov(Slot(N), rax);
+        }
+        if (!(I.Flags & Instruction::Discard)) {
+            A.mov(rax, qword_ptr(X64::State, offsetof(Activation, Result)));
+            A.mov(Slot(I.A), rax);
+        }
     }
 
     void Compare(const Instruction& I, bool Branch) {
@@ -254,8 +454,10 @@ private:
     }
     void IncrementBranch(const Instruction& I) {
         Number(I.A, xmm0);
-        A.ucomisd(xmm0, xmm0);
-        A.jp(Cold());
+        if (!Active) {
+            A.ucomisd(xmm0, xmm0);
+            A.jp(Cold());
+        }
         Double(1, xmm1);
         Double(Function.Constants[I.BC.B].NumericValue(), xmm2);
         // A self-backedge has no intervening observer or bytecode operation.
@@ -269,13 +471,13 @@ private:
             A.jbe(Done);
             A.cmp(byte_ptr(r11), 0);
             A.je(Loop);
-            A.movq(Slot(I.A), xmm0);
+            WriteDouble(I.A, xmm0);
             A.jmp(Cold());
             A.bind(Done);
-            A.movq(Slot(I.A), xmm0);
+            WriteDouble(I.A, xmm0);
         } else {
             A.addsd(xmm0, xmm1);
-            A.movq(Slot(I.A), xmm0);
+            WriteDouble(I.A, xmm0);
             A.ucomisd(xmm2, xmm0);
             A.ja(Target());
         }
@@ -284,6 +486,11 @@ private:
     void EmitInstruction(const Instruction& I) {
         switch (I.Code) {
         case Op::Move:
+            if (Active) {
+                Number(I.BC.B, xmm0);
+                WriteDouble(I.A, xmm0);
+                break;
+            }
             A.mov(rax, Slot(I.BC.B));
             Checked(rax);
             A.mov(Slot(I.A), rax);
@@ -296,7 +503,7 @@ private:
             break;
         }
         case Op::Clear:
-            if (I.BC.B - I.A > 8) { A.jmp(Cold()); break; }
+            if (I.BC.B - I.A >= Codegen::LeafRegisterLimit) { A.jmp(Cold()); break; }
             A.mov(rax, VmValue::NullTag);
             for (unsigned N = I.A; N <= I.BC.B; ++N) A.mov(Slot(N), rax);
             break;
@@ -343,11 +550,21 @@ private:
                 A.mov(rax, Slot(I.A));
                 Checked(rax);
             } else A.mov(rax, VmValue::NullTag);
-            A.mov(qword_ptr(X64::Result), rax);
+            A.mov(qword_ptr(X64::State, offsetof(Activation, Result)), rax);
             A.mov(eax, Pc | NativeReturn);
             A.ret();
             break;
-        case Op::ResolveMethod: ResolveMethod(I); break;
+        case Op::ResolveMethod:
+            ResolveMethod(I);
+            if (Pc + 1 < Entries.size() && !Info.Sites[Pc + 1].Leader &&
+                Function.Code[Pc + 1].Code == Op::CallMethod && Function.Code[Pc + 1].BC.B == I.A) {
+                // The method IC hit left a non-null callable in RAX. Its pair
+                // is already materialized, so a miss resumes at the call PC.
+                ++Pc;
+                LeafCall(Function.Code[Pc], true);
+            }
+            break;
+        case Op::Call: case Op::CallGlobal: case Op::CallMethod: LeafCall(I); break;
         case Op::CheckType: CheckType(I); break;
         case Op::GetField: case Op::SetField: Field(I); break;
         case Op::GetGlobal: case Op::SetGlobal: Global(I); break;
@@ -377,6 +594,8 @@ public:
         auto Result = std::make_unique<X64Function>(Runtime);
         Result->Entries.reserve(Generate.Entries.size());
         if (Runtime.add(&Result->Base, &Code) != Error::kOk) return {};
+        if (Generate.Leaf.is_valid())
+            Result->Leaf = reinterpret_cast<NativeEntry>(Result->Base + Code.label_offset_from_base(Generate.Leaf));
         Result->Bytes = Code.code_size();
         for (auto Entry : Generate.Entries)
             Result->Entries.push_back(reinterpret_cast<NativeEntry>(Result->Base + Code.label_offset_from_base(Entry)));

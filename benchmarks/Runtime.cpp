@@ -53,6 +53,12 @@ int main(int ArgCount, char** Arguments) {
                 while (i < 500000) { i = i + 1; }
                 return i;
             }
+            def numeric_loop() {
+                var n = 0;
+                var sum = 0;
+                while (n < 500000) { sum = sum + n; n = n + 1; }
+                return sum;
+            }
             def members() {
                 var item = object();
                 item.width = 0;
@@ -156,6 +162,7 @@ int main(int ArgCount, char** Arguments) {
             });
         }
         MeasureFunction("local-arithmetic", Machine, Program.Functions.at("arithmetic"), 500000);
+        MeasureFunction("numeric-loop", Machine, Program.Functions.at("numeric_loop"), 124999750000);
         MeasureFunction("module-arithmetic", Machine, Program.Functions.at("module_loop"), 500000);
         MeasureFunction("member-read-write", Machine, Program.Functions.at("members"), 200000);
         MeasureFunction("class-read-write", Machine, Program.Functions.at("class_members"), 200000);

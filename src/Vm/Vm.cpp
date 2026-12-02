@@ -1421,7 +1421,6 @@ FEATHER_NOINLINE static void ReleaseExtras(Frame& F, std::size_t Depth) {
 }
 
 FEATHER_NOINLINE void FrameStack::Grow() {
-    constexpr std::size_t Limit = 1024;
     if (Depth == Limit) throw std::runtime_error("VM call depth exceeded");
     Slots.resize(std::clamp(Depth * 2, std::size_t{8}, Limit));
 }
@@ -2120,15 +2119,16 @@ ResumeFrame:
         }
 #endif
 #if FEATHER_ENABLE_JIT
-        VmValue NativeResult;
+        Jit::Activation NativeState;
         bool Returning = false;
         if (Native && !Machine.CollectionPending) {
-            const auto Exit = Native->Entries[Ip - Context->Code](Registers, &NativeResult);
+            NativeState.FrameDepth = Frames.size();
+            const auto Exit = Native->Entries[Ip - Context->Code](Registers, &NativeState);
             Returning = (Exit & Jit::NativeReturn) != 0;
             const auto Pc = Exit & ~Jit::NativeReturn;
             Fetched = Ip = Context->Code + Pc;
             Current->SavedIp = Ip + 1;
-            // Calls and returns use the common frame trampoline. All other
+            // Cold calls and returns use the common frame trampoline. All other
             // exits execute exactly one cold instruction through the C ABI.
             const auto OpCode = Ip->Code;
             if (OpCode != Op::Call && OpCode != Op::CallGlobal && OpCode != Op::CallMethod &&
@@ -2273,7 +2273,7 @@ ResumeFrame:
         case Op::Return: {
             auto Returned =
 #if FEATHER_ENABLE_JIT
-                Returning ? NativeResult :
+                Returning ? NativeState.Result :
 #endif
                 Instruction == Op::ReturnNull ? VmValue::Null() : Registers[I.A];
             if (Returned.IsRaised()) {

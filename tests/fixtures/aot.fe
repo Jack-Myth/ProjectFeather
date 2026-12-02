@@ -27,3 +27,16 @@ def Stress() {
     }
     return a[0].n;
 }
+
+def Recover(divisor: number) {
+    var n = 0;
+    var sum = 0;
+    try {
+        while (n < 5) {
+            sum = sum + n;
+            sum = sum + 12 / (divisor - n);
+            n = n + 1;
+        }
+    } catch (err) { return sum * 10 + n; }
+    return sum;
+}

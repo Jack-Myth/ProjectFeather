@@ -1,12 +1,15 @@
 #pragma once
 #include <asmjit/x86.h>
 namespace Feather::Jit::X64 {
-// Region entries use only volatile registers and leave the stack untouched.
+// Region entries use volatile registers. A native leaf call reserves the host
+// ABI outgoing area and aligns the stack before the call.
 #ifdef _WIN32
+inline constexpr int ShadowSpace = 32;
 inline constexpr auto Registers = asmjit::x86::rcx;
-inline constexpr auto Result = asmjit::x86::rdx;
+inline constexpr auto State = asmjit::x86::rdx;
 #else
+inline constexpr int ShadowSpace = 0;
 inline constexpr auto Registers = asmjit::x86::rdi;
-inline constexpr auto Result = asmjit::x86::rsi;
+inline constexpr auto State = asmjit::x86::rsi;
 #endif
 }
