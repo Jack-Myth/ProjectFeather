@@ -8,6 +8,14 @@
 
 namespace Feather::FileModulePath {
 
+inline bool IsScriptFile(const std::filesystem::path& Path) {
+    const auto Extension = Path.extension();
+#if FEATHER_ENABLE_AOT
+    if (Extension == ".fnc") return true;
+#endif
+    return Extension == ".fe" || Extension == ".fbc";
+}
+
 inline std::filesystem::path FromUtf8(std::string_view Text) {
     return std::filesystem::path(std::u8string(Text.begin(), Text.end()));
 }

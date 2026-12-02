@@ -27,6 +27,9 @@
 
 namespace Feather {
 struct VmLifetime {
+#if FEATHER_ENABLE_AOT
+    bool HasAot = false;
+#endif
     int RootAnchor = 0;
 #if FEATHER_ENABLE_JIT
     Jit::Engine Jit;
@@ -754,6 +757,10 @@ Value Vm::ExportValue(VmValue Input) {
 
 Vm::~Vm() = default;
 
+#if FEATHER_ENABLE_AOT
+void Vm::ActivateAot() { Lifetime->HasAot = true; }
+#endif
+
 void Vm::SetJitMode(JitMode Mode) {
     if (ActiveRuns || ActiveNativeCalls) throw std::logic_error("change JIT mode while the VM is idle");
 #if FEATHER_ENABLE_JIT
@@ -1068,7 +1075,7 @@ ScriptObject* Vm::CreateArray() {
     auto* Result = AllocateScriptObject();
     Result->Shape = nullptr;
     Result->Elements = std::move(Elements);
-#if FEATHER_ENABLE_JIT
+#if FEATHER_ENABLE_CODEGEN
     Result->Indexed = true;
     Result->ArrayView = {nullptr, 0};
 #endif
@@ -1619,7 +1626,7 @@ void Vm::Dispatch::RememberLocalCast(FunctionRuntime::ShapeSite& Site, const std
     auto& Accepted = Shapes[Site.Index];
     std::move_backward(Accepted.begin(), Accepted.end() - 1, Accepted.end());
     Accepted.front() = Object.Shape;
-#if FEATHER_ENABLE_JIT
+#if FEATHER_ENABLE_CODEGEN
     Site.Shape = Object.Shape;
 #endif
 }
@@ -2062,7 +2069,7 @@ Value Vm::Dispatch::Run(bool OuterRun, FeatherStepResult* Step) {
     bool Stepped = false;
     const bool UnlimitedBudget = Machine.InstructionsRemaining == std::numeric_limits<std::size_t>::max();
     const bool ObserveDispatch = !UnlimitedBudget || (Machine.DebugController && Machine.DebugCallbackSuppression == 0);
-#if FEATHER_ENABLE_JIT
+#if FEATHER_ENABLE_CODEGEN
     const auto* Abi = UseNative ? FeatherGetRuntimeAbi() : nullptr;
 #endif
 ResumeFrame:
@@ -2075,8 +2082,13 @@ ResumeFrame:
     }
     const auto* Ip = ResumeIp;
 #if FEATHER_ENABLE_JIT
-    auto* Native = UseNative ? Context->Native : nullptr;
-    if (UseNative && !Native && Ip == Context->Code) {
+#if FEATHER_ENABLE_AOT
+    const bool AllowJit = UseNative && !Context->AotEntry && Machine.Lifetime->Jit.Mode != JitMode::Off;
+#else
+    constexpr bool AllowJit = UseNative;
+#endif
+    auto* Native = AllowJit ? Context->Native : nullptr;
+    if (AllowJit && !Native && Ip == Context->Code) {
         Fetched = Ip;
         Native = Machine.Lifetime->Jit.Warm(*Context, &Machine.CollectionPending);
     }
@@ -2087,6 +2099,26 @@ ResumeFrame:
     for (;;) {
         Fetched = Ip;
         if (Machine.CollectionPending | ObserveDispatch) Observe(UnlimitedBudget);
+#if FEATHER_ENABLE_AOT
+        if (UseNative && Context->AotEntry && !Machine.CollectionPending) {
+            auto Pc = Context->AotEntry(Abi, Current, Registers, Constants, &Machine.CollectionPending, SitePc(),
+                static_cast<uint32_t>(Frames.size()), &Context->AotSites);
+            Fetched = Ip = Context->Code + Pc;
+            Current->SavedIp = Ip + 1;
+            // Keep the VM frame trampoline for all call and return continuations.
+            const auto Code = Ip->Code;
+            if (Code != Op::Call && Code != Op::CallMethod && Code != Op::CallGlobal &&
+                Code != Op::Return && Code != Op::ReturnNull) {
+                FeatherStepResult Next;
+                Abi->ExecuteInstruction(&Machine, &Execution, Current, Pc, &Next);
+                if (Next.Status == FeatherFault)
+                    std::rethrow_exception(std::exchange(Execution.NativeException, {}));
+                SyncFrame();
+                ResumeIp = Context->Code + Next.NextPc;
+                goto ResumeFrame;
+            }
+        }
+#endif
 #if FEATHER_ENABLE_JIT
         VmValue NativeResult;
         bool Returning = false;
@@ -2358,7 +2390,7 @@ ResumeFrame:
             goto ResumeFrame;
         }
 #if FEATHER_ENABLE_JIT
-        if (UseNative && !Native && Ip <= Fetched) Native = Machine.Lifetime->Jit.Warm(Runtime, &Machine.CollectionPending);
+        if (AllowJit && !Native && Ip <= Fetched) Native = Machine.Lifetime->Jit.Warm(Runtime, &Machine.CollectionPending);
 #endif
     }
 }
@@ -2429,6 +2461,10 @@ Value Vm::Execute(ExecutionState& Execution) {
     try {
         for (;;) {
             try {
+#if FEATHER_ENABLE_AOT
+                if (Lifetime->HasAot && !DebugController && InstructionsRemaining == std::numeric_limits<size_t>::max())
+                    return D.Run<false, true>(OuterRun);
+#endif
 #if FEATHER_ENABLE_JIT
                 if (!DebugController && InstructionsRemaining == std::numeric_limits<size_t>::max() &&
                     Lifetime->Jit.Mode != JitMode::Off)

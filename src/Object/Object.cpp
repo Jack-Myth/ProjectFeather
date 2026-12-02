@@ -220,7 +220,7 @@ bool ScriptObject::RemoveArrayAt(std::size_t Index) {
     if (!Elements) throw std::logic_error("RemoveArrayAt requires an array");
     if (Index >= Elements->size()) return false;
     Elements->erase(Elements->begin() + static_cast<std::ptrdiff_t>(Index));
-#if FEATHER_ENABLE_JIT
+#if FEATHER_ENABLE_CODEGEN
     ArrayView.Count = Elements->size();
 #endif
     return true;

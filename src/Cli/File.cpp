@@ -78,7 +78,11 @@ void WriteFile(const std::filesystem::path& Path, std::span<const std::uint8_t> 
 }
 
 #ifdef FEATHER_CLI_SOURCE_LOADER
-CompiledProgram CompileSourceFile(const std::filesystem::path& SourcePath, std::optional<std::string_view> Source) {
+CompiledProgram CompileSourceFile(const std::filesystem::path& SourcePath, std::optional<std::string_view> Source
+#if FEATHER_ENABLE_AOT
+                                  , const NamedScriptPaths* Extras
+#endif
+                                  ) {
     std::map<std::filesystem::path, CompiledProgram> Cache;
     std::set<std::filesystem::path> Active;
     auto Load = [&](auto&& Self, const std::filesystem::path& Path) -> CompiledProgram {
@@ -93,6 +97,16 @@ CompiledProgram CompileSourceFile(const std::filesystem::path& SourcePath, std::
         auto P = Compile(Text, [&](std::string_view Spec) -> std::optional<CompiledProgram> {
             if (!Spec.starts_with("./") && !Spec.starts_with("../")) {
                 if (Spec.empty() || Spec.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789") != Spec.npos) return {};
+#if FEATHER_ENABLE_AOT
+                if (Extras) {
+                    auto Found = Extras->find(std::string(Spec));
+                    if (Found != Extras->end() && !Found->second.empty() && !Active.contains(Found->second)) {
+                        if (Found->second.extension() == ".fbc") return DeserializeProgram(ReadFile(Found->second));
+                        if (Found->second.extension() == ".fnc") return Aot::Bundle::Load(Found->second)->Entry().Program;
+                        return Self(Self, Found->second);
+                    }
+                }
+#endif
                 auto Decl = DefaultModulePath() / (std::string(Spec) + ".fdecl");
                 if (std::filesystem::is_regular_file(Decl)) return CompileNativeDeclarations(ReadSource(Decl));
                 const auto Library = NativeModules::LibraryPath(DefaultModulePath(), Spec);
@@ -104,12 +118,20 @@ CompiledProgram CompileSourceFile(const std::filesystem::path& SourcePath, std::
             }
             auto Candidate = Canonical.parent_path() / FileModulePath::FromUtf8(Spec);
             if (Candidate.extension().empty()) Candidate += ".fe";
+#if FEATHER_ENABLE_AOT
+            if (Candidate.extension() == ".fnc" && std::filesystem::is_regular_file(Candidate))
+                return Aot::Bundle::Load(Candidate)->Entry().Program;
+#endif
             if (Candidate.extension() == ".fbc" && std::filesystem::is_regular_file(Candidate))
                 return DeserializeProgram(ReadFile(Candidate));
             if (Candidate.extension() != ".fe") return {};
             if (!std::filesystem::is_regular_file(Candidate)) {
                 Candidate.replace_extension(".fbc");
                 if (std::filesystem::is_regular_file(Candidate)) return DeserializeProgram(ReadFile(Candidate));
+#if FEATHER_ENABLE_AOT
+                Candidate.replace_extension(".fnc");
+                if (std::filesystem::is_regular_file(Candidate)) return Aot::Bundle::Load(Candidate)->Entry().Program;
+#endif
                 return {};
             }
             if (Active.contains(std::filesystem::canonical(Candidate))) return {};

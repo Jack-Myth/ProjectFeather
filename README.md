@@ -14,6 +14,24 @@ meson test -C build/debug --print-errorlogs
 
 配置时可用 `-Dffi=disabled`、`-Drender2d=disabled`、`-Dnetwork=false` 或 `-Ddebugger=false` 裁剪对应功能。
 
+### JIT 和 AOT（Windows x64）
+
+JIT 和 AOT 默认关闭，可分别通过 `-Djit=enabled` 和 `-Daot=enabled` 启用。JIT 使用 AsmJit。AOT 使用 LLVM 21 的 X86 后端和 LLD，`llvm_prefix` 指向 LLVM 安装目录。使用 Release、`/MD` 的 LLVM 时，可在 x64 Native Tools 命令行运行以下命令。
+
+```text
+meson setup build/native --buildtype=release -Djit=enabled -Daot=enabled -Dllvm_prefix=C:/path/to/llvm-21-x64
+meson compile -C build/native
+build\native\feather run --jit=auto main.fe
+build\native\featherc --aot main.fe
+build\native\feathervm main.fnc
+build\native\feather run main.fnc
+build\native\featherc --aot --exe main.fe -o app.exe
+```
+
+`featherc --aot` 接受 `.fe` 和 `.fbc`，默认生成同名 `.fnc`。每个 `.fnc` 都是可执行本机代码，内含该模块的字节码和函数入口，只加载可信产物。多个独立模块可分别编译后按原有目录结构存放。调试器和有限指令预算使用内嵌字节码。JIT 模式 `off`、`auto`、`eager` 控制即时编译。
+
+`--exe`（别名 `--standalone`）递归收集静态导入，也接受额外脚本参数。生成的控制台程序包含脚本、VM 和 `stdio`，可单独复制到目标机器。可选 Native 模块按需随程序分发。构建独立程序时，`featherc` 使用同目录下的 `libfeather-standalone.a`，并需要 MSVC 工具链及 Windows SDK。生成的程序使用构建配置对应的 MSVC/UCRT 运行库。格式和执行机制见 [SPEC-jit-aot.md](SPEC-jit-aot.md)。
+
 Windows Release 脚本会启用三级优化、LTO 与 `NDEBUG`，并在构建后运行测试。默认使用构建工具的并行度，传入 `-Jobs 1` 可限制构建和测试的并行度。可加 `-WithoutDebugger`，此时产物位于 `build/release-nodebug/`。
 
 ```powershell

@@ -1,0 +1,29 @@
+class Box { var n: number = 0; }
+def Loop() {
+    var i = 0;
+    var sum = 0;
+    while (i < 120) { sum = sum + i; i = i + 1; }
+    return sum;
+}
+def Fib(n) { if (n < 2) { return n; } return Fib(n - 1) + Fib(n - 2); }
+def Add(a, b) { return a + b; }
+def Twice(n) { return n * 2; }
+def Triple(n) { return n * 3; }
+def Apply(n) { return Twice(n); }
+def Divide(a, b) { return a / b; }
+def Fail() { throw Error("fault"); }
+def Caught() { try { Fail(); } catch (err) { return err.message; } return ""; }
+def Stress() {
+    var a = array();
+    var box = Box();
+    a.Add(box);
+    var n = 0;
+    while (n < 512) {
+        var garbage = object();
+        garbage.n = n;
+        box.n = box.n + 1;
+        a[0] = box;
+        n = n + 1;
+    }
+    return a[0].n;
+}

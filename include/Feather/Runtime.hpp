@@ -534,6 +534,7 @@ private:
 };
 
 enum class JitMode { Off, Auto, Eager };
+namespace Aot { struct NativeImage; }
 struct VmLifetime;
 
 class FEATHER_API Vm final {
@@ -654,6 +655,10 @@ private:
     std::unordered_map<NativeTypeId, NativeObjectType*, NativeTypeIdHash> NativeTypes;
     std::shared_ptr<Module> Program;
     std::shared_ptr<Module> SourceProgram;
+#if FEATHER_ENABLE_AOT
+    friend struct Aot::NativeImage;
+    void ActivateAot();
+#endif
     std::vector<VmValue> ConstantValues;
     std::vector<std::unique_ptr<ObjectShape>> Shapes;
     struct ClassLayout {

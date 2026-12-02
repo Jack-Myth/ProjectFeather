@@ -47,7 +47,7 @@ int main(int ArgCount, char** Arguments) {
     constexpr bool DebugCommand = false;
 #endif
     if (!RunCommand && !DebugCommand) {
-        std::cerr << "usage: feather run [--jit=off|auto|eager] <program.fe|program.fbc>\n       feather export-native <module> <library> <output.fdecl>\n";
+        std::cerr << "usage: feather run [--jit=off|auto|eager] <" << Feather::Cli::SourceInputs << ">\n       feather export-native <module> <library> <output.fdecl>\n";
 #ifdef FEATHER_CLI_DEBUGGER
         std::cerr << "       feather debug --listen <host:port> [--wait-debugger] <source.fe>\n";
 #endif
@@ -58,6 +58,17 @@ int main(int ArgCount, char** Arguments) {
         std::optional<Feather::JitMode> Mode;
         if (RunCommand && ArgCount == 4) Mode = Feather::Cli::ParseJitMode(Arguments[2]);
         const auto Extension = ProgramPath.extension();
+#if FEATHER_ENABLE_AOT
+        if (Extension == ".fnc") {
+            auto Bundle = Feather::Aot::Bundle::Load(ProgramPath);
+#ifdef FEATHER_CLI_DEBUGGER
+            if (DebugCommand)
+                return Feather::Cli::RunDebugProgram(Bundle->Entry().Program, ProgramPath, Feather::Cli::ModuleFileKind::Native,
+                    Feather::Cli::PathText(Arguments[3]), HasWaitDebugger);
+#endif
+            return Feather::Cli::RunProgram(Bundle->Entry().Program, ProgramPath, Feather::Cli::ModuleFileKind::Native, {}, Mode, Bundle);
+        }
+#endif
         if (DebugCommand && Extension != ".fe")
             throw std::invalid_argument("debug requires a .fe source file");
         if (!DebugCommand && Extension != ".fe" && Extension != ".fbc")

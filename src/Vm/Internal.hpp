@@ -1,6 +1,9 @@
 #pragma once
 
 #include "VmValue.hpp"
+#if FEATHER_ENABLE_AOT
+#include "../Aot/Format.hpp"
+#endif
 #include <algorithm>
 
 #include <unordered_set>
@@ -24,7 +27,7 @@ inline std::uint8_t PrimitiveTypeMask(std::string_view Type) {
 
 inline void ScriptObject::AppendArrayValue(VmValue Input) {
     Elements->push_back(Input);
-#if FEATHER_ENABLE_JIT
+#if FEATHER_ENABLE_CODEGEN
     ArrayView = {Elements->data(), Elements->size()};
 #endif
 }
@@ -49,6 +52,11 @@ struct ObjectShape {
 namespace Jit { struct NativeFunction; }
 class FunctionObject;
 struct FunctionRuntime {
+#if FEATHER_ENABLE_AOT
+    mutable FeatherAotSites AotSites{};
+    mutable FeatherAotEntry AotEntry = nullptr;
+    mutable std::shared_ptr<void> AotLibrary;
+#endif
 #if FEATHER_ENABLE_JIT
     mutable unsigned Heat = 0;
     mutable bool CompileAttempted = false;

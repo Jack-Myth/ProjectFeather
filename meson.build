@@ -51,8 +51,12 @@ FeatherSources = files(
   'src/Embed/Import.cpp',
 )
 
-if get_option('aot').enabled()
-  error('LLVM AOT compilation requires Phase 2')
+AotEnabled = get_option('aot').enabled()
+if AotEnabled
+  assert(host_machine.system() == 'windows' and host_machine.cpu_family() == 'x86_64',
+    'AOT object emission and linking currently support Windows x64')
+  add_project_arguments('-DFEATHER_ENABLE_AOT=1', language : 'cpp')
+  FeatherSources += files('src/Aot/FncLoader.cpp')
 endif
 JitEnabled = get_option('jit').require(host_machine.cpu_family() == 'x86_64',
   error_message : 'The AsmJit backend requires x86-64').allowed()
@@ -146,10 +150,45 @@ FeatherCli = executable('feather', FeatherCliSources, link_args : PgoLinkArgs,
   cpp_args : FeatherCliArguments,
   dependencies : [FeatherBundledDependency, NativeLoaderSystemDependency] + SocketSystemDependencies,
   install : true)
+AotSources = []
+CompilerLinkDepends = []
+AotDependencies = []
+if AotEnabled
+  LlvmPrefix = get_option('llvm_prefix')
+  LlvmConfig = find_program(LlvmPrefix == '' ? 'llvm-config' : LlvmPrefix / 'bin/llvm-config.exe')
+  LlvmVersion = run_command(LlvmConfig, '--version', check : true).stdout().strip()
+  assert(LlvmVersion.version_compare('>=21') and LlvmVersion.version_compare('<22'), 'AOT requires LLVM 21')
+  LlvmInclude = run_command(LlvmConfig, '--includedir', check : true).stdout().strip()
+  LlvmLibDir = run_command(LlvmConfig, '--libdir', check : true).stdout().strip()
+  LlvmLibs = run_command(LlvmConfig, '--libnames', '--link-static', 'x86', 'passes', check : true).stdout().strip().split()
+  LlvmArgs = []
+  foreach Lib : LlvmLibs
+    LlvmArgs += LlvmLibDir / Lib
+  endforeach
+  LlvmArgs += run_command(LlvmConfig, '--system-libs', '--link-static', 'x86', 'passes', check : true).stdout().strip().split()
+  AotDependencies += declare_dependency(compile_args : ['/external:I' + LlvmInclude, '/external:W0'],
+    link_args : LlvmArgs)
+  SdkDeps = []
+  foreach Dep : FfiDependencies
+    SdkDeps += Dep.as_link_whole()
+  endforeach
+  AotSdk = static_library('feather-standalone', 'src/Aot/Standalone.cpp', 'src/Cli/Runner.cpp',
+    'src/Cli/File.cpp', 'src/Cli/ModuleLoader.cpp', 'src/Cli/NativeModules.cpp', 'modules/stdio/StdIo.cpp',
+    cpp_args : '-DFEATHER_STANDALONE_HOST=1', include_directories : include_directories('include'),
+    link_whole : FeatherRuntime, dependencies : SdkDeps, install : true, install_dir : get_option('bindir'))
+  CompilerLinkDepends += AotSdk
+  Config = configuration_data()
+  Config.set10('FEATHER_MSVC_LTCG', get_option('b_lto') and meson.get_compiler('cpp').get_id() == 'msvc')
+  Config.set_quoted('FEATHER_LLD_PATH', run_command(LlvmConfig, '--bindir', check : true).stdout().strip().replace('\\', '/') / 'lld-link.exe')
+  Config.set_quoted('FEATHER_SDK_NAME', import('fs').name(AotSdk.full_path()))
+  configure_file(input : 'src/Aot/AotConfig.hpp.in', output : 'AotConfig.hpp', configuration : Config)
+  AotSources += files('src/Aot/Compiler.cpp', 'src/Aot/LlvmEmitter.cpp', 'src/Aot/Linker.cpp')
+endif
 FeatherCompilerCli = executable('featherc', 'src/Cli/CompilerMain.cpp',
-  'src/Cli/File.cpp', 'src/Cli/NativeModules.cpp', cpp_args : '-DFEATHER_CLI_SOURCE_LOADER=1',
+  'src/Cli/File.cpp', 'src/Cli/NativeModules.cpp', AotSources, cpp_args : '-DFEATHER_CLI_SOURCE_LOADER=1',
   link_args : PgoLinkArgs,
-  dependencies : [FeatherDependency, NativeLoaderSystemDependency], install : true)
+  link_depends : CompilerLinkDepends,
+  dependencies : [FeatherDependency, NativeLoaderSystemDependency] + AotDependencies, install : true)
 FeatherVmCli = executable('feathervm', FeatherVmCliSources,
   link_args : PgoLinkArgs,
   dependencies : [FeatherDependency, NativeLoaderSystemDependency],

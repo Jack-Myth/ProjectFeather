@@ -1,6 +1,6 @@
 # Native code generation
 
-Configure an x86-64 build with `meson setup build/jit-release --buildtype=release -Djit=enabled`. Meson uses the pinned AsmJit CMake subproject and incorporates its static objects into the runtime archive. The default `-Djit=disabled` configuration builds the interpreter. The `aot` and `llvm_prefix` options reserve the LLVM configuration for Phase 2.
+Configure an x86-64 build with `meson setup build/jit-release --buildtype=release -Djit=enabled`. Meson uses the pinned AsmJit CMake subproject and incorporates its static objects into the runtime archive. The default `-Djit=disabled` configuration builds the interpreter. The independent `-Daot=enabled` switch builds the LLVM compiler and native image loader. Both switches default to disabled.
 
 ```text
 feather run [--jit=off|auto|eager] program.fe
@@ -9,7 +9,7 @@ feathervm [--jit=off|auto|eager] program.fbc
 
 An enabled VM starts in auto mode. Function entry and taken interpreter back-edges contribute to a heat threshold of 32. Eager mode requests compilation on the first entry. Use `Vm::SetJitMode` while idle to change modes. CLI workers inherit the selected mode and own their executable memory. Each VM retains its existing owner-thread execution contract. Debug controllers and finite instruction budgets select the interpreter for the entire invocation, including nested calls.
 
-## Native execution
+## JIT execution
 
 Each compiled function has entry addresses indexed by bytecode PC. A region can start at function entry, on a hot back-edge, after an exception handler transfer, or after a runtime operation. Every native exit materializes live values in the VM register window. A self-loop can keep its induction variable in an XMM register between polls. It borrows module constants and per-site caches from the bound function. Code allocation uses separate writable and executable mappings. The per-VM executable-code budget is 64 MiB, with a limit of 65,536 instructions per compiled function. Functions above those limits or rejected by the executable allocator continue in the interpreter.
 
@@ -25,3 +25,37 @@ Native regions are leaf functions. A guard miss returns the original PC before c
 - `FeatherContinue` supplies a resume PC in the current top frame. `FeatherReturned` supplies a NaN-boxed result after the outermost return. `FeatherFault` transfers control to the host unwinder. C++ exceptions stay on the host side of the ABI.
 
 `src/Codegen/Analysis.hpp` provides block leaders, branch targets, back-edges, conservative register-use intervals, operand hints and potential safepoints. `.fbc` remains the portable input image.
+
+## LLVM AOT on Windows x64
+
+Configure from an x64 Native Tools prompt with a matching LLVM 21 installation. The Release configuration below uses the MSVC DLL CRT. A debug build against the same Release LLVM installation also needs `-Db_vscrt=md`. The build queries `llvm-config` only when AOT is enabled. Only `featherc` links LLVM. The runners use the platform dynamic loader.
+
+```text
+meson setup build/native --buildtype=release -Daot=enabled -Dllvm_prefix=C:/path/to/llvm
+meson compile -C build/native
+featherc --aot main.fe
+featherc --aot main.fbc -o compiled.fnc
+feathervm main.fnc
+feather run main.fnc
+feather debug --listen localhost:4567 --wait-debugger main.fnc
+featherc --aot --exe main.fe -o app.exe
+featherc --aot --standalone main.fe extra.fe -o app.exe
+```
+
+### Native module
+
+A `.fnc` is a trusted PE DLL with a C export named `FeatherAotQueryModule`. Its immutable descriptor records the FNC1 magic, format version, platform ABI, required runtime ABI version and minimum table size. Each module record supplies a logical path, the serialized bytecode, available debug symbols, and an ordered table of function constant indices, instruction counts and entry pointers. The loader verifies the embedded Feather image and its bindings. VM-local function instances retain the mapping. Load a native image with the same trust you would give a native Feather extension.
+
+Each entry accepts a bytecode PC, a register window, bound constants, per-VM cache views, a collection flag and the host ABI. Instruction analysis supplies branch destinations and loop headers. A single LLVM module passes through the new pass manager's O3 pipeline before TargetMachine emits a COFF object for LLD. Target selection, object writing and linking live in `src/Aot/Linker.cpp`. The linker searches the configured LLVM bin directory, then PATH for LLD or the MSVC linker. MSVC LTCG runtime archives use the MSVC linker.
+
+Generated regions execute guarded boxed arithmetic, comparisons, branches, array indexing, cached fields, globals and method lookup. Loop headers poll for collection. A fused counting loop keeps the induction variable in SSA and publishes it on exit. Cold exits materialize registers and return the exact unexecuted PC. The host publishes the pre-instruction root map and uses the ABI single-step operation or its call/return trampoline. Exceptions, allocating operations, FFI and general calls retain the VM's frame and continuation semantics.
+
+### Standalone executable
+
+`--exe` collects relative static imports from each initializer, including imports in bytecode-only projects. Extra arguments add modules to the image and can satisfy bare script imports. Every collected script shares one LLVM optimization unit. Statically identified short leaf calls can inline across modules after a VM-local target and arity guard. A speculative callee uses a private register window. An observable store is eligible only when the remaining instructions can complete without another guard.
+
+The generated C entry calls the standalone host with the in-memory bundle. Module initialization, export visibility, class links, worker VMs and error propagation use the CLI module loader. The build places `libfeather-standalone.a` beside `featherc` with the runtime, CLI host, stdio and configured static dependencies. Only the compiler needs that archive, the linker and the Windows SDK. The resulting executable uses the configured CRT and can run in an empty directory. Applications using optional native libraries deploy those libraries in the usual module paths.
+
+### Verification
+
+Run `meson test -C build/native --print-errorlogs` for VM equivalence, debugger and budget fallback, malformed image rejection and isolated multi-script executables. From the repository root, `node benchmarks/aot.mjs build/native` measures the ten script execution workloads from the runtime benchmark through the two runners and a standalone executable. It rotates execution order, checks every result and reports median milliseconds per workload over seven warmed samples of four executions. Timing includes one pipe round trip per sample and excludes startup and compilation. The C++ runtime benchmark also accepts `--aot workload.fnc` for in-process measurements with both the root and imported module bound to the native image.

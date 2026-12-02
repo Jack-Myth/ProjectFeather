@@ -16,6 +16,9 @@ public:
                  ModuleFileKind Kind, NativeModules& Native,
                  const CompiledProgram* EntryProgram = nullptr,
                  std::size_t ObjectLimit = std::numeric_limits<std::size_t>::max());
+#if FEATHER_ENABLE_AOT
+    void SetBundle(std::shared_ptr<const Aot::Bundle> Input);
+#endif
     void InstallImport();
     void FinishNativeModules();
     void StopNativeModules() noexcept;
@@ -32,6 +35,9 @@ private:
                          std::span<const std::uint8_t> Arguments) override;
     void RegisterShutdown(std::function<void()> Finish, std::function<void()> Stop) override;
 
+#if FEATHER_ENABLE_AOT
+    std::shared_ptr<const Aot::Bundle> Bundle;
+#endif
     Vm& Machine;
     std::filesystem::path RootPath;
     std::filesystem::path RootDirectory;

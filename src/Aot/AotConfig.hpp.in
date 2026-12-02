@@ -1,0 +1,4 @@
+#pragma once
+#mesondefine FEATHER_LLD_PATH
+#mesondefine FEATHER_SDK_NAME
+#mesondefine FEATHER_MSVC_LTCG

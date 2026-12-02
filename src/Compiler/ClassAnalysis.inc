@@ -783,7 +783,7 @@ public:
                 if (!E.DefinitionPath.empty()) {
                     Origin = Origin.parent_path() / FileModulePath::FromUtf8(E.DefinitionPath);
                 }
-                if (Origin.extension() == ".fe" || Origin.extension() == ".fbc") {
+                if (FileModulePath::IsScriptFile(Origin)) {
                     Origin.replace_extension();
                 }
                 E.DefinitionPath = FileModulePath::ToUtf8(Origin.lexically_normal());
@@ -807,7 +807,7 @@ public:
                 C.Alias = S->Name; C.ImportedName = T.Name; C.Fingerprint = Fingerprint;
                 auto Origin = FileModulePath::FromUtf8(Import.Name);
                 if (!T.NativeModule && !T.DefinitionPath.empty()) Origin = Origin.parent_path() / FileModulePath::FromUtf8(T.DefinitionPath);
-                if (Origin.extension() == ".fe" || Origin.extension() == ".fbc") Origin.replace_extension();
+                if (FileModulePath::IsScriptFile(Origin)) Origin.replace_extension();
                 C.DefinitionPath = FileModulePath::ToUtf8(Origin.lexically_normal());
                 C.DefinitionName = T.DefinitionName.empty() ? T.Name : T.DefinitionName;
                 if (std::find(Dependency->Exports.begin(), Dependency->Exports.end(), T.Name) != Dependency->Exports.end())

@@ -9,6 +9,21 @@
 
 namespace Feather::Cli {
 namespace {
+const char* ExtensionFor(ModuleFileKind Kind) {
+#if FEATHER_ENABLE_AOT
+    if (Kind == ModuleFileKind::Native) return ".fnc";
+    if (Kind == ModuleFileKind::Bundled) return ".fe";
+#endif
+    return Kind == ModuleFileKind::Source ? ".fe" : ".fbc";
+}
+
+std::filesystem::path ModulePath(const std::filesystem::path& Path, [[maybe_unused]] ModuleFileKind Kind) {
+#if FEATHER_ENABLE_AOT
+    if (Kind == ModuleFileKind::Bundled) return Path.lexically_normal();
+#endif
+    return std::filesystem::canonical(Path);
+}
+
 bool BareName(std::string_view Name) {
     if (Name.empty()) return false;
     for (std::size_t I = 0; I < Name.size(); ++I) {
@@ -24,11 +39,18 @@ bool BareName(std::string_view Name) {
 ModuleLoader::ModuleLoader(Vm& Machine, const std::filesystem::path& EntryPath,
                            ModuleFileKind Kind, NativeModules& Native,
                            const CompiledProgram* EntryProgram, std::size_t ObjectLimit)
-    : Machine(Machine), RootPath(std::filesystem::canonical(EntryPath)),
+    : Machine(Machine), RootPath(ModulePath(EntryPath, Kind)),
       RootDirectory(RootPath.parent_path()), Kind(Kind), Native(Native),
       EntryProgram(EntryProgram), ObjectLimit(ObjectLimit), WorkerJitMode(Machine.GetJitMode()) {
     Machine.SetModulePaths({PathText(DefaultModulePath())});
 }
+
+#if FEATHER_ENABLE_AOT
+void ModuleLoader::SetBundle(std::shared_ptr<const Aot::Bundle> Input) {
+    Bundle = std::move(Input);
+    if (Bundle) Bundle->Entry().Bind(Machine);
+}
+#endif
 
 void ModuleLoader::RunWorker(std::vector<std::string> Paths, NativeModuleGuid Owner,
                              void* State, const WorkerMain& Main) const {
@@ -38,6 +60,9 @@ void ModuleLoader::RunWorker(std::vector<std::string> Paths, NativeModuleGuid Ow
     WorkerVm.SetJitMode(WorkerJitMode);
     auto Loader = std::make_shared<ModuleLoader>(WorkerVm, RootPath, Kind, WorkerNative,
                                                  EntryProgram, ObjectLimit);
+#if FEATHER_ENABLE_AOT
+    Loader->SetBundle(Bundle);
+#endif
     NativeExecutionGuard Guard{*Loader, WorkerNative};
     Loader->WorkerOwner = Owner;
     Loader->WorkerState = State;
@@ -121,26 +146,54 @@ void ModuleLoader::InstallImport() {
 Value ModuleLoader::Resolve(std::string_view Caller, std::string_view Specifier) {
     if (Specifier == "type") return Machine.GetTypeModule();
     if (Specifier == "vm") return Machine.GetVmModule();
+    auto CallerKind = Kind;
+#if FEATHER_ENABLE_AOT
+    // Mixed projects resolve extensionless imports relative to the calling image.
+    if (!Caller.empty() || Kind == ModuleFileKind::Bundled) {
+        auto Name = Caller.empty() ? std::string_view(Bundle->EntryPath) : Caller;
+        CallerKind = Name.ends_with(".fnc") ? ModuleFileKind::Native :
+                     Name.ends_with(".fbc") ? ModuleFileKind::Bytecode : ModuleFileKind::Source;
+    }
+#endif
     if (!Specifier.starts_with("./") && !Specifier.starts_with("../")) {
         if (!BareName(Specifier)) return Value::Error("invalid module name: " + std::string(Specifier));
         std::vector<std::filesystem::path> Paths;
         for (const auto& Directory : Machine.GetModulePaths()) Paths.push_back(FileModulePath::FromUtf8(Directory));
         if (auto Result = Native.Resolve(Machine, Specifier, Paths, this)) return *Result;
-        auto Extension = Kind == ModuleFileKind::Source ? ".fe" : ".fbc";
+        auto Extension = ExtensionFor(CallerKind);
+#if FEATHER_ENABLE_AOT
+        if (Kind == ModuleFileKind::Bundled) {
+            auto Found = Bundle->NamedModules.find(std::string(Specifier));
+            if (Found != Bundle->NamedModules.end()) return LoadFile(FileModulePath::FromUtf8(Found->second));
+            return Value::Error("module not found: " + std::string(Specifier));
+        }
+#endif
         for (const auto& Directory : Paths) {
             auto Candidate = Directory / (std::string(Specifier) + Extension);
             if (std::filesystem::is_regular_file(Candidate)) return LoadFile(Candidate);
+#if FEATHER_ENABLE_AOT
+            Candidate.replace_extension(CallerKind == ModuleFileKind::Native ? ".fbc" : ".fnc");
+            if (std::filesystem::is_regular_file(Candidate)) return LoadFile(Candidate);
+#endif
         }
         return Value::Error("module not found: " + std::string(Specifier));
     }
 
     auto Relative = FileModulePath::FromUtf8(Specifier);
     if (Relative.is_absolute()) throw std::invalid_argument("file import must be relative");
-    auto Extension = Kind == ModuleFileKind::Source ? ".fe" : ".fbc";
+    auto Extension = ExtensionFor(CallerKind);
     if (Relative.extension().empty()) Relative += Extension;
-    else if (Kind == ModuleFileKind::Bytecode && Relative.extension() == ".fe")
+    else if (CallerKind == ModuleFileKind::Bytecode && Relative.extension() == ".fe")
         Relative.replace_extension(".fbc");
-    else if (Relative.extension() != Extension)
+#if FEATHER_ENABLE_AOT
+    else if (CallerKind == ModuleFileKind::Native && (Relative.extension() == ".fe" || Relative.extension() == ".fbc"))
+        Relative.replace_extension(".fnc");
+#endif
+    else if (Relative.extension() != Extension
+#if FEATHER_ENABLE_AOT
+             && Relative.extension() != ".fnc" && !(Kind == ModuleFileKind::Bundled && Relative.extension() == ".fbc")
+#endif
+    )
         throw std::invalid_argument("file import has the wrong extension for this runner");
 
     auto CallerPath = RootPath;
@@ -150,14 +203,39 @@ Value ModuleLoader::Resolve(std::string_view Caller, std::string_view Specifier)
             throw std::logic_error("caller module has no file location");
         CallerPath = Found->second;
     }
-    return LoadFile(CallerPath.parent_path() / Relative);
+    auto Candidate = CallerPath.parent_path() / Relative;
+#if FEATHER_ENABLE_AOT
+    if (Kind != ModuleFileKind::Bundled && !std::filesystem::is_regular_file(Candidate)) {
+        auto Alternative = Candidate;
+        Alternative.replace_extension(CallerKind == ModuleFileKind::Native ? ".fbc" : ".fnc");
+        if (std::filesystem::is_regular_file(Alternative)) Candidate = Alternative;
+    }
+#endif
+    return LoadFile(Candidate);
 }
 
 Value ModuleLoader::LoadFile(const std::filesystem::path& Candidate, bool Initialize) {
-    auto Path = std::filesystem::canonical(Candidate);
+    auto Path = ModulePath(Candidate, Kind);
+    auto Id = FileModulePath::Id(RootDirectory, Path);
+#if FEATHER_ENABLE_AOT
+    const Aot::NativeImage* Image = nullptr;
+    std::shared_ptr<Aot::Bundle> NativeFile;
+    if (Kind == ModuleFileKind::Bundled) {
+        if (!Bundle->Images.contains(Id)) {
+            Path.replace_extension(Path.extension() == ".fe" ? ".fbc" : ".fe");
+            Id = FileModulePath::Id(RootDirectory, Path);
+        }
+        if (!Bundle->Images.contains(Id)) {
+            Path.replace_extension(".fnc");
+            Id = FileModulePath::Id(RootDirectory, Path);
+        }
+        auto Found = Bundle->Images.find(Id);
+        if (Found == Bundle->Images.end()) throw std::runtime_error("script missing from executable: " + Id);
+        Image = &Found->second;
+    }
+#endif
     if (Path == RootPath)
         throw std::invalid_argument("entry file cannot import itself as a module");
-    auto Id = FileModulePath::Id(RootDirectory, Path);
     if (auto Found = Cache.find(Id); Found != Cache.end()) {
         if (!Initialize) return Machine.GetModuleNamespace(Id);
         auto Result = Machine.InitializeModule(Id, Found->second.Initializer);
@@ -166,12 +244,18 @@ Value ModuleLoader::LoadFile(const std::filesystem::path& Candidate, bool Initia
 
     CompiledProgram Program;
     try {
+#if FEATHER_ENABLE_AOT
+        if (!Image && Path.extension() == ".fnc") {
+            NativeFile = Aot::Bundle::Load(Path);
+            Image = &NativeFile->Entry();
+        }
+        if (Image) Program = Image->Program;
+        else
+#endif
 #ifdef FEATHER_CLI_SOURCE_LOADER
-        Program = Kind == ModuleFileKind::Source ? LoadSourceProgram(Path) :
+        Program = Path.extension() == ".fe" ? LoadSourceProgram(Path) :
             DeserializeProgram(ReadFile(Path));
 #else
-        if (Kind != ModuleFileKind::Bytecode)
-            throw std::logic_error("source loading is not available in this runner");
         Program = DeserializeProgram(ReadFile(Path));
 #endif
     } catch (const std::exception& Failure) {
@@ -181,6 +265,9 @@ Value ModuleLoader::LoadFile(const std::filesystem::path& Candidate, bool Initia
         throw std::runtime_error("module " + Id +
                                  ": quick operators require host-provided __quick_operator_ functions");
     Program.LoadInto(Machine, Id);
+#if FEATHER_ENABLE_AOT
+    if (Image) Image->Bind(Machine, Id);
+#endif
     auto [Found, Inserted] = Cache.emplace(Id, std::move(Program));
     (void)Inserted;
     PathsById.emplace(Id, Path);

@@ -136,7 +136,9 @@ function Collect-Build([string]$Build, [string]$Output, [bool]$UseVariantDirecto
     }
 
     $Files = @()
-    foreach ($Name in ($Executables + $Modules)) {
+    $Sdk = @()
+    if ($Options['aot'] -eq 'enabled') { $Sdk += 'feather-standalone' }
+    foreach ($Name in ($Executables + $Modules + $Sdk)) {
         $Candidates = @($Targets | Where-Object {
             $_.name -eq $Name -and $_.installed -and -not $_.subproject
         })
@@ -144,8 +146,8 @@ function Collect-Build([string]$Build, [string]$Output, [bool]$UseVariantDirecto
 
         $Target = $Candidates[0]
         $IsModule = $Modules -contains $Name
-        $ExpectedType = if ($IsModule) { 'shared module' } else { 'executable' }
-        $Extension = if ($IsModule) { '.dll' } else { '.exe' }
+        $ExpectedType = if ($IsModule) { 'shared module' } elseif ($Name -eq 'feather-standalone') { 'static library' } else { 'executable' }
+        $Extension = if ($IsModule) { '.dll' } elseif ($Name -eq 'feather-standalone') { '.a' } else { '.exe' }
         if ($Target.type -ne $ExpectedType -or @($Target.filename).Count -ne 1) {
             throw "Unexpected product target layout: $Name"
         }

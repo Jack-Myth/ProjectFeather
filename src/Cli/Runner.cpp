@@ -30,7 +30,11 @@ void CheckResult(const Value& Result, const char* Stage, const Vm& Machine) {
 } // namespace
 
 int RunProgram(const CompiledProgram& Program, const std::filesystem::path& EntryPath,
-               ModuleFileKind Kind, std::shared_ptr<VmDebugController> DebugController, std::optional<JitMode> Mode) {
+               ModuleFileKind Kind, std::shared_ptr<VmDebugController> DebugController, std::optional<JitMode> Mode
+#if FEATHER_ENABLE_AOT
+               , std::shared_ptr<const Aot::Bundle> Bundle
+#endif
+               ) {
     if (Program.UsesQuickOperators)
         throw std::runtime_error("quick operators require host-provided __quick_operator_ functions");
     constexpr std::size_t MaxCliScriptObjects = 100'000;
@@ -41,6 +45,9 @@ int RunProgram(const CompiledProgram& Program, const std::filesystem::path& Entr
     Machine.SetDebugController(DebugController);
     auto Loader = std::make_shared<ModuleLoader>(Machine, EntryPath, Kind, Native,
                                                  &Program, MaxCliScriptObjects);
+#if FEATHER_ENABLE_AOT
+    Loader->SetBundle(std::move(Bundle));
+#endif
     NativeExecutionGuard Guard{*Loader, Native};
     Loader->InstallImport();
     try {

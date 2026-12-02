@@ -210,6 +210,17 @@ if JitEnabled
   endforeach
 endif
 
+if AotEnabled
+  AotFixture = custom_target('aot-fixture', input : 'fixtures/aot.fe', output : 'fixture.fnc', build_by_default : true,
+    command : [FeatherCompilerCli, '--aot', '@INPUT@', '-o', '@OUTPUT@'])
+  AotTests = executable('aot-tests', 'Aot.cpp', dependencies : FeatherDependency)
+  AotInvalid = shared_module('aot-wrong-abi', 'AotInvalid.cpp')
+  test('aot-equivalence', AotTests, args : [AotFixture])
+  test('aot-artifacts', find_program('powershell'), args : ['-NoProfile', '-ExecutionPolicy', 'Bypass',
+    '-File', files('AotCli.ps1'), FeatherCompilerCli, FeatherCli, FeatherVmCli, AotInvalid],
+    depends : [AotSdk, StdioNativeModule] + NativeDeclarationFiles, timeout : 90)
+endif
+
 if AudioEnabled
   configure_file(input : 'fixtures/audio-test.wav', output : 'audio-test.wav', copy : true)
   configure_file(input : 'fixtures/audio-test.opus', output : 'audio-test.opus', copy : true)
@@ -233,6 +244,12 @@ if FfiEnabled
   if JitEnabled
     test('jit-ffi-eager', FeatherVmCli, args : ['--jit=eager', FfiBytecode],
       workdir : meson.current_build_dir(), depends : [FfiFixture, TextNativeModule])
+  endif
+  if AotEnabled
+    FfiNative = custom_target('ffi-test-fnc', input : FfiBytecode, output : 'ffi.fnc', build_by_default : true,
+      command : [FeatherCompilerCli, '--aot', '@INPUT@', '-o', '@OUTPUT@'])
+    test('aot-ffi', FeatherVmCli, args : [FfiNative], workdir : meson.current_build_dir(),
+      depends : [FfiFixture, TextNativeModule])
   endif
   test('ffi-bytecode', FeatherVmCli, args : [FfiBytecode],
     workdir : meson.current_build_dir(), depends : [FfiFixture, TextNativeModule])

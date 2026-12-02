@@ -1,4 +1,7 @@
 #include "Support.hpp"
+#if FEATHER_ENABLE_AOT
+#include "../Aot/Compiler.hpp"
+#endif
 
 #include <filesystem>
 #include <iostream>
@@ -34,8 +37,22 @@ int main(int ArgCount, char** Arguments) {
     const bool HasOutput = ArgCount >= 3 && std::string_view(Arguments[2]) == "-o";
     const bool HasSymbols = ArgCount == 6 && std::string_view(Arguments[4]) == "--symbols";
 #endif
+#if FEATHER_ENABLE_AOT
+    if (ArgCount > 1 && std::filesystem::path(Arguments[1]) == "--aot") {
+        try {
+            std::vector<std::filesystem::path> Args(Arguments + 2, Arguments + ArgCount);
+            return Feather::Aot::CompileCommand(Args);
+        } catch (const std::exception& Error) {
+            std::cerr << "featherc: " << Error.what() << '\n';
+            return 1;
+        }
+    }
+#endif
     if ((ArgCount != 4 && !HasSymbols) || !HasOutput) {
         std::cerr << "usage: featherc <source.fe> -o <program.fbc> [--symbols <program.fbs>]\n";
+#if FEATHER_ENABLE_AOT
+        std::cerr << "       featherc --aot [--exe|--standalone] <entry.fe|entry.fbc> [scripts...] [-o output]\n";
+#endif
         return 2;
     }
     auto SourcePath = std::filesystem::path(Arguments[1]);

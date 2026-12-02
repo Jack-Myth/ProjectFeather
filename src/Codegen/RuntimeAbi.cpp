@@ -1,5 +1,8 @@
 #include "RuntimeBridge.hpp"
 #include "../Vm/Internal.hpp"
+#if FEATHER_ENABLE_AOT
+#include "ObjectLayout.hpp"
+#endif
 
 static_assert(offsetof(FeatherRuntimeAbi, Version) == 0 && offsetof(FeatherRuntimeAbi, StructSize) == 4);
 static_assert(sizeof(FeatherStepResult) == 16);
@@ -50,9 +53,29 @@ static uint32_t FeatherNewArray(FeatherVm* Vm, FeatherExecution* State, FeatherF
         return FeatherContinue;
     } catch (...) { State->NativeException = std::current_exception(); return FeatherFault; }
 }
+#if FEATHER_ENABLE_AOT
+static const void* FeatherLeafTarget(const FeatherFrame*, uint64_t Bits, uint32_t Arity) {
+    Feather::VmValue Target{Bits};
+    if (!Target.IsNativeObject() || Target.IsRaised()) return nullptr;
+    auto* Callee = Target.NativeBox()->Script;
+#ifdef FEATHER_TYPE_CONTRACTS
+    if (Callee && !Callee->Body->ReturnType.empty()) return nullptr;
+#endif
+    return Callee && Callee->AotEntry && Arity == Callee->SimpleArity ? &Callee->AotSites : nullptr;
+}
+#endif
 const FeatherRuntimeAbi* FeatherGetRuntimeAbi(void) {
+#if FEATHER_ENABLE_AOT
+    using Layout = Feather::NativeObjectLayout;
+    static constexpr FeatherObjectOffsets Offsets{Layout::Shape, Layout::Capacity, Layout::Inline,
+        Layout::InlineCount, Layout::Indexed, Layout::Data, Layout::Count};
+#endif
     static constexpr FeatherRuntimeAbi Abi{1, sizeof(FeatherRuntimeAbi), FeatherSafepoint, FeatherExecuteInstruction,
-        FeatherRuntimeOperation, FeatherArithmetic, FeatherMember, FeatherActiveFrame, FeatherNewArray};
+        FeatherRuntimeOperation, FeatherArithmetic, FeatherMember, FeatherActiveFrame, FeatherNewArray
+#if FEATHER_ENABLE_AOT
+        , &Offsets, FeatherLeafTarget
+#endif
+    };
     return &Abi;
 }
 }

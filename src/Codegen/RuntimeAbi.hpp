@@ -28,6 +28,10 @@ typedef struct FeatherFrameView {
     uint32_t RegisterCount;
 } FeatherFrameView;
 
+// Byte offsets supplied by the host. The artifact never embeds a C++ object layout.
+typedef struct FeatherObjectOffsets {
+    uint32_t Shape, Capacity, Inline, InlineCount, Indexed, Data, Count;
+} FeatherObjectOffsets;
 typedef struct FeatherRuntimeAbi {
     uint32_t Version;
     uint32_t StructSize;
@@ -46,6 +50,10 @@ typedef struct FeatherRuntimeAbi {
     void (*ActiveFrame)(FeatherVm*, FeatherExecution*, FeatherFrameView*);
     // Store a new array in a verified destination. Caller owns window cleanup.
     uint32_t (*NewArray)(FeatherVm*, FeatherExecution*, FeatherFrame*, uint32_t Pc, uint32_t Destination);
+#ifdef FEATHER_ENABLE_AOT
+    const FeatherObjectOffsets* ObjectOffsets;
+    const void* (*LeafTarget)(const FeatherFrame*, uint64_t Callable, uint32_t Arity);
+#endif
 } FeatherRuntimeAbi;
 
 const FeatherRuntimeAbi* FeatherGetRuntimeAbi(void);
