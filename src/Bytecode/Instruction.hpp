@@ -46,7 +46,7 @@ inline constexpr Descriptor Instructions[] = {
     {Form::ABC, Role::Destination, Role::Register, Role::Register, 0, Flow::Next}, // GetIndex
     {Form::ABC, Role::Destination, Role::Register, Role::Register, Instruction::Discard, Flow::Next}, // SetIndex
     {Form::ABC, Role::PairDestination, Role::Register, Role::String, Instruction::VirtualOnly, Flow::Next}, // ResolveMethod
-    {Form::ABC, Role::Destination, Role::Window, Role::Immediate, Instruction::Discard, Flow::Next}, // Call
+    {Form::ABC, Role::Destination, Role::Window, Role::Immediate, Instruction::Discard | Instruction::Tail, Flow::Next}, // Call
     {Form::ABC, Role::Destination, Role::Window, Role::Immediate, Instruction::Discard, Flow::Next}, // CallMethod
     {Form::ABx, Role::Destination, Role::Function, Role::Zero, 0, Flow::Next}, // MethodRef
     {Form::ABx, Role::Destination, Role::Class, Role::Zero, 0, Flow::Next}, // ClassValue
@@ -67,6 +67,7 @@ inline constexpr Descriptor Instructions[] = {
     {Form::ABx, Role::Destination, Role::String, Role::Zero, 0, Flow::Next}, // IsType
     {Form::ABx, Role::Destination, Role::Enum, Role::Zero, 0, Flow::Next}, // EnumValue
     {Form::ABC, Role::Destination, Role::Register, Role::Register, 0, Flow::Next}, // LessEqual
+    {Form::ABC, Role::Window, Role::String, Role::Immediate, Instruction::Discard | Instruction::Tail, Flow::Next}, // CallGlobal
 };
 inline const Descriptor& Describe(Op Code) {
     const auto Index = static_cast<unsigned>(Code);

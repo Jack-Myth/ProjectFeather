@@ -1,0 +1,91 @@
+import type;
+
+enum Phase { Ready, Running, Done }
+interface Stepper { def Step(n: number): number; }
+class Counter implement Stepper {
+    var value: number;
+    def Step(n: number): number { return this.value + n; }
+}
+typedef Callback = (number)->number;
+
+def One(): number { return 1; }
+def Increment(n: number): number { return n + One(); }
+def Swap(byref left: number, byref right: number) {
+    var saved = left;
+    left = right;
+    right = saved;
+}
+def Countdown(n: number, total: number): number {
+    if (n <= 0) { return total; }
+    return Countdown(n - 1, total + 1);
+}
+
+def main() {
+    var phase = Phase.Ready;
+    var callback: Callback = Increment;
+    var counterType = type.From(Counter);
+    var counter = counterType.CreateInstance();
+    var field = counterType.GetField("value");
+    var method = counterType.GetMethod("Step");
+    var phases = type.From(Phase);
+    var args = array();
+    var bytes = ByteBuffer(1);
+    var left = 1;
+    var right = 2;
+    var total = 0;
+    var caught = 0;
+    var nextError = 0;
+    var nextQuery = 0;
+    var i = 0;
+    while (i <= 11999) {
+        if (phase < Phase.Running) { phase = 1 as Phase; }
+        else {
+            if (phase <= Phase.Running) { phase = Phase.Done; }
+            else { phase = Phase.Ready; }
+        }
+        if (phase >= Phase.Running) { total = total + 1; }
+        if (phase > Phase.Running) { total = total + 2; }
+        if (phase == Phase.Done) { total = total + 3; }
+        if (phase != Phase.Ready) { total = total + 4; }
+        if (counter is Counter) { total = total + 1; }
+        if (counter is Stepper) { total = total + 1; }
+        if (phase is Phase) { total = total + 1; }
+        if (i is number) { total = total + 1; }
+        if (null is null) { total = total + 1; }
+        if (type.Is(counter, Stepper)) { total = total + 1; }
+        Swap(byref left, byref right);
+        args.Add(callback(right));
+        field.Set(counter, left + bytes.Get(0));
+        total = total + (method.Invoke(counter, args) as number);
+        args.RemoveAt(0);
+        try {
+            if (i == nextError) { nextError = nextError + 1000; throw Error("periodic"); }
+            total = total + (field.Get(counter) as number);
+        } catch (err) { caught = caught + 1; }
+        if (i == nextQuery) {
+            nextQuery = nextQuery + 100;
+            if (type.Of(counter) != counterType) { throw Error("counter type"); }
+            if (phases.GetEnumEntries().Length != 3) { throw Error("phase count"); }
+            if (phases.GetEnumName(1) != "Running") { throw Error("phase name"); }
+            if (phases.GetEnumValue("Done") != 2) { throw Error("phase value"); }
+        }
+        i = i + 1;
+    }
+    // Per three iterations the phases contribute 15. Each iteration adds
+    // six predicates, a method result of four, and (unless caught) two or one.
+    if (total != 197976) { throw Error("feature checksum mismatch"); }
+    if (caught != 12) { throw Error("catch count"); }
+    if (args.Length != 0) { throw Error("argument array"); }
+    var remaining = 12000;
+    var sum = 0;
+    while (remaining >= 100) {
+        sum = sum + remaining;
+        remaining = remaining - 1;
+    }
+    while (remaining > 0) {
+        sum = sum + remaining;
+        remaining = remaining - 1;
+    }
+    if (sum != 72006000) { throw Error("descending loop checksum"); }
+    if (Countdown(12000, 0) != 12000) { throw Error("tail recursion"); }
+}

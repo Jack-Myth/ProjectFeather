@@ -30,6 +30,8 @@ def main() {
     var reset = time.Clock.Reset;
     reset.Invoke(checked);
     if (type.Of(clock).Name != "Clock") { return 1 + "native class identity"; }
+    if (clock is time.Clock == false) { throw Error("native is"); }
+    if (null is time.Clock) { throw Error("null native is"); }
     var clockType = type.From(time.Clock);
     if (clockType != type.Of(clock)) { return 1 + "native descriptor identity"; }
     if (clockType.IsNative != true) { return 1 + "native kind"; }

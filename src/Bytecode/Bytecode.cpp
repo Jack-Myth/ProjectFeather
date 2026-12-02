@@ -96,13 +96,20 @@ void VerifyFunction(const Module& Program, const FunctionPrototype& Function) {
         if (I.Code == Op::Clear && I.A > I.BC.B) Invalid("reversed clear range");
         if (D.B == Role::Window &&
             (I.BC.B + 1u + (I.Code == Op::CallMethod) + I.BC.C > Function.MaxRegisters ||
-             I.A > I.BC.B || (I.Flags && I.A))) Invalid("invalid call window");
+             I.A > I.BC.B || ((I.Flags & Instruction::Discard) && I.A))) Invalid("invalid call window");
+        if (I.Code == Op::CallGlobal && I.A + unsigned(I.BC.C) > Function.MaxRegisters)
+            Invalid("invalid global call window");
+        if ((I.Code == Op::Call || I.Code == Op::CallGlobal) && (I.Flags & Instruction::Tail) &&
+            ((I.Flags & Instruction::Discard) || Pc + 1 == Code.size() ||
+             Code[Pc + 1].Code != Op::Return || Code[Pc + 1].A != I.A))
+            Invalid("tail call must return its result");
     }
     const auto Last = Describe(Code.back().Code).Control;
     if (Last != Flow::Jump && Last != Flow::Exit)
         Invalid("fallthrough outside function");
     std::vector<HandlerRegion> Active;
     std::uint32_t PreviousStart = 0;
+    std::size_t CheckedEnd = 0;
     for (const auto& H : Function.Handlers) {
         if (H.Start < PreviousStart || H.Start >= H.End || H.End > Code.size() ||
             H.CatchPc >= Code.size() || (H.Start <= H.CatchPc && H.CatchPc < H.End) ||
@@ -110,6 +117,12 @@ void VerifyFunction(const Module& Program, const FunctionPrototype& Function) {
         while (!Active.empty() && Active.back().End <= H.Start) Active.pop_back();
         if (!Active.empty() && (Active.back().End < H.End ||
             (Active.back().Start == H.Start && Active.back().End == H.End))) Invalid("overlapping handlers");
+        for (auto Pc = std::max<std::size_t>(H.Start, CheckedEnd); Pc < H.End; ++Pc) {
+            const auto& I = Code[Pc];
+            if ((I.Code == Op::Call || I.Code == Op::CallGlobal) && (I.Flags & Instruction::Tail))
+                Invalid("tail call in protected region");
+        }
+        CheckedEnd = std::max<std::size_t>(CheckedEnd, H.End);
         Active.push_back(H);
         PreviousStart = H.Start;
     }
@@ -170,55 +183,89 @@ std::uint64_t Module::Fingerprint(std::span<const std::uint8_t> Bytes) {
 
 bool Module::Accepts(std::string_view Type, const Value& Input) const {
 #ifdef FEATHER_ENABLE_FFI
-    if (Foreign::IsCallback(Type))
+    if (Foreign::IsCallback(Type)) {
         return Foreign::MatchesCallback(Input, Type) || Accepts(Foreign::CallbackScript(Type), Input);
-    if (Type == "pointer") return Foreign::IsPointer(Input);
-#endif
-    if (auto Mask = PrimitiveTypeMask(Type)) return (Mask & TypeBit(Input.GetType())) != 0;
-    if (Type == "Error") return Input.GetType() == ValueType::Object && Input.GetObjectType() == ObjectType::Error;
-    if (Type == "Function") return Input.GetType() == ValueType::Object && Input.GetObjectType() == ObjectType::Function;
-    for (const auto& E : Enums) if (E.Name == Type) {
-        const auto* Definition = &E;
-        const Module* Owner = this;
-        std::shared_ptr<Module> Dependency;
-        for (unsigned Depth = 0; !Definition->ImportAlias.empty(); ++Depth) {
-            auto It = Owner->LinkedEnums.find(Definition->Name);
-            if (Depth >= 256 || It == Owner->LinkedEnums.end() || !(Dependency = It->second.first.lock())) return false;
-            Owner = Dependency.get();
-            Definition = &Owner->Enums.at(It->second.second);
-        }
-        return Input.GetType() == ValueType::Number && std::ranges::any_of(Definition->Entries,
-            [&](const auto& Entry) { return Entry.Value == Input.AsNumber(); });
     }
-    if (Type == "Array") return Input.IsScriptObject() && Input.AsScriptObject()->IsArray();
-    if (Type == "ByteBuffer") return Input.GetType() == ValueType::Null || ByteBufferData(Input);
-    auto Identity = [](const Module* Owner, std::string_view Name, bool Enum = false) -> std::pair<const Module*, std::string_view> {
+    if (Type == "pointer") {
+        return Foreign::IsPointer(Input);
+    }
+#endif
+    if (auto Mask = PrimitiveTypeMask(Type)) {
+        return (Mask & TypeBit(Input.GetType())) != 0;
+    }
+    if (Type == "Error") {
+        return Input.GetType() == ValueType::Object && Input.GetObjectType() == ObjectType::Error;
+    }
+    if (Type == "Function") {
+        return Input.GetType() == ValueType::Object && Input.GetObjectType() == ObjectType::Function;
+    }
+    for (const auto& E : Enums) {
+        if (E.Name == Type) {
+            const auto* Definition = &E;
+            const Module* Owner = this;
+            std::shared_ptr<Module> Dependency;
+            for (unsigned Depth = 0; !Definition->ImportAlias.empty(); ++Depth) {
+                auto It = Owner->LinkedEnums.find(Definition->Name);
+                if (Depth >= 256 || It == Owner->LinkedEnums.end() || !(Dependency = It->second.first.lock())) {
+                    return false;
+                }
+                Owner = Dependency.get();
+                Definition = &Owner->Enums.at(It->second.second);
+            }
+            return Input.GetType() == ValueType::Number &&
+                   std::ranges::any_of(Definition->Entries,
+                                       [&](const auto& Entry) { return Entry.Value == Input.AsNumber(); });
+        }
+    }
+    if (Type == "Array") {
+        return Input.IsScriptObject() && Input.AsScriptObject()->IsArray();
+    }
+    if (Type == "ByteBuffer") {
+        return Input.GetType() == ValueType::Null || ByteBufferData(Input);
+    }
+    auto Identity = [](const Module* Owner, std::string_view Name,
+                       bool Enum = false) -> std::pair<const Module*, std::string_view> {
         for (unsigned I = 0; I < 256; ++I) {
             const auto& Links = Enum ? Owner->LinkedEnums : Owner->LinkedTypes;
             auto It = Links.find(std::string(Name));
-            if (It == Links.end()) return {Owner, Name};
+            if (It == Links.end()) {
+                return {Owner, Name};
+            }
             auto Linked = It->second.first.lock();
-            if (!Linked) break;
+            if (!Linked) {
+                break;
+            }
             Owner = Linked.get();
             Name = Enum ? Owner->Enums[It->second.second].Name : Owner->Classes[It->second.second].Name;
         }
         return {nullptr, {}};
     };
     if (Type.starts_with("(")) {
-        if (Input.GetType() != ValueType::Object) return false;
+        if (Input.GetType() != ValueType::Object) {
+            return false;
+        }
         auto* Function = FunctionObject::FromObject(Input.AsObject());
-        if (!Function) return false;
+        if (!Function) {
+            return false;
+        }
         const auto& Body = Function->GetBody();
-        if (!Body.RestType.empty()) return false;
+        if (!Body.RestType.empty()) {
+            return false;
+        }
         FunctionType Actual;
         for (auto P : Body.ParameterTypes) {
 #ifdef FEATHER_ENABLE_FFI
             if (P.starts_with("ffi ")) {
                 P.erase(0, 4);
-                if (Foreign::IsCallback(P)) { Actual.Parameters.push_back(P); continue; }
+                if (Foreign::IsCallback(P)) {
+                    Actual.Parameters.push_back(P);
+                    continue;
+                }
                 bool Ref = P.starts_with("byref ");
                 auto* Abi = Foreign::Lookup(Ref ? P.substr(6) : P);
-                if (!Abi) return false;
+                if (!Abi) {
+                    return false;
+                }
                 P = (Ref ? "byref " : "") + std::string(Abi->Script);
             }
 #endif
@@ -228,46 +275,71 @@ bool Module::Accepts(std::string_view Type, const Value& Input) const {
         Actual.Result = Body.ReturnType.empty() ? "dynamic" : Body.ReturnType;
         auto ActualType = Actual.Text();
         const Module* Owner = Function->GetOwner().get();
-        if (Owner == this && Type == ActualType) return true;
+        if (Owner == this && Type == ActualType) {
+            return true;
+        }
         std::string_view Remaining = ActualType;
         while (!Type.empty() && !Remaining.empty()) {
             auto Expected = TakeTypeToken(Type), Found = TakeTypeToken(Remaining);
             bool ExpectedEnum = std::ranges::find(Enums, Expected, &EnumLayout::Name) != Enums.end();
             bool FoundEnum = std::ranges::find(Owner->Enums, Found, &EnumLayout::Name) != Owner->Enums.end();
             if (ExpectedEnum || FoundEnum) {
-                if (!ExpectedEnum || !FoundEnum || Identity(this,Expected,true) != Identity(Owner,Found,true)) return false;
+                if (!ExpectedEnum || !FoundEnum || Identity(this, Expected, true) != Identity(Owner, Found, true)) {
+                    return false;
+                }
                 continue;
             }
             const auto Class = [](const Module* M, std::string_view Name) {
-                return std::find_if(M->Classes.begin(), M->Classes.end(), [&](const auto& C) { return C.Name == Name; });
+                return std::find_if(M->Classes.begin(), M->Classes.end(),
+                                    [&](const auto& C) { return C.Name == Name; });
             };
             auto Left = Class(this, Expected), Right = Class(Owner, Found);
             if (Left == Classes.end() || Right == Owner->Classes.end()) {
-                if (Left != Classes.end() || Right != Owner->Classes.end() || Expected != Found) return false;
+                if (Left != Classes.end() || Right != Owner->Classes.end() || Expected != Found) {
+                    return false;
+                }
             } else if (Left->NativeModule || Right->NativeModule) {
-                if (Left->NativeModule != Right->NativeModule || Left->DefinitionName != Right->DefinitionName) return false;
-            } else if (Identity(this, Expected) != Identity(Owner, Found)) return false;
+                if (Left->NativeModule != Right->NativeModule || Left->DefinitionName != Right->DefinitionName) {
+                    return false;
+                }
+            } else if (Identity(this, Expected) != Identity(Owner, Found)) {
+                return false;
+            }
         }
         return Type.empty() && Remaining.empty();
     }
-    if (Input.GetType() == ValueType::Null) return std::any_of(Classes.begin(), Classes.end(), [&](const auto& C){ return C.Name == Type; });
+    if (Input.GetType() == ValueType::Null) {
+        return std::any_of(Classes.begin(), Classes.end(), [&](const auto& C) { return C.Name == Type; });
+    }
     if (!Input.IsScriptObject()) {
-        if (Input.GetType() != ValueType::Object) return false;
-        if (Input.GetObjectType() != ObjectType::Host) return false;
+        if (Input.GetType() != ValueType::Object) {
+            return false;
+        }
+        if (Input.GetObjectType() != ObjectType::Host) {
+            return false;
+        }
         auto* Native = Input.AsNativeObject()->GetInstanceClass();
-        if (!Native) return false;
+        if (!Native) {
+            return false;
+        }
         return std::any_of(Classes.begin(), Classes.end(), [&](const auto& C) {
             return C.Name == Type && C.NativeModule && Native->IsA({*C.NativeModule, C.DefinitionName});
         });
     }
     const auto* ActualOwner = Input.AsScriptObject()->GetClassModule();
-    if (!ActualOwner) return false;
+    if (!ActualOwner) {
+        return false;
+    }
     const auto& Actual = ActualOwner->Classes[Input.AsScriptObject()->GetClassIndex()];
     const auto Expected = Identity(this, Type);
-    if (!Expected.first) return false;
-    if (Identity(ActualOwner, Actual.Name) == Expected) return true;
+    if (!Expected.first) {
+        return false;
+    }
+    if (Identity(ActualOwner, Actual.Name) == Expected) {
+        return true;
+    }
     return std::any_of(Actual.Supertypes.begin(), Actual.Supertypes.end(),
-        [&](const auto& Name) { return Identity(ActualOwner, Name) == Expected; });
+                       [&](const auto& Name) { return Identity(ActualOwner, Name) == Expected; });
 }
 
 void Module::Validate() const {

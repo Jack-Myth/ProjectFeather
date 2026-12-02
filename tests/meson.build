@@ -172,6 +172,11 @@ endif
 
 GetTypeTests = executable('get-type-tests', 'GetType.cpp', dependencies : FeatherDependency)
 test('get-type', GetTypeTests)
+# Contract checking retains call frames, while the training workload requires tail-call reuse.
+if not get_option('type_contracts').enable_auto_if(get_option('buildtype') == 'debug').enabled()
+  test('modern-feature-smoke', FeatherCli,
+    args : ['run', meson.project_source_root() / 'benchmarks/pgo/features.fe'])
+endif
 
 AnonymousFunctionTests = executable('anonymous-function-tests', 'AnonymousFunction.cpp', dependencies : FeatherDependency)
 test('anonymous-function', AnonymousFunctionTests)

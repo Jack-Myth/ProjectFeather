@@ -9,14 +9,17 @@ void Check(bool Good, const char* Message) {
 void CheckReflectedModules() {
     auto Model = Compile(R"(
         export enum State { Idle = -7, Running, Done = 10, Alias = 10, }
+        typedef Local = State;
+        export enum Limits { Zero, One, Min = -2147483648, Next, Max = 2147483647, }
+        export interface Marker {}
         export interface Work { def Next(n: number): number; }
         export class Base { var state: State; }
-        export class Worker extend Base implement Work {
+        export class Worker extend Base implement Work, Marker {
             var initial: State = State.Running;
             def Next(n: number): number { return n + 1; }
             static def Answer(): number { return 42; }
         }
-        export def Echo(s: State): State { return s; }
+        export def Echo(s: Local): Local { return s; }
         export def Idle(): State { return State.Idle; }
     )");
     const auto& Folded = Model.Program->Constants[Model.Functions.at("Idle")].Function->Code;
@@ -26,6 +29,10 @@ void CheckReflectedModules() {
         if (Spec == "model") return Model;
         return {};
     };
+    try {
+        Compile("import model; def Echo(v:model.Local):model.Local {return v;}", Resolve);
+        throw std::logic_error("imported a module-local alias");
+    } catch (const std::runtime_error&) {}
     auto Mirror = Compile(R"(
         import type;
         import model;
@@ -38,7 +45,20 @@ void CheckReflectedModules() {
         import a from "model";
         import b from "model";
         import mirror;
+        typedef Local = a.Worker;
         typedef Callback = (a.State)->a.State;
+        typedef Update = UpdateAlias;
+        typedef UpdateAlias = (Local, byref a.State)->a.State;
+        def Change(worker: Local, byref state: a.State): a.State {
+            state = worker.initial;
+            return state;
+        }
+        class Parent { def Amount(n: number = 3): number { return n; } }
+        class Child extend Parent { override def Amount(n: number = 3): number { return n + 10; } }
+        def CheckBuiltin(value, descriptor) {
+            if (type.Of(value) != descriptor) { throw Error("type.Of builtin identity"); }
+            if (type.From(descriptor) != descriptor) { throw Error("type.From builtin identity"); }
+        }
         def main() {
             var s: b.State = a.State.Running;
             if (s != b.State.Running) { return 1; }
@@ -64,7 +84,11 @@ void CheckReflectedModules() {
             var obj = t.CreateInstance();
             if (type.Of(obj) != type.From(b.Worker)) { return 16; }
             if (t.Base != type.From(a.Base)) { return 17; }
-            if (t.GetInterfaces()[0] != type.From(a.Work)) { return 18; }
+            var interfaces = t.GetInterfaces();
+            if (interfaces.Length != 2) { return 18; }
+            if (interfaces.Remove(type.From(a.Work)) == false) { return 18; }
+            if (interfaces.Remove(type.From(a.Marker)) == false) { return 18; }
+            if (t.GetInterfaces().Length != 2) { return 18; }
             if (type.Is(obj, a.Work) == false) { return 19; }
             if (type.Is(null, a.Base)) { return 20; }
             var f = t.GetField("state");
@@ -105,6 +129,62 @@ void CheckReflectedModules() {
             if (mirror.WorkerType() != t) { return 52; }
             if (mirror.StateType() != e) { return 53; }
             if (mirror.WorkType() != type.From(b.Work)) { return 54; }
+            var limits = type.From(a.Limits);
+            if (limits.GetEnumValue("Zero") != 0) { return 55; }
+            if (limits.GetEnumValue("One") != 1) { return 56; }
+            if (limits.GetEnumValue("Min") != -2147483648) { return 57; }
+            if (limits.GetEnumValue("Next") != -2147483647) { return 58; }
+            if (limits.GetEnumName(2147483647) != "Max") { return 59; }
+            if (limits.GetEnumValue("missing") != null) { return 60; }
+            if ((a.State.Alias == a.State.Done) == false) { return 61; }
+            if (a.State.Alias != a.State.Done) { return 62; }
+            var update: Update = Change;
+            var state = a.State.Idle;
+            if (update(obj as Local, byref state) != a.State.Running) { return 63; }
+            if (state != a.State.Running) { return 64; }
+            if (obj is Local == false) { return 65; }
+            if (obj is a.Base != true) { return 66; }
+            if (obj is a.Marker == false) { return 67; }
+            if (obj is a.Work == false) { return 68; }
+            try { 1 <= 2 is number; return 69; } catch (err) {}
+            try { 1 >= 2 is number; return 97; } catch (err) {}
+            if (type.From(a.Base).IsAssignableTo(a.Worker)) { return 70; }
+            var fields = t.GetFields();
+            if (fields.Remove(f) == false) { return 71; }
+            if (t.GetFields().Length != 2) { return 72; }
+            if (t.GetField("missing") != null) { return 73; }
+            if (t.GetMethod("missing") != null) { return 74; }
+            try { f.Set(obj, "10"); return 75; } catch (err) {}
+            if (f.Get(obj) != 10) { return 76; }
+            var methods = t.GetMethods();
+            if (methods.Remove(m) == false) { return 94; }
+            if (t.GetMethods()[0] != m) { return 95; }
+            var statics = t.GetStaticMethods();
+            var answer = statics[0];
+            statics.RemoveAt(0);
+            if (t.GetStaticMethods()[0] != answer) { return 96; }
+            var amount = type.From(Parent).GetMethod("Amount");
+            var child = Child();
+            if (amount.Invoke(child, array()) != 13) { return 77; }
+            if (amount.Invoke(child, args) != 18) { return 78; }
+            args.Add(0);
+            try { amount.Invoke(child, args); return 79; } catch (err) {}
+            args.RemoveAt(1);
+            args[0] = "3";
+            try { amount.Invoke(child, args); return 80; } catch (err) {}
+            try { m.Invoke(obj, array()); return 81; } catch (err) {}
+            try { amount.Invoke(obj, array()); return 82; } catch (err) {}
+            CheckBuiltin(null, type.Null);
+            CheckBuiltin(false, type.Bool);
+            CheckBuiltin(byte(0), type.Byte);
+            CheckBuiltin(1, type.Number);
+            CheckBuiltin("x", type.String);
+            CheckBuiltin(array(), type.Array);
+            CheckBuiltin(object(), type.Object);
+            CheckBuiltin(a.Echo, type.Function);
+            CheckBuiltin(Error("x"), type.Error);
+            CheckBuiltin(ByteBuffer(0), type.ByteBuffer);
+            CheckBuiltin(type.Of, type.NativeObject);
             return 0;
         }
     )", [&](std::string_view Spec) -> std::optional<CompiledProgram> {
@@ -112,7 +192,10 @@ void CheckReflectedModules() {
         return Resolve(Spec);
     });
     Root = DeserializeProgram(SerializeProgram(Root));
-    Model = DeserializeProgram(SerializeProgram(Model));
+    const auto Image = SerializeProgram(Model);
+    Check(Image.at(8) == 14 && Image.at(9) == 0, "enum image version");
+    Model = DeserializeProgram(Image);
+    Check(SerializeProgram(Model) == Image, "enum image round-trip");
     Vm Machine(Root.Program);
     Model.LoadInto(Machine, "model");
     Mirror.LoadInto(Machine, "mirror");

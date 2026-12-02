@@ -19,16 +19,135 @@
 #include <utility>
 
 namespace Feather {
+// Analyze verified code. Parameters are also the only locals the debugger can
+// inspect in a qualifying frame. A set bit means the physical slot holds the
+// bytecode value. A clear bit represents null regardless of the reused storage.
+std::unique_ptr<std::uint64_t[]> FunctionRuntime::AnalyzeRegisters(const FunctionPrototype& Body) {
+    using namespace Bytecode;
+    if (Body.MaxRegisters > 64 || Body.ParameterCount != Body.LocalCount || !Body.Handlers.empty() ||
+        Body.Code.empty()) {
+        return {};
+    }
+    auto Prefix = [](unsigned Count) {
+        return Count == 64 ? UINT64_MAX : (UINT64_C(1) << Count) - 1;
+    };
+
+    auto Before = std::make_unique_for_overwrite<std::uint64_t[]>(Body.Code.size());
+    std::vector<bool> Seen(Body.Code.size());
+    std::vector<std::size_t> Work{0};
+    Before[0] = Prefix(Body.ParameterCount);
+    Seen[0] = true;
+
+    while (!Work.empty()) {
+        auto Pc = Work.back();
+        Work.pop_back();
+        auto Mask = Before[Pc];
+        const auto& I = Body.Code[Pc];
+        const auto& D = Describe(I.Code);
+        switch (I.Code) {
+        case Op::Clear:
+            Mask |= Prefix(I.BC.B + 1u) & ~Prefix(I.A);
+            break;
+        case Op::Call:
+        case Op::CallGlobal: {
+            const unsigned Base = I.Code == Op::Call ? I.BC.B : I.A;
+            const auto Window = Prefix(Base + I.BC.C + (I.Code == Op::Call)) & ~Prefix(Base);
+            if ((Window & Mask) != Window) {
+                return {};
+            }
+            // The callee consumes the temporary suffix. Only a returned result can reinitialize it.
+            Mask &= Prefix(Base);
+            if (!(I.Flags & Instruction::Discard)) {
+                Mask |= UINT64_C(1) << I.A;
+            }
+            break;
+        }
+        case Op::SetField:
+        case Op::SetIndex:
+        case Op::MinAssign:
+        case Op::IsType:
+        case Op::IncrementBranchLessConst:
+            if (!(Mask & (UINT64_C(1) << I.A))) {
+                return {};
+            }
+            [[fallthrough]];
+        case Op::GetField:
+        case Op::GetIndex:
+        case Op::GetIndexOffset:
+        case Op::Negate:
+        case Op::ToByte:
+        case Op::BranchEqual:
+        case Op::BranchNotEqual:
+        case Op::Equal:
+        case Op::NotEqual:
+        case Op::Less:
+        case Op::LessEqual:
+        case Op::CheckType:
+        case Op::Move:
+        case Op::LoadConst:
+        case Op::GetGlobal:
+        case Op::LoadNull:
+        case Op::LoadBool:
+        case Op::Add:
+        case Op::Sub:
+        case Op::Mul:
+        case Op::Div:
+        case Op::AddConst:
+        case Op::SubConst:
+        case Op::MulConst:
+        case Op::BranchLess:
+        case Op::BranchLessConst:
+        case Op::Return:
+        case Op::ReturnNull:
+        case Op::Jump:
+        case Op::JumpIfFalse:
+        case Op::JumpIfTrue:
+            if ((D.A == Role::Register && !(Mask & (UINT64_C(1) << I.A))) ||
+                (D.B == Role::Register && !(Mask & (UINT64_C(1) << I.BC.B))) ||
+                (D.C == Role::Register && !(Mask & (UINT64_C(1) << I.BC.C)))) {
+                return {};
+            }
+            if (D.A == Role::Destination) {
+                Mask |= UINT64_C(1) << I.A;
+            }
+            break;
+        default:
+            return {};
+        }
+
+        // Intersecting paths would hide roots initialized on only one path. Require exact agreement.
+        auto Merge = [&](std::size_t Next) {
+            if (Seen[Next]) {
+                return Before[Next] == Mask;
+            }
+            Seen[Next] = true;
+            Before[Next] = Mask;
+            Work.push_back(Next);
+            return true;
+        };
+        if ((D.Control == Flow::Next || D.Control == Flow::Branch) && !Merge(Pc + 1)) {
+            return {};
+        }
+        if (D.Control == Flow::Jump || D.Control == Flow::Branch) {
+            auto Offset = D.C == Role::ShortJump ? std::bit_cast<std::int16_t>(I.BC.C) : I.sBx;
+            if (!Merge(Pc + 1 + Offset)) {
+                return {};
+            }
+        }
+    }
+    return Before;
+}
+
 namespace {
 void PrepareRegisters(Vm& Machine, Frame& Next, std::vector<VmValue>& Values, std::size_t Count) {
     const auto& Body = *Next.Runtime->Body;
     const auto Extent = Next.Extent();
     if (Extent > 65536ull * 1024) throw std::runtime_error("VM register limit exceeded");
     const auto Supplied = std::min<std::size_t>(Count, Body.ParameterCount);
-    // The verifier permits reads of any register. Reused storage must start null,
-    // including temporaries. resize already initializes the newly allocated tail.
-    FrameStack::Clear(Values, Next.LocalsBase + Supplied, std::min(Values.size(), Extent));
+    // Unproven bytecode may read any reused register. Missing parameters always start null.
     if (Values.size() < Extent) Values.resize(Extent);
+    FrameStack::Clear(Values, Next.LocalsBase + Supplied,
+        Next.Runtime->Initialized ? Next.LocalsBase + Body.ParameterCount : Extent);
     for (auto I = Supplied; I < Body.ParameterCount; ++I)
         if (Body.Defaults[I]) Values[Next.LocalsBase + I] = Machine.ImportValue(*Body.Defaults[I]);
 }
@@ -36,6 +155,7 @@ void PrepareRegisters(Vm& Machine, Frame& Next, std::vector<VmValue>& Values, st
 void InitializeFrame(Vm& Machine, ExecutionState& Execution, VmValue Target, const std::vector<Value>& Args) {
     auto& Next = Execution.Frames.Enter();
     Next.Runtime = Target.NativeBox()->Script;
+    Next.SavedIp = Next.Runtime->Code + 1;
     auto& Values = Execution.Values;
     const auto Count = std::min<std::size_t>(Args.size(), Next.Runtime->Body->ParameterCount);
     for (std::size_t I = 0; I < Count; ++I) Values.push_back(Machine.ImportValue(Args[I]));
@@ -146,10 +266,17 @@ class EnumNamespace final : public NativeObject {
 public:
     EnumNamespace(NativeObjectType& Type, std::shared_ptr<Module> Owner, std::uint32_t Index)
         : NativeObject(Type), Owner(std::move(Owner)), Index(Index) {}
-    ObjectType GetObjectType() const override { return ObjectType::Host; }
+    ObjectType GetObjectType() const override {
+        return ObjectType::Host;
+    }
     Value GetMember(const Value& Key) override {
-        if (Key.GetType() == ValueType::String)
-            for (const auto& E : Owner->Enums[Index].Entries) if (E.Name == Key.AsString()) return Value::Number(E.Value);
+        if (Key.GetType() == ValueType::String) {
+            for (const auto& E : Owner->Enums[Index].Entries) {
+                if (E.Name == Key.AsString()) {
+                    return Value::Number(E.Value);
+                }
+            }
+        }
         return Value::Error("unknown enum member");
     }
     std::shared_ptr<Module> Owner;
@@ -627,7 +754,7 @@ std::size_t VmDebugContext::GetFrameCount() const {
 DebugFrameView VmDebugContext::GetFrame(std::size_t FrameId, bool IncludeLocals) const {
     if (FrameId >= Execution->Frames.size()) throw std::out_of_range("debug frame ID out of range");
     const auto& Item = Execution->Frames[Execution->Frames.size() - 1 - FrameId];
-    auto Pc = FrameId == 0 && TopFramePc ? *TopFramePc : Item.Pc;
+    auto Pc = FrameId == 0 && TopFramePc ? *TopFramePc : Item.SitePc();
     const auto& Owner = Item.Runtime->Function->GetOwner();
     std::uint32_t FunctionId = 0;
     bool FoundFunction = false;
@@ -1262,7 +1389,7 @@ struct Vm::Dispatch {
     std::vector<VmValue>& CallArguments;
     Frame* Current;
     const FunctionRuntime* Context;
-    std::size_t Pc;
+    const Instruction* ResumeIp;
     const Instruction* Fetched;
     std::uint32_t SitePc() const { return static_cast<std::uint32_t>(Fetched - Context->Code); }
     VmValue* R;
@@ -1313,9 +1440,11 @@ struct Vm::Dispatch {
         else Registers[I.A] = Checked(Element);
         return true;
     }
+    VmValue* ResolveGlobal(unsigned Name);
     void PrepareCallSlow(Frame& Next, std::size_t Count, const VmValue* SetterInput);
     FEATHER_FORCEINLINE void Enter(const FunctionRuntime& Callee, std::size_t Base, std::size_t First, std::size_t Count,
                Continuation Action, unsigned Dst, const VmValue* SetterInput = nullptr);
+    FEATHER_FORCEINLINE void Invoke(const Instruction& I, VmValue Callable, std::size_t Base, std::size_t First, bool ObserveDispatch);
     void MemberCall(VmValue Target, std::initializer_list<VmValue> Args,
                     Continuation Action, unsigned Dst, VmValue Setter = {});
     void MemberSlow(const Instruction& I);
@@ -1349,7 +1478,7 @@ struct Vm::Dispatch {
 void Vm::Dispatch::SyncFrame() {
     Current = &Frames.back();
     Context = Current->Runtime;
-    Pc = Current->Pc;
+    ResumeIp = Current->SavedIp;
     R = Values.data() + Current->LocalsBase;
 }
 
@@ -1363,11 +1492,11 @@ std::optional<SourceLocation> Vm::Dispatch::InstructionLocation() const {
 
 void Vm::Dispatch::PublishFaultPc() {
     if (!Frames.empty() && &Frames.back() == Current)
-        Frames.back().Pc = SitePc();
+        Frames.back().SavedIp = Fetched + 1;
 }
 
 FEATHER_NOINLINE void Vm::Dispatch::Raise(VmValue Error, DebugErrorOrigin Origin) {
-    Current->Pc = SitePc();
+    Current->SavedIp = Fetched + 1;
     if (auto* Object = dynamic_cast<ErrorObject*>(Error.AsNativeObject())) {
         auto Found = Machine.ErrorLocations.find(Object);
         if (Found == Machine.ErrorLocations.end() || Found->second.Lifetime.expired()) {
@@ -1390,21 +1519,26 @@ void Vm::Dispatch::Complete(Continuation Action, unsigned Dst, VmValue Result) {
 
 void Vm::Dispatch::Enter(const FunctionRuntime& Callee, std::size_t Base, std::size_t First, std::size_t Count,
                          Continuation Action, unsigned Dst, const VmValue* SetterInput) {
-    Current->Pc = SitePc();
+    Current->SavedIp = Fetched + 1;
+
     auto& Next = Frames.Enter();
     Next.Runtime = &Callee;
-    Next.Pc = 0;
-    Next.LocalsBase = First;
+    Next.SavedIp = Callee.Code + 1;
+    Next.LocalsBase = static_cast<std::uint32_t>(First);
     Next.HeaderSlots = static_cast<std::uint8_t>(First - Base);
     Next.Flags = static_cast<std::uint8_t>(Action);
     Next.ResultRegister = static_cast<std::uint16_t>(Dst);
     const auto End = Next.Extent();
     if (Count == Callee.SimpleArity && !SetterInput && End <= Values.size()) {
-        FrameStack::Clear(Values, First + Count, End);
-    } else PrepareCallSlow(Next, Count, SetterInput);
+        if (!Callee.Initialized) {
+            FrameStack::Clear(Values, First + Count, End);
+        }
+    } else {
+        PrepareCallSlow(Next, Count, SetterInput);
+    }
     Current = &Next;
     Context = &Callee;
-    Pc = 0;
+    ResumeIp = Callee.Code;
     R = Values.data() + First;
 }
 
@@ -1444,6 +1578,14 @@ void Vm::Dispatch::RememberLocalCast(FunctionRuntime::ShapeSite& Site, const std
     Accepted.front() = Object.Shape;
 }
 
+FEATHER_NOINLINE VmValue* Vm::Dispatch::ResolveGlobal(unsigned Name) {
+    auto& Cache = Context->GlobalCache;
+    if (Cache.empty()) Cache.resize(Context->Body->Code.size());
+    auto It = Context->Globals->find(Context->Function->GetOwner()->Constants[Name].Text);
+    if (It == Context->Globals->end()) Raise(Value::Error("undefined global"));
+    return Cache[SitePc()] = &It->second;
+}
+
 FEATHER_NOINLINE void Vm::Dispatch::Rare(const Instruction& I) {
     const auto Instruction = I.Code;
     switch (Instruction) {
@@ -1461,18 +1603,9 @@ FEATHER_NOINLINE void Vm::Dispatch::Rare(const Instruction& I) {
         else Slot->Store(Machine, Checked(R[I.A]));
         break;
     }
-    case Op::GetGlobal: {
-        auto& Cache = Context->GlobalCache;
-        if (Cache.empty()) Cache.resize(Context->Body->Code.size());
-        auto& Cell = Cache[SitePc()];
-        if (!Cell) {
-            auto It = Context->Globals->find(Context->Function->GetOwner()->Constants[I.Bx].Text);
-            if (It == Context->Globals->end()) Raise(Value::Error("undefined global"), DebugErrorOrigin::Operation);
-            Cell = &It->second;
-        }
-        R[I.A] = Checked(*Cell);
+    case Op::GetGlobal:
+        R[I.A] = Checked(*ResolveGlobal(I.Bx));
         break;
-    }
     case Op::SetGlobal: {
         auto Id = I.Bx;
         const auto& Name = Context->Function->GetOwner()->Constants[Id].Text;
@@ -1610,7 +1743,7 @@ FEATHER_NOINLINE void Vm::Dispatch::Rare(const Instruction& I) {
 
 FEATHER_NOINLINE void Vm::Dispatch::CallSlow(const Instruction& I, std::size_t Base, std::size_t First,
                             std::size_t Count, Continuation Action, VmValue Callable) {
-    Current->Pc = SitePc();
+    Current->SavedIp = Fetched + 1;
     if (Callable.IsNativeObject()) {
         if (auto* Method = dynamic_cast<ScriptObject::ArrayMethod::Prepared*>(Callable.AsNativeObject())) {
             ActiveRunGuard Guard(Machine.ActiveNativeCalls);
@@ -1695,7 +1828,7 @@ FEATHER_NOINLINE void Vm::Dispatch::MemberSlow(const Instruction& I) {
     };
     if (!Receiver.IsScriptObject()) {
         auto Native = Receiver.AsNativeObject();
-        Current->Pc = SitePc();
+        Current->SavedIp = Fetched + 1;
         if (Method) {
             auto* Class = Native->GetInstanceClass();
             if (Class) {
@@ -1811,7 +1944,7 @@ FEATHER_NOINLINE bool Vm::Dispatch::LessSlow(VmValue Left, VmValue Right) {
 
 FEATHER_NOINLINE void Vm::Dispatch::Observe(bool UnlimitedBudget) {
     if (Machine.CollectionPending) {
-        Current->Pc = SitePc();
+        Current->SavedIp = Fetched + 1;
         Machine.CollectGarbageIfSafe();
     }
     if (!UnlimitedBudget) {
@@ -1820,7 +1953,7 @@ FEATHER_NOINLINE void Vm::Dispatch::Observe(bool UnlimitedBudget) {
         --Machine.InstructionsRemaining;
     }
     if (Machine.DebugController && Machine.DebugCallbackSuppression == 0) {
-        Current->Pc = SitePc();
+        Current->SavedIp = Fetched + 1;
         Machine.ReachDebugSafePoint(Execution);
     }
 }
@@ -1844,12 +1977,45 @@ FEATHER_NOINLINE Value Vm::Dispatch::FinishRun(Frame& Finished, VmValue Result, 
     return Machine.ExportValue(Result);
 }
 
+void Vm::Dispatch::Invoke(const Instruction& I, VmValue Callable, std::size_t Base, std::size_t First,
+                          bool ObserveDispatch) {
+    const auto Count = I.BC.C;
+    const auto Action = I.Flags & Instruction::Discard ? Continuation::Discard : Continuation::Result;
+    if (Callable.IsNativeObject() && Callable.NativeBox()->Script) {
+        const auto& Callee = *Callable.NativeBox()->Script;
+#ifndef FEATHER_TYPE_CONTRACTS
+        if ((I.Flags & Instruction::Tail) && !ObserveDispatch && !(Current->Flags & Frame::SlowReturnMask) &&
+            Count == Callee.SimpleArity) {
+            // Preserve the caller-facing continuation. Arguments slide down into this frame's locals.
+            auto Locals = Current->LocalsBase;
+            auto End = std::size_t{Locals} + Callee.RegisterCount;
+            if (End > Values.size()) {
+                Values.resize(End);
+            }
+            for (unsigned N = 0; N < Count; ++N) {
+                Values[Locals + N] = Values[First + N];
+            }
+            if (!Callee.Initialized) {
+                FrameStack::Clear(Values, Locals + Count, End);
+            }
+            Current->Runtime = Context = &Callee;
+            ResumeIp = Callee.Code;
+            R = Values.data() + Locals;
+            return;
+        }
+#endif
+        Enter(Callee, Base, First, Count, Action, I.A);
+    } else {
+        ResumeIp = Fetched + 1;
+        CallSlow(I, Base, First, Count, Action, Callable);
+    }
+}
+
 Value Vm::Dispatch::Run(bool OuterRun) {
     const bool UnlimitedBudget = Machine.InstructionsRemaining == std::numeric_limits<std::size_t>::max();
     const bool ObserveDispatch = !UnlimitedBudget || (Machine.DebugController && Machine.DebugCallbackSuppression == 0);
 ResumeFrame:
-    const auto* Code = Context->Code;
-    const auto* Ip = Code + Pc;
+    const auto* Ip = ResumeIp;
     auto* const Registers = R;
     const auto* Constants = Context->Constants;
     const auto& Runtime = *Context;
@@ -1946,48 +2112,75 @@ ResumeFrame:
         case Op::JumpIfFalse: case Op::JumpIfTrue:
             if (Checked(Registers[I.A]).IsTruthy() == (Instruction == Op::JumpIfTrue)) Ip += I.sBx;
             break;
-        case Op::CallMethod: case Op::Call: {
+        case Op::Call: {
             const auto Base = Current->LocalsBase + I.BC.B;
-            const bool Prepared = Instruction == Op::CallMethod;
+            Invoke(I, Checked(Registers[I.BC.B]), Base, Base + 1, ObserveDispatch);
+            goto ResumeFrame;
+        }
+        case Op::CallGlobal: {
+            const auto Base = Current->LocalsBase + I.A;
+            auto& Cache = Runtime.GlobalCache;
+            auto* Cell = Cache.empty() ? nullptr : Cache[SitePc()];
+            Invoke(I, Checked(*(Cell ? Cell : ResolveGlobal(I.BC.B))), Base, Base, ObserveDispatch);
+            goto ResumeFrame;
+        }
+        case Op::CallMethod: {
+            const auto Base = Current->LocalsBase + I.BC.B;
             const auto* Window = Registers + I.BC.B;
-            const bool Field = Prepared && Window[0].IsNull();
+            // A field call has [null, callable]; a method has [callable, self] and passes self.
+            const bool Field = Window[0].IsNull();
             const auto First = Base + 1 + Field;
-            const auto Count = I.BC.C + unsigned(Prepared && !Field);
+            const auto Count = I.BC.C + unsigned(!Field);
             const auto Action = I.Flags ? Continuation::Discard : Continuation::Result;
             const auto Callable = Checked(Window[Field]);
             if (Callable.IsNativeObject() && Callable.NativeBox()->Script) {
                 Enter(*Callable.NativeBox()->Script, Base, First, Count, Action, I.A);
                 goto ResumeFrame;
             }
-            if (Prepared && ScriptObject::ArrayMethod::TryPreparedAdd(Machine, Window, I.BC.C)) {
+            if (ScriptObject::ArrayMethod::TryPreparedAdd(Machine, Window, I.BC.C)) {
                 FrameStack::Clear(Values, Base, Current->Extent());
-                if (!I.Flags) Registers[I.A] = VmValue::FromBool(true);
+                if (!I.Flags) {
+                    Registers[I.A] = VmValue::FromBool(true);
+                }
                 break;
             }
-            Pc = SitePc() + 1;
+            ResumeIp = Ip;
             CallSlow(I, Base, First, Count, Action, Callable);
             goto ResumeFrame;
         }
-        case Op::ReturnNull: case Op::Return: {
+        case Op::ReturnNull:
+        case Op::Return: {
             auto Returned = Instruction == Op::ReturnNull ? VmValue::Null() : Registers[I.A];
-            if (Returned.IsRaised()) Raise(Returned, DebugErrorOrigin::FunctionReturn);
+            if (Returned.IsRaised()) {
+                Raise(Returned, DebugErrorOrigin::FunctionReturn);
+            }
 #ifdef FEATHER_TYPE_CONTRACTS
-            if (!Context->Function->GetOwner()->Accepts(Context->Body->ReturnType, Machine.ExportValue(Returned)))
-                Raise(Value::Error("expected return type " + Context->Body->ReturnType), DebugErrorOrigin::Operation);
+            if (!Context->Function->GetOwner()->Accepts(Context->Body->ReturnType, Machine.ExportValue(Returned))) {
+                Raise(Value::Error("expected return type " + Context->Body->ReturnType),
+                      DebugErrorOrigin::Operation);
+            }
 #endif
             auto& Finished = *Current;
             Frames.Pop();
-            if (Frames.empty()) return FinishRun(Finished, Returned, OuterRun);
+            if (Frames.empty()) {
+                return FinishRun(Finished, Returned, OuterRun);
+            }
             SyncFrame();
-            ++Pc;
-            auto Base = Finished.ReturnBase();
             if (Finished.Flags == 0) {
                 R[Finished.ResultRegister] = Returned;
-                // Call results are at or below the start of the consumed window.
-                if (Current->LocalsBase + Finished.ResultRegister == Base) ++Base;
             }
-            FrameStack::Clear(Values, Base, Current->Extent());
-            if (Finished.Flags & Frame::SlowReturnMask) ReturnSlow(Finished, Returned);
+            // After SyncFrame the proof belongs to the caller whose call window was consumed.
+            if (!Context->Initialized) {
+                auto Base = Finished.ReturnBase();
+                // Preserve a result placed at the start of the consumed suffix.
+                if (Finished.Flags == 0 && Current->LocalsBase + Finished.ResultRegister == Base) {
+                    ++Base;
+                }
+                FrameStack::Clear(Values, Base, Current->Extent());
+            }
+            if (Finished.Flags & Frame::SlowReturnMask) {
+                ReturnSlow(Finished, Returned);
+            }
             goto ResumeFrame;
         }
         case Op::MinAssign: {
@@ -2011,17 +2204,17 @@ ResumeFrame:
         }
         case Op::GetIndexOffset:
             if (FastIndex<Op::GetIndexOffset>(I, Registers)) break;
-            Pc = SitePc() + 1;
+            ResumeIp = Ip;
             MemberSlow(I);
             goto ResumeFrame;
         case Op::GetIndex:
             if (FastIndex<Op::GetIndex>(I, Registers)) break;
-            Pc = SitePc() + 1;
+            ResumeIp = Ip;
             MemberSlow(I);
             goto ResumeFrame;
         case Op::SetIndex:
             if (FastIndex<Op::SetIndex>(I, Registers)) break;
-            Pc = SitePc() + 1;
+            ResumeIp = Ip;
             MemberSlow(I);
             goto ResumeFrame;
         case Op::GetField: case Op::SetField: {
@@ -2036,7 +2229,7 @@ ResumeFrame:
                     if (Cache.AcceptedTypes & TypeBit(Registers[I.A].ValueTypeTag())) { Slot = Checked(Registers[I.A]); break; }
                 }
             }
-            Pc = SitePc() + 1;
+            ResumeIp = Ip;
             MemberSlow(I);
             goto ResumeFrame;
         }
@@ -2056,7 +2249,7 @@ ResumeFrame:
                     break;
                 }
             }
-            Pc = SitePc() + 1;
+            ResumeIp = Ip;
             MemberSlow(I);
             goto ResumeFrame;
         }
@@ -2092,6 +2285,7 @@ Value Vm::Execute(ExecutionState& Execution) {
     auto& CallArguments = Execution.CallArguments;
     Dispatch D{*this, Execution, Frames, Values, CallArguments};
     D.SyncFrame();
+    D.ResumeIp = D.Context->Code;
     try {
         for (;;) {
             try {
@@ -2103,24 +2297,25 @@ Value Vm::Execute(ExecutionState& Execution) {
                     auto& Frame = Frames.back();
                     const auto& Regions = Frame.Runtime->Body->Handlers;
                     auto H = std::find_if(Regions.rbegin(), Regions.rend(), [&](const auto& Range) {
-                        return Frame.Pc >= Range.Start && Frame.Pc < Range.End;
+                        return Frame.SitePc() >= Range.Start && Frame.SitePc() < Range.End;
                     });
                     if (H != Regions.rend()) {
                         FrameStack::Clear(Values, Frame.LocalsBase + Frame.Runtime->Body->LocalCount, Frame.Extent());
                         Fault.Error = VmValue::FromNative(Fault.Error.NativeBox());
                         Values[Frame.LocalsBase + H->CatchLocal] = Fault.Error;
-                        Frame.Pc = H->CatchPc;
+                        D.SyncFrame();
+                        D.ResumeIp = Frame.Runtime->Code + H->CatchPc;
                         Handled = true;
                         break;
                     }
                     if (Frame.Flags & Frame::SlowReturnMask) ReleaseExtras(Frame, Frames.size());
+                    FrameStack::Clear(Values, Frame.ReturnBase(), Frame.Extent());
                     Frames.Pop();
                 }
                 if (!Handled) {
                     if (OuterRun) NotifyDebugExecutionFinished(true);
                     return ExportValue(Fault.Error);
                 }
-                D.SyncFrame();
             }
         }
     } catch (const std::exception& Fault) {

@@ -758,6 +758,63 @@ void CheckProtectedCall() {
     }
 }
 
+void CheckGlobalAndTailCalls() {
+    auto Source = Compile(R"(
+        def first(x = 0) { return 1; }
+        def second(x = 0) { return 2; }
+        var target = first;
+        def marker() { return 1; }
+        def replacement() { return 2; }
+        def swap() { target = second; marker = replacement; return 0; }
+        def apply() { return target(swap()); }
+        def direct() { return marker(); }
+        def fail() { throw Error("caught"); }
+        def protect() { try { return fail(); } catch (e) { return 7; } }
+        def read(byref x: number): number { return x; }
+        def reference(): number { var x = 9; return read(byref x); }
+        def recurse(n) {
+            if (n < 1) { return 42; }
+            return recurse(n - 1);
+        }
+    )");
+    for (const auto& P : {Source, DeserializeProgram(SerializeProgram(Source))}) {
+        auto Body = [&](const char* Name) -> const auto& {
+            return P.Program->Constants[P.Functions.at(Name)].Function->Code;
+        };
+        Check(Body("direct").front().Code == Op::CallGlobal &&
+              Body("direct").front().Flags == Instruction::Tail, "missing fused global tail call");
+        Check(std::ranges::none_of(Body("protect"), [](const auto& I) {
+            return I.Code == Op::CallGlobal && (I.Flags & Instruction::Tail);
+        }), "tail reuse in try");
+        Vm Machine(P.Program);
+        P.Initialize(Machine);
+        auto Run = [&](const char* Name) { return Machine.Run(P.Functions.at(Name)); };
+        auto Original = Machine.GetGlobal("marker");
+        Check(Run("direct").AsNumber() == 1 && Run("apply").AsNumber() == 1 &&
+              Run("direct").AsNumber() == 2, "global call lost its captured or rebound target");
+        Machine.SetGlobal("marker", Original);
+        Check(Run("direct").AsNumber() == 1, "global call cached the host's previous binding");
+        Check(Run("reference").AsNumber() == 9, "tail call invalidated a live reference");
+        Check(Run("protect").AsNumber() == 7, "tail call bypassed an exception handler");
+#ifndef FEATHER_TYPE_CONTRACTS
+        Check(Machine.Run(P.Functions.at("recurse"), {Value::Number(12000)}).AsNumber() == 42,
+              "tail recursion consumed call frames");
+#endif
+        struct Depth final : VmDebugController {
+            std::size_t Maximum = 0;
+            void OnSafePoint(const VmDebugContext& Context) override {
+                Maximum = std::max(Maximum, Context.GetFrameCount());
+            }
+            void OnError(const VmDebugContext&, const Value&, DebugErrorOrigin) override {}
+            void OnExecutionFinished(bool) override {}
+        };
+        auto Debug = std::make_shared<Depth>();
+        Machine.SetDebugController(Debug);
+        Check(Machine.Run(P.Functions.at("recurse"), {Value::Number(4)}).AsNumber() == 42 &&
+              Debug->Maximum == 5, "debugger lost tail frames");
+    }
+}
+
 void CheckWindowClobbers() {
     auto P = Compile("");
     Builder B;
@@ -805,9 +862,33 @@ void CheckWindowClobbers() {
     Reuse->MaxRegisters = 1;
     Reuse->Code = std::move(Calls).Finish();
     auto ReuseId = P.Program->AddFunction(Reuse);
+    // Only one predecessor writes r63. Reusing the writer's window on the
+    // other path must still produce null, even without an intervening GC.
+    auto Conditional = std::make_shared<FunctionPrototype>();
+    Conditional->MaxRegisters = 64;
+    Conditional->ParameterCount = Conditional->LocalCount = 1;
+    Conditional->Defaults.resize(1);
+    Builder Branch;
+    Branch.AsBx(Op::JumpIfFalse, 0, 1);
+    Branch.ABC(Op::Move, 63, 0);
+    Branch.ABC(Op::Return, 63);
+    Conditional->Code = std::move(Branch).Finish();
+    auto ConditionalId = P.Program->AddFunction(Conditional);
+    auto Join = std::make_shared<FunctionPrototype>();
+    Join->MaxRegisters = 2;
+    Builder Repeat;
+    for (bool Write : {true, false}) {
+        Repeat.ABx(Op::LoadConst, 0, ConditionalId);
+        Repeat.ABC(Op::LoadBool, 1, Write);
+        Repeat.ABC(Op::Call, 0, 0, 1);
+    }
+    Repeat.ABC(Op::Return, 0);
+    Join->Code = std::move(Repeat).Finish();
+    auto JoinId = P.Program->AddFunction(Join);
     Vm Machine(P.Program);
     Check(Machine.Run(Id).AsBool(), "returned window retained an argument, target, or suffix value");
     Check(Machine.Run(ReuseId).GetType() == ValueType::Null, "reused callee temporary was not null");
+    Check(Machine.Run(JoinId).GetType() == ValueType::Null, "conditional write survived frame reuse");
 }
 
 void CheckWideRegisters() {
@@ -853,6 +934,7 @@ int main() {
         CheckMethodAndIndexBudget();
         CheckWideRegisters();
         CheckWindowClobbers();
+        CheckGlobalAndTailCalls();
         CheckCallWindows();
         CheckRegisterLoops();
         CheckPreparedLookup();

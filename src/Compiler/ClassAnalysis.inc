@@ -55,15 +55,22 @@ class ClassAnalysis {
         if (A.starts_with("byref ") && B.starts_with("byref ")) return SameType(A.substr(6), B.substr(6));
         if (A.starts_with("(") && B.starts_with("(")) {
             auto Left = FunctionType::Parse(A), Right = FunctionType::Parse(B);
-            if (Left.Parameters.size() != Right.Parameters.size() || !SameType(Left.Result, Right.Result)) return false;
-            for (std::size_t I = 0; I < Left.Parameters.size(); ++I)
-                if (!SameType(Left.Parameters[I], Right.Parameters[I])) return false;
+            if (Left.Parameters.size() != Right.Parameters.size() || !SameType(Left.Result, Right.Result)) {
+                return false;
+            }
+            for (std::size_t I = 0; I < Left.Parameters.size(); ++I) {
+                if (!SameType(Left.Parameters[I], Right.Parameters[I])) {
+                    return false;
+                }
+            }
             return true;
         }
+        // Two import aliases can name the same enum. Compare the original declaration.
         if (Enums.contains(A) && Enums.contains(B)) {
             const auto& L = *Enums.at(A);
             const auto& R = *Enums.at(B);
-            return !L.DefinitionPath.empty() && L.DefinitionPath == R.DefinitionPath && L.DefinitionName == R.DefinitionName;
+            return !L.DefinitionPath.empty() && L.DefinitionPath == R.DefinitionPath &&
+                   L.DefinitionName == R.DefinitionName;
         }
         auto L = Types.find(A), R = Types.find(B);
         if (L == Types.end() || R == Types.end()) return false;
@@ -170,10 +177,15 @@ class ClassAnalysis {
                 Fail(F->At, "cannot infer field type for " + F->Name);
             if (InitialType.empty()) InitialType = LiteralType(Default);
             auto Name = F->Type.empty() ? InitialType : F->Type;
-            if (Enums.contains(Name) && InitialType == "number" && std::ranges::any_of(Enums.at(Name)->Entries,
-                [&](const auto& Entry) { return Entry.Value == Default.AsNumber(); })) InitialType = Name;
-            if (!F->Children.empty() && Name != "dynamic" && !SameType(Name, InitialType) && !(Default.GetType() == ValueType::Null && (Types.contains(Name) || Name == "ByteBuffer")))
+            if (Enums.contains(Name) && InitialType == "number" &&
+                std::ranges::any_of(Enums.at(Name)->Entries,
+                                    [&](const auto& Entry) { return Entry.Value == Default.AsNumber(); })) {
+                InitialType = Name;
+            }
+            if (!F->Children.empty() && Name != "dynamic" && !SameType(Name, InitialType) &&
+                !(Default.GetType() == ValueType::Null && (Types.contains(Name) || Name == "ByteBuffer"))) {
                 Fail(F->At, "field initializer type mismatch");
+            }
             T.Fields.emplace(F->Name, Name);
             Layout.Fields.push_back({F->Name, Name, std::move(Default)});
         }
@@ -529,10 +541,14 @@ class ClassAnalysis {
             auto& Key = *Member->Children[1];
             if (Qualified && Enums.contains(Owner.substr(1))) {
                 const auto& E = *Enums.at(Owner.substr(1));
-                if (Call || Writing || Key.Kind != NodeKind::Literal || Key.Literal.GetType() != ValueType::String)
+                if (Call || Writing || Key.Kind != NodeKind::Literal ||
+                    Key.Literal.GetType() != ValueType::String) {
                     Fail(Key.At, "expected read-only enum member");
+                }
                 auto Entry = std::ranges::find(E.Entries, Key.Literal.AsString(), &EnumEntry::Name);
-                if (Entry == E.Entries.end()) Fail(Key.At, "unknown enum member");
+                if (Entry == E.Entries.end()) {
+                    Fail(Key.At, "unknown enum member");
+                }
                 Member->Kind = NodeKind::Literal;
                 Member->Literal = Value::Number(Entry->Value);
                 Member->Type = E.Name;
@@ -640,10 +656,13 @@ class ClassAnalysis {
                               N.Operator == TokenKind::Less || N.Operator == TokenKind::LessEqual ||
                               N.Operator == TokenKind::Greater || N.Operator == TokenKind::GreaterEqual;
             if (Enums.contains(Left) || Enums.contains(Right)) {
-                if (!Comparison || !SameType(Left, Right))
+                if (!Comparison || !SameType(Left, Right)) {
                     Fail(N.At, "enum operands require comparison between members of the same enum");
+                }
             }
-            if (Left == "dynamic" || Right == "dynamic") Fail(N.At, "cast dynamic before applying an operator");
+            if (Left == "dynamic" || Right == "dynamic") {
+                Fail(N.At, "cast dynamic before applying an operator");
+            }
             if (Comparison) return "bool";
             if ((Left == "number" || Left == "byte") && (Right == "number" || Right == "byte")) return "number";
             if (N.Operator == TokenKind::Plus && Left == "string" && Right == "string") return "string";
@@ -719,8 +738,16 @@ public:
             const auto& Module = *Dependency->Program;
             auto Qualify = [&](const std::string& Name) {
                 return MapTypeNames(Name, [&](const std::string& Part) {
-                    for (const auto& E : Module.Enums) if (E.Name == Part) return S->Name + "." + Part;
-                    for (const auto& T : Module.Classes) if (T.Name == Part) return S->Name + "." + Part;
+                    for (const auto& E : Module.Enums) {
+                        if (E.Name == Part) {
+                            return S->Name + "." + Part;
+                        }
+                    }
+                    for (const auto& T : Module.Classes) {
+                        if (T.Name == Part) {
+                            return S->Name + "." + Part;
+                        }
+                    }
                     return Part;
                 });
             };
@@ -753,13 +780,23 @@ public:
             }
             for (auto E : Module.Enums) {
                 auto Origin = FileModulePath::FromUtf8(Import.Name);
-                if (!E.DefinitionPath.empty()) Origin = Origin.parent_path() / FileModulePath::FromUtf8(E.DefinitionPath);
-                if (Origin.extension() == ".fe" || Origin.extension() == ".fbc") Origin.replace_extension();
+                if (!E.DefinitionPath.empty()) {
+                    Origin = Origin.parent_path() / FileModulePath::FromUtf8(E.DefinitionPath);
+                }
+                if (Origin.extension() == ".fe" || Origin.extension() == ".fbc") {
+                    Origin.replace_extension();
+                }
                 E.DefinitionPath = FileModulePath::ToUtf8(Origin.lexically_normal());
-                if (E.DefinitionName.empty()) E.DefinitionName = E.Name;
-                E.ImportName = E.Name; E.ImportAlias = S->Name; E.ImportFingerprint = Fingerprint;
+                if (E.DefinitionName.empty()) {
+                    E.DefinitionName = E.Name;
+                }
+                E.ImportName = E.Name;
+                E.ImportAlias = S->Name;
+                E.ImportFingerprint = Fingerprint;
                 E.Name = Qualify(E.ImportName);
-                if (std::ranges::find(Dependency->Exports, E.ImportName) != Dependency->Exports.end()) PublicTypes.insert(E.Name);
+                if (std::ranges::find(Dependency->Exports, E.ImportName) != Dependency->Exports.end()) {
+                    PublicTypes.insert(E.Name);
+                }
                 Ast.Enums.emplace_back(S->At, std::move(E));
             }
             for (const auto& T : Module.Classes) {

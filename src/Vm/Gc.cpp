@@ -107,9 +107,29 @@ std::size_t Vm::CollectGarbageImpl() {
         for (std::size_t I = 0; I < Frames.size(); ++I) {
             auto& Current = ActiveExecution->Frames[I];
             const auto End = I + 1 < Frames.size() ? Frames[I + 1].ReturnBase() : Current.Extent();
-            for (auto Slot = Current.LocalsBase; Slot < End; ++Slot)
-                MarkValue(ActiveExecution->Values[Slot]);
-            if (Current.Flags & Frame::HasSetterInput) MarkValue(Current.Cold->SetterInput);
+            const auto& Initialized = Current.Runtime->Initialized;
+            if (Initialized) {
+                // A clear bit may still contain an old pointer. Erase it before sweeping its target.
+                auto Mask = Initialized[Current.SitePc()];
+                for (auto Slot = Current.LocalsBase; Slot < End; ++Slot, Mask >>= 1) {
+                    auto& Value = ActiveExecution->Values[Slot];
+                    if (Mask & 1) {
+                        MarkValue(Value);
+                    } else {
+                        Value = VmValue::Null();
+                    }
+                }
+            } else {
+                for (auto Slot = Current.LocalsBase; Slot < End; ++Slot) {
+                    MarkValue(ActiveExecution->Values[Slot]);
+                }
+            }
+            if (I + 1 < Frames.size()) {
+                FrameStack::Clear(ActiveExecution->Values, End, Frames[I + 1].LocalsBase);
+            }
+            if (Current.Flags & Frame::HasSetterInput) {
+                MarkValue(Current.Cold->SetterInput);
+            }
             if (!Current.Runtime->Rooted) {
                 if (!(Current.Flags & Frame::HasOwnedFunction)) {
                     Current.EnsureExtras().OwnedFunction = NativeHeap.at(Current.Runtime->Function).Object;
@@ -117,9 +137,15 @@ std::size_t Vm::CollectGarbageImpl() {
                 }
                 MarkPublic(Value::FromObject(Current.Cold->OwnedFunction));
             }
-            if (Current.Flags & Frame::HasArguments)
-                for (const auto& Entry : Current.Cold->Arguments) MarkValue(Entry);
+            if (Current.Flags & Frame::HasArguments) {
+                for (const auto& Entry : Current.Cold->Arguments) {
+                    MarkValue(Entry);
+                }
+            }
         }
+        // Values retains its high-water size. Future frames can reuse this tail after the sweep.
+        FrameStack::Clear(ActiveExecution->Values, Frames.empty() ? 0 : Frames.back().Extent(),
+                          ActiveExecution->Values.size());
     }
     for (const auto& Entry : NativeRegistry) {
         auto Native = Entry.lock();

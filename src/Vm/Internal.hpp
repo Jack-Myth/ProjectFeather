@@ -41,10 +41,11 @@ struct ObjectShape {
 
 class FunctionObject;
 struct FunctionRuntime {
+    static std::unique_ptr<std::uint64_t[]> AnalyzeRegisters(const FunctionPrototype& Body);
     FunctionRuntime(const FunctionObject* Function, const FunctionPrototype& Body, bool Writes, bool Rooted)
         : Function(Function), Body(&Body), Code(Body.Code.data()), RegisterCount(Body.MaxRegisters),
           SimpleArity(Rooted && !Writes ? Body.ParameterCount : SIZE_MAX),
-          WritesParameters(Writes), Rooted(Rooted) {}
+          WritesParameters(Writes), Rooted(Rooted), Initialized(AnalyzeRegisters(Body)) {}
     const FunctionObject* Function;
     const FunctionPrototype* Body;
     const Instruction* Code;
@@ -56,6 +57,9 @@ struct FunctionRuntime {
     std::size_t SimpleArity;
     bool WritesParameters;
     bool Rooted;
+    // Indexed by reachable instruction PC. All paths to that PC agree on the materialized slots.
+    // A null table selects eager clearing, including for hand-written code that reads an unwritten slot.
+    std::unique_ptr<std::uint64_t[]> Initialized;
 
     // Each instruction uses its site for either a field slot or a checked type.
     struct ShapeSite {
@@ -153,16 +157,24 @@ struct Frame {
         VmValue SetterInput;
     };
 
+    // Keep the common x64 frame at 32 bytes. Optional state lives in Cold.
     const FunctionRuntime* Runtime = nullptr;
-    std::size_t LocalsBase = 0;
     std::unique_ptr<Extras> Cold;
-    std::uint32_t Pc = 0; // Call site while suspended, including for exception handlers.
+    const Instruction* SavedIp = nullptr; // Resume directly here. SitePc() recovers the instruction for GC and handlers.
+    std::uint32_t LocalsBase = 0; // At most 1024 windows of 65536 registers.
     std::uint16_t ResultRegister = 0;
     std::uint8_t HeaderSlots = 0; // Callable and optional field-call sentinel below the arguments.
     std::uint8_t Flags = 0;
 
-    std::size_t Extent() const { return LocalsBase + Runtime->RegisterCount; }
-    std::size_t ReturnBase() const { return LocalsBase - HeaderSlots; }
+    std::uint32_t SitePc() const {
+        return static_cast<std::uint32_t>(SavedIp - Runtime->Code - 1);
+    }
+    std::size_t Extent() const {
+        return LocalsBase + Runtime->RegisterCount;
+    }
+    std::size_t ReturnBase() const {
+        return LocalsBase - HeaderSlots;
+    }
     Extras& EnsureExtras() {
         if (!Cold) Cold = std::make_unique<Extras>();
         return *Cold;

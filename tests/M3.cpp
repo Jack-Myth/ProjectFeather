@@ -299,6 +299,34 @@ void CollectionPendingAtThreshold() {
     Check(Machine.GetGcStatistics().ScriptObjectCount == 1,
           "full live heap lost its pending collection when the threshold was recomputed");
 }
+void CollectionAfterWindowReuse() {
+    auto Source = Compile("def fresh() { return object(); }");
+    auto Ignore = std::make_shared<FunctionPrototype>();
+    Ignore->ParameterCount = Ignore->LocalCount = 1;
+    Ignore->Defaults.resize(1);
+    Ignore->MaxRegisters = 5;
+    Builder Copy;
+    Copy.ABC(Op::Move, 4, 0);
+    Copy.ABC(Op::ReturnNull, 0);
+    Ignore->Code = std::move(Copy).Finish();
+
+    auto Caller = std::make_shared<FunctionPrototype>();
+    Caller->MaxRegisters = 3;
+    Builder Calls;
+    Calls.ABx(Op::LoadConst, 0, Source.Program->AddFunction(Ignore));
+    Calls.ABx(Op::LoadConst, 1, Source.Functions.at("fresh"));
+    Calls.ABC(Op::Call, 1, 1, 0);
+    Calls.ABC(Op::Call, 0, 0, 1);
+    // The object has copies both inside and above the resumed caller's extent.
+    Calls.ABx(Op::LoadConst, 0, Source.Functions.at("fresh"));
+    Calls.ABC(Op::Call, 0, 0, 0);
+    Calls.ABC(Op::Return, 0);
+    Caller->Code = std::move(Calls).Finish();
+    auto Id = Source.Program->AddFunction(Caller);
+    Vm Machine(Source.Program, 1);
+    Check(Machine.Run(Id).IsScriptObject() && Machine.GetGcStatistics().TotalCollectedScriptObjects == 1,
+          "retired argument survived collection in a reused register window");
+}
 void NativeCollectionDeferral() {
     auto ModuleValue = std::make_shared<Module>();
     auto Body = std::make_shared<FunctionPrototype>();
@@ -315,6 +343,26 @@ void NativeCollectionDeferral() {
     Check(Statistics.CollectionCount == 1 && Statistics.TotalCollectedScriptObjects == 6 &&
           Statistics.ScriptObjectCount == 1,
           "native allocations were not collected at the next safe point");
+}
+void SparseRegisterRoots() {
+    auto ModuleValue = std::make_shared<Module>();
+    auto Body = std::make_shared<FunctionPrototype>();
+    Builder Code;
+    // Keep the only copy of the first allocation high in a sparse, proven
+    // register window while the second native call fills the heap and forces collection.
+    Code.ABC(Op::CallGlobal, 62, ModuleValue->AddString("allocate"), 0);
+    Code.ABC(Op::CallGlobal, 63, ModuleValue->AddString("allocate"), 0);
+    Code.ABC(Op::Return, 62);
+    Body->MaxRegisters = 64;
+    Body->Code = std::move(Code).Finish();
+    auto Entry = ModuleValue->AddFunction(Body);
+    Vm Machine(ModuleValue, 14);
+    Machine.SetGlobal("allocate", Value::FromObject(std::make_shared<AllocateDuringCall>(Machine)));
+    auto Result = Machine.Run(Entry);
+    Machine.ValidateOwnedValue(Result);
+    auto Stats = Machine.GetGcStatistics();
+    Check(Result.IsScriptObject() && Stats.TotalCollectedScriptObjects == 12 &&
+          Stats.ScriptObjectCount == 2, "sparse register root lost across allocation");
 }
 void FatalAllocationPath() {
     auto ModuleValue = std::make_shared<Module>();
@@ -334,8 +382,8 @@ void FatalAllocationPath() {
 int main() {
     try {
         CyclesAndRoots(); NativeVisibilityAndBoundaries(); GlobalRoots();
-        AutomaticCollection(); CollectionPendingAtThreshold(); NativeCollectionDeferral();
-        FatalAllocationPath(); NativeRegistryChurn(); BoxedValues(); ShortStringReuse();
+        AutomaticCollection(); CollectionPendingAtThreshold(); CollectionAfterWindowReuse(); NativeCollectionDeferral();
+        SparseRegisterRoots(); FatalAllocationPath(); NativeRegistryChurn(); BoxedValues(); ShortStringReuse();
         std::cout << "M3 tests passed\n";
         return 0;
     } catch (const std::exception& Failure) {

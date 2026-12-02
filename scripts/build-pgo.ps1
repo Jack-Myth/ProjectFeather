@@ -40,7 +40,7 @@ $SetupArguments = @('setup', $Build, $SourceDirectory, '--buildtype=release', '-
 $CompileArguments = @('compile', '-C', $Build)
 if ($Jobs -gt 0) { $CompileArguments += @('--jobs', $Jobs.ToString()) }
 $Images = @('feather', 'feathervm', 'featherc', 'benchmarks\runtime-bench')
-$Bytecode = Join-Path $Build ("training-" + [guid]::NewGuid().ToString('N') + '.fbc')
+$TrainingArtifacts = @()
 $PreviousProfilePath = $env:VCPROFILE_PATH
 
 try {
@@ -65,12 +65,15 @@ try {
         $Base = Join-Path $Build $Image
         Get-ChildItem -LiteralPath (Split-Path $Base) -Filter "$(Split-Path $Base -Leaf)!*.pgc" -File | Remove-Item
     }
-    $Mixed = Join-Path $SourceDirectory 'benchmarks\mixed\workloads.fe'
-    Invoke-Checked "$Build\feather.exe" @('run', $Mixed)
-    Invoke-Checked "$Build\feather.exe" @('run', (Join-Path $SourceDirectory 'benchmarks\extended\workloads.fe'))
+    foreach ($Workload in @('mixed\workloads.fe', 'extended\workloads.fe', 'pgo\features.fe')) {
+        $Source = Join-Path "$SourceDirectory\benchmarks" $Workload
+        $Bytecode = Join-Path $Build ("training-" + [guid]::NewGuid().ToString('N') + '.fbc')
+        $TrainingArtifacts += $Bytecode
+        Invoke-Checked "$Build\feather.exe" @('run', $Source)
+        Invoke-Checked "$Build\featherc.exe" @($Source, '-o', $Bytecode)
+        Invoke-Checked "$Build\feathervm.exe" @($Bytecode)
+    }
     Invoke-Checked "$Build\benchmarks\runtime-bench.exe" @()
-    Invoke-Checked "$Build\featherc.exe" @($Mixed, '-o', $Bytecode)
-    Invoke-Checked "$Build\feathervm.exe" @($Bytecode)
     foreach ($Image in $Images) {
         $Base = Join-Path $Build $Image
         $Counters = @(Get-ChildItem -LiteralPath (Split-Path $Base) -Filter "$(Split-Path $Base -Leaf)!*.pgc" -File)
@@ -98,6 +101,8 @@ try {
     }
 } finally {
     $env:VCPROFILE_PATH = $PreviousProfilePath
-    if (Test-Path -LiteralPath $Bytecode) { Remove-Item -LiteralPath $Bytecode }
+    foreach ($Bytecode in $TrainingArtifacts) {
+        if (Test-Path -LiteralPath $Bytecode) { Remove-Item -LiteralPath $Bytecode }
+    }
 }
 Write-Host "ProjectFeather PGO release build is ready at $Build"

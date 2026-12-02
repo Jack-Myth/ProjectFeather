@@ -172,11 +172,14 @@ public:
                 case ',': Start.Kind = TokenKind::Comma; break;
                 case '.': Start.Kind = TokenKind::Dot; break;
                 case ';': Start.Kind = TokenKind::Semicolon; break;
-                case '<': case '>':
+                case '<':
+                case '>':
                     if (Position < Input.size() && Input[Position] == '=') {
                         Advance();
                         Start.Kind = C == '<' ? TokenKind::LessEqual : TokenKind::GreaterEqual;
-                    } else Start.Kind = C == '<' ? TokenKind::Less : TokenKind::Greater;
+                    } else {
+                        Start.Kind = C == '<' ? TokenKind::Less : TokenKind::Greater;
+                    }
                     break;
                 case '+': Start.Kind = TokenKind::Plus; break;
                 case '-':
@@ -280,10 +283,12 @@ public:
     ProgramAst Parse() {
         ProgramAst Result;
         // Index declarations first so annotations can precede their aliases.
-        for (std::size_t I = 0; I + 3 < Tokens.size(); ++I)
+        for (std::size_t I = 0; I + 3 < Tokens.size(); ++I) {
             if (Tokens[I].Kind == TokenKind::TypeAlias && Tokens[I + 1].Kind == TokenKind::Name &&
-                Tokens[I + 2].Kind == TokenKind::Assign)
+                Tokens[I + 2].Kind == TokenKind::Assign) {
                 AliasPositions.emplace(Tokens[I + 1].Text, I + 3);
+            }
+        }
 #ifdef FEATHER_ENABLE_FFI
         for (std::size_t I = 0; I + 4 < Tokens.size(); ++I) {
             if (Tokens[I].Kind != TokenKind::Declare || Tokens[I+1].Kind != TokenKind::Def ||
@@ -325,31 +330,43 @@ public:
                 Result.Statements.push_back(std::move(Binding));
             } else if (Match(TokenKind::Enum)) {
                 auto Name = Expect(TokenKind::Name, "expected enum name");
-                if (!Declared.insert(Name.Text).second) Fail(Name, "duplicate global declaration");
+                if (!Declared.insert(Name.Text).second) {
+                    Fail(Name, "duplicate global declaration");
+                }
                 EnumLayout Layout{Name.Text};
                 Expect(TokenKind::LeftBrace, "expected '{'");
                 std::unordered_set<std::string> Members;
                 double Next = 0;
                 do {
                     auto Member = Expect(TokenKind::Name, "expected enum member");
-                    if (!Members.insert(Member.Text).second) Fail(Member, "duplicate enum member");
+                    if (!Members.insert(Member.Text).second) {
+                        Fail(Member, "duplicate enum member");
+                    }
                     if (Match(TokenKind::Assign)) {
-                        if (!Check(TokenKind::Number) && !Check(TokenKind::Minus)) Fail(Peek(), "expected integer literal");
+                        if (!Check(TokenKind::Number) && !Check(TokenKind::Minus)) {
+                            Fail(Peek(), "expected integer literal");
+                        }
                         Next = ParseLiteral().AsNumber();
                     }
-                    if (Next < INT32_MIN || Next > INT32_MAX || Next != std::trunc(Next))
+                    if (Next < INT32_MIN || Next > INT32_MAX || Next != std::trunc(Next)) {
                         Fail(Member, "enum value must be a signed 32-bit integer");
+                    }
                     Layout.Entries.push_back({Member.Text, static_cast<std::int32_t>(Next++)});
                 } while (Match(TokenKind::Comma) && !Check(TokenKind::RightBrace));
                 Expect(TokenKind::RightBrace, "expected '}'");
-                if (Exported) Result.Exports.push_back(Name.Text);
+                if (Exported) {
+                    Result.Exports.push_back(Name.Text);
+                }
                 Result.Enums.emplace_back(Name, std::move(Layout));
             } else if (Match(TokenKind::TypeAlias)) {
-                if (Exported) Fail(Previous(), "type aliases are local to the module");
+                if (Exported) {
+                    Fail(Previous(), "type aliases are local to the module");
+                }
                 auto Name = Expect(TokenKind::Name, "expected alias name");
                 if (!Declared.insert(Name.Text).second || Name.Text == "number" || Name.Text == "bool" ||
-                    Name.Text == "void" || Name.Text == "string" || Name.Text == "pointer")
+                    Name.Text == "void" || Name.Text == "string" || Name.Text == "pointer") {
                     Fail(Name, "duplicate or reserved type alias");
+                }
                 Expect(TokenKind::Assign, "expected '='");
                 Result.Aliases.emplace_back(Name, TypeName());
                 Expect(TokenKind::Semicolon, "expected ';'");
@@ -429,14 +446,23 @@ private:
             Name.Text += "." + Expect(TokenKind::Name, "expected qualified type name").Text;
             QualifiedTypeReferences.push_back(Name);
         } else if (auto It = AliasPositions.find(Name.Text); It != AliasPositions.end()) {
-            if (auto Cached = ExpandedAliases.find(Name.Text); Cached != ExpandedAliases.end()) return Cached->second;
-            if (!Expanding.insert(Name.Text).second) Fail(Name, "cyclic type alias");
-            auto Saved = Position; Position = It->second;
-            auto Type = TypeName(); Position = Saved;
-            Expanding.erase(Name.Text); ExpandedAliases.emplace(Name.Text, Type);
+            if (auto Cached = ExpandedAliases.find(Name.Text); Cached != ExpandedAliases.end()) {
+                return Cached->second;
+            }
+            if (!Expanding.insert(Name.Text).second) {
+                Fail(Name, "cyclic type alias");
+            }
+            auto Saved = Position;
+            Position = It->second;
+            auto Type = TypeName();
+            Position = Saved;
+            Expanding.erase(Name.Text);
+            ExpandedAliases.emplace(Name.Text, Type);
             return Type;
         }
-        if (auto It = CallbackTypes.find(Name.Text); It != CallbackTypes.end()) return It->second;
+        if (auto It = CallbackTypes.find(Name.Text); It != CallbackTypes.end()) {
+            return It->second;
+        }
         return Name.Text;
     }
     ClassAst ParseClass(bool Interface) {
@@ -729,17 +755,32 @@ private:
     NodePtr ParseEquality() {
         return ParseBinary(&Parser::ParseComparison, {TokenKind::Equal, TokenKind::NotEqual});
     }
-    NodePtr ParseComparison() { return ParseBinary(&Parser::ParseTerm, {TokenKind::Less, TokenKind::LessEqual, TokenKind::Greater, TokenKind::GreaterEqual}); }
-    NodePtr ParseTerm() { return ParseBinary(&Parser::ParseFactor, {TokenKind::Plus, TokenKind::Minus}); }
-    NodePtr ParseFactor() { return ParseBinary(&Parser::ParseUnary, {TokenKind::Star, TokenKind::Slash}); }
+    NodePtr ParseComparison() {
+        return ParseBinary(&Parser::ParseTerm,
+                           {TokenKind::Less, TokenKind::LessEqual, TokenKind::Greater, TokenKind::GreaterEqual});
+    }
+    NodePtr ParseTerm() {
+        return ParseBinary(&Parser::ParseFactor, {TokenKind::Plus, TokenKind::Minus});
+    }
+    NodePtr ParseFactor() {
+        return ParseBinary(&Parser::ParseUnary, {TokenKind::Star, TokenKind::Slash});
+    }
     NodePtr ParseBinary(NodePtr (Parser::*Operand)(), std::initializer_list<TokenKind> Operators) {
         auto Left = (this->*Operand)();
         while (true) {
             bool Found = false;
-            for (auto Kind : Operators) if (Match(Kind)) { Found = true; break; }
-            if (!Found) return Left;
+            for (auto Kind : Operators) {
+                if (Match(Kind)) {
+                    Found = true;
+                    break;
+                }
+            }
+            if (!Found) {
+                return Left;
+            }
             auto At = Previous();
-            auto Result = Make(NodeKind::Binary, At); Result->Operator = At.Kind;
+            auto Result = Make(NodeKind::Binary, At);
+            Result->Operator = At.Kind;
             Result->Children.push_back(std::move(Left));
             Result->Children.push_back((this->*Operand)());
             Left = std::move(Result);
@@ -778,8 +819,12 @@ private:
                 Expect(TokenKind::RightBracket, "expected ']'"); Left = std::move(Result);
             } else if (Match(TokenKind::As) || Match(TokenKind::Is)) {
                 auto Cast = Make(NodeKind::Cast, Previous());
-                Cast->Type = TypeName(); Cast->Children.push_back(std::move(Left)); Left = std::move(Cast);
-            } else return Left;
+                Cast->Type = TypeName();
+                Cast->Children.push_back(std::move(Left));
+                Left = std::move(Cast);
+            } else {
+                return Left;
+            }
         }
     }
     NodePtr ParsePrimary() {
@@ -894,11 +939,17 @@ public:
             return;
         }
         auto Mark = FreeReg;
-        ABC(Op::Return, Operand(*Expression, true, false));
+        // A pending handler needs this frame. Keep the Return for calls the VM cannot reuse.
+        if (!TryDepth && Expression->Kind == NodeKind::Call && Expression->CallbackType.empty()) {
+            auto Result = Reserve();
+            EmitCall(*Expression, Result, false, true);
+            ABC(Op::Return, Result);
+        } else {
+            ABC(Op::Return, Operand(*Expression, true, false));
+        }
         Release(Mark, false);
     }
-    void EmitInitializer(const ProgramAst& Ast,
-                         const std::unordered_map<std::string, std::uint32_t>& Functions) {
+    void EmitInitializer(const ProgramAst& Ast, const std::unordered_map<std::string, std::uint32_t>& Functions) {
         for (const auto& S : Ast.Statements) PlanLocals(*S, true);
         FreeReg = MaxRegisters = LocalCount;
         auto Define = [&](const Token& At, const std::string& Name, Op Load, unsigned Id) {
@@ -1132,7 +1183,9 @@ private:
         case NodeKind::Return: EmitReturn(S.Children.empty() ? nullptr : S.Children[0].get()); break;
         case NodeKind::Try: {
             auto Start = Code.Offset();
+            ++TryDepth;
             EmitBlock(*S.Children[0], true);
+            --TryDepth;
             auto End = Jump();
             auto Catch = Code.Offset();
             auto Slot = Slots.at(&S);
@@ -1296,13 +1349,17 @@ private:
         return Target;
     }
     void EmitArgument(const Node& Arg, unsigned Dst) {
-        if (!Arg.ByRef) { EmitExpr(Arg, Dst); return; }
+        if (!Arg.ByRef) {
+            EmitExpr(Arg, Dst);
+            return;
+        }
         auto L = FindLocal(Arg.Name);
-        if (!Arg.CheckedRef || !L || Arg.Name == "this")
+        if (!Arg.CheckedRef || !L || Arg.Name == "this") {
             Fail(Arg.At, "byref requires a writable local and a declared byref parameter");
+        }
         ABC(RefSlots.contains(*L) ? Op::Move : Op::LocalRef, Dst, *L);
     }
-    void EmitCall(const Node& N, unsigned Dst, bool Discard = false) {
+    void EmitCall(const Node& N, unsigned Dst, bool Discard = false, bool Tail = false) {
         SourceGuard Source(CurrentAt, N.At);
         const auto& Target = *N.Children[0];
         bool Virtual = N.Kind == NodeKind::VirtualCall;
@@ -1311,17 +1368,36 @@ private:
         auto Mark = FreeReg;
         bool Reuse = !Discard && Dst >= LocalCount && Dst + 1 == FreeReg;
         auto Base = Reuse ? Dst : FreeReg;
-        Reserve(Count + (Method ? 2 : 1) - Reuse);
+        const auto Flags = Discard ? Instruction::Discard : Tail && !Method ? Instruction::Tail : 0;
+        // A debugger can rebind the global even at a literal argument's
+        // instruction boundary. Capture before any argument instructions.
+        if (!Count && (Reuse || Discard) && !Method && Target.Kind == NodeKind::Name &&
+            Target.CallbackType.empty() && !FindLocal(Target.Name)) {
+            if (!Reuse) {
+                Reserve();
+            }
+            ABC(Op::CallGlobal, Base, StringConstant(Target.Name), 0, Flags);
+            Release(Mark, false);
+            return;
+        }
+        Reserve((Method ? 2 : 1) - Reuse);
         if (Method) {
             const auto& Receiver = Virtual ? Target : *Target.Children[0];
             auto Self = PlainLocal(Receiver).value_or(Base + 1);
-            if (Self == Base + 1) EmitExpr(Receiver, Self);
+            if (Self == Base + 1) {
+                EmitExpr(Receiver, Self);
+            }
             SourceGuard Lookup(CurrentAt, Target.At);
             auto Name = Virtual ? StringConstant(N.Name) : ConstantFor(Target.Children[1]->Literal, Target.At);
             ABC(Op::ResolveMethod, Base, Self, Name, Virtual ? Instruction::VirtualOnly : 0);
-        } else EmitExpr(Target, Base);
-        for (unsigned I = 0; I < Count; ++I) EmitArgument(*N.Children[I+1], Base + (Method ? 2 : 1) + I);
-        ABC(Method ? Op::CallMethod : Op::Call, Dst, Base, Count, Discard ? Instruction::Discard : 0);
+        } else {
+            EmitExpr(Target, Base);
+        }
+        // Reserve each slot as its argument is evaluated so nested expressions can use the remaining suffix.
+        for (unsigned I = 0; I < Count; ++I) {
+            EmitArgument(*N.Children[I + 1], Reserve());
+        }
+        ABC(Method ? Op::CallMethod : Op::Call, Dst, Base, Count, Flags);
         Release(Mark, false);
     }
     void EmitExpr(const Node& N, unsigned Dst, bool ClearTemps = true) {
@@ -1401,8 +1477,12 @@ private:
         case NodeKind::Cast: {
             auto Temp = Dst >= LocalCount ? Dst : Reserve();
             EmitExpr(*N.Children[0], Temp);
-            ABx(N.At.Kind == TokenKind::Is ? Op::IsType : N.Type.starts_with("callback(") ? Op::MakeCallback : Op::CheckType, Temp, StringConstant(N.Type));
-            const bool Owns = N.At.Kind != TokenKind::Is && N.Type != "number" && N.Type != "bool" && N.Type != "byte";
+            ABx(N.At.Kind == TokenKind::Is        ? Op::IsType
+                : N.Type.starts_with("callback(") ? Op::MakeCallback
+                                                  : Op::CheckType,
+                Temp, StringConstant(N.Type));
+            const bool Owns =
+                N.At.Kind != TokenKind::Is && N.Type != "number" && N.Type != "bool" && N.Type != "byte";
             Owning[Temp] = Owns;
             if (Dst != Temp) ABC(Op::Move, Dst, Temp);
             return Owns;
@@ -1421,17 +1501,38 @@ private:
             auto C = K ? ConstantFor(Right.Literal, Right.At) : Operand(Right);
             Op O;
             switch (N.Operator) {
-            case TokenKind::Plus: O = K ? Op::AddConst : Op::Add; break;
-            case TokenKind::Minus: O = K ? Op::SubConst : Op::Sub; break;
-            case TokenKind::Star: O = K ? Op::MulConst : Op::Mul; break;
-            case TokenKind::Slash: O = Op::Div; break;
-            case TokenKind::Greater: std::swap(B, C); [[fallthrough]];
-            case TokenKind::Less: O = Op::Less; break;
-            case TokenKind::GreaterEqual: std::swap(B, C); [[fallthrough]];
-            case TokenKind::LessEqual: O = Op::LessEqual; break;
-            case TokenKind::Equal: O = Op::Equal; break;
-            case TokenKind::NotEqual: O = Op::NotEqual; break;
-            default: Fail(N.At, "invalid binary operator");
+            case TokenKind::Plus:
+                O = K ? Op::AddConst : Op::Add;
+                break;
+            case TokenKind::Minus:
+                O = K ? Op::SubConst : Op::Sub;
+                break;
+            case TokenKind::Star:
+                O = K ? Op::MulConst : Op::Mul;
+                break;
+            case TokenKind::Slash:
+                O = Op::Div;
+                break;
+            case TokenKind::Greater:
+                std::swap(B, C);
+                [[fallthrough]];
+            case TokenKind::Less:
+                O = Op::Less;
+                break;
+            case TokenKind::GreaterEqual:
+                std::swap(B, C);
+                [[fallthrough]];
+            case TokenKind::LessEqual:
+                O = Op::LessEqual;
+                break;
+            case TokenKind::Equal:
+                O = Op::Equal;
+                break;
+            case TokenKind::NotEqual:
+                O = Op::NotEqual;
+                break;
+            default:
+                Fail(N.At, "invalid binary operator");
             }
             ABC(O, Dst, B, C);
             if (O != Op::Add && O != Op::Equal && O != Op::NotEqual) {
@@ -1486,6 +1587,7 @@ private:
         unsigned Counter;
         std::uint16_t Limit;
     };
+    unsigned TryDepth = 0;
     bool HasClears = false;
     std::vector<CountedLoop> CountedLoops;
     std::vector<std::size_t> ConditionalJumps;

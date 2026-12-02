@@ -158,6 +158,32 @@ void JumpIntoCompareBranch() {
         Check(Machine.Run(Entry, {Value::Bool(Input)}).AsBool() == Input,
               "direct jump into comparison sequence changed its condition");
 }
+void GlobalCallWindow() {
+    auto P = std::make_shared<Module>();
+    auto Name = P->AddString("combine");
+    Builder Sum;
+    Sum.ABC(Op::Sub, 2, 0, 1);
+    Sum.ABC(Op::Return, 2);
+    auto Id = Function(P, std::move(Sum), 2, 2);
+    Builder Install;
+    Install.ABx(Op::LoadConst, 0, Id);
+    Install.ABx(Op::SetGlobal, 0, Name);
+    Install.ABC(Op::ReturnNull, 0);
+    auto Init = Function(P, std::move(Install));
+    Builder Call;
+    Call.ABC(Op::Move, 2, 0);
+    Call.ABC(Op::Move, 3, 1);
+    Call.ABC(Op::CallGlobal, 2, Name, 2, Instruction::Tail);
+    Call.ABC(Op::Return, 2);
+    auto Entry = Function(P, std::move(Call), 2, 2);
+    Vm Machine(P);
+    auto Run = [&] { return Machine.Run(Entry, {Value::Number(9), Value::Number(2)}); };
+    Check(Run().IsError(), "missing global call target");
+    Machine.Run(Init);
+    Check(Run().AsNumber() == 7, "global call argument window");
+    Machine.SetGlobal("combine", Value::Number(10));
+    Check(Run().IsError(), "reassigned noncallable global");
+}
 void InvalidBytecode() {
     auto Invalid = [](Builder Code) {
         auto Program = std::make_shared<Module>();
@@ -170,6 +196,10 @@ void InvalidBytecode() {
     Builder BadJump; BadJump.AsBx(Op::Jump, 0, 1); Invalid(std::move(BadJump));
     Builder Window; Window.ABC(Op::Call, 0, 2, 2); Window.ABC(Op::Return, 0); Invalid(std::move(Window));
 
+    Builder Tail; Tail.ABC(Op::Call, 0, 0, 0, Instruction::Tail);
+    Tail.ABC(Op::Return, 1); Invalid(std::move(Tail));
+    Builder DiscardTail; DiscardTail.ABC(Op::Call, 0, 0, 0, Instruction::Tail | Instruction::Discard);
+    DiscardTail.ABC(Op::Return, 0); Invalid(std::move(DiscardTail));
     auto Source = std::make_shared<Module>();
     Builder Inner; Inner.ABC(Op::LoadNull, 0); Inner.ABC(Op::Return, 0);
     auto InnerId = Function(Source, std::move(Inner));
@@ -190,7 +220,7 @@ void InvalidBytecode() {
 int main() {
     try {
         ArithmeticAndErrors(); CallsAndDefaults(); BranchLoopAndGlobals(); InvalidBytecode();
-        JumpIntoCompareBranch();
+        GlobalCallWindow(); JumpIntoCompareBranch();
         std::cout << "M1 tests passed\n";
         return 0;
     } catch (const std::exception& Failure) {

@@ -60,6 +60,10 @@ void TestOrderedComparisons() {
                 return Machine.Run(Loaded.Functions.at(Name), {Value::Number(A), Value::Number(B)}).AsBool();
             };
             Check(Compare(0.0, -0.0) == Op.Equal && Compare(-0.0, 0.0) == Op.Equal, "signed zero ordering");
+            const auto Inf = std::numeric_limits<double>::infinity();
+            Check(Compare(-Inf, Inf) == Op.Less && Compare(Inf, -Inf) == Op.Greater &&
+                  Compare(Inf, Inf) == Op.Equal && Compare(-Inf, -Inf) == Op.Equal &&
+                  Compare(0, Inf) == Op.Less && Compare(0, -Inf) == Op.Greater, "infinity ordering");
             Check(!Compare(NaN, 1) && !Compare(1, NaN) && !Compare(NaN, NaN), "NaN ordering");
         }
         Check(Evaluate("byte(254) " + T + " 254.5").AsBool() == Op.Less &&
@@ -72,6 +76,13 @@ void TestOrderedComparisons() {
             const std::string Prefix = "enum E { A } enum F { A } var x = ";
             Reject([&] { Compile(Prefix + "E.A" + T + Other + ";"); }, "invalid enum comparison accepted");
             Reject([&] { Compile(Prefix + Other + T + "E.A;"); }, "invalid reversed enum comparison accepted");
+        }
+    }
+    for (const std::string Token : {"==", "!="}) {
+        for (const std::string Other : {"F.A", "0", "byte(0)"}) {
+            const std::string Prefix = "enum E { A } enum F { A } var result = ";
+            Reject([&] { Compile(Prefix + "E.A" + Token + Other + ";"); }, "invalid enum equality");
+            Reject([&] { Compile(Prefix + Other + Token + "E.A;"); }, "invalid reversed enum equality");
         }
     }
     Check(Evaluate("1 + 2 >= 3 == true").AsBool(), "comparison precedence");
