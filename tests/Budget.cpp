@@ -367,7 +367,8 @@ public:
         Check(Active.use_count() == 1, "active function has unexpected owners after unbinding");
         auto Result = Machine.Call(Machine.GetGlobal("answer"), {});
         Check(!Active.expired(), "function released across reentrant host call");
-        for (unsigned I = 0; I < 1024; ++I) Machine.CreateScriptObject();
+        // Native wrappers are swept by a major collection while this frame is still active.
+        for (unsigned I = 0; I < 2048; ++I) Machine.ImportValue(Value::String(std::to_string(I)));
         return Result;
     }
     std::weak_ptr<NativeObject> Active;
@@ -396,10 +397,10 @@ void CheckFrameLifetimes() {
         Work.AsNativeObject()->SetGcVisibleMember("held", Value::FromScript(Machine.CreateScriptObject()));
         Probe->Active = Work.AsNativeObject();
         Work = {};
-        const auto Before = Machine.GetGcStatistics().CollectionCount;
+        const auto Before = Machine.GetGcStatistics().MajorCollectionCount;
         Check(Machine.Run(Program.Functions.at("run")).AsNumber() == 42, "nested host call result");
         auto Stats = Machine.GetGcStatistics();
-        Check(Stats.CollectionCount > Before && Stats.ScriptObjectCount == (Borrowed ? 1u : 2u),
+        Check(Stats.MajorCollectionCount > Before && Stats.ScriptObjectCount == (Borrowed ? 1u : 2u),
               "GC lost a member reachable through the active function");
         Check(Probe->Active.expired() == !Borrowed, "frame retained a returned temporary function");
     }

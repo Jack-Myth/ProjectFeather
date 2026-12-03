@@ -2,6 +2,7 @@
 #include <Feather/ByteBuffer.hpp>
 #include "../src/Vm/VmValue.hpp"
 
+#include <chrono>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
@@ -277,6 +278,106 @@ void AutomaticCollection() {
           Statistics.NextCollectionObjectCount <= 8,
           "automatic GC statistics are incomplete");
 }
+void GenerationalCollection() {
+    auto Source = Compile("def idle() { return 0; }");
+    Vm Machine(Source.Program);
+    auto Minor = [&] {
+        const auto Before = Machine.GetGcStatistics();
+        while (Machine.GetScriptObjectCount() < Before.NextCollectionObjectCount) Machine.CreateScriptObject();
+        Machine.Run(Source.Functions.at("idle"));
+        const auto After = Machine.GetGcStatistics();
+        Check(After.MinorCollectionCount == Before.MinorCollectionCount + 1 &&
+              After.MajorCollectionCount == Before.MajorCollectionCount, "expected one automatic minor GC");
+        return After.OldScriptObjectCount;
+    };
+    const auto Key = Value::String("peer");
+    auto Root = Machine.AddToRoot(Value::FromScript(Machine.CreateScriptObject()));
+    Check(Minor() == 0, "first survival must stay young");
+    auto Child = Value::FromScript(Machine.CreateScriptObject());
+    auto* Parent = Root.Get().AsScriptObject();
+    Parent->SetRaw(Key, Child);
+    Check(Minor() == 1, "only the parent should be promoted");
+    Check(Machine.GetGcStatistics().RememberedObjectCount == 1, "promotion missed the remembered edge");
+    Check(Minor() == 2, "newly promoted parent lost its younger child");
+    Check(Machine.GetGcStatistics().RememberedObjectCount == 0, "promoted child left a stale remembered edge");
+    Machine.ValidateOwnedValue(Child);
+    Check(Parent->GetRaw(Key)->Equals(Child), "promotion moved the child");
+    auto Grandchild = Value::FromScript(Machine.CreateScriptObject());
+    Child.AsScriptObject()->SetRaw(Key, Grandchild);
+    Minor();
+    Machine.ValidateOwnedValue(Grandchild);
+    Child.AsScriptObject()->SetRaw(Key, Root.Get());
+    Minor();
+    Reject([&] { Machine.ValidateOwnedValue(Grandchild); }, "overwritten young child still alive");
+
+    auto Native = std::make_shared<HostNative>();
+    auto NativeChild = Value::FromScript(Machine.CreateScriptObject());
+    Parent->SetRaw(Value::String("wrapper"), Value::FromObject(Native));
+    Native->SetGcVisibleMember("child", NativeChild);
+    Native.reset();
+    Minor();
+    Machine.ValidateOwnedValue(NativeChild);
+    Root.Reset();
+    Minor();
+    Check(Machine.CollectGarbage() == 3 && Machine.GetScriptObjectCount() == 0, "major GC retained an old cycle");
+
+    auto Array = Machine.AddToRoot(Value::FromScript(Machine.CreateArray()));
+    Machine.CollectGarbage();
+    auto Item = Value::FromScript(Machine.CreateScriptObject());
+    Array.Get().AsScriptObject()->AppendArray(Item);
+    Minor();
+    Machine.ValidateOwnedValue(Item);
+    Machine.CollectGarbage();
+    Item = Value::FromScript(Machine.CreateScriptObject());
+    Array.Get().AsScriptObject()->SetRaw(Value::Number(0), Item);
+    Minor();
+    Machine.ValidateOwnedValue(Item);
+    Machine.CollectGarbage();
+    Check(Machine.GetGcStatistics().RememberedObjectCount == 0, "major collection left remembered objects");
+
+    for (unsigned I = 0; I < 2100; ++I) Array.Get().AsScriptObject()->AppendArray(Value::FromScript(Machine.CreateScriptObject()));
+    Minor();
+    auto Before = Machine.GetGcStatistics();
+    while (Machine.GetScriptObjectCount() < Before.NextCollectionObjectCount) Machine.CreateScriptObject();
+    Machine.Run(Source.Functions.at("idle"));
+    auto After = Machine.GetGcStatistics();
+    Check(After.MajorCollectionCount == Before.MajorCollectionCount + 1 &&
+          After.MinorCollectionCount == Before.MinorCollectionCount + 1, "old-generation growth missed the major threshold");
+}
+
+void LargeOldGeneration() {
+    auto Source = Compile("def idle() { return 0; }");
+    auto Measure = [&](bool ForceMajor) {
+        Vm Machine(Source.Program);
+        auto Root = Machine.AddToRoot(Value::FromScript(Machine.CreateArray()));
+        auto* Items = Root.Get().AsScriptObject();
+        for (unsigned I = 0; I < 50000; ++I) Items->AppendArray(Value::FromScript(Machine.CreateScriptObject()));
+        Machine.CollectGarbage();
+        auto First = Items->GetArrayElement(0), Last = Items->GetArrayElement(49999);
+        const auto Start = std::chrono::steady_clock::now();
+        for (unsigned Batch = 0; Batch < 40; ++Batch) {
+            for (unsigned I = 0; I < 1250; ++I) Machine.CreateScriptObject();
+            if (ForceMajor) Machine.CollectGarbage();
+            Machine.Run(Source.Functions.at("idle"));
+        }
+        const auto Milliseconds = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - Start).count();
+        auto Stats = Machine.GetGcStatistics();
+        Check(Stats.MinorCollectionCount == (ForceMajor ? 0 : 40) && Stats.MajorCollectionCount == (ForceMajor ? 41 : 1),
+              "unexpected large-heap collection schedule");
+        Check(Stats.ScriptObjectCount == 50001 && Stats.OldScriptObjectCount == 50001 &&
+              Stats.TotalCollectedScriptObjects == 50000, "large-heap allocation accounting");
+        Machine.ValidateOwnedValue(First);
+        Machine.ValidateOwnedValue(Last);
+        Check(Items->GetArrayElement(0).Equals(First) && Items->GetArrayElement(49999).Equals(Last), "old array corruption");
+        Root.Reset();
+        Check(Machine.CollectGarbage() == 50001, "large-heap teardown");
+        return Milliseconds;
+    };
+    const auto Minor = Measure(false), Major = Measure(true);
+    std::cout << "50000 old / 50000 temporary objects: " << Minor << " ms minor, " << Major
+              << " ms forced major, " << Major / Minor << "x speedup\n";
+}
+
 void CollectionPendingAtThreshold() {
     auto Source = Compile("def idle() { return 7; }");
     auto Idle = Source.Functions.at("idle");
@@ -384,6 +485,7 @@ void FatalAllocationPath() {
 int main() {
     try {
         CyclesAndRoots(); NativeVisibilityAndBoundaries(); GlobalRoots();
+        GenerationalCollection(); LargeOldGeneration();
         AutomaticCollection(); CollectionPendingAtThreshold(); NativeCollectionDeferral();
         CollectionAfterWindowReuse(JitMode::Off); SparseRegisterRoots(JitMode::Off);
 #if FEATHER_ENABLE_JIT

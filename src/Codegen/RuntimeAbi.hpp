@@ -1,21 +1,24 @@
 #pragma once
 #include <stdint.h>
 #ifdef __cplusplus
-namespace Feather { class Vm; struct ExecutionState; struct Frame; struct NativeContext; }
+namespace Feather { class Vm; class ScriptObject; struct ExecutionState; struct Frame; struct NativeContext; }
 using FeatherVm = Feather::Vm;
+using FeatherScriptObject = Feather::ScriptObject;
 using FeatherNativeContext = Feather::NativeContext;
 using FeatherExecution = Feather::ExecutionState;
 using FeatherFrame = Feather::Frame;
 extern "C" {
 #else
 typedef struct FeatherVm FeatherVm;
+typedef struct FeatherScriptObject FeatherScriptObject;
 typedef struct FeatherExecution FeatherExecution;
 typedef struct FeatherNativeContext FeatherNativeContext;
 typedef struct FeatherFrame FeatherFrame;
 #endif
 
-enum { FeatherRuntimeAbiVersion = 6 };
+enum { FeatherRuntimeAbiVersion = 8 };
 #define FEATHER_NATIVE_TRANSFER UINT32_MAX
+// Nested native calls consume DepthBudget. On transfer, the host resumes the active VM frame.
 typedef struct FeatherNativeActivation {
     FeatherNativeContext* Context;
     uint32_t DepthBudget;
@@ -38,10 +41,10 @@ typedef struct FeatherFrameView {
 
 // Byte offsets supplied by the host. The artifact never embeds a C++ object layout.
 typedef struct FeatherObjectOffsets {
-    uint32_t Shape, Fields, Indexed, Data, Count;
-    uint32_t BoxScript, RuntimeSites;
+    uint32_t Shape, Fields, FieldCount, Indexed, Data, Count;
+    uint32_t BoxScript, RuntimeSites, Age, OwnerVm;
 } FeatherObjectOffsets;
-// Site operands come from the verified instruction at Pc.
+// Both backends index the same helper table. Each operation reads its operands at the verified Pc.
 typedef void* (*FeatherSiteHelper)(FeatherNativeActivation*, uint32_t Pc);
 enum FeatherSiteOperation {
     FeatherCall, FeatherNewInstance, FeatherConcat, FeatherStringIndexGet,
@@ -65,6 +68,8 @@ typedef struct FeatherRuntimeAbi {
 #if FEATHER_ENABLE_AOT
     const FeatherObjectOffsets* ObjectOffsets;
 #endif
+    // Called only for an unremembered old owner. Cannot allocate or collect.
+    void (*WriteBarrier)(FeatherVm* Vm, FeatherScriptObject* Owner);
 } FeatherRuntimeAbi;
 
 const FeatherRuntimeAbi* FeatherGetRuntimeAbi(void);

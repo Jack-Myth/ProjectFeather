@@ -7,6 +7,10 @@
 static_assert(offsetof(FeatherRuntimeAbi, Version) == 0 && offsetof(FeatherRuntimeAbi, StructSize) == 4);
 static_assert(sizeof(FeatherStepResult) == 16);
 
+void Feather::RuntimeBridge::WriteBarrier(Vm* Machine, ScriptObject* Owner) noexcept {
+    Machine->Remember(Owner);
+}
+
 extern "C" {
 static uint32_t FeatherSafepoint(FeatherVm* Vm, FeatherExecution* State, FeatherFrame* Frame, uint32_t Pc) {
     try { return Feather::RuntimeBridge::Safepoint(*Vm, *State, *Frame, Pc); }
@@ -36,17 +40,19 @@ static uint32_t FeatherNewArray(FeatherVm* Vm, FeatherExecution* State, FeatherF
 const FeatherRuntimeAbi* FeatherGetRuntimeAbi(void) {
 #if FEATHER_ENABLE_AOT
     using Layout = Feather::NativeObjectLayout;
-    static constexpr FeatherObjectOffsets Offsets{Layout::Shape, Layout::Fields, Layout::Indexed, Layout::Data, Layout::Count, offsetof(Feather::VmNativeBox, Script),
-        offsetof(Feather::FunctionRuntime, Sites)};
+    static constexpr FeatherObjectOffsets Offsets{Layout::Shape, Layout::Fields, Layout::FieldCount,
+        Layout::Indexed, Layout::Data, Layout::Count, offsetof(Feather::VmNativeBox, Script),
+        offsetof(Feather::FunctionRuntime, Sites), Layout::Age, Layout::OwnerVm};
 #endif
     static constexpr FeatherRuntimeAbi Abi{FeatherRuntimeAbiVersion, sizeof(FeatherRuntimeAbi),
         {Feather::RuntimeBridge::Site<FeatherCall>, Feather::RuntimeBridge::Site<FeatherNewInstance>,
          Feather::RuntimeBridge::Site<FeatherConcat>, Feather::RuntimeBridge::Site<FeatherStringIndexGet>,
          Feather::RuntimeBridge::Site<FeatherStringIndexSet>, Feather::RuntimeBridge::Site<FeatherArrayAdd>},
-        FeatherSafepoint, FeatherExecuteInstruction, FeatherActiveFrame, FeatherNewArray
+        FeatherSafepoint, FeatherExecuteInstruction, FeatherActiveFrame, FeatherNewArray,
 #if FEATHER_ENABLE_AOT
-        , &Offsets
+        &Offsets,
 #endif
+        Feather::RuntimeBridge::WriteBarrier
     };
     return &Abi;
 }

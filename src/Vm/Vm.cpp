@@ -770,6 +770,7 @@ union Vm::ObjectPool::Slot {
     ~Slot() {}
 };
 
+// Construct in a free slot, allocating 256 slots together only when the freelist runs dry.
 ScriptObject* Vm::ObjectPool::Create(Vm& Machine) {
     if (!Free) {
         constexpr size_t Capacity = 256;
@@ -971,7 +972,7 @@ Vm::Vm(std::shared_ptr<Module> Input, std::size_t MaxScriptObjects,
     SourceProgram = Input;
     Shapes.push_back(std::make_unique<ObjectShape>());
     RootShape = Shapes.front().get();
-    UpdateCollectionThresholds();
+    UpdateCollectionThresholds(Collection::Major);
     auto& ImportType = CreateNativeObjectType<NativeSingletonType>(CoreBuiltinsGuid, "Import");
     BuiltinImport = ImportValue(Value::FromObject(ImportType.Create<ImportFunction>(*this, ImportCallback)));
     Globals.emplace("#", BuiltinImport);
@@ -1073,13 +1074,15 @@ std::string Vm::GetActiveModuleId() const {
 }
 
 ScriptObject* Vm::AllocateScriptObject() {
-    MaybeCollectGarbage();
-    if (ScriptHeap.size() >= ScriptObjectLimit) throw std::bad_alloc();
+    if (CollectionPending) {
+        CollectGarbageIfSafe();
+        if (GetScriptObjectCount() >= ScriptObjectLimit) throw std::bad_alloc();
+    }
     auto NewObject = std::unique_ptr<ScriptObject, RecycleObject>(Pool.Create(*this));
     auto* Result = NewObject.get();
-    ScriptHeap.push_back(std::move(NewObject));
+    YoungScriptHeap.push_back(std::move(NewObject));
     ++TotalAllocatedScriptObjects;
-    if (ScriptHeap.size() >= NextCollectionObjectCount)
+    if (YoungScriptHeap.size() >= NextMinorCollectionCount)
         CollectionPending = true;
     return Result;
 }
@@ -1121,10 +1124,11 @@ bool Vm::OwnsScript(const Value& Input) const {
     // Stable compaction keeps the heap in allocation order. Validate borrowed host
     // references without dereferencing a collected object or accepting a recycled address.
     const auto& Reference = Input.Data.Script;
-    auto It = std::lower_bound(ScriptHeap.begin(), ScriptHeap.end(), Reference.AllocationId,
+    const auto& Heap = !OldScriptHeap.empty() && Reference.AllocationId <= OldScriptHeap.back()->AllocationId
+        ? OldScriptHeap : YoungScriptHeap;
+    auto It = std::lower_bound(Heap.begin(), Heap.end(), Reference.AllocationId,
         [](const auto& Object, std::size_t Id) { return Object->AllocationId < Id; });
-    return It != ScriptHeap.end() && (*It)->AllocationId == Reference.AllocationId &&
-           It->get() == Reference.Pointer;
+    return It != Heap.end() && (*It)->AllocationId == Reference.AllocationId && It->get() == Reference.Pointer;
 }
 Value Vm::GetGlobal(const std::string& Name) const {
     ValidateUtf8(Name); // Validate the host-supplied UTF-8 key.
@@ -1423,7 +1427,7 @@ std::optional<SourceLocation> Vm::GetErrorLocation(const Value& Input) const {
 static constexpr char ArrayMethodReceiver = 0;
 
 #if FEATHER_ENABLE_CODEGEN
-void FunctionRuntime::BindNativeSites() const {
+Codegen::ReplayPlan FunctionRuntime::BindNativeSites() const {
     const auto Count = Body->Code.size();
     for (const auto& I : Body->Code) {
         switch (I.Code) {
@@ -1448,6 +1452,14 @@ void FunctionRuntime::BindNativeSites() const {
     Sites.Methods = MethodCache.data();
     Sites.Casts = CastShapes.data();
     Sites.ArrayReceiver = &ArrayMethodReceiver;
+    auto Plan = Rooted ? Codegen::ClassifyReplay(*Body, *Function->GetOwner()) : Codegen::ReplayPlan{};
+    if (Plan.Kind == Codegen::ReplayKind::GuardedMutator && FieldBindings.empty()) {
+        // Intern repeated reads and repeated stores separately so each retains its own VM-validated contract.
+        FieldBindings.resize(Count);
+        for (unsigned Pc = 0; Pc < Count; ++Pc)
+            FieldBindings[Pc] = Plan.FieldAt[Pc] == UINT32_MAX ? Pc : Plan.BindingAt(Pc, Code[Pc].Code == Op::SetField);
+    }
+    return Plan;
 }
 #endif
 
@@ -1547,10 +1559,12 @@ struct Vm::Dispatch : NativeContext {
         auto& Object = *Receiver.AsScriptObject();
         if constexpr (Operation != Op::GetIndexOffset) {
             if (Key.IsString() && Object.Members) {
+                // Probe with the boxed string's cached hash for both interpreter and native index sites.
                 const auto& Text = *Key.StringBox();
                 auto Found = Object.Members->find(Text);
                 if constexpr (Operation == Op::SetIndex) {
                     const auto Value = Checked(Registers[I.A]);
+                    Object.WriteBarrier(Value);
                     if (Found != Object.Members->end()) Found->second = Value;
                     else Object.Members->emplace(ScriptObject::Key{ValueType::String, *Text.Text}, Value);
                 } else {
@@ -1566,8 +1580,15 @@ struct Vm::Dispatch : NativeContext {
         auto Index = Object.GetArrayIndex(Number);
         if (!Index) return false;
         auto& Element = (*Object.Elements)[*Index];
-        if constexpr (Operation == Op::SetIndex) Element = Checked(Registers[I.A]);
-        else Registers[I.A] = Checked(Element);
+        if constexpr (Operation == Op::SetIndex) {
+            const auto Input = Registers[I.A];
+            // Numbers, null, booleans and bytes need neither a raised-value check nor a barrier.
+            if (Input.Bits >= VmValue::ScriptTag) {
+                Checked(Input);
+                Object.WriteBarrier(Input);
+            }
+            Element = Input;
+        } else Registers[I.A] = Checked(Element);
         return true;
     }
     bool TryArrayAdd(const Instruction& I) {
@@ -2029,7 +2050,7 @@ FEATHER_NOINLINE void Vm::Dispatch::MemberSlow(const Instruction& I) {
     if (Named && Object.Shape && !Object.Elements) {
         auto& Fields = Context->ShapeCache;
         if (Fields.empty()) Fields.resize(Context->Body->Code.size());
-        Cache = &Fields[SitePc()];
+        Cache = &Fields[Context->FieldBinding(SitePc())];
         if (Method && !Virtual && Cache->Shape == Object.Shape) {
             FieldResult(Object.Slots.Data[Cache->Index]);
             return;
@@ -2147,6 +2168,7 @@ VmValue Vm::Dispatch::CallTarget(const Instruction& I, ScriptCallWindow Window) 
     return Checked(R[Window.First - 1]);
 }
 
+// Both call paths reuse the frame for eligible exact-arity tail calls, preserving its return target.
 bool Vm::Dispatch::EnterScript(const Instruction& I, const FunctionRuntime& Callee,
                                ScriptCallWindow Window, bool Observed) {
     const auto Locals = Current->LocalsBase;
@@ -2217,6 +2239,7 @@ uint32_t Vm::Dispatch::RunNative(FeatherNativeActivation& Activation, uint32_t P
 #endif
 }
 
+// FeatherCall enters an exact-arity callee on the VM stack. Leave restores the caller and its current window.
 VmValue* Vm::Dispatch::FrameCall(uint32_t Budget) {
     const auto& I = *Fetched;
     const auto Window = ScriptCallWindow::Decode(I, R);
@@ -2313,6 +2336,8 @@ Value Vm::Dispatch::Run(bool OuterRun, FeatherStepResult* Step) {
 #endif
     const bool UnlimitedBudget = Machine.InstructionsRemaining == std::numeric_limits<std::size_t>::max();
     const bool ObserveDispatch = !UnlimitedBudget || (Machine.DebugController && Machine.DebugCallbackSuppression == 0);
+    // A budget or debugger observes every instruction. Otherwise poll the VM's live collection flag directly.
+    const bool& Poll = ObserveDispatch ? ObserveDispatch : Machine.CollectionPending;
 ResumeFrame:
     if constexpr (SingleStep) {
         if (Stepped) {
@@ -2347,7 +2372,7 @@ ResumeFrame:
 #endif
     for (;;) {
         Fetched = Ip;
-        if (Machine.CollectionPending | ObserveDispatch) Observe(UnlimitedBudget);
+        if (Poll) [[unlikely]] Observe(UnlimitedBudget);
 #if FEATHER_ENABLE_CODEGEN
         if (Compiled && !Machine.CollectionPending) {
             const auto Exit = RunNative(Activation, SitePc());
@@ -2358,6 +2383,7 @@ ResumeFrame:
                 goto ResumeFrame;
             }
             Registers = R;
+            // Interpret the missed PC through normal dispatch so FastIndex and the VM site caches stay in play.
             Fetched = Ip = Runtime.Code + Exit;
             Current->SavedIp = Ip + 1;
             Machine.MaybeCollectGarbage();
@@ -2520,12 +2546,18 @@ InterpretSite:
             const auto& Receiver = Registers[I.BC.B];
             auto& Fields = Runtime.ShapeCache;
             if (Receiver.IsScriptObject() && !Fields.empty()) {
-                const auto& Cache = Fields[SitePc()];
+                const auto& Cache = Fields[Runtime.FieldBinding(SitePc())];
                 auto& Object = *Receiver.AsScriptObject();
                 if (Cache.Shape && Object.Shape == Cache.Shape) {
                     auto& Slot = Object.Slots.Data[Cache.Index];
                     if (Instruction == Op::GetField) { Registers[I.A] = Checked(Slot); break; }
-                    if (Cache.AcceptedTypes & TypeBit(Registers[I.A].ValueTypeTag())) { Slot = Checked(Registers[I.A]); break; }
+                    const auto Input = Registers[I.A];
+                    const auto Type = Input.ValueTypeTag();
+                    if (Cache.AcceptedTypes & TypeBit(Type)) {
+                        Slot = Checked(Input);
+                        if (Type == ValueType::Object) Object.WriteBarrier(Input);
+                        break;
+                    }
                 }
             }
             ResumeIp = Ip;

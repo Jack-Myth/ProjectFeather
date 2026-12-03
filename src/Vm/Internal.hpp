@@ -11,10 +11,17 @@
 #include <unordered_set>
 
 namespace Feather {
+namespace Codegen { struct ReplayPlan; }
+
+inline void ScriptObject::WriteBarrier(VmValue Input) noexcept {
+    if (Input.IsScriptObject() && Age == ScriptAge::Old) [[unlikely]] Owner->Remember(this);
+}
 
 inline void ScriptObject::AppendArrayValue(VmValue Input) {
+    WriteBarrier(Input);
     Elements->push_back(Input);
 #if FEATHER_ENABLE_CODEGEN
+    // ArrayAdd changes the count and may relocate data. Publish both for the next native guard.
     ArrayView = {Elements->data(), Elements->size()};
 #endif
 }
@@ -36,6 +43,7 @@ struct ObjectShape {
     std::unordered_map<ScriptObject::Key, ObjectShape*, ScriptObject::KeyHash, std::equal_to<>> Transitions;
 };
 
+// Interpreter and native calls share this argument window, including the implicit method receiver.
 struct ScriptCallWindow {
     unsigned Base, First, Count;
 
@@ -90,8 +98,15 @@ struct FunctionRuntime {
     mutable std::vector<VmValue*> GlobalCache;
 #if FEATHER_ENABLE_CODEGEN
     mutable Codegen::SiteView Sites;
-    void BindNativeSites() const;
+    mutable std::vector<uint32_t> FieldBindings;
+    Codegen::ReplayPlan BindNativeSites() const;
 #endif
+    uint32_t FieldBinding(uint32_t Pc) const {
+#if FEATHER_ENABLE_CODEGEN
+        if (!FieldBindings.empty()) return FieldBindings[Pc];
+#endif
+        return Pc;
+    }
 #if FEATHER_ENABLE_JIT
     mutable Jit::ReplayEntry Replay = nullptr;
     mutable Jit::ReplayEntry Pure = nullptr;

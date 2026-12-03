@@ -7,11 +7,13 @@ namespace Feather {
 struct ObjectShape;
 
 namespace Codegen {
-// Layout shared by bound native code and the VM. Only the VM refills a site.
+// Native code probes the VM-owned four-entry method and local-cast PICs in order.
+// The VM inserts new receiver keys and accepted shapes at entry zero.
 inline constexpr unsigned PicEntries = 4;
 struct ShapeSite {
     const ObjectShape* Shape = nullptr;
     uint32_t Index = UINT32_MAX; // Field slot or index into the local cast table.
+    // Nullable class fields admit null via the mask and objects via AcceptedShape.
     uint8_t AcceptedTypes = 0;
     const ObjectShape* AcceptedShape = nullptr; // VM-validated local class field value.
 };

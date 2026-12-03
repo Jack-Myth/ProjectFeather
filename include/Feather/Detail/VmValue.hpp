@@ -5,6 +5,9 @@
 #include <type_traits>
 
 namespace Feather {
+
+// The old states are distinct so a native store can test a single byte for an unremembered owner.
+enum class ScriptAge : std::uint8_t { New, Survival, Old, Remembered };
 enum class ValueType;
 class ScriptObject;
 class NativeObject;

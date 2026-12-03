@@ -104,6 +104,108 @@ void TestNativeGuards(Vm& Machine, Enter RunNative) {
     }
 }
 
+// Enter real native code with independently constructed windows, including PCs after preheader proofs.
+template<class Enter>
+void TestLoopGuards(Vm& Machine, Enter RunNative) {
+    auto Require = [](bool Ok, const char* Message) { if (!Ok) throw std::runtime_error(Message); };
+    auto Call = [&](const char* Name, std::vector<Value> Args = {}) { return Machine.Call(Machine.GetGlobal(Name), Args); };
+    auto Function = [&](const char* Name) -> const FunctionRuntime& {
+        return FunctionObject::FromObject(Machine.GetGlobal(Name).AsObject())->Runtime;
+    };
+    auto Num = Value::Number;
+    auto P = Machine.AddToRoot(Call("MakePoint"));
+    Require(Call("LoopField", {P.Get(), Num(0)}).AsNumber() == 17, "loop field warmup");
+    auto& F = Function("LoopField");
+    Codegen::Analysis Info(*F.Body, *F.Function->GetOwner());
+    Require(Info.Loops.size() == 1 && Info.Loops[0].Fields.size() == 2 && Info.Loops[0].Counter,
+            "missing single-entry field loop or counter");
+    const auto& Loop = Info.Loops[0];
+    std::vector<VmValue> Slots(F.RegisterCount);
+    Slots[0] = Machine.ImportValue(P.Get());
+    Slots[1] = VmValue::FromNumber(2);
+    VmValue Result;
+    Require(RunNative(F, 0, Slots.data(), Result, true) == Loop.Header && Slots[1].AsNumber() == 2,
+            "pending header poll must publish the counter before the first store");
+    Require(RunNative(F, 0, Slots.data(), Result) < F.Body->Code.size() && Result.AsNumber() == 31 &&
+            Slots[1].AsNumber() == 16, "field loop exit materialization");
+    Slots[1] = VmValue::FromNumber(14);
+    Slots[F.Code[Loop.Fields.back()].A] = VmValue::FromNumber(31);
+    Require(RunNative(F, Loop.Fields.back(), Slots.data(), Result, true) == Loop.Header &&
+            Slots[1].AsNumber() == 15, "resumed store must commit and poll at the next header");
+    auto Other = Machine.AddToRoot(Call("MakeOtherPoint"));
+    for (auto Bad : {Num(0), Other.Get()}) {
+        Slots[0] = Machine.ImportValue(Bad);
+        Slots[1] = VmValue::FromNumber(0);
+        Require(RunNative(F, 0, Slots.data(), Result) == Loop.Fields.front(), "miss must execute the checked header");
+        Require(RunNative(F, Loop.Fields.back(), Slots.data(), Result) == Loop.Fields.back(), "direct store resume checked shape");
+    }
+    P.Get().AsScriptObject()->SetRaw(Value::String("extra"), Num(42));
+    Require(Call("LoopField", {P.Get(), Num(15)}).AsNumber() == 32, "changed shape on next entry");
+
+    auto A = Machine.AddToRoot(Value::FromScript(Machine.CreateArray()));
+    for (unsigned N = 0; N < 16; ++N) A.Get().AsScriptObject()->AppendArray(Num(N));
+    Require(Call("LoopIndex", {A.Get(), Num(0)}).AsNumber() == 16, "array counter warmup");
+    for (unsigned N = 0; N < 16; ++N)
+        Require(A.Get().AsScriptObject()->GetArrayElement(N).AsNumber() == N + 1, "indexed overwrite");
+    auto& Indexed = Function("LoopIndex");
+    Codegen::Analysis Arrays(*Indexed.Body, *Indexed.Function->GetOwner());
+    Require(Arrays.Loops.size() == 1 && Arrays.Loops[0].Counter && Arrays.Loops[0].Arrays.size() == 2,
+            "missing invariant array and induction proof");
+    auto Read = Arrays.Loops[0].Arrays.front();
+    Slots.assign(Indexed.RegisterCount, {});
+    auto Short = Machine.AddToRoot(Value::FromScript(Machine.CreateArray()));
+    Short.Get().AsScriptObject()->AppendArray(Num(7));
+    for (double Start : {-1., 0.5, 0.}) {
+        Slots[0] = Machine.ImportValue(Short.Get());
+        Slots[1] = VmValue::FromNumber(Start);
+        Require(RunNative(Indexed, 0, Slots.data(), Result) == Read &&
+                Slots[1].AsNumber() == (Start == 0 ? 1 : Start), "bounds miss lost PC or induction value");
+    }
+    Require(Short.Get().AsScriptObject()->GetArrayElement(0).AsNumber() == 8, "out-of-bounds replay repeated a store");
+    const auto& Rotated = Function("LoopToLimit");
+    Codegen::Analysis Limits(*Rotated.Body, *Rotated.Function->GetOwner());
+    Require(Limits.Loops.size() == 1 && Limits.Loops.front().BottomTest && Limits.Loops.front().Counter,
+            "missing shared bottom-test loop");
+    Require(Call("LoopToLimit", {Num(0), Num(2), Num(2)}).AsNumber() == 2, "zero trips with a receiver miss");
+    Require(Call("LoopToLimit", {Short.Get(), Num(0), Num(1)}).AsNumber() == 1 &&
+            std::signbit(Short.Get().AsScriptObject()->GetArrayElement(0).AsNumber()), "bottom-test first iteration");
+    Require(Call("LoopToLimit", {A.Get(), Num(0), Num(3)}).AsNumber() == 3 &&
+            A.Get().AsScriptObject()->GetArrayElement(2).AsNumber() == -2, "numeric use of a live index");
+    auto& Stride = Function("LoopStride");
+    Codegen::Analysis Strides(*Stride.Body, *Stride.Function->GetOwner());
+    Require(Strides.Loops.size() == 1 && Strides.Loops[0].Counter && Strides.Loops[0].Counter->StepSlot == 2,
+            "range-checked invariant stride");
+    for (double Start : {-0., 2147483646., 9007199254740991., 9007199254740992.}) {
+        auto Expected = (Start + 1.) + 1.;
+        Require(Call("LoopStride", {A.Get(), Num(Start), Num(1), Num(14)}).AsNumber() == Expected,
+                "stride overflow or inexact arithmetic");
+    }
+    auto& Grower = Function("LoopGrow");
+    Require(Codegen::Analysis(*Grower.Body, *Grower.Function->GetOwner()).Loops.empty(),
+            "unknown external call invalidates loop storage");
+    auto Growing = Machine.AddToRoot(Value::FromScript(Machine.CreateArray()));
+    Require(Call("LoopGrow", {Growing.Get(), Machine.GetGlobal("Grow")}).AsNumber() == 64 &&
+            Growing.Get().AsScriptObject()->GetArrayLength() == 128, "resize across an external call");
+
+    Require(Call("LoopGlobal", {P.Get()}).AsNumber() == 48, "global leaf loop");
+    auto Original = Machine.AddToRoot(Machine.GetGlobal("LoopLeaf"));
+    Machine.SetGlobal("LoopLeaf", Machine.GetGlobal("LoopReplacement"));
+    Require(Call("LoopGlobal", {P.Get()}).AsNumber() == 80, "rebound global leaf");
+    Machine.SetGlobal("LoopLeaf", Original.Get());
+    Require(Call("LoopMethod", {Other.Get()}).AsNumber() == 17 &&
+            Call("LoopMethod", {Other.Get()}).AsNumber() == 33, "warmed resolved mutator loop");
+    auto Twice = Machine.AddToRoot(Call("MakeDoubleStep"));
+    Require(Call("LoopMethod", {Twice.Get()}).AsNumber() == 32, "method receiver changed between entries");
+
+    Require(Call("LoopTouchCaller", {A.Get()}).AsNumber() == 16, "guarded array leaf warmup");
+    auto Touch = Machine.AddToRoot(Machine.GetGlobal("LoopTouch"));
+    Machine.SetGlobal("LoopTouch", Machine.GetGlobal("LoopTouchGrow"));
+    auto Empty = Machine.AddToRoot(Value::FromScript(Machine.CreateArray()));
+    Require(Call("LoopTouchCaller", {Empty.Get()}).AsNumber() == 16 &&
+            Empty.Get().AsScriptObject()->GetArrayLength() == 16, "rebound leaf resizes before each store");
+    Machine.SetGlobal("LoopTouch", Touch.Get());
+}
+
 template<class Enter>
 void TestLayoutGuards(Vm& Machine, Enter RunNative) {
     auto Require = [](bool Ok, const char* Message) {
@@ -179,6 +281,21 @@ void TestLayoutGuards(Vm& Machine, Enter RunNative) {
         VmValue Result;
         Require(RunNative(F, Pc, Slots.data(), Result) == Pc, "independent resume inherited a receiver proof");
     }
+    {
+        auto ValueBefore = Array.Get().AsScriptObject()->GetArrayElement(0);
+        Require(Call("StoreAndRead", {Array.Get(), Value::Number(0), ValueBefore}).Equals(ValueBefore), "warm indexed store");
+        auto& F = FunctionObject::FromObject(Machine.GetGlobal("StoreAndRead").AsObject())->Runtime;
+        auto Store = std::ranges::find(F.Body->Code, Op::SetIndex, &Instruction::Code);
+        Require(Store != F.Body->Code.end(), "missing indexed store");
+        auto Pc = static_cast<uint32_t>(Store - F.Body->Code.begin());
+        std::vector<VmValue> Registers(F.RegisterCount);
+        Registers[Store->BC.B] = Machine.ImportValue(Array.Get());
+        Registers[Store->BC.C] = VmValue::FromNumber(0);
+        Registers[Store->A] = Machine.ImportValue(Value::Error("raised store"));
+        VmValue Result;
+        Require(RunNative(F, Pc, Registers.data(), Result) == Pc &&
+                Array.Get().AsScriptObject()->GetArrayElement(0).Equals(ValueBefore), "raised native store committed");
+    }
     Require(Call("SquareValue", {Value::Number(4)}).AsNumber() == 16, "numeric duplicate operand");
     Native("SquareValue", {Value::String("x")}, Op::Mul);
 
@@ -218,6 +335,14 @@ void TestPureCalls(Vm& Machine, Vm& Interpreter, Enter RunReplay) {
         Require(Replay(Name, Args, Codegen::SafeNativeDepthCap) == Machine.ImportValue(Expected).Bits, Name);
         Require(Replay(Name, Args, 0) == Codegen::ReplayMiss, "zero depth must replay");
     }
+    auto Items = Machine.AddToRoot(Value::FromScript(Machine.CreateArray()));
+    for (unsigned N = 0; N < 16; ++N) Items.Get().AsScriptObject()->AppendArray(Value::Number(N));
+    auto Inputs = std::vector<Value>{Items.Get(), Value::Number(0)};
+    Require(Call("LoopSum", Inputs).AsNumber() == 120, "warm read-only loop");
+    Require(Replay("LoopSum", Inputs, 1) == VmValue::FromNumber(120).Bits, "private indexed loop");
+    Require(Replay("LoopSum", Inputs, 1, true) == Codegen::ReplayMiss, "private loop collection miss");
+    Inputs[1] = Value::Number(0.5);
+    Require(Replay("LoopSum", Inputs, 1) == Codegen::ReplayMiss, "private fractional index miss");
     const auto& Tak = FunctionObject::FromObject(Machine.GetGlobal("Tak").AsObject())->GetBody();
     Require(std::ranges::any_of(Tak.Code, [](const Instruction& I) {
         return (I.Code == Op::Call || I.Code == Op::CallGlobal) && (I.Flags & Instruction::Tail);
@@ -254,7 +379,7 @@ void TestPureCalls(Vm& Machine, Vm& Interpreter, Enter RunReplay) {
     auto Box = Machine.AddToRoot(Call("MakeBox", {}));
     auto Setter = Machine.GetGlobal("BumpBox");
     auto* Bump = FunctionObject::FromObject(Setter.AsObject());
-    Require(Codegen::ClassifyReplay(Bump->GetBody(), *Bump->GetOwner()) == Codegen::ReplayKind::TailStore,
+    Require(Codegen::ClassifyReplay(Bump->GetBody(), *Bump->GetOwner()).Kind == Codegen::ReplayKind::TailStore,
             "setter must have a single-store entry");
     Require(Call("CallThenRead", {Setter, Box.Get()}).AsNumber() == 1, "setter fallback");
     Require(Replay("CallThenRead", {Setter, Box.Get()}, 4) == Codegen::ReplayMiss, "nested store guard");
@@ -267,19 +392,22 @@ using FrameTrace = std::vector<std::pair<std::string, size_t>>;
 // dispatch another instruction or unwind the script frames.
 struct NativeFrameProbe {
     static inline uint32_t Exit;
-    static inline bool Relocated, Collected, CollectAtEntry;
+    static inline unsigned Visits;
+    static inline bool Grew, Collected, CollectAtEntry;
     static inline FrameTrace Fault;
     template<class Enter>
     static uint32_t Run(FeatherNativeActivation* Activation, Enter Region) {
+        ++Visits;
         auto& [Machine, Execution] = *Activation->Context;
-        const auto Before = reinterpret_cast<uintptr_t>(Execution.Values.data());
+        const auto Capacity = Execution.Values.capacity();
         const auto Collections = Machine.GetGcStatistics().CollectionCount;
         if (CollectAtEntry) {
             const auto Threshold = Machine.GetGcStatistics().NextCollectionObjectCount;
             while (Machine.GetScriptObjectCount() < Threshold) Machine.CreateScriptObject();
         }
         Exit = Region();
-        Relocated = Before != reinterpret_cast<uintptr_t>(Execution.Values.data());
+        // Multiple reallocations can recycle the entry address. Capacity records growth across all of them.
+        Grew = Execution.Values.capacity() > Capacity;
         Collected = Collections < Machine.GetGcStatistics().CollectionCount;
         Fault.clear();
         if (Execution.NativeException)
@@ -290,6 +418,115 @@ struct NativeFrameProbe {
         return Exit;
     }
 };
+
+template<class Enter, class WithProbe>
+void TestMutatorCalls(Vm& Machine, Vm& Interpreter, Enter RunReplay, WithProbe Observe) {
+    auto Check = [](bool Ok, const char* Message) { if (!Ok) throw std::runtime_error(Message); };
+    auto Call = [](Vm& M, const char* Name, std::vector<Value> Args = {}) {
+        return M.Call(M.GetGlobal(Name), std::move(Args));
+    };
+    auto Function = [&](const char* Name) -> const FunctionRuntime& {
+        return FunctionObject::FromObject(Machine.GetGlobal(Name).AsObject())->Runtime;
+    };
+    auto Replay = [&](const FunctionRuntime& F, std::vector<Value> Args) {
+        std::array<VmValue, Codegen::LeafRegisterLimit> Slots{};
+        for (unsigned N = 0; N < Args.size(); ++N) Slots[N] = Machine.ImportValue(Args[N]);
+        return RunReplay(F, Slots.data());
+    };
+    auto Member = [](const RootHandle& P, const char* Name) {
+        return P.Get().AsScriptObject()->GetRaw(Value::String(Name)).value();
+    };
+    auto SameError = [&](Value Actual, Value Expected) {
+        Check(Actual.IsError() && Expected.IsError(), "expected mutator fallback error");
+        Check(static_cast<ErrorObject*>(Actual.AsObject())->GetMessage() ==
+              static_cast<ErrorObject*>(Expected.AsObject())->GetMessage(), "mutator fallback error message");
+        auto Site = Machine.GetErrorLocation(Actual), RefSite = Interpreter.GetErrorLocation(Expected);
+        Check(Site && RefSite && Site->ByteOffset == RefSite->ByteOffset, "mutator fallback error location");
+    };
+    const auto One = Value::Number(1);
+    auto P = Machine.AddToRoot(Call(Machine, "MakePoint")), Ref = Interpreter.AddToRoot(Call(Interpreter, "MakePoint"));
+    const auto& Shift = Function("Shift");
+    auto Alias = [&](Vm& M, const RootHandle& Point, Value D) {
+        return Call(M, "CallShift", {Point.Get(), Point.Get(), D});
+    };
+    Check(Alias(Machine, P, One).Equals(Alias(Interpreter, Ref, One)), "warm aliased field sites");
+    for (auto D : {One, Value::Number(-3)}) {
+        auto Expected = Call(Interpreter, "Shift", {Ref.Get(), Ref.Get(), D});
+        Check(Replay(Shift, {P.Get(), P.Get(), D}) == Machine.ImportValue(Expected).Bits &&
+              Member(P, "x").Equals(Member(Ref, "x")) && Member(P, "y").Equals(Member(Ref, "y")),
+              "replayed branch must read the aliased store");
+    }
+    const auto Visits = NativeFrameProbe::Visits;
+    Observe(Shift, 0, [&] {
+        Check(Alias(Machine, P, One).Equals(Alias(Interpreter, Ref, One)), "warmed caller result");
+    });
+    Check(NativeFrameProbe::Visits == Visits, "warmed mutator entered a VM frame");
+    auto Miss = [&](const FunctionRuntime& F, const RootHandle& Other, Value D) {
+        auto X = Member(P, "x"), Y = Member(Other, "y");
+        Check(Replay(F, {P.Get(), Other.Get(), D}) == Codegen::ReplayMiss &&
+              Member(P, "x").Equals(X) && Member(Other, "y").Equals(Y), "entry miss committed a field store");
+    };
+    Miss(Shift, P, Value{});
+    auto Q = Machine.AddToRoot(Call(Machine, "MakePoint")), RefQ = Interpreter.AddToRoot(Call(Interpreter, "MakePoint"));
+    for (auto Bad : {Value{}, Value::String("bad")}) {
+        for (auto* Point : {&Q, &RefQ}) Point->Get().AsScriptObject()->SetRaw(Value::String("x"), Bad);
+        Miss(Shift, Q, One);
+        SameError(Call(Machine, "CallShift", {P.Get(), Q.Get(), One}),
+                  Call(Interpreter, "CallShift", {Ref.Get(), RefQ.Get(), One}));
+        Check(Member(P, "x").Equals(Member(Ref, "x")), "failed VM call must commit its prefix exactly once");
+    }
+    auto Other = Machine.AddToRoot(Call(Machine, "MakeOtherPoint"));
+    Miss(Shift, Other, One);
+    Observe(Shift, 0, [&] {
+        Check(Call(Machine, "CallShift", {P.Get(), Other.Get(), One}).AsNumber() == 3, "different class fallback");
+    });
+    Check(NativeFrameProbe::Visits > Visits, "wrong-shape call must enter the callee frame");
+    Check(Member(Other, "y").AsNumber() == 2 && Member(P, "x").AsNumber() == Member(Ref, "x").AsNumber() + 1,
+          "different class must use its own slots exactly once");
+
+    auto Text = Machine.AddToRoot(Call(Machine, "MakeTextPoint"));
+    auto RefText = Interpreter.AddToRoot(Call(Interpreter, "MakeTextPoint"));
+    const auto& Write = Function("WritePair");
+    for (auto [M, A, B] : {std::tuple{&Machine, &P, &Text}, std::tuple{&Interpreter, &Ref, &RefText}})
+        Check(!Call(*M, "CallWritePair", {A->Get(), B->Get(), Value::String("warm")}).IsError(), "warm string store");
+    auto Store = std::ranges::find_if(Write.Body->Code, [](auto& I) { return I.Code == Op::SetField && I.BC.B == 1; });
+    Check(Store != Write.Body->Code.end(), "missing string store in fixture");
+    auto& Binding = Write.ShapeCache[Write.FieldBinding(static_cast<uint32_t>(Store - Write.Body->Code.begin()))];
+    Check(Binding.Shape && Binding.AcceptedTypes == TypeBit(ValueType::String), "string field contract must be warm");
+    Miss(Write, Text, One);
+    auto Before = Member(P, "x");
+    SameError(Call(Machine, "CallWritePair", {P.Get(), Text.Get(), One}),
+              Call(Interpreter, "CallWritePair", {Ref.Get(), RefText.Get(), One}));
+    Check(Member(P, "x").AsNumber() == Before.AsNumber() + 1 && Member(Text, "y").AsString() == "warm",
+          "rejected store must leave the VM prefix intact");
+
+    Check(!Call(Machine, "CallWritePair", {P.Get(), P.Get(), One}).IsError(), "warm numeric write binding");
+    auto Index = std::exchange(Binding.Index, UINT32_MAX);
+    Miss(Write, P, One);
+    Binding.Index = Index;
+    auto& Join = Function("JoinedStore");
+    Check(Codegen::ClassifyReplay(*Join.Body, *Join.Function->GetOwner()).Kind == Codegen::ReplayKind::None,
+          "a boolean incoming edge cannot prove a numeric store");
+    Check(!Call(Machine, "ScalarBranch", {P.Get(), One}).IsError(), "warm scalar branch");
+    for (double N : {-0., 0., -2., double(NAN), double(INFINITY)}) {
+        auto Input = Value::Number(N);
+        auto Expected = Call(Interpreter, "ScalarBranch", {Ref.Get(), Input});
+        Check(Replay(Function("ScalarBranch"), {P.Get(), Input}) == Machine.ImportValue(Expected).Bits &&
+              Machine.ImportValue(Member(P, "y")).Bits == Interpreter.ImportValue(Member(Ref, "y")).Bits,
+              "scalar equality, truth and canonical numeric store");
+    }
+#ifndef FEATHER_TYPE_CONTRACTS
+    Check(Call(Machine, "CallStep", {Other.Get(), One}).AsNumber() == 3, "warm mutating method");
+    const auto& Caller = Function("CallStep");
+    auto Resolve = std::ranges::find(Caller.Body->Code, Op::ResolveMethod, &Instruction::Code);
+    const auto& Method = *Caller.MethodCache.at(Resolve - Caller.Body->Code.begin()).Entries[0].Target.NativeBox()->Script;
+    const auto MethodVisits = NativeFrameProbe::Visits;
+    Observe(Method, 0, [&] {
+        Check(Call(Machine, "CallStep", {Other.Get(), Value::Number(-1)}).AsNumber() == 0, "warmed method branch");
+    });
+    Check(NativeFrameProbe::Visits == MethodVisits, "warmed method entered a VM frame");
+#endif
+}
 
 // Instrument a real activation. Reaching Return from PC zero in one native
 // entry proves the site committed and continued without an interpreter step.
@@ -378,6 +615,52 @@ void TestSiteOperations(Vm& Machine, WithProbe Observe) {
           Items->GetArrayLength() == Length - 1, "callable field Add must run exactly once");
 }
 
+// Run on independent receivers so a barrier on one store cannot hide a missing barrier on another.
+template<class WithProbe>
+void TestGenerationalStores(Vm& Machine, WithProbe Observe) {
+    auto Call = [&](const char* Name, std::vector<Value> Args = {}) {
+        return Machine.Call(Machine.GetGlobal(Name), std::move(Args));
+    };
+    for (auto Kind : {"dynamic", "class", "index", "dictionary", "append"}) {
+        const auto Path = std::string_view(Kind);
+        const bool Indexed = Path == "index" || Path == "append";
+        auto Receiver = Machine.AddToRoot(Path == "class" ? Call("MakeHolder") :
+            Value::FromScript(Indexed ? Machine.CreateArray() : Machine.CreateScriptObject()));
+        auto* Object = Receiver.Get().AsScriptObject();
+        if (Indexed) Object->AppendArray({});
+        if (Path == "dictionary")
+            for (unsigned I = 0; I <= ObjectShape::MaxFields; ++I) Object->SetRaw(Value::Number(I), {});
+        auto Name = Path == "append" ? "AddResult" : Indexed || Path == "dictionary" ? "StoreAndRead" : "StoreChild";
+        auto Key = Indexed ? Value::Number(0) : Value::String("child");
+        auto Args = [&](Value Child) {
+            if (Path == "index" || Path == "dictionary") return std::vector<Value>{Receiver.Get(), Key, Child};
+            return std::vector<Value>{Receiver.Get(), Child};
+        };
+        if (Call(Name, Args(Call("MakeBase"))).IsError()) throw std::runtime_error("GC store warmup");
+        Machine.CollectGarbage();
+        auto Child = Call("MakeBase");
+        auto Store = [&] {
+            if (Call(Name, Args(Child)).IsError()) throw std::runtime_error(Kind);
+        };
+        if constexpr (std::is_same_v<WithProbe, std::nullptr_t>) Store();
+        else {
+            const auto& F = FunctionObject::FromObject(Machine.GetGlobal(Name).AsObject())->Runtime;
+            NativeFrameProbe::Exit = FEATHER_NATIVE_TRANSFER;
+            Observe(F, 0, Store);
+            if (NativeFrameProbe::Exit >= F.Body->Code.size() || F.Code[NativeFrameProbe::Exit].Code != Op::Return)
+                throw std::runtime_error(std::string("GC store left native code: ") + Kind);
+        }
+        auto Before = Machine.GetGcStatistics();
+        while (Machine.GetScriptObjectCount() < Before.NextCollectionObjectCount) Machine.CreateScriptObject();
+        Call("Loop");
+        if (Machine.GetGcStatistics().MinorCollectionCount != Before.MinorCollectionCount + 1)
+            throw std::runtime_error("store test missed minor collection");
+        Machine.ValidateOwnedValue(Child);
+        auto Actual = Path == "append" ? Object->GetArrayElement(Object->GetArrayLength() - 1) : Object->GetRaw(Key).value();
+        if (!Child.Equals(Actual)) throw std::runtime_error(Kind);
+    }
+}
+
 template<class WithProbe>
 void TestNativeFrames(Vm& Machine, Vm& Reference, WithProbe Observe) {
     auto Require = [](bool Ok, const char* Message) {
@@ -397,8 +680,10 @@ void TestNativeFrames(Vm& Machine, Vm& Reference, WithProbe Observe) {
     Observe(Owner, 0, [&] {
         Require(Run(Machine, "FrameOwner", {Value::Number(50)}).AsNumber() == 276, "caller heap root after GC");
     });
-    Require(NativeFrameProbe::Exit < Owner.Body->Code.size() && Owner.Code[NativeFrameProbe::Exit].Code == Op::Return &&
-            NativeFrameProbe::Relocated && NativeFrameProbe::Collected, "native caller must resume through growth and GC");
+    Require(NativeFrameProbe::Exit < Owner.Body->Code.size() && Owner.Code[NativeFrameProbe::Exit].Code == Op::Return,
+            "native caller did not resume at return");
+    Require(NativeFrameProbe::Grew, "nested frames did not grow the register window");
+    Require(NativeFrameProbe::Collected, "nested allocations did not collect");
 
     std::vector<Value> Args(12, Value::Number(0));
     for (Vm* M : {&Reference, &Machine}) {

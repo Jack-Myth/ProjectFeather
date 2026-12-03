@@ -83,9 +83,11 @@ void NativeImage::Bind(Vm& Machine, const std::string& Id) const {
     auto Bound = std::make_shared<BoundImage>();
     Bound->Library = Library;
     Bound->Functions.reserve(Descriptor->FunctionCount);
+    std::vector<Codegen::ReplayKind> Kinds;
+    Kinds.reserve(Descriptor->FunctionCount);
     for (uint32_t I = 0; I < Descriptor->FunctionCount; ++I) {
         auto* Callee = Values.at(Descriptor->Functions[I].Constant).NativeBox()->Script;
-        Callee->BindNativeSites();
+        Kinds.push_back(Callee->BindNativeSites().Kind);
         Bound->Functions.push_back(&Callee->Sites);
     }
     // Publish only after every cache and table is ready. Rebinding replaces
@@ -97,8 +99,7 @@ void NativeImage::Bind(Vm& Machine, const std::string& Id) const {
 #ifdef FEATHER_TYPE_CONTRACTS
         if (Codegen::NeedsParameterCheck(*Runtime.Body)) Entry = nullptr;
 #endif
-        const auto Kind = Entry && F.Replay && Runtime.Rooted ?
-            Codegen::ClassifyReplay(*Runtime.Body, *Runtime.Function->GetOwner()) : Codegen::ReplayKind::None;
+        const auto Kind = Entry && F.Replay ? Kinds[I] : Codegen::ReplayKind::None;
         Runtime.Sites.Functions = Bound->Functions.data();
         Runtime.Sites.Replay = Kind == Codegen::ReplayKind::None ? nullptr : reinterpret_cast<const void*>(F.Replay);
         Runtime.Sites.Pure = Kind == Codegen::ReplayKind::Pure;

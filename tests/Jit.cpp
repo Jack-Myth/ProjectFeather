@@ -217,19 +217,42 @@ void CheckFusedInstructions() {
         Body->Code = std::move(Code).Finish();
         return Module->AddFunction(Body);
     };
-    Builder Minimum, Offset;
+    Builder Minimum, Offset, Mutator;
     Minimum.ABC(Op::MinAssign, 0, 1);
     Minimum.ABC(Op::Return, 0);
     Offset.ABC(Op::GetIndexOffset, 2, 0, 1, UINT8_MAX); // signed offset -1
     Offset.ABC(Op::Return, 2);
     const auto Min = AddFunction(std::move(Minimum));
     const auto Read = AddFunction(std::move(Offset));
+    const auto X = Module->AddString("x"), Y = Module->AddString("y");
+    Mutator.AsBx(Op::Jump, 0, 2);
+    Mutator.ABC(Op::SetField, 1, 0, Y);
+    Mutator.ABC(Op::Return, 1);
+    Mutator.ABC(Op::SetField, 1, 0, X);
+    Mutator.AsBx(Op::Jump, 0, -4); // A backward edge with no cycle, after a visible store.
+    const auto Write = AddFunction(std::move(Mutator));
+    Builder Factory;
+    Factory.ABx(Op::LoadConst, 2, Write);
+    Factory.ABC(Op::Return, 2);
+    const auto GetWriter = AddFunction(std::move(Factory));
     for (auto Mode : {JitMode::Off, JitMode::Auto, JitMode::Eager}) {
         Vm Machine(Module);
         Machine.SetJitMode(Mode);
         auto* Array = Machine.CreateArray();
         Array->AppendArray(Value::Number(17));
         auto Root = Machine.AddToRoot(Value::FromScript(Array));
+        if (Mode == JitMode::Eager) {
+            auto Point = Machine.AddToRoot(Value::FromScript(Machine.CreateScriptObject()));
+            for (auto Name : {"x", "y"}) Point.Get().AsScriptObject()->SetRaw(Value::String(Name), Value::Number(0));
+            Require(Machine.Run(Write, {Point.Get(), Value::Number(3)}).AsNumber() == 3, "nonlinear mutator warmup");
+            auto Writer = Machine.Run(GetWriter, {Value{}, Value{}});
+            auto& F = FunctionObject::FromObject(Writer.AsObject())->Runtime;
+            VmValue Slots[3]{Machine.ImportValue(Point.Get()), VmValue::FromNumber(4)};
+            bool Pending = true;
+            Require(F.Replay && F.Replay(Slots, 1, &Pending) == Slots[1].Bits &&
+                    Point.Get().AsScriptObject()->GetRaw(Value::String("y"))->AsNumber() == 4,
+                    "acyclic backward edge polled after a store");
+        }
         for (unsigned I = 0; I < 36; ++I) {
             Require(Machine.Run(Min, {Value::Number(4), Value::Number(-2)}).AsNumber() == -2, "numeric minimum");
             Require(std::signbit(Machine.Run(Min, {Value::Number(-0.), Value::Number(0.)}).AsNumber()), "minimum signed zero");
@@ -297,7 +320,7 @@ void CheckDebugger(const CompiledProgram& Program) {
 int main(int Count, char** Args) {
     try {
         const auto* Abi = FeatherGetRuntimeAbi();
-        Require(Abi->Version == FeatherRuntimeAbiVersion && Abi->StructSize == sizeof(*Abi) && Abi->ExecuteInstruction && Abi->Safepoint, "runtime ABI");
+        Require(Abi->Version == FeatherRuntimeAbiVersion && Abi->StructSize == sizeof(*Abi) && Abi->ExecuteInstruction && Abi->Safepoint && Abi->WriteBarrier, "runtime ABI");
         auto Program = Compile(R"(
             def Loop() { var n = 0; var sum = 0; while (n < 1000) { sum = sum + n; n = n + 1; } return sum; }
             def Fib(n) { if (n < 2) { return n; } return Fib(n - 1) + Fib(n - 2); }
@@ -369,18 +392,22 @@ int main(int Count, char** Args) {
         Vm GuardVm(Guards.Program, 48);
         GuardVm.SetJitMode(JitMode::Eager);
         Require(!Guards.Initialize(GuardVm).IsError(), "guard fixture initializer");
-        auto RunNative = [](const FunctionRuntime& F, uint32_t Pc, VmValue* Slots, VmValue& Result) {
+        auto RunNative = [](const FunctionRuntime& F, uint32_t Pc, VmValue* Slots, VmValue& Result, bool Pending = false) {
             Require(F.Native != nullptr, "missing compiled JIT function");
             FeatherNativeActivation State{nullptr, 1};
 #ifdef FEATHER_TYPE_CONTRACTS
             State.DepthBudget = 0;
 #endif
-            auto Exit = F.Native->Entries.at(Pc)(Slots, &State);
+            auto Backend = Pending ? Jit::CreateX64Backend() : nullptr;
+            auto Polled = Backend ? Backend->Compile(F, &Pending, SIZE_MAX) : nullptr;
+            Require(!Pending || Polled, "compile with a pending GC poll");
+            auto Exit = (Pending ? Polled.get() : F.Native)->Entries.at(Pc)(Slots, &State);
             if (F.Code[Exit].Code == Op::Return) Result = Slots[F.Code[Exit].A];
             return Exit;
         };
         TestNativeGuards(GuardVm, RunNative);
         TestLayoutGuards(GuardVm, RunNative);
+        TestLoopGuards(GuardVm, RunNative);
         Vm Interpreter(Guards.Program);
         Interpreter.SetJitMode(JitMode::Off);
         Require(!Guards.Initialize(Interpreter).IsError(), "interpreter initializer");
@@ -400,7 +427,19 @@ int main(int Count, char** Args) {
             Test();
             F.Native = Saved;
         };
+        {
+            Vm Generational(Guards.Program);
+            Generational.SetJitMode(JitMode::Eager);
+            Require(!Guards.Initialize(Generational).IsError(), "GC fixture initializer");
+            TestGenerationalStores(Generational, Observe);
+            TestGenerationalStores(Interpreter, nullptr);
+        }
         TestSiteOperations(GuardVm, Observe);
+        TestMutatorCalls(GuardVm, Interpreter, [](const FunctionRuntime& F, VmValue* Slots) {
+            Require(F.Replay && !F.Pure, "missing effectful JIT replay entry");
+            bool Pending = false;
+            return F.Replay(Slots, 1, &Pending);
+        }, Observe);
         TestNativeFrames(GuardVm, Interpreter, Observe);
         CheckNativeExit();
         CheckNativeLeaf();

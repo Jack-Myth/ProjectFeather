@@ -2,7 +2,7 @@
 #include "../Vm/VmValue.hpp"
 
 namespace Feather::Codegen {
-// A primitive CheckType accepts a contiguous range of unsigned boxed words.
+// NaN-boxed primitives occupy contiguous ranges. Unsigned subtraction reduces both bounds to one comparison.
 // A zero limit denotes a type that needs module-dependent resolution.
 struct BoxedTypeRange {
     uint64_t First, Limit;

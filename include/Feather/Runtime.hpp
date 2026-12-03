@@ -258,6 +258,7 @@ private:
         double Number;
     };
     class ArrayMethod;
+    void WriteBarrier(VmValue Input) noexcept;
     void AppendArrayValue(VmValue Input);
     std::optional<std::size_t> GetArrayIndex(double Key) const;
     std::optional<Value> GetArrayMethod(std::string_view Name) const;
@@ -270,6 +271,7 @@ private:
     ObjectShape* Shape = nullptr;
     bool Marked = false;
     bool Indexed = false;
+    ScriptAge Age = ScriptAge::New;
     // Arrays have no shaped fields. Their unused inline storage can expose a
     // vector-independent data/length pair to native code.
     struct StorageView {
@@ -316,6 +318,10 @@ struct GcStatistics {
     std::size_t TotalCollectedScriptObjects = 0;
     std::size_t NextCollectionObjectCount = 0;
     std::size_t NativeRegistryEntries = 0; // Includes expired entries awaiting pruning.
+    std::size_t MinorCollectionCount = 0;
+    std::size_t MajorCollectionCount = 0;
+    std::size_t OldScriptObjectCount = 0;
+    std::size_t RememberedObjectCount = 0;
 };
 
 struct SourceLocation {
@@ -620,7 +626,7 @@ public:
     // automatically at safe instruction boundaries when its threshold is reached.
     std::size_t CollectGarbage();
     GcStatistics GetGcStatistics() const;
-    std::size_t GetScriptObjectCount() const { return ScriptHeap.size(); }
+    std::size_t GetScriptObjectCount() const { return YoungScriptHeap.size() + OldScriptHeap.size(); }
     // Optional, shallow host-side check for script objects, functions and typed native objects.
     void ValidateOwnedValue(const Value& Input) const;
     std::uint32_t GetNativeCallDepth() const { return ActiveNativeCalls; }
@@ -643,8 +649,11 @@ private:
             CollectGarbageIfSafe();
     }
     void CollectGarbageIfSafe();
-    std::size_t CollectGarbageImpl();
-    void UpdateCollectionThresholds();
+    enum class Collection { Minor, Major };
+    std::size_t CollectGarbageImpl(Collection Kind);
+    std::size_t Sweep(Collection Kind, std::size_t Promotions, std::span<ScriptObject* const> NextRemembered);
+    void UpdateCollectionThresholds(Collection Kind, std::size_t YoungLive = 0);
+    void Remember(ScriptObject* Object) noexcept;
     void RemoveFromRoot(std::uint64_t Token);
     void RegisterNativeObjectType(std::shared_ptr<NativeObjectType> Input);
     bool OwnsScript(const Value& Input) const;
@@ -682,10 +691,13 @@ private:
         ScriptObject* Create(Vm&);
         void Release(ScriptObject*) noexcept;
     } Pool;
+    // Sweeping a generation heap entry destroys the object and returns its slot to the VM freelist.
     struct RecycleObject {
         void operator()(ScriptObject* Object) const noexcept { Object->Owner->Pool.Release(Object); }
     };
-    std::vector<std::unique_ptr<ScriptObject, RecycleObject>> ScriptHeap;
+    using GenerationHeap = std::vector<std::unique_ptr<ScriptObject, RecycleObject>>;
+    GenerationHeap YoungScriptHeap, OldScriptHeap;
+    std::vector<ScriptObject*> RememberedSet;
     std::vector<std::unique_ptr<VmString>> StringHeap;
     std::unordered_multimap<std::size_t, VmString*> ShortStrings;
     std::unordered_map<const NativeObject*, VmNativeBox> NativeHeap;
@@ -723,8 +735,8 @@ private:
     std::uint32_t DebugCallbackSuppression = 0;
     ExecutionState* ActiveExecution = nullptr;
     std::size_t ScriptObjectLimit;
-    std::size_t NextCollectionObjectCount = 0;
-    std::size_t CollectionCount = 0;
+    std::size_t NextMinorCollectionCount = 0, NextMajorCollectionCount = 0;
+    std::size_t MinorCollectionCount = 0, MajorCollectionCount = 0;
     std::size_t TotalAllocatedScriptObjects = 0;
     std::size_t TotalCollectedScriptObjects = 0;
     bool CollectionPending = false;

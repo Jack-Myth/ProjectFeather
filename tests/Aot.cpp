@@ -68,9 +68,8 @@ void Test(const std::filesystem::path& File) {
     Image.Bind(Machine);
     Compare("Recover", {Value::Number(2)});
     Compare("Recover", {Value::Number(NAN)});
-    auto RunNative = [&](const FunctionRuntime& F, uint32_t Pc, VmValue* Slots, VmValue& Result) {
+    auto RunNative = [&](const FunctionRuntime& F, uint32_t Pc, VmValue* Slots, VmValue& Result, bool Pending = false) {
         Check(F.AotEntry != nullptr, "missing bound AOT function");
-        bool Pending = false;
         FeatherNativeActivation Activation{nullptr, 1};
 #ifdef FEATHER_TYPE_CONTRACTS
         Activation.DepthBudget = 0;
@@ -81,6 +80,7 @@ void Test(const std::filesystem::path& File) {
     };
     TestNativeGuards(Machine, RunNative);
     TestLayoutGuards(Machine, RunNative);
+    TestLoopGuards(Machine, RunNative);
     const auto& Wide = *Program.Program->Constants[Program.Functions.at("WideExit")].Function;
     Codegen::Analysis WidePlan(Wide, *Program.Program, Codegen::Analysis::PromotionLimit);
     Check(WidePlan.HotRegisters.size() >= 12, "wide fixture must exercise SSA publication");
@@ -102,7 +102,19 @@ void Test(const std::filesystem::path& File) {
         Test();
         F.AotEntry = Saved;
     };
+    {
+        Vm Generational(Program.Program);
+        Generational.SetJitMode(JitMode::Off);
+        Image.Bind(Generational);
+        Check(!Program.Initialize(Generational).IsError(), "GC fixture initializer");
+        TestGenerationalStores(Generational, Observe);
+    }
     TestSiteOperations(Machine, Observe);
+    TestMutatorCalls(Machine, Reference, [&](const FunctionRuntime& F, VmValue* Slots) {
+        Check(F.Sites.Replay && !F.Sites.Pure, "missing effectful AOT replay entry");
+        bool Pending = false;
+        return reinterpret_cast<FeatherAotReplay>(F.Sites.Replay)(Runtime, &F.Sites, Slots, &Pending, 1);
+    }, Observe);
     TestNativeFrames(Machine, Reference, Observe);
     Compare("Loop");
     Check(Entries > 0, "AOT entry never executed");

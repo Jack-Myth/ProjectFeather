@@ -31,7 +31,7 @@ struct NativeBody {
     const FunctionPrototype& Body;
     llvm::Function* Entry;
     llvm::Function* Replay;
-    Codegen::ReplayKind Kind;
+    Codegen::ReplayPlan Plan;
     uint32_t BindingIndex;
 };
 
@@ -44,6 +44,8 @@ public:
           Info(Info), B(Entry->getContext()) {}
     void Emit() {
         if (!Replay && (Info.HasCalls || Info.HasSiteOperations)) EmitFrameDriver();
+        // Keep loop regions fetch-aligned as cold write-barrier blocks change the size of neighboring functions.
+        if (!Info.Loops.empty()) Entry->setAlignment(llvm::Align(32));
         // The driver owns relocation and host calls. A native region borrows
         // a disjoint window (the argument buffer for private replay).
         Entry->addParamAttr(1, llvm::Attribute::NoAlias);
@@ -54,13 +56,17 @@ public:
             Entry->addParamAttr(5, llvm::Attribute::ReadOnly);
         }
         llvm::MDBuilder MD(B.getContext());
+        // TBAA distinguishes layout and site loads from stores to boxed value cells.
         auto Root = MD.createTBAARoot("Feather native storage");
-        auto Tag = [&](const char* Name) {
-            auto Type = MD.createTBAAScalarTypeNode(Name, Root);
+        auto Tag = [&](llvm::MDNode* Type) {
             return MD.createTBAAStructTagNode(Type, Type, 0);
         };
-        MetadataTag = Tag("layout and site metadata");
-        ValueTag = Tag("boxed value cells");
+        MetadataTag = Tag(MD.createTBAAScalarTypeNode("layout and site metadata", Root));
+        auto Cells = MD.createTBAAScalarTypeNode("boxed value cells", Root);
+        ValueTag = Tag(Cells);
+        // Distinct names occupy distinct slots on a guarded shape. Equal names can alias across any two arguments.
+        if (Guarded()) for (const auto& Field : F.Plan.Fields)
+            FieldTags.push_back(Tag(MD.createTBAAScalarTypeNode(F.Unit.Program.Program->Constants[Field.Name].Text, Cells)));
         Layouts.resize(Info.Sites.size());
         auto Start = NewBlock();
         B.SetInsertPoint(Start);
@@ -71,7 +77,7 @@ public:
         for (size_t N = 0; N < Info.Sites.size(); ++N) Blocks.push_back(NewBlock());
         llvm::SwitchInst* Switch = nullptr;
         if (Replay) {
-            if (!Info.HasCalls && F.Body.Code.size() <= 32) Entry->addFnAttr(llvm::Attribute::AlwaysInline);
+            if (Guarded() || (!Info.HasCalls && F.Body.Code.size() <= 32)) Entry->addFnAttr(llvm::Attribute::AlwaysInline);
             for (unsigned N = 0; N < Locals.size(); ++N) {
                 Locals[N] = B.CreateAlloca(B.getDoubleTy());
                 V* Initial = B.getInt64(VmValue::NullTag);
@@ -79,6 +85,7 @@ public:
                 Write(N, Initial);
             }
             Guard(B.CreateIsNotNull(Budget()));
+            if (Guarded()) GuardMutator();
             B.CreateBr(Blocks.front());
         } else {
             for (auto N : Info.HotRegisters) {
@@ -89,17 +96,36 @@ public:
             llvm::IRBuilder<>(Invalid).CreateUnreachable();
             Switch = B.CreateSwitch(Entry->getArg(6), Invalid, static_cast<unsigned>(Info.Sites.size()));
         }
+        auto Standard = Blocks;
+        std::vector<std::pair<const Codegen::NaturalLoop*, Block*>> Versions;
+        std::map<unsigned, Block*> BranchEntries;
+        for (const auto& Loop : Info.Loops) {
+            if (Replay && !Loop.Calls.empty()) continue;
+            if (!std::ranges::all_of(Loop.Calls, [&](unsigned At) {
+                return Functions.contains(Info.CallName(*F.Unit.Program.Program, At));
+            })) continue;
+            auto Preheader = Blocks[Loop.Header];
+            if (Loop.BottomTest) {
+                Preheader = NewBlock();
+                BranchEntries[Loop.Header - 1] = Preheader;
+            } else Standard[Loop.Header] = NewBlock();
+            BranchEntries[Loop.Latch] = Standard[Loop.Header];
+            Versions.emplace_back(&Loop, Preheader);
+        }
+        auto CheckedTarget = [&](unsigned At) {
+            return BranchEntries.contains(At) ? BranchEntries.at(At) : Blocks[Info.Sites[At].Target];
+        };
         std::vector<Block*> Resumes(Blocks.size());
         auto Region = Info.NumericRegions.begin();
         for (Pc = 0; Pc < Blocks.size(); ++Pc) {
-            B.SetInsertPoint(Blocks[Pc]);
+            B.SetInsertPoint(Standard[Pc]);
             Cold = nullptr;
             if (Region != Info.NumericRegions.end() && Pc == Region->End) ++Region;
-            const bool Inside = Region != Info.NumericRegions.end() && Region->Begin <= Pc;
+            const bool Inside = !Guarded() && Region != Info.NumericRegions.end() && Region->Begin <= Pc;
             // Direct resumes lack both prefix proofs and numeric-region entry guards.
             if (Switch) {
                 if (Info.Sites[Pc].NeedsPrefix || (Inside && Pc != Region->Begin)) Resumes[Pc] = NewBlock();
-                Switch->addCase(B.getInt32(Pc), Resumes[Pc] ? Resumes[Pc] : Blocks[Pc]);
+                Switch->addCase(B.getInt32(Pc), Resumes[Pc] ? Resumes[Pc] : Standard[Pc]);
             }
             Active = nullptr;
             if (Inside && Pc == Region->Begin) {
@@ -111,13 +137,17 @@ public:
                 Cold = nullptr; // The body may carry raw NaNs on its back-edge.
             }
             if (Inside) Active = &*Region;
-            if (Info.Sites[Pc].LoopHeader) {
+            if (!Guarded() && Info.Sites[Pc].LoopHeader) {
                 auto Poll = B.CreateLoad(B.getInt8Ty(), CollectFlag(), true);
-                Guard(B.CreateICmpEQ(Poll, B.getInt8(0)));
+                auto Suspend = NewBlock();
+                Guard(B.CreateICmpEQ(Poll, B.getInt8(0)), Suspend);
+                IR::InsertPointGuard Restore(B);
+                B.SetInsertPoint(Suspend);
+                if (Replay) ReturnPc(); else Publish(Pc);
             }
             BranchTarget = nullptr;
             if (Info.Sites[Pc].Target != UINT32_MAX)
-                BranchTarget = Active && Info.Sites[Pc].Target == Active->Begin ? LoopBody : Blocks[Info.Sites[Pc].Target];
+                BranchTarget = Active && Info.Sites[Pc].Target == Active->Begin ? LoopBody : CheckedTarget(Pc);
             EmitSite(F.Body.Code[Pc]);
             if (!B.GetInsertBlock()->getTerminator()) {
                 if (Active && Pc + 1 == Active->End) BoxResidents();
@@ -134,13 +164,14 @@ public:
             if (!Resumes[Pc]) continue;
             B.SetInsertPoint(Resumes[Pc]);
             Cold = nullptr;
-            if (Info.Sites[Pc].Target != UINT32_MAX) BranchTarget = Blocks[Info.Sites[Pc].Target];
+            if (Info.Sites[Pc].Target != UINT32_MAX) BranchTarget = CheckedTarget(Pc);
             EmitSite(F.Body.Code[Pc]);
             if (!B.GetInsertBlock()->getTerminator()) {
                 const auto Next = Pc + 1;
                 B.CreateBr(Resumes[Next] ? Resumes[Next] : Blocks[Next]);
             }
         }
+        for (auto [Loop, Preheader] : Versions) EmitLoop(*Loop, Preheader, Standard, Resumes);
         if (!Replay && (Info.HasCalls || Info.HasSiteOperations) && !Entry->hasFnAttribute(llvm::Attribute::NoInline))
             Entry->addFnAttr(llvm::Attribute::AlwaysInline);
     }
@@ -148,6 +179,10 @@ private:
     const NativeBody& F;
     const ReplayFunctions& Functions;
     bool Replay;
+    bool Guarded() const { return Replay && F.Plan.Kind == Codegen::ReplayKind::GuardedMutator; }
+    std::vector<V*> GuardedSlots;
+    std::vector<llvm::MDNode*> FieldTags;
+    llvm::MDNode* FieldTag() const { return Guarded() ? FieldTags[F.Plan.FieldAt[Pc]] : ValueTag; }
     bool ScalarResume = false;
     llvm::Function* Entry;
     V* Outgoing = nullptr;
@@ -165,6 +200,12 @@ private:
     std::vector<Storage> Layouts;
     llvm::MDNode *MetadataTag = nullptr, *ValueTag = nullptr;
     const Codegen::NumericRegion* Active = nullptr;
+    const Codegen::NaturalLoop* Fast = nullptr;
+    V *Counter = nullptr, *Step = nullptr;
+    std::map<unsigned, Storage> Arrays;
+    std::map<unsigned, V*> Fields, Values, BoundCalls;
+    std::vector<Block*> FastBlocks;
+    Block* LoopSuspend = nullptr;
     Block* LoopBody = nullptr;
     Block* BranchTarget = nullptr;
     Block* Cold = nullptr;
@@ -237,6 +278,7 @@ private:
         auto Depth = LoadAt(State, offsetof(FeatherNativeActivation, DepthBudget), U32);
         B.CreateBr(Run);
         B.SetInsertPoint(Run);
+        // FeatherCall may grow the VM stack. Re-enter the region with the window returned by the helper.
         auto Registers = B.CreatePHI(P, 2);
         auto Pc = B.CreatePHI(U32, 2);
         Registers->addIncoming(Driver->getArg(2), Start);
@@ -285,6 +327,8 @@ private:
     }
     V* Address(V* Base, uint32_t N) { return B.CreateConstGEP1_32(B.getInt64Ty(), Base, N); }
     V* Read(unsigned N) {
+        if (Counter && Fast->Counter->Slot == N)
+            return B.CreateBitCast(B.CreateSIToFP(IntCounter(), B.getDoubleTy()), B.getInt64Ty());
         if (Locals[N]) return B.CreateBitCast(B.CreateLoad(B.getDoubleTy(), Locals[N]), B.getInt64Ty());
         return B.CreateLoad(B.getInt64Ty(), Address(Window(), N));
     }
@@ -299,12 +343,13 @@ private:
         return B.CreateLoad(B.getInt64Ty(), Address(Entry->getArg(5), N));
     }
     V* Checked(V* Bits) {
-        Guard(B.CreateICmpULT(Bits, B.getInt64(VmValue::RaisedTag)));
+        if (!Guarded()) Guard(B.CreateICmpULT(Bits, B.getInt64(VmValue::RaisedTag)));
         return Bits;
     }
     V* Number(unsigned Slot) {
+        if (Counter && Slot == Fast->Counter->Slot) return B.CreateSIToFP(IntCounter(), B.getDoubleTy());
         auto Bits = Read(Slot);
-        if (!Active && (ScalarResume || !Info.Sites[Pc].KnownNumber(F.Body.Code[Pc], Slot)))
+        if (!Guarded() && !Active && ((ScalarResume && !Fast) || !Info.Sites[Pc].KnownNumber(F.Body.Code[Pc], Slot)))
             Guard(B.CreateICmpULT(Bits, B.getInt64(VmValue::NullTag)));
         return B.CreateBitCast(Bits, B.getDoubleTy());
     }
@@ -322,6 +367,12 @@ private:
             [N](auto& R) { return R.Slot == N && R.LiveIn && R.Written; });
     }
     void WriteNumber(unsigned N, V* Value) {
+        if (Fast) {
+            // Keep the ordered result in its native representation. The checked instruction boxes rare NaNs.
+            Guard(B.CreateFCmpORD(Value, Value));
+            Write(N, B.CreateBitCast(Value, B.getInt64Ty()));
+            return;
+        }
         Write(N, Deferred(N) ? B.CreateBitCast(Value, B.getInt64Ty()) : Box(Value));
     }
     void BoxResidents() {
@@ -340,7 +391,7 @@ private:
         return Edge;
     }
     void Branch(V* Taken) {
-        B.CreateCondBr(Taken, MaterializedEdge(BranchTarget), MaterializedEdge(Blocks.at(Pc+1)));
+        B.CreateCondBr(Taken, MaterializedEdge(BranchTarget), MaterializedEdge(Successor(Pc+1)));
     }
     V* ScriptTarget(V* Callable, Block* Fallback) {
         auto P = B.getPtrTy();
@@ -363,13 +414,33 @@ private:
         return Load;
     }
     V* LoadAt(V* P, size_t Bytes, llvm::Type* Type) { return Metadata(Offset(P, Bytes), Type); }
-    V* LoadCell(V* Address) {
+    V* LoadCell(V* Address, llvm::MDNode* Tag = nullptr) {
         auto Load = B.CreateLoad(B.getInt64Ty(), Address);
-        Load->setMetadata(llvm::LLVMContext::MD_tbaa, ValueTag);
+        Load->setMetadata(llvm::LLVMContext::MD_tbaa, Tag ? Tag : ValueTag);
         return Checked(Load);
     }
-    void StoreCell(V* Address, V* Bits) {
-        B.CreateStore(Bits, Address)->setMetadata(llvm::LLVMContext::MD_tbaa, ValueTag);
+    void StoreCell(V* Address, V* Bits, llvm::MDNode* Tag = nullptr) {
+        B.CreateStore(Bits, Address)->setMetadata(llvm::LLVMContext::MD_tbaa, Tag ? Tag : ValueTag);
+    }
+    void WriteBarrier(const Instruction& I, V* Bits) {
+        if (Guarded() || ((!ScalarResume || Fast) && NumericStore(Pc)) ||
+            (Fast && Fast->Counter && Fast->Counter->Slot == I.A)) return;
+        auto Done = NewBlock(), CheckAge = NewBlock(), Remember = NewBlock();
+        // Only script values stored in an unremembered old receiver enter the non-allocating helper.
+        B.CreateCondBr(B.CreateICmpEQ(B.CreateLShr(Bits, 48), B.getInt64(VmValue::ScriptTag >> 48)), CheckAge, Done);
+        B.SetInsertPoint(CheckAge);
+        auto P = B.getPtrTy();
+        auto Owner = B.CreateIntToPtr(B.CreateAnd(Read(I.BC.B), B.getInt64(VmValue::Payload)), P);
+        auto Age = B.CreateLoad(B.getInt8Ty(), ObjectField(Owner, offsetof(FeatherObjectOffsets, Age)));
+        B.CreateCondBr(B.CreateICmpEQ(Age, B.getInt8(static_cast<uint8_t>(ScriptAge::Old))), Remember, Done);
+        B.SetInsertPoint(Remember);
+        auto Helper = LoadAt(Abi(), offsetof(FeatherRuntimeAbi, WriteBarrier), P);
+        auto Machine = Metadata(ObjectField(Owner, offsetof(FeatherObjectOffsets, OwnerVm)), P);
+        auto Call = B.CreateCall(llvm::FunctionType::get(B.getVoidTy(), {P, P}, false), Helper, {Machine, Owner});
+        Call->setDoesNotThrow();
+        Call->addFnAttr(llvm::Attribute::Cold);
+        B.CreateBr(Done);
+        B.SetInsertPoint(Done);
     }
     V* SiteAt(uint32_t At, size_t Member, size_t Stride) {
         return Offset(LoadAt(Sites(), Member, B.getPtrTy()), At * Stride);
@@ -391,9 +462,10 @@ private:
         Guard(B.CreateIsNotNull(Cell));
         return Cell;
     }
+    // Fallthrough can reuse the guarded shape/field base or array data/count. Direct entry reloads both.
     Storage ReceiverStorage(const Instruction& I, bool Array) {
         const auto& Fact = Info.Sites[Pc];
-        if (!ScalarResume && Fact.LayoutSource != UINT32_MAX) return Layouts[Fact.LayoutSource];
+        if ((!ScalarResume || Fast) && Fact.LayoutSource != UINT32_MAX) return Layouts[Fact.LayoutSource];
         auto Object = Receiver(Read(I.BC.B));
         auto Member = [&](size_t Offset, llvm::Type* T) { return Metadata(ObjectField(Object, Offset), T); };
         Storage S;
@@ -406,13 +478,14 @@ private:
             Guard(B.CreateIsNotNull(S.Key));
             S.Data = Member(offsetof(FeatherObjectOffsets, Fields), B.getPtrTy());
         }
-        if (!ScalarResume && Fact.KeepLayout) Layouts[Pc] = S;
+        if ((!ScalarResume || Fast) && Fact.KeepLayout) Layouts[Pc] = S;
         return S;
     }
+    // A nullable class field admits null via its mask and objects via the shape validated by the VM.
     void GuardFieldValue(V* Cache, V* Bits) {
         auto Mask = LoadAt(Cache, offsetof(Codegen::ShapeSite, AcceptedTypes), B.getInt8Ty());
         auto Allows = [&](ValueType Type) { return B.CreateIsNotNull(B.CreateAnd(Mask, B.getInt8(TypeBit(Type)))); };
-        if (!ScalarResume && (Info.Sites[Pc].NumericOperands & 1)) {
+        if ((!ScalarResume || Fast) && (Info.Sites[Pc].NumericOperands & 1)) {
             Guard(Allows(ValueType::Number));
             return;
         }
@@ -428,17 +501,199 @@ private:
         B.CreateBr(Accepted);
         B.SetInsertPoint(Accepted);
     }
+    struct ReceiverView { V *Shape, *Data, *Count; };
+    ReceiverView FieldView(unsigned Slot) {
+        auto Object = Receiver(Read(Slot));
+        auto Shape = Metadata(ObjectField(Object, offsetof(FeatherObjectOffsets, Shape)), B.getPtrTy());
+        Guard(B.CreateIsNotNull(Shape));
+        return {Shape, Metadata(ObjectField(Object, offsetof(FeatherObjectOffsets, Fields)), B.getPtrTy()),
+                Metadata(ObjectField(Object, offsetof(FeatherObjectOffsets, FieldCount)), B.getInt64Ty())};
+    }
+    void GuardMutator() {
+        // Validate the complete footprint before branching into the body. Keep addresses, never snapshots of field values.
+        auto IsNumber = [&](V* Bits) { return B.CreateICmpULT(Bits, B.getInt64(VmValue::NullTag)); };
+        for (auto N : F.Plan.NumericParameters) Guard(IsNumber(Read(N)));
+        std::map<unsigned, ReceiverView> Views;
+        for (const auto& Field : F.Plan.Fields) {
+            auto& View = Views[Field.Receiver];
+            if (!View.Shape) View = FieldView(Field.Receiver);
+            auto IndexAt = [&](unsigned Pc, bool Store) {
+                auto Cache = SiteAt(Pc, offsetof(Codegen::SiteView, Shapes), sizeof(Codegen::ShapeSite));
+                Guard(B.CreateICmpEQ(View.Shape, Metadata(Cache, B.getPtrTy())));
+                if (Store) {
+                    auto Mask = LoadAt(Cache, offsetof(Codegen::ShapeSite, AcceptedTypes), B.getInt8Ty());
+                    Guard(B.CreateIsNotNull(B.CreateAnd(Mask, B.getInt8(TypeBit(ValueType::Number)))));
+                }
+                return LoadAt(Cache, offsetof(Codegen::ShapeSite, Index), B.getInt32Ty());
+            };
+            V* Index = nullptr;
+            if (Field.WriteSite != UINT32_MAX) Index = IndexAt(Field.WriteSite, true);
+            if (Field.ReadSite != UINT32_MAX) {
+                auto ReadIndex = IndexAt(Field.ReadSite, false);
+                if (Index) Guard(B.CreateICmpEQ(Index, ReadIndex));
+                Index = ReadIndex;
+            }
+            Index = B.CreateZExt(Index, B.getInt64Ty());
+            Guard(B.CreateICmpULT(Index, View.Count));
+            auto Slot = B.CreateGEP(B.getInt64Ty(), View.Data, Index);
+            if (Field.ReadSite != UINT32_MAX) Guard(IsNumber(LoadCell(Slot, FieldTags[GuardedSlots.size()])));
+            GuardedSlots.push_back(Slot);
+        }
+    }
+    V* IntCounter() { return B.CreateLoad(B.getInt64Ty(), Counter); }
+
+    Block* SpillEdge(Block* Next) {
+        if (!Counter) return Next;
+        // Rebox the integer induction variable on exit so the checked path sees the current Feather value.
+        IR::InsertPointGuard Restore(B);
+        auto Edge = NewBlock();
+        B.SetInsertPoint(Edge);
+        Write(Fast->Counter->Slot, Read(Fast->Counter->Slot));
+        B.CreateBr(Next);
+        return Edge;
+    }
+    Block* Successor(uint32_t Next) {
+        if (Fast && Next == Fast->Header) {
+            // Poll on each edge into the header. The successful edge enters the body with all guards satisfied.
+            IR::InsertPointGuard Restore(B);
+            auto Poll = NewBlock();
+            B.SetInsertPoint(Poll);
+            auto Pending = B.CreateLoad(B.getInt8Ty(), CollectFlag(), true);
+            B.CreateCondBr(B.CreateIsNull(Pending), FastBlocks.front(), Replay ? LoopSuspend : SpillEdge(LoopSuspend));
+            return Poll;
+        }
+        if (Fast && Next > Fast->Header && Next <= Fast->Latch) return FastBlocks[Next - Fast->Header];
+        return SpillEdge(Blocks.at(Next));
+    }
+    V* ExactInt32(unsigned Slot) {
+        auto Bits = Read(Slot);
+        auto X = B.CreateBitCast(Bits, B.getDoubleTy());
+        // Bound before fptosi. Bit equality also excludes negative zero, which a cold exit must preserve.
+        Guard(B.CreateFCmpOGE(X, llvm::ConstantFP::get(B.getDoubleTy(), INT32_MIN)));
+        Guard(B.CreateFCmpOLE(X, llvm::ConstantFP::get(B.getDoubleTy(), INT32_MAX)));
+        auto Int = B.CreateFPToSI(X, B.getInt64Ty());
+        Guard(B.CreateICmpEQ(Bits, B.CreateBitCast(B.CreateSIToFP(Int, B.getDoubleTy()), B.getInt64Ty())));
+        return Int;
+    }
+    bool NumericStore(unsigned At) const {
+        return (Info.Sites[At].NumericOperands & 1) != 0;
+    }
+    V* FieldCache(unsigned At) {
+        auto Binding = Info.Sites[At].FieldSource;
+        return SiteAt(Binding == UINT32_MAX ? At : Binding, offsetof(Codegen::SiteView, Shapes), sizeof(Codegen::ShapeSite));
+    }
+    void GuardLoopInputs(const Codegen::NaturalLoop& Loop) {
+        // Hoist invariant field addresses, array views and callable lookups into the fast loop's preheader.
+        std::map<unsigned, ReceiverView> Objects;
+        for (auto At : Loop.Fields) {
+            Pc = At;
+            const auto& I = F.Body.Code[Pc];
+            auto& View = Objects[I.BC.B];
+            if (!View.Shape) View = FieldView(I.BC.B);
+            auto Cache = FieldCache(Pc);
+            Guard(B.CreateICmpEQ(View.Shape, Metadata(Cache, B.getPtrTy())));
+            auto Index = B.CreateZExt(LoadAt(Cache, offsetof(Codegen::ShapeSite, Index), B.getInt32Ty()), B.getInt64Ty());
+            Guard(B.CreateICmpULT(Index, View.Count));
+            Fields[Pc] = B.CreateGEP(B.getInt64Ty(), View.Data, Index);
+            if (I.Code == Op::SetField && NumericStore(Pc)) {
+                auto Mask = LoadAt(Cache, offsetof(Codegen::ShapeSite, AcceptedTypes), B.getInt8Ty());
+                Guard(B.CreateIsNotNull(B.CreateAnd(Mask, B.getInt8(TypeBit(ValueType::Number)))));
+            }
+        }
+        for (auto At : Loop.Arrays) {
+            Pc = At;
+            const auto& I = F.Body.Code[At];
+            if (!Arrays.contains(I.BC.B)) Arrays[I.BC.B] = ReceiverStorage(I, true);
+        }
+        for (auto At : Loop.Globals) { Pc = At; Values[At] = LoadCell(GlobalSlot()); }
+        for (auto At : Loop.Methods) { Pc = At; Values[At] = MethodTarget(Read(F.Body.Code[At].BC.B)); }
+        for (auto [At, Source] : Loop.CallSources) {
+            const auto& Name = Info.CallName(*F.Unit.Program.Program, At);
+            const auto& Candidates = Functions.at(Name);
+            const auto& Call = F.Body.Code[At];
+            if (Candidates.size() != 1) continue;
+            auto* Local = Candidates.front();
+            if (&Local->Unit != &F.Unit || Local->Body.ParameterCount != Call.BC.C + unsigned(Call.Code == Op::CallMethod)) continue;
+            auto Table = LoadAt(Sites(), offsetof(Codegen::SiteView, Functions), B.getPtrTy());
+            auto Bound = LoadAt(Table, Local->BindingIndex * sizeof(void*), B.getPtrTy());
+            Guard(B.CreateICmpEQ(Values.at(Source), LoadAt(Bound, offsetof(Codegen::SiteView, Self), B.getInt64Ty())));
+            Guard(B.CreateICmpEQ(Local->Replay, LoadAt(Bound, offsetof(Codegen::SiteView, Replay), B.getPtrTy())));
+            BoundCalls[At] = Bound;
+        }
+    }
+    void EmitLoop(const Codegen::NaturalLoop& Loop, Block* Preheader, const std::vector<Block*>& Standard,
+                  const std::vector<Block*>& Resumes) {
+        // Speculative probes have no VM-visible writes. A miss enters the original loop at the same bytecode PC.
+        Pc = Loop.Header;
+        LoopSuspend = NewBlock();
+        B.SetInsertPoint(LoopSuspend);
+        if (Replay) ReturnPc(); else Publish(Pc);
+        B.SetInsertPoint(Preheader);
+        Cold = Standard[Loop.FirstPc()];
+        GuardLoopInputs(Loop);
+        Fast = &Loop;
+        if (Loop.Counter) {
+            auto Initial = ExactInt32(Loop.Counter->Slot);
+            Step = Loop.Counter->StepSlot == UINT32_MAX ? B.getInt64(Loop.Counter->Step) : ExactInt32(Loop.Counter->StepSlot);
+            if (Loop.Counter->Subtract) Step = B.CreateNeg(Step);
+            IR Prologue(&Entry->getEntryBlock(), Entry->getEntryBlock().begin());
+            Counter = Prologue.CreateAlloca(B.getInt64Ty());
+            B.CreateStore(Initial, Counter);
+        }
+        for (auto At = Loop.Header; At <= Loop.Latch; ++At) FastBlocks.push_back(NewBlock());
+        B.CreateBr(Successor(Loop.FirstPc()));
+        for (Pc = Loop.Header; Pc <= Loop.Latch; ++Pc) {
+            B.SetInsertPoint(FastBlocks[Pc - Loop.Header]);
+            // Replay, bounds and value misses resume the checked instruction before any host effect.
+            Cold = Replay ? LoopSuspend : SpillEdge(Resumes[Pc] ? Resumes[Pc] : Standard[Pc]);
+            if (Info.Sites[Pc].Target != UINT32_MAX) BranchTarget = Successor(Info.Sites[Pc].Target);
+            const auto& I = F.Body.Code[Pc];
+            if (Counter && Pc == Loop.Counter->Update) {
+                auto Next = B.CreateAdd(IntCounter(), Step);
+                if (!Loop.Counter->Bounded)
+                    Guard(B.CreateICmpEQ(Next, B.CreateSExt(B.CreateTrunc(Next, B.getInt32Ty()), B.getInt64Ty())));
+                B.CreateStore(Next, Counter);
+                if (I.Code == Op::IncrementBranchLessConst) {
+                    auto Test = Loop.Counter->Bounded ? B.CreateICmpSLT(Next, B.CreateFPToSI(NumericConstant(I.BC.B), B.getInt64Ty())) :
+                        B.CreateFCmpOLT(B.CreateSIToFP(Next, B.getDoubleTy()), NumericConstant(I.BC.B));
+                    Branch(Test);
+                }
+            } else EmitSite(I);
+            if (!B.GetInsertBlock()->getTerminator()) B.CreateBr(Successor(Pc + 1));
+        }
+        Fast = nullptr;
+        Counter = nullptr;
+        BoundCalls.clear();
+        Fields.clear();
+        Arrays.clear();
+        Values.clear();
+        FastBlocks.clear();
+    }
     V* FieldSlot(const Instruction& I) {
+        if (Fast && Fields.contains(Pc)) {
+            if (I.Code == Op::SetField && !NumericStore(Pc))
+                GuardFieldValue(FieldCache(Pc), Read(I.A));
+            return Fields.at(Pc);
+        }
+        if (Guarded()) return GuardedSlots[F.Plan.FieldAt[Pc]];
         auto S = ReceiverStorage(I, false);
-        auto Binding = ScalarResume ? UINT32_MAX : Info.Sites[Pc].FieldSource;
-        auto Cache = SiteAt(Binding == UINT32_MAX ? Pc : Binding, offsetof(Codegen::SiteView, Shapes), sizeof(Codegen::ShapeSite));
+        auto Binding = (ScalarResume && !Fast) || F.Plan.Kind == Codegen::ReplayKind::GuardedMutator ? UINT32_MAX : Info.Sites[Pc].FieldSource;
+        auto At = Binding == UINT32_MAX ? Pc : Binding;
+        if (F.Plan.Kind == Codegen::ReplayKind::GuardedMutator) At = F.Plan.BindingAt(Pc, I.Code == Op::SetField);
+        auto Cache = SiteAt(At, offsetof(Codegen::SiteView, Shapes), sizeof(Codegen::ShapeSite));
         if (Binding == UINT32_MAX) Guard(B.CreateICmpEQ(S.Key, Metadata(Cache, B.getPtrTy())));
         if (I.Code == Op::SetField) GuardFieldValue(Cache, Read(I.A));
         auto Index = LoadAt(Cache, offsetof(Codegen::ShapeSite, Index), B.getInt32Ty());
         return B.CreateGEP(B.getInt64Ty(), S.Data, B.CreateZExt(Index, B.getInt64Ty()));
     }
     V* ArraySlot(const Instruction& I) {
-        auto S = ReceiverStorage(I, true);
+        auto S = Fast && Arrays.contains(I.BC.B) ? Arrays.at(I.BC.B) : ReceiverStorage(I, true);
+        if (Counter && Fast->Counter->Slot == I.BC.C) {
+            auto Index = IntCounter();
+            if (I.Code == Op::GetIndexOffset) Index = B.CreateAdd(Index, B.getInt64(std::bit_cast<int8_t>(I.Flags)));
+            Guard(B.CreateICmpULT(Index, S.Key));
+            return B.CreateGEP(B.getInt64Ty(), S.Data, Index);
+        }
         auto Key = Number(I.BC.C);
         if (I.Code == Op::GetIndexOffset && I.Flags)
             Key = B.CreateFAdd(Key, llvm::ConstantFP::get(B.getDoubleTy(), std::bit_cast<int8_t>(I.Flags)));
@@ -448,8 +703,7 @@ private:
         Guard(B.CreateFCmpOEQ(B.CreateSIToFP(Index, B.getDoubleTy()), Key));
         return B.CreateGEP(B.getInt64Ty(), S.Data, Index);
     }
-    // All hits join the same continuation with their selected entry. In
-    // particular an adjacent method call can still inline any guarded leaf.
+    // Entry zero hits skip the remaining PIC probes. All hits feed the same guarded call path.
     V* ProbePic(V* Cache, V* Key, size_t Stride) {
         auto Hit = NewBlock();
         auto Selected = llvm::PHINode::Create(B.getPtrTy(), Codegen::PicEntries, {}, Hit);
@@ -464,8 +718,7 @@ private:
         B.SetInsertPoint(Hit);
         return Selected;
     }
-    void ResolveMethod(const Instruction& I) {
-        auto Self = Read(I.BC.B);
+    V* MethodTarget(V* Self) {
         auto Object = Receiver(Self);
         auto Shape = B.CreateLoad(B.getPtrTy(), ObjectField(Object, offsetof(FeatherObjectOffsets, Shape)));
         auto Indexed = B.CreateLoad(B.getInt8Ty(), ObjectField(Object, offsetof(FeatherObjectOffsets, Indexed)));
@@ -474,8 +727,13 @@ private:
             LoadAt(Sites(), offsetof(Codegen::SiteView, ArrayReceiver), B.getPtrTy()));
         auto Cache = Site(offsetof(Codegen::SiteView, Methods), sizeof(Codegen::MethodSite));
         auto Entry = ProbePic(Cache, ReceiverKey, sizeof(Codegen::MethodEntry));
+        return LoadAt(Entry, offsetof(Codegen::MethodEntry, Target), B.getInt64Ty());
+    }
+    void ResolveMethod(const Instruction& I) {
+        auto Self = Read(I.BC.B);
+        auto Target = Fast && Values.contains(Pc) ? Values.at(Pc) : MethodTarget(Self);
         Write(I.A + 1, Self);
-        Write(I.A, LoadAt(Entry, offsetof(Codegen::MethodEntry, Target), B.getInt64Ty()));
+        Write(I.A, Target);
     }
     void CheckType(const Instruction& I) {
         const auto& Name = F.Unit.Program.Program->Constants[I.Bx].Text;
@@ -535,7 +793,7 @@ private:
         const bool Global = I.Code == Op::CallGlobal, Method = I.Code == Op::CallMethod;
         const bool Tail = Replay && (I.Flags & Instruction::Tail);
         const unsigned Base = Global ? I.A : I.BC.B;
-        auto Callable = Global ? B.CreateLoad(B.getInt64Ty(), GlobalSlot()) : Read(Base);
+        auto Callable = Global ? (Fast ? Values.at(Pc) : B.CreateLoad(B.getInt64Ty(), GlobalSlot())) : Read(Base);
         V* Arity = B.getInt32(I.BC.C);
         V* Field = nullptr;
         if (Method) {
@@ -544,7 +802,7 @@ private:
             Arity = B.CreateSelect(Field, Arity, B.getInt32(I.BC.C + 1u));
         }
         auto* Fallback = Replay ? nullptr : Exit();
-        if (!Replay && Pc + 1 < Blocks.size()) Cold = SiteBlock(FeatherCall);
+        if (!Replay && !Fast && Pc + 1 < Blocks.size()) Cold = SiteBlock(FeatherCall);
         if (I.BC.C > Codegen::LeafRegisterLimit) {
             B.CreateBr(Exit());
             return;
@@ -553,7 +811,7 @@ private:
         std::vector<const NativeBody*> Candidates;
         auto Found = Functions.find(Name);
         if (Found != Functions.end()) for (auto* Body : Found->second) {
-            if (Replay && Body->Kind != Codegen::ReplayKind::Pure) continue;
+            if (Replay && Body->Plan.Kind != Codegen::ReplayKind::Pure) continue;
             const auto Count = Body->Body.ParameterCount;
             if (Count == I.BC.C || (Method && Count == I.BC.C + 1u)) Candidates.push_back(Body);
         }
@@ -562,11 +820,13 @@ private:
         // Keep a monomorphic replay loop and its inlined callee independent
         // of the frame driver. Indirect and framed loops can inline the driver.
         if (Local && !Replay && Info.Sites[Pc].InLoop) Entry->addFnAttr(llvm::Attribute::NoInline);
-        auto HostMethod = !Replay && Method && I.BC.C == 1 ? SiteBlock(FeatherArrayAdd) : nullptr;
+        auto HostMethod = !Fast && !Replay && Method && I.BC.C == 1 ? SiteBlock(FeatherArrayAdd) : nullptr;
         V* CalleeSites;
         if (Self) {
             Guard(B.CreateICmpEQ(Callable, LoadAt(Sites(), offsetof(Codegen::SiteView, Self), B.getInt64Ty())));
             CalleeSites = Sites();
+        } else if (Fast && BoundCalls.contains(Pc)) {
+            CalleeSites = BoundCalls.at(Pc);
         } else if (Local) {
             auto Table = LoadAt(Sites(), offsetof(Codegen::SiteView, Functions), B.getPtrTy());
             CalleeSites = LoadAt(Table, Local->BindingIndex * sizeof(void*), B.getPtrTy());
@@ -597,6 +857,8 @@ private:
                 B.CreateBr(Done);
             }
         };
+        // Identity guards make direct calls safe under rebinding and expose recursion and inlining
+        // to LLVM at O3. Tail calls forward the argument window with musttail.
         if (Self) Invoke(F.Replay);
         else if (Local) Invoke(Local->Replay);
         else {
@@ -620,7 +882,10 @@ private:
         ClearCallWindow(Base);
         if (!(I.Flags & Instruction::Discard)) Write(I.A, Result);
     }
+    // Numeric pairs need IEEE equality. A bool or null operand makes boxed identity sufficient.
     V* Equality(V* L, V* R) {
+        auto NumericEqual = B.CreateFCmpOEQ(B.CreateBitCast(L, B.getDoubleTy()), B.CreateBitCast(R, B.getDoubleTy()));
+        if (Guarded()) return F.Plan.NumericEquality[Pc] ? NumericEqual : B.CreateICmpEQ(L, R);
         auto Null = B.getInt64(VmValue::NullTag);
         auto BothNumbers = B.CreateAnd(B.CreateICmpULT(L, Null), B.CreateICmpULT(R, Null));
         auto Immediate = [&](V* Bits) {
@@ -629,7 +894,6 @@ private:
         Guard(B.CreateOr(BothNumbers, B.CreateOr(Immediate(L), Immediate(R))));
         Checked(L);
         Checked(R);
-        auto NumericEqual = B.CreateFCmpOEQ(B.CreateBitCast(L, B.getDoubleTy()), B.CreateBitCast(R, B.getDoubleTy()));
         return B.CreateSelect(BothNumbers, NumericEqual, B.CreateICmpEQ(L, R));
     }
     void ReleaseReference(unsigned Slot, V* Bits) {
@@ -640,7 +904,7 @@ private:
         auto OpCode = I.Code;
         switch (OpCode) {
         case Op::Move:
-            if (Active) WriteNumber(I.A, Number(I.BC.B));
+            if (Active || (Fast && Info.Sites[Pc].NumericMove)) WriteNumber(I.A, Number(I.BC.B));
             else Write(I.A, Checked(Read(I.BC.B)));
             break;
         case Op::LoadConst: Write(I.A, Constant(I.Bx)); break;
@@ -677,8 +941,9 @@ private:
             auto Test = Equality(L, R);
             if (OpCode == Op::NotEqual || OpCode == Op::BranchNotEqual) Test = B.CreateNot(Test);
             if (Jumps) {
-                if (I.Flags & Instruction::ReleaseA) ReleaseReference(I.A, L);
-                if (I.Flags & Instruction::ReleaseB) ReleaseReference(I.BC.B, R);
+                // Apply operand releases before either successor observes the VM slots.
+                if (!Guarded() && (I.Flags & Instruction::ReleaseA)) ReleaseReference(I.A, L);
+                if (!Guarded() && (I.Flags & Instruction::ReleaseB)) ReleaseReference(I.BC.B, R);
                 Branch(I.Flags & Instruction::Invert ? B.CreateNot(Test) : Test);
             } else Write(I.A, Boolean(Test));
             break;
@@ -721,22 +986,34 @@ private:
             }
             break;
         }
-        case Op::Jump: B.CreateBr(Blocks.at(Info.Sites[Pc].Target)); break;
+        case Op::Jump: B.CreateBr(BranchTarget); break;
         case Op::JumpIfTrue: case Op::JumpIfFalse: {
             auto Bits = Checked(Read(I.A));
-            Guard(B.CreateICmpNE(B.CreateAnd(Bits, B.getInt64(~VmValue::Payload)), B.getInt64(VmValue::StringTag)));
+            if (!Guarded()) Guard(B.CreateICmpNE(B.CreateAnd(Bits, B.getInt64(~VmValue::Payload)), B.getInt64(VmValue::StringTag)));
             auto Truth = B.CreateAnd(B.CreateICmpNE(Bits,B.getInt64(VmValue::NullTag)),
                     B.CreateAnd(B.CreateICmpNE(Bits,B.getInt64(VmValue::BoolTag)), B.CreateICmpNE(Bits,B.getInt64(VmValue::ByteTag))));
             Truth = B.CreateAnd(Truth, B.CreateICmpNE(B.CreateShl(Bits, 1), B.getInt64(0)));
             Branch(OpCode == Op::JumpIfTrue ? Truth : B.CreateNot(Truth));
             break;
         }
-        case Op::GetField: Write(I.A, LoadCell(FieldSlot(I))); break;
-        case Op::SetField: StoreCell(FieldSlot(I), Checked(Read(I.A))); break;
+        case Op::GetField: Write(I.A, LoadCell(FieldSlot(I), FieldTag())); break;
+        case Op::SetField: {
+            auto Slot = FieldSlot(I);
+            auto Value = Read(I.A);
+            StoreCell(Slot, Fast && NumericStore(Pc) ? Value : Checked(Value), FieldTag());
+            WriteBarrier(I, Value);
+            break;
+        }
         case Op::GetIndex: case Op::GetIndexOffset:
             Write(I.A, LoadCell(ArraySlot(I))); break;
-        case Op::SetIndex: StoreCell(ArraySlot(I), Checked(Read(I.A))); break;
-        case Op::GetGlobal: Write(I.A, LoadCell(GlobalSlot())); break;
+        case Op::SetIndex: {
+            auto Slot = ArraySlot(I);
+            auto Value = Checked(Read(I.A));
+            StoreCell(Slot, Value);
+            WriteBarrier(I, Value);
+            break;
+        }
+        case Op::GetGlobal: Write(I.A, Fast ? Values.at(Pc) : LoadCell(GlobalSlot())); break;
         case Op::SetGlobal: {
             auto Bits = Read(I.A);
             Guard(B.CreateICmpULT(Bits, B.getInt64(VmValue::NativeTag)));
@@ -747,7 +1024,7 @@ private:
             if (Replay) B.CreateRet(OpCode == Op::Return ? Checked(Read(I.A)) : B.getInt64(VmValue::NullTag));
             else B.CreateBr(Exit());
             break;
-        case Op::CheckType: CheckType(I); break;
+        case Op::CheckType: if (!Guarded()) CheckType(I); break;
         case Op::ResolveMethod: ResolveMethod(I); break;
         case Op::Call: case Op::CallMethod: case Op::CallGlobal: EmitCall(I); break;
         default: B.CreateBr(Exit()); break;
@@ -786,10 +1063,10 @@ void BuildModule(llvm::Module& M, std::span<const Script> Scripts, bool Standalo
             if (Pool[N].Type != Feather::Constant::Kind::Function) continue;
             const auto& Body = *Pool[N].Function;
             auto F = llvm::Function::Create(Entry, Internal, Body.DebugName + ".native", M);
-            auto Kind = Codegen::ClassifyReplay(Body, *Script.Program.Program);
-            auto Replay = Kind == Codegen::ReplayKind::None ? nullptr :
+            auto Plan = Codegen::ClassifyReplay(Body, *Script.Program.Program);
+            auto Replay = Plan.Kind == Codegen::ReplayKind::None ? nullptr :
                 llvm::Function::Create(ReplayType, Internal, Body.DebugName + ".replay", M);
-            Bodies.push_back({Script, Body, F, Replay, Kind, static_cast<uint32_t>(Table.size())});
+            Bodies.push_back({Script, Body, F, Replay, std::move(Plan), static_cast<uint32_t>(Table.size())});
             Table.push_back(llvm::ConstantStruct::get(Binding, B.getInt32(N),
                 B.getInt32(static_cast<uint32_t>(Body.Code.size())), F, Replay ? static_cast<C*>(Replay) : llvm::ConstantPointerNull::get(P)));
         }
@@ -808,6 +1085,7 @@ void BuildModule(llvm::Module& M, std::span<const Script> Scripts, bool Standalo
         for (; It != End; ++It) Targets[It->second].push_back(&Body);
     }
     for (auto& Body : Bodies) {
+        // Promote up to 24 hot virtual registers to SSA. Cold exits publish the incoming dirty set.
         Codegen::Analysis Info(Body.Body, *Body.Unit.Program.Program, Codegen::Analysis::PromotionLimit);
         FunctionEmitter(Body, Targets, Info, false).Emit();
         if (Body.Replay) FunctionEmitter(Body, Targets, Info, true).Emit();

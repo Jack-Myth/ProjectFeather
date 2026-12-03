@@ -52,6 +52,7 @@ void ScriptObject::ResizeSlots(std::size_t Count) {
         ExtraSlots = std::move(Storage);
         SlotCapacity = Capacity;
     }
+    // Shape-guarded native field accesses read this base for both inline and overflow storage.
     Slots = {ExtraSlots ? ExtraSlots.get() : InlineSlots, Count};
 }
 
@@ -141,6 +142,7 @@ Value ScriptObject::SetRaw(const Value& InputKey, const Value& Input) {
     return Vm::ExportValue(SetFieldValue(LookupKey(InputKey), Owner->ImportValue(Input)));
 }
 VmValue ScriptObject::SetFieldValue(const LookupKey& InputKey, VmValue Input) {
+    WriteBarrier(Input);
     if (ClassModule) {
         if (InputKey.Type != ValueType::String) return Owner->ImportValue(Value::Error("expected class field name"));
         auto Slot = Shape->FieldSlots.find(InputKey.Text);

@@ -193,4 +193,103 @@ class OtherAdd { var count: number = 0; def Add(v: number) { this.count = this.c
 def MakeOtherAdd() { return OtherAdd(); }
 
 def SquareValue(x) { return x * x; }
-def UpdateField(a) { a.x = a.x + 1; return a.x; }
+// Exercise the framed straight-line binding proof even when guarded mutators are available.
+def UpdateField(a) { a.x = a.x + 1; return a.x / 1; }
+
+def MakePoint() { var p = object(); p.x = 1; p.y = 2; return p; }
+class OtherPoint {
+    var y: number = 2;
+    var x: number = 1;
+    def Step(d: number) {
+        this.x = this.x + d;
+        if (0 < d) { this.y = this.x + 1; } else { this.y = this.x - 1; }
+    }
+}
+class TextPoint { var y: string = "initial"; }
+def MakeOtherPoint() { return OtherPoint(); }
+def MakeTextPoint() { return TextPoint(); }
+def Shift(a,b,d) {
+    a.x = a.x + d;
+    if (d < 0) { b.y = -b.x; } else { b.y = b.x + 1; }
+    return b.y;
+}
+def CallShift(a,b,d) { return 1 + Shift(a,b,d); }
+def CallStep(p,d) { p.Step(d); return p.y; }
+def WritePair(a,b,value) { a.x = a.x + 1; b.y = value; }
+def CallWritePair(a,b,value) { WritePair(a,b,value); return a.x; }
+def ScalarBranch(p,n) {
+    p.x = n;
+    if (n == p.x) { p.y = -n; } else { p.y = n * 2; }
+    if (n) { return p.y; }
+    return p.x;
+}
+def JoinedStore(p,n) {
+    var v = n;
+    if (n < 0) { v = false; }
+    p.x = 1;
+    p.y = v;
+}
+
+def LoopField(p, i) {
+    while (i < 16) {
+        p.x = p.x + 1;
+        i = i + 1;
+    }
+    return p.x;
+}
+def LoopIndex(a, i) {
+    while (i < 16) { a[i] = a[i] + 1; i = i + 1; }
+    return i;
+}
+def LoopStride(a, i, step, n) {
+    while (n < 16) {
+        if (i < 2) { a[i] = n; }
+        i = i + step;
+        n = n + 1;
+    }
+    return i;
+}
+def LoopGrow(a, grow) {
+    var i = 0;
+    while (i < 64) {
+        a.Add(i);
+        grow(a, i + 1);
+        a[i + i] = a[i + i + 1];
+        i = i + 1;
+    }
+    return a[126];
+}
+def LoopLeaf(p) { p.x = p.x + 1; }
+def LoopReplacement(p) { p.x = p.x + 2; }
+def LoopGlobal(p) {
+    var i = 0;
+    while (i < 16) { LoopLeaf(p); i = i + 1; }
+    return p.x;
+}
+def LoopMethod(p) {
+    var i = 0;
+    while (i < 16) { p.Step(1); i = i + 1; }
+    return p.x;
+}
+class DoubleStep { var x: number = 0; def Step(d: number) { this.x = this.x + d + d; } }
+def MakeDoubleStep() { return DoubleStep(); }
+def LoopTouch(a,i) { a[i] = i; }
+def LoopTouchGrow(a,i) { a.Add(i); }
+def LoopTouchCaller(a) {
+    var i = 0;
+    while (i < 16) {
+        LoopTouch(a,i);
+        a[i] = a[i] + 1;
+        i = i + 1;
+    }
+    return a[15];
+}
+def LoopSum(a,i) {
+    var sum = 0;
+    while (i < 16) { sum = sum + (a[i] as number); i = i + 1; }
+    return sum;
+}
+def LoopToLimit(a,i,limit) {
+    while (i < limit) { var v = -i; a[i] = v; i = i + 1; }
+    return i;
+}

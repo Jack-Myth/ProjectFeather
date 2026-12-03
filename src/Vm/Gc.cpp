@@ -8,18 +8,31 @@ namespace Feather {
 namespace {
 constexpr std::size_t MinimumCollectionGrowth = 1024;
 
-std::size_t NextSweepSize(std::size_t Live) {
-    auto Growth = std::max(MinimumCollectionGrowth, Live);
+std::size_t NextSweepSize(std::size_t Live, std::size_t MinimumGrowth = MinimumCollectionGrowth) {
+    auto Growth = std::max(MinimumGrowth, Live);
     auto Maximum = std::numeric_limits<std::size_t>::max();
     return Live > Maximum - Growth ? Maximum : Live + Growth;
 }
 }
 
-void Vm::UpdateCollectionThresholds() {
-    NextCollectionObjectCount = std::min(NextSweepSize(ScriptHeap.size()), ScriptObjectLimit);
-    CollectionPending = ScriptHeap.size() >= NextCollectionObjectCount;
-    NextWrapperSweep = NextSweepSize(StringHeap.size() + NativeHeap.size());
-    NextNativeRegistrySweep = NextSweepSize(NativeRegistry.size());
+void Vm::UpdateCollectionThresholds(Collection Kind, std::size_t YoungLive) {
+    // The young allocation limit also schedules a full collection at the combined heap limit.
+    // Include promotions in nursery demand. Repeatedly tracing a full nursery should increase its allocation window.
+    const auto Nursery = Kind == Collection::Minor ? std::max(NextSweepSize(YoungLive), NextMinorCollectionCount / 2)
+                                                   : std::max(MinimumCollectionGrowth, NextMinorCollectionCount);
+    NextMinorCollectionCount = std::min(Nursery, ScriptObjectLimit - OldScriptHeap.size());
+    if (Kind == Collection::Major) {
+        NextMajorCollectionCount = NextSweepSize(OldScriptHeap.size(), 2048);
+        NextWrapperSweep = NextSweepSize(StringHeap.size() + NativeHeap.size());
+        NextNativeRegistrySweep = NextSweepSize(NativeRegistry.size());
+    }
+    CollectionPending = YoungScriptHeap.size() >= NextMinorCollectionCount || OldScriptHeap.size() >= NextMajorCollectionCount;
+}
+
+void Vm::Remember(ScriptObject* Object) noexcept {
+    // Promotion reserves one entry per old object. The mutator never allocates or takes a safepoint here.
+    Object->Age = ScriptAge::Remembered;
+    RememberedSet.push_back(Object);
 }
 
 void Vm::RegisterNativeObject(const std::shared_ptr<NativeObject>& Input) {
@@ -36,24 +49,32 @@ void Vm::RegisterNativeObject(const std::shared_ptr<NativeObject>& Input) {
 void Vm::CollectGarbageIfSafe() {
     if (ActiveRuns != 1 || ActiveNativeCalls != 0 || DebugCallbackSuppression != 0 || !ActiveExecution)
         return;
-    (void)CollectGarbageImpl();
+    const bool Major = OldScriptHeap.size() >= NextMajorCollectionCount || GetScriptObjectCount() >= ScriptObjectLimit ||
+        StringHeap.size() + NativeHeap.size() >= NextWrapperSweep;
+    (void)CollectGarbageImpl(Major ? Collection::Major : Collection::Minor);
 }
 
 std::size_t Vm::CollectGarbage() {
     if (ActiveRuns != 0 || ActiveNativeCalls != 0)
         throw std::logic_error("GC requires an idle VM");
-    return CollectGarbageImpl();
+    return CollectGarbageImpl(Collection::Major);
 }
 
-std::size_t Vm::CollectGarbageImpl() {
+std::size_t Vm::CollectGarbageImpl(Collection Kind) {
+    const bool Major = Kind == Collection::Major;
     struct MarkReset {
         Vm& Machine;
+        bool Major;
+        int Exceptions = std::uncaught_exceptions();
         ~MarkReset() {
-            for (auto& Entry : Machine.ScriptHeap) Entry->Marked = false;
+            if (Exceptions == std::uncaught_exceptions()) return;
+            for (auto& Entry : Machine.YoungScriptHeap) Entry->Marked = false;
+            if (!Major) return;
+            for (auto& Entry : Machine.OldScriptHeap) Entry->Marked = false;
             for (auto& Entry : Machine.StringHeap) Entry->Marked = false;
             for (auto& [_, Entry] : Machine.NativeHeap) Entry.Marked = false;
         }
-    } Reset{*this};
+    } Reset{*this, Major};
     // Mark queues and visited nodes share one lifetime. Small collections can
     // trace the entire graph without allocating individual hash nodes.
     std::byte Buffer[4096];
@@ -62,9 +83,13 @@ std::size_t Vm::CollectGarbageImpl() {
     std::pmr::vector<std::shared_ptr<NativeObject>> NativeWork(&Scratch);
     std::pmr::unordered_set<NativeObject*> SeenNative(&Scratch);
     SeenNative.reserve(std::min<std::size_t>(64, ConstantValues.size() + Globals.size()));
+    std::size_t Promotions = 0;
     auto MarkScript = [&](ScriptObject* Input) {
         if (Input->Owner != this) throw std::invalid_argument("foreign ScriptObject in GC graph");
-        if (!Input->Marked) { Input->Marked = true; ScriptWork.push_back(Input); }
+        if (Input->Marked || (!Major && Input->Age >= ScriptAge::Old)) return;
+        Input->Marked = true;
+        Promotions += Major ? Input->Age < ScriptAge::Old : Input->Age == ScriptAge::Survival;
+        ScriptWork.push_back(Input);
     };
     auto MarkPublic = [&](const Value& Input) {
         if (Input.GetType() != ValueType::Object) return;
@@ -79,6 +104,7 @@ std::size_t Vm::CollectGarbageImpl() {
     };
     auto MarkValue = [&](VmValue Input) {
         if (Input.IsScriptObject()) MarkScript(Input.AsScriptObject());
+        else if (!Major) return; // All native boxes remain live and are visited below.
         else if (Input.IsString()) Input.StringBox()->Marked = true;
         else if (Input.IsNativeObject()) {
             auto* Box = Input.NativeBox();
@@ -130,7 +156,7 @@ std::size_t Vm::CollectGarbageImpl() {
             if (Current.Flags & Frame::HasSetterInput) {
                 MarkValue(Current.Cold->SetterInput);
             }
-            if (!Current.Runtime->Rooted) {
+            if (Major && !Current.Runtime->Rooted) {
                 if (!(Current.Flags & Frame::HasOwnedFunction)) {
                     Current.EnsureExtras().OwnedFunction = NativeHeap.at(Current.Runtime->Function).Object;
                     Current.Flags |= Frame::HasOwnedFunction;
@@ -154,12 +180,37 @@ std::size_t Vm::CollectGarbageImpl() {
         if (Native.use_count() > (NativeHeap.contains(Native.get()) ? 2 : 1) &&
             SeenNative.insert(Native.get()).second) NativeWork.push_back(std::move(Native));
     }
+    auto VisitChildren = [](const ScriptObject& Object, auto Visit) {
+        for (auto Entry : Object.Slots.Values()) Visit(Entry);
+        if (Object.Members) for (const auto& [_, Entry] : *Object.Members) Visit(Entry);
+        if (Object.Elements) for (auto Entry : *Object.Elements) Visit(Entry);
+    };
+    std::pmr::vector<ScriptObject*> NextRemembered(&Scratch);
+    auto TraceChildren = [&](ScriptObject* Object) {
+        if (Major || Object->Age == ScriptAge::New) {
+            VisitChildren(*Object, MarkValue);
+            return;
+        }
+        // After this minor, only today's New children will still be young. Record their old or promoting owners.
+        bool HasNew = false;
+        VisitChildren(*Object, [&](VmValue V) {
+            MarkValue(V);
+            if (V.IsScriptObject() && V.AsScriptObject()->Age == ScriptAge::New) HasNew = true;
+        });
+        if (HasNew) NextRemembered.push_back(Object);
+    };
+    if (!Major) {
+        // An old script can be the sole owner of a native box. Its mutable public members still root young scripts.
+        for (const auto& [_, Box] : NativeHeap)
+            if ((!Box.Object->GcVisibleMembers.empty() || (Box.Script && !Box.Script->MethodCache.empty())) &&
+                SeenNative.insert(Box.Object.get()).second)
+                NativeWork.push_back(Box.Object);
+        for (auto* Object : RememberedSet) TraceChildren(Object);
+    }
     while (!ScriptWork.empty() || !NativeWork.empty()) {
         while (!ScriptWork.empty()) {
             auto Script = ScriptWork.back(); ScriptWork.pop_back();
-            for (const auto& Entry : Script->Slots.Values()) MarkValue(Entry);
-            if (Script->Members) for (const auto& [_, Entry] : *Script->Members) MarkValue(Entry);
-            if (Script->Elements) for (auto Entry : *Script->Elements) MarkValue(Entry);
+            TraceChildren(Script);
         }
         while (!NativeWork.empty()) {
             auto Native = std::move(NativeWork.back()); NativeWork.pop_back();
@@ -173,23 +224,62 @@ std::size_t Vm::CollectGarbageImpl() {
             for (const auto& [_, Entry] : Native->GcVisibleMembers) MarkPublic(Entry);
         }
     }
-    std::erase_if(ShortStrings, [](const auto& Entry) { return !Entry.second->Marked; });
-    std::erase_if(StringHeap, [](const auto& Entry) { return !Entry->Marked; });
-    std::erase_if(NativeHeap, [](const auto& Entry) { return !Entry.second.Marked; });
-    std::erase_if(NativeRegistry, [](const auto& Entry) { return Entry.expired(); });
-    auto Before = ScriptHeap.size();
-    std::erase_if(ScriptHeap, [](const auto& Entry) { return !Entry->Marked; });
-    auto Collected = Before - ScriptHeap.size();
-    ++CollectionCount;
+    return Sweep(Kind, Promotions, NextRemembered);
+}
+
+std::size_t Vm::Sweep(Collection Kind, std::size_t Promotions, std::span<ScriptObject* const> NextRemembered) {
+    const bool Major = Kind == Collection::Major;
+    // Reserve before sweeping so allocation failure leaves the heap and its remembered edges intact.
+    const auto Required = OldScriptHeap.size() + Promotions;
+    if (Required > OldScriptHeap.capacity()) {
+        const auto Capacity = std::max(Required, NextSweepSize(OldScriptHeap.size()));
+        OldScriptHeap.reserve(Capacity);
+    }
+    RememberedSet.reserve(OldScriptHeap.capacity());
+    const auto Before = GetScriptObjectCount();
+    if (Major) {
+        std::erase_if(OldScriptHeap, [](auto& Object) {
+            if (!Object->Marked) return true;
+            Object->Marked = false;
+            Object->Age = ScriptAge::Old;
+            return false;
+        });
+        std::erase_if(ShortStrings, [](const auto& Entry) { return !Entry.second->Marked; });
+        std::erase_if(StringHeap, [](auto& Entry) { return !std::exchange(Entry->Marked, false); });
+        std::erase_if(NativeHeap, [](const auto& Entry) { return !Entry.second.Marked; });
+        for (auto& [_, Box] : NativeHeap) Box.Marked = false;
+        std::erase_if(NativeRegistry, [](const auto& Entry) { return Entry.expired(); });
+    } else {
+        for (auto* Object : RememberedSet) Object->Age = ScriptAge::Old;
+    }
+    RememberedSet.clear();
+    for (auto& Object : YoungScriptHeap) {
+        if (!std::exchange(Object->Marked, false)) {
+            Object.reset();
+        } else if (Major || Object->Age == ScriptAge::Survival) {
+            Object->Age = ScriptAge::Old;
+            OldScriptHeap.push_back(std::move(Object));
+        } else {
+            Object->Age = ScriptAge::Survival;
+        }
+    }
+    std::erase(YoungScriptHeap, nullptr);
+    for (auto* Object : NextRemembered) Remember(Object);
+    const auto Collected = Before - GetScriptObjectCount();
+    if (Major) ++MajorCollectionCount;
+    else ++MinorCollectionCount;
     TotalCollectedScriptObjects += Collected;
-    UpdateCollectionThresholds();
+    UpdateCollectionThresholds(Kind, YoungScriptHeap.size() + Promotions);
     return Collected;
 }
+
 GcStatistics Vm::GetGcStatistics() const {
     GcStatistics Result;
-    Result.ScriptObjectCount = ScriptHeap.size();
-    Result.EstimatedScriptBytes = ScriptHeap.size() * sizeof(ScriptObject);
-    for (const auto& Script : ScriptHeap) {
+    Result.ScriptObjectCount = GetScriptObjectCount();
+    Result.OldScriptObjectCount = OldScriptHeap.size();
+    Result.RememberedObjectCount = RememberedSet.size();
+    Result.EstimatedScriptBytes = Result.ScriptObjectCount * sizeof(ScriptObject);
+    auto CountObject = [&](const auto& Script) {
         if (Script->Elements)
             Result.EstimatedScriptBytes += sizeof(*Script->Elements) + Script->Elements->capacity() * sizeof(VmValue);
         if (Script->Shape) {
@@ -201,11 +291,15 @@ GcStatistics Vm::GetGcStatistics() const {
             for (const auto& [Key, _] : *Script->Members)
                 Result.EstimatedScriptBytes += sizeof(Key) + sizeof(VmValue) + 2 * sizeof(void*) + Key.Text.capacity();
         }
-    }
-    Result.CollectionCount = CollectionCount;
+    };
+    std::ranges::for_each(YoungScriptHeap, CountObject);
+    std::ranges::for_each(OldScriptHeap, CountObject);
+    Result.MinorCollectionCount = MinorCollectionCount;
+    Result.MajorCollectionCount = MajorCollectionCount;
+    Result.CollectionCount = MinorCollectionCount + MajorCollectionCount;
     Result.TotalAllocatedScriptObjects = TotalAllocatedScriptObjects;
     Result.TotalCollectedScriptObjects = TotalCollectedScriptObjects;
-    Result.NextCollectionObjectCount = NextCollectionObjectCount;
+    Result.NextCollectionObjectCount = OldScriptHeap.size() + NextMinorCollectionCount;
     Result.NativeRegistryEntries = NativeRegistry.size();
     return Result;
 }

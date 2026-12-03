@@ -28,6 +28,6 @@ struct FeatherAotBundle {
 };
 namespace Feather::Aot {
 inline constexpr uint32_t Magic = 0x31434e46;
-inline constexpr uint32_t FormatVersion = 6;
+inline constexpr uint32_t FormatVersion = 8;
 inline constexpr uint32_t WindowsX64 = 1;
 }

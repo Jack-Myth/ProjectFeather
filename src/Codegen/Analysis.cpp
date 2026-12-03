@@ -3,6 +3,7 @@
 #include "../Vm/VmValue.hpp"
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <map>
 #include <set>
 
@@ -15,15 +16,127 @@ bool NeedsParameterCheck(const FunctionPrototype& Body) {
 }
 #endif
 
-ReplayKind ClassifyReplay(const FunctionPrototype& Body, const Module& Owner) {
-    // A guard miss can replay the call. After a visible store only infallible clears
-    // and a void return are permitted.
+namespace {
+uint32_t BranchTarget(const Instruction& I, unsigned Pc) {
+    const auto Delta = Bytecode::Describe(I.Code).C == Bytecode::Role::ShortJump ? std::bit_cast<int16_t>(I.BC.C) : I.sBx;
+    return static_cast<uint32_t>(int64_t(Pc) + 1 + Delta);
+}
+
+// Visit the CFG in topological order so every predecessor contributes to the register proof at a join.
+// A field address always comes from an original argument, even when two arguments alias.
+bool PlanMutator(const FunctionPrototype& Body, const Module& Owner, ReplayPlan& Plan) {
+    // Low bits name incoming arguments. Moves preserve their identity, joins union all possible origins.
+    using Origins = uint64_t;
+    constexpr Origins Arguments = UINT32_MAX, Number = 1ull << 32, Immediate = Number << 1, Unknown = Immediate << 1;
+    using State = std::array<Origins, LeafRegisterLimit>;
+    State Entry;
+    Entry.fill(Unknown);
+    for (unsigned N = 0; N < Body.ParameterCount; ++N) Entry[N] = Origins{1} << N;
+    Origins Receivers = 0, Numeric = 0, Used = 0;
+    Plan.FieldAt.resize(Body.Code.size(), UINT32_MAX);
+    Plan.NumericEquality.resize(Body.Code.size());
+    auto Successors = [&](unsigned Pc, auto Visit) {
+        const auto& I = Body.Code[Pc];
+        const auto Flow = Bytecode::Describe(I.Code).Control;
+        if (Flow == Bytecode::Flow::Branch || Flow == Bytecode::Flow::Jump) Visit(BranchTarget(I, Pc));
+        if (Flow == Bytecode::Flow::Branch || Flow == Bytecode::Flow::Next) Visit(Pc + 1);
+    };
+    std::vector<unsigned> Incoming(Body.Code.size());
+    for (unsigned Pc = 0; Pc < Body.Code.size(); ++Pc)
+        Successors(Pc, [&](unsigned Next) { ++Incoming.at(Next); });
+    if (Incoming.front()) return false;
+    std::vector<State> Inputs(Body.Code.size());
+    Inputs.front() = Entry;
+    std::vector<unsigned> Order{0};
+    for (unsigned Step = 0; Step < Order.size(); ++Step) {
+        const auto Pc = Order[Step];
+        auto Types = Inputs[Pc];
+        const auto& I = Body.Code[Pc];
+        const auto& D = Bytecode::Describe(I.Code);
+        const unsigned A = I.A, B = I.BC.B, C = I.BC.C;
+        auto Scalar = [&](unsigned N, Origins Allowed) {
+            Numeric |= Types[N] & Arguments;
+            return !(Types[N] & ~(Allowed | Arguments));
+        };
+        switch (I.Code) {
+        case Op::GetField: case Op::SetField: {
+            if ((Types[B] & ~Arguments) || !std::has_single_bit(Types[B])) return false;
+            if (I.Code == Op::SetField && !Scalar(A, Number)) return false;
+            Receivers |= Types[B];
+            auto Parameter = static_cast<unsigned>(std::countr_zero(Types[B]));
+            auto Field = std::ranges::find_if(Plan.Fields, [&](const auto& F) { return F.Receiver == Parameter && F.Name == C; });
+            if (Field == Plan.Fields.end()) {
+                Plan.Fields.push_back({Parameter, C});
+                Field = std::prev(Plan.Fields.end());
+            }
+            Plan.FieldAt[Pc] = static_cast<unsigned>(Field - Plan.Fields.begin());
+            auto& Binding = I.Code == Op::GetField ? Field->ReadSite : Field->WriteSite;
+            if (Binding == UINT32_MAX) Binding = Pc;
+            if (I.Code == Op::GetField) Types[A] = Number;
+            break;
+        }
+        case Op::LoadConst:
+            if (Owner.Constants[I.Bx].Type != Constant::Kind::Number) return false;
+            Types[A] = Number;
+            break;
+        case Op::LoadBool: case Op::LoadNull: Types[A] = Immediate; break;
+        case Op::Clear: std::fill(Types.begin() + A, Types.begin() + B + 1, Immediate); break;
+        case Op::Move:
+            if (Types[B] & Unknown) return false;
+            Used |= Types[B] & Arguments;
+            Types[A] = Types[B];
+            break;
+        case Op::Add: case Op::Sub: case Op::Mul: case Op::Less: case Op::LessEqual:
+            if (!Scalar(C, Number)) return false;
+            [[fallthrough]];
+        case Op::AddConst: case Op::SubConst: case Op::MulConst: case Op::Negate:
+            if (!Scalar(B, Number)) return false;
+            Types[A] = I.Code == Op::Less || I.Code == Op::LessEqual ? Immediate : Number;
+            break;
+        case Op::MinAssign: case Op::BranchLess:
+            if (!Scalar(B, Number)) return false;
+            [[fallthrough]];
+        case Op::BranchLessConst: case Op::IncrementBranchLessConst:
+            if (!Scalar(A, Number)) return false;
+            break;
+        case Op::CheckType:
+            if (Owner.Constants[I.Bx].Text != "number" || !Scalar(A, Number)) return false;
+            break;
+        case Op::Equal: case Op::NotEqual: case Op::BranchEqual: case Op::BranchNotEqual: {
+            const bool Branch = D.Control == Bytecode::Flow::Branch;
+            auto L = Branch ? A : B, R = Branch ? B : C;
+            if (!Scalar(L, Number | Immediate) || !Scalar(R, Number | Immediate)) return false;
+            if (Types[L] != Immediate && Types[R] != Immediate) {
+                if ((Types[L] | Types[R]) & Immediate) return false;
+                Plan.NumericEquality[Pc] = true;
+            }
+            if (!Branch) Types[A] = Immediate;
+            break;
+        }
+        case Op::JumpIfFalse: case Op::JumpIfTrue:
+            if (!Scalar(A, Number | Immediate)) return false;
+            break;
+        case Op::Return:
+            if (Types[A] & Unknown) return false;
+            Used |= Types[A] & Arguments;
+            break;
+        case Op::Jump: case Op::ReturnNull: break;
+        default: return false; // Includes division, which can fault for numeric inputs.
+        }
+        Successors(Pc, [&](unsigned Next) {
+            for (unsigned N = 0; N < Body.MaxRegisters; ++N) Inputs[Next][N] |= Types[N];
+            if (--Incoming[Next] == 0) Order.push_back(Next);
+        });
+    }
+    if (Order.size() != Body.Code.size() || (Numeric & Receivers)) return false;
+    for (auto Params = Numeric | (Used & ~Receivers); Params; Params &= Params - 1)
+        Plan.NumericParameters.push_back(std::countr_zero(Params));
+    return true;
+}
+
+// A straight-line leaf can commit a single store after its last fallible instruction.
+ReplayKind SimpleReplay(const FunctionPrototype& Body, const Module& Owner) {
     const auto& Code = Body.Code;
-    if (Code.empty() || Code.size() > 128 || Body.MaxRegisters > LeafRegisterLimit ||
-        !Body.Handlers.empty()) return ReplayKind::None;
-#ifdef FEATHER_TYPE_CONTRACTS
-    if (NeedsParameterCheck(Body) || PrimitiveTypeMask(Body.ReturnType) != UINT8_MAX) return ReplayKind::None;
-#endif
     bool StraightLine = true;
     bool Committed = false;
     for (const auto& I : Code) {
@@ -57,6 +170,23 @@ ReplayKind ClassifyReplay(const FunctionPrototype& Body, const Module& Owner) {
         }
     }
     return Committed ? ReplayKind::TailStore : ReplayKind::Pure;
+}
+}
+
+ReplayPlan ClassifyReplay(const FunctionPrototype& Body, const Module& Owner) {
+    if (Body.Code.empty() || Body.Code.size() > 128 || Body.MaxRegisters > LeafRegisterLimit ||
+        !Body.Handlers.empty()) return {};
+#ifdef FEATHER_TYPE_CONTRACTS
+    if (NeedsParameterCheck(Body) || PrimitiveTypeMask(Body.ReturnType) != UINT8_MAX) return {};
+#endif
+    const auto Kind = SimpleReplay(Body, Owner);
+    if (Kind != ReplayKind::None || std::ranges::find(Body.Code, Op::SetField, &Instruction::Code) == Body.Code.end())
+        return {Kind};
+    // A guarded mutator can replay only if every possible field access is checked before its first store.
+    ReplayPlan Plan;
+    if (!PlanMutator(Body, Owner, Plan)) return {};
+    Plan.Kind = ReplayKind::GuardedMutator;
+    return Plan;
 }
 
 const std::string& Analysis::CallName(const Module& Owner, uint32_t Pc) const {
@@ -172,12 +302,14 @@ void FindNumericRegions(Analysis& Info, const FunctionPrototype& Body) {
             if (Region.Residents.size() == 3) break;
             Region.Residents.push_back({Use.Slot, Use.LiveIn, Use.Written});
         }
+        for (auto At = Region.Begin; At < Region.End; ++At)
+            Info.Sites[At].NumericMove = Body.Code[At].Code == Op::Move;
         Info.NumericRegions.push_back(std::move(Region));
     }
 }
 
-// Every proof is confined to one fallthrough path. Misses run the VM at the
-// faulting PC. Native field/index stores overwrite existing cells only.
+// Track receiver layouts, array storage/count and numeric tags along one fallthrough path.
+// Overwritten slots lose their facts. Block entries and possible layout changes reset all proofs.
 void FindGuardFacts(Analysis& Info, const FunctionPrototype& Body, const Module& Owner) {
     constexpr uint32_t None = UINT32_MAX;
     struct Fact { uint32_t Number = UINT32_MAX, Layout = UINT32_MAX; bool Array = false; };
@@ -214,7 +346,7 @@ void FindGuardFacts(Analysis& Info, const FunctionPrototype& Body, const Module&
                 Depend(Fact.Layout);
             } else { Fact.Layout = Pc; Fact.Array = Array; }
             if (Array) Number(I.BC.C, 4);
-            if (I.Code == Op::SetField && Facts[I.A].Number < Pc) {
+            if ((I.Code == Op::SetField || I.Code == Op::SetIndex) && Facts[I.A].Number < Pc) {
                 Site.NumericOperands |= 1;
                 Depend(Facts[I.A].Number);
             }
@@ -285,6 +417,131 @@ void FindGuardFacts(Analysis& Info, const FunctionPrototype& Body, const Module&
     }
 }
 
+// A successful store preserves its source. Calls, clears and operand releases have implicit writes.
+bool Writes(const Instruction& I, unsigned N) {
+    using namespace Bytecode;
+    const auto& D = Describe(I.Code);
+    if (D.A == Role::Window || D.B == Role::Window) {
+        unsigned Base = D.A == Role::Window ? I.A : I.BC.B;
+        return N >= Base || (!(I.Flags & Instruction::Discard) && N == I.A);
+    }
+    if (I.Code == Op::SetField || I.Code == Op::SetIndex) return false;
+    if (I.Code == Op::BranchEqual || I.Code == Op::BranchNotEqual)
+        return ((I.Flags & Instruction::ReleaseA) && N == I.A) || ((I.Flags & Instruction::ReleaseB) && N == I.BC.B);
+    return (D.A == Role::Destination && N == I.A) || (D.A == Role::PairDestination && (N == I.A || N == I.A + 1u)) ||
+        (I.Code == Op::Clear && I.A <= N && N <= I.BC.B);
+}
+
+bool LoopOpcode(Op Code) {
+    if (RegionOpcode(Code)) return true;
+    switch (Code) {
+    case Op::LoadConst: case Op::LoadBool: case Op::LoadNull: case Op::Clear:
+    case Op::GetField: case Op::SetField: case Op::GetIndex: case Op::GetIndexOffset: case Op::SetIndex:
+    case Op::GetGlobal: case Op::ResolveMethod: case Op::CallGlobal: case Op::Call: case Op::CallMethod:
+    case Op::Jump: case Op::JumpIfFalse: case Op::JumpIfTrue: case Op::BranchEqual: case Op::BranchNotEqual:
+    case Op::Equal: case Op::NotEqual: case Op::Less: case Op::LessEqual: case Op::MinAssign:
+    case Op::Negate: case Op::CheckType: return true;
+    default: return false;
+    }
+}
+
+void FindNaturalLoops(Analysis& Info, const FunctionPrototype& Body, const Module& Owner) {
+    const auto& Sites = Info.Sites;
+    if (!std::ranges::any_of(Sites, &InstructionInfo::BackEdge)) return;
+    // Incoming branch extents exclude side entries in one CFG scan. Bound the size of each clone.
+    std::vector<RegisterUsage> Edges(Sites.size());
+    for (uint32_t Pc = 0; Pc < Sites.size(); ++Pc)
+        if (Sites[Pc].Target != UINT32_MAX) Edges[Sites[Pc].Target].Include(Pc, Pc);
+    for (uint32_t End = 0; End < Sites.size(); ++End) {
+        if (!Sites[End].BackEdge) continue;
+        const auto Start = Sites[End].Target;
+        if (Start == End || End - Start >= 96 || Edges[Start].Last != End ||
+            std::ranges::any_of(Body.Handlers, [&](const auto& H) {
+                return (H.Start <= End && Start < H.End) || (Start <= H.CatchPc && H.CatchPc <= End);
+            })) continue;
+        NaturalLoop Loop{Start, End};
+        // A rotated while can enter through its bottom test. Reproduce that test in both versions
+        // before the first iteration, preserving zero-trip behavior even on a preheader miss.
+        Loop.BottomTest = Start && Body.Code[Start - 1].Code == Op::Jump && Sites[Start - 1].Target == End &&
+            Edges[Start].First == End && Edges[End].First == Start - 1 &&
+            (Body.Code[End].Code == Op::BranchLess || Body.Code[End].Code == Op::BranchLessConst);
+        auto UnchangedExcept = [&](unsigned Slot, unsigned Except = UINT32_MAX) {
+            for (auto Pc = Start; Pc <= End; ++Pc)
+                if (Pc != Except && Writes(Body.Code[Pc], Slot)) return false;
+            return true;
+        };
+        auto Integer = [&](unsigned K) -> std::optional<int32_t> {
+            const auto& C = Owner.Constants[K];
+            double V = C.Type == Constant::Kind::Byte ? C.ByteValue : C.Numeric;
+            if (!(V >= INT32_MIN && V <= INT32_MAX) || std::trunc(V) != V) return {};
+            return static_cast<int32_t>(V);
+        };
+        bool Eligible = true;
+        for (auto Pc = Start; Pc <= End; ++Pc) {
+            const auto& I = Body.Code[Pc];
+            const auto FirstSource = Loop.BottomTest && Pc == End ? Start - 1 : Start;
+            if (!LoopOpcode(I.Code) || (Pc != End && Sites[Pc].BackEdge) ||
+                (Pc != Start && (Sites[Pc].LoopHeader || Edges[Pc].First < FirstSource || Edges[Pc].Last > End))) {
+                Eligible = false;
+                break;
+            }
+            switch (I.Code) {
+            case Op::GetField: case Op::SetField:
+                if (UnchangedExcept(I.BC.B)) Loop.Fields.push_back(Pc);
+                break;
+            case Op::GetIndex: case Op::GetIndexOffset: case Op::SetIndex:
+                if (UnchangedExcept(I.BC.B)) Loop.Arrays.push_back(Pc);
+                break;
+            case Op::GetGlobal: Loop.Globals.push_back(Pc); break;
+            case Op::ResolveMethod:
+                if (UnchangedExcept(I.BC.B)) Loop.Methods.push_back(Pc);
+                break;
+            case Op::CallGlobal: Loop.Globals.push_back(Pc); [[fallthrough]];
+            case Op::Call: case Op::CallMethod: Loop.Calls.push_back(Pc); break;
+            default: break;
+            }
+        }
+        if (std::ranges::any_of(Loop.Calls, [&](auto At) { return Sites[At].CallNameConstant == UINT32_MAX; })) continue;
+        if (!Eligible || (Loop.Fields.empty() && Loop.Arrays.empty() && Loop.Globals.empty() && Loop.Methods.empty())) continue;
+        // A fused latch bounds its recurrence. Other updates guard the next int32 value before committing.
+        for (auto Pc = End + 1; Pc-- > Start;) {
+            const auto& I = Body.Code[Pc];
+            NaturalLoop::Induction IV{I.A, Pc, 1};
+            if (I.Code == Op::IncrementBranchLessConst) {
+                IV.Bounded = Pc == End && Integer(I.BC.B).has_value();
+            } else if (I.A == I.BC.B && (I.Code == Op::AddConst || I.Code == Op::SubConst)) {
+                auto K = Integer(I.BC.C);
+                if (!K || !*K || *K == INT32_MIN) continue;
+                IV.Step = I.Code == Op::AddConst ? *K : -*K;
+            } else if (I.A == I.BC.B && (I.Code == Op::Add || I.Code == Op::Sub) && UnchangedExcept(I.BC.C)) {
+                IV.StepSlot = I.BC.C;
+                IV.Subtract = I.Code == Op::Sub;
+            } else continue;
+            if (!UnchangedExcept(I.A, Pc)) continue;
+            if (std::ranges::any_of(Loop.Arrays, [&](auto At) { return Body.Code[At].BC.C == I.A; })) {
+                Loop.Counter = IV;
+                break;
+            }
+            if (!Loop.Counter && IV.Bounded) Loop.Counter = IV;
+        }
+        // Hoist a call-target guard only when the cached lookup supplies the callable on every path to the call.
+        for (auto At : Loop.Calls) {
+            const auto& Call = Body.Code[At];
+            if (Call.Code == Op::CallGlobal) { Loop.CallSources[At] = At; continue; }
+            for (auto From = At; From > Start && !Sites[From].Leader;) {
+                const auto& Def = Body.Code[--From];
+                if (!Writes(Def, Call.BC.B)) continue;
+                const auto& Sources = Call.Code == Op::CallMethod ? Loop.Methods : Loop.Globals;
+                const auto Lookup = Call.Code == Op::CallMethod ? Op::ResolveMethod : Op::GetGlobal;
+                if (Def.Code == Lookup && Def.A == Call.BC.B && std::ranges::find(Sources, From) != Sources.end())
+                    Loop.CallSources[At] = From;
+                break;
+            }
+        }
+        Info.Loops.push_back(std::move(Loop));
+    }
+}
+
 // The VM can observe the entire window at a cold exit (roots, handlers and
 // borrowed locals). Publish every promoted slot possibly written on a path
 // to that PC. A call consumes the register suffix on its successful edge.
@@ -309,16 +566,9 @@ void FindPromotions(Analysis& Info, const FunctionPrototype& Body, unsigned Limi
     std::vector<uint32_t> Written(Body.Code.size()), Pending;
     for (uint32_t Pc = 0; Pc < Body.Code.size(); ++Pc) {
         const auto& I = Body.Code[Pc];
-        const auto& D = Describe(I.Code);
         for (unsigned K = 0; K < Info.HotRegisters.size(); ++K) {
             unsigned N = Info.HotRegisters[K];
-            bool Write = (D.A == Role::Destination && N == I.A && I.Code != Op::SetField && I.Code != Op::SetIndex) ||
-                (D.A == Role::PairDestination && (N == I.A || N == I.A + 1u)) ||
-                (I.Code == Op::Clear && N >= I.A && N <= I.BC.B) ||
-                (D.B == Role::Window && N >= I.BC.B) || (D.A == Role::Window && N >= I.A);
-            if (I.Code == Op::BranchEqual || I.Code == Op::BranchNotEqual)
-                Write |= ((I.Flags & Instruction::ReleaseA) && N == I.A) || ((I.Flags & Instruction::ReleaseB) && N == I.BC.B);
-            if (Write) Written[Pc] |= 1u << K;
+            if (Writes(I, N)) Written[Pc] |= 1u << K;
         }
         if (Written[Pc]) Pending.push_back(Pc);
     }
@@ -362,8 +612,7 @@ Analysis::Analysis(const FunctionPrototype& Function, const Module& Owner, unsig
         HasCalls |= I.Code == Op::Call || I.Code == Op::CallGlobal || I.Code == Op::CallMethod;
         auto& Site = Sites[Pc];
         if (D.Control == Flow::Branch || D.Control == Flow::Jump) {
-            const auto Delta = D.C == Role::ShortJump ? std::bit_cast<int16_t>(I.BC.C) : I.sBx;
-            Site.Target = static_cast<uint32_t>(int64_t(Pc) + 1 + Delta);
+            Site.Target = BranchTarget(I, Pc);
             auto& Target = Sites.at(Site.Target);
             Target.Leader = true;
             Site.BackEdge = Site.Target <= Pc;
@@ -415,6 +664,7 @@ Analysis::Analysis(const FunctionPrototype& Function, const Module& Owner, unsig
         Site.InLoop = Pc >= Header;
     }
     if (HasCalls) FindCallNames(*this, Function);
+    FindNaturalLoops(*this, Function, Owner);
     FindNumericRegions(*this, Function);
     FindGuardFacts(*this, Function, Owner);
     if (Promote) FindPromotions(*this, Function, std::min(Promote, PromotionLimit));
