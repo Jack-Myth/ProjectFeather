@@ -3,9 +3,9 @@
 #include <Feather/Runtime.hpp>
 namespace Feather {
 struct RuntimeBridge {
+    template<FeatherSiteOperation Operation>
+    static void* Site(FeatherNativeActivation*, uint32_t) noexcept;
     static uint32_t Safepoint(Vm&, ExecutionState&, Frame&, uint32_t);
-    enum class Operation { Step, Rare, Arithmetic, Member };
-    static void Step(Vm&, ExecutionState&, Frame&, uint32_t, FeatherStepResult&, Operation);
-    static FeatherInstructionHelper Helper(const FeatherRuntimeAbi&, Op);
+    static void Step(Vm&, ExecutionState&, Frame&, uint32_t, FeatherStepResult&);
 };
 }

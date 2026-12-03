@@ -40,15 +40,15 @@ void NativeObject::RemoveGcVisibleMember(const std::string& Name) {
     GcVisibleMembers.erase(Name);
 }
 
-ScriptObject::ScriptObject(Vm* InputOwner)
+ScriptObject::ScriptObject(Vm* InputOwner) noexcept
     : Owner(InputOwner), AllocationId(InputOwner->TotalAllocatedScriptObjects),
       Shape(InputOwner->RootShape) {}
 
 void ScriptObject::ResizeSlots(std::size_t Count) {
     if (Count > SlotCapacity) {
-        const auto Capacity = std::max(Count, Slots.size() * 2);
+        const auto Capacity = std::max(Count, Slots.Count * 2);
         auto Storage = std::make_unique<VmValue[]>(Capacity);
-        std::copy(Slots.begin(), Slots.end(), Storage.get());
+        std::copy_n(Slots.Data, Slots.Count, Storage.get());
         ExtraSlots = std::move(Storage);
         SlotCapacity = Capacity;
     }
@@ -57,9 +57,9 @@ void ScriptObject::ResizeSlots(std::size_t Count) {
 
 void ScriptObject::TransitionToDictionary() {
     auto Dictionary = std::make_unique<MemberMap>();
-    Dictionary->reserve(Slots.size() + 1);
+    Dictionary->reserve(Slots.Count + 1);
     for (const auto& [FieldKey, Slot] : Shape->FieldSlots)
-        Dictionary->emplace(FieldKey, Slots[Slot]);
+        Dictionary->emplace(FieldKey, Slots.Data[Slot]);
     Members = std::move(Dictionary);
     Slots = {InlineSlots, 0};
     ExtraSlots.reset();
@@ -118,13 +118,13 @@ std::optional<VmValue> ScriptObject::GetFieldValue(const LookupKey& Input) const
         if (Input.Type == ValueType::String) {
             auto Found = Shape->FieldSlots.find(Input.Text);
             if (Found == Shape->FieldSlots.end()) return std::nullopt;
-            return Slots[Found->second];
+            return Slots.Data[Found->second];
         }
         auto Key = Input.ToKey();
         if (!Key) return std::nullopt;
         auto Found = Shape->FieldSlots.find(*Key);
         if (Found == Shape->FieldSlots.end()) return std::nullopt;
-        return Slots[Found->second];
+        return Slots.Data[Found->second];
     }
     if (Input.Type == ValueType::String) {
         auto Found = Members->find(Input.Text);
@@ -147,7 +147,7 @@ VmValue ScriptObject::SetFieldValue(const LookupKey& InputKey, VmValue Input) {
         if (Slot == Shape->FieldSlots.end()) return Owner->ImportValue(Value::Error("undeclared class field"));
         const auto& Field = ClassModule->Classes[ClassIndex].Fields[Slot->second];
         if (!ClassModule->Accepts(Field.Type, Vm::ExportValue(Input))) return Owner->ImportValue(Value::Error("expected " + Field.Type));
-        Slots[Slot->second] = Input;
+        Slots.Data[Slot->second] = Input;
         return Input;
     }
     if (Elements) {
@@ -161,7 +161,7 @@ VmValue ScriptObject::SetFieldValue(const LookupKey& InputKey, VmValue Input) {
         if (InputKey.Type == ValueType::String) {
             if (const auto Found = Shape->FieldSlots.find(InputKey.Text);
                 Found != Shape->FieldSlots.end()) {
-                Slots[Found->second] = Input;
+                Slots.Data[Found->second] = Input;
                 return Input;
             }
         }
@@ -170,13 +170,13 @@ VmValue ScriptObject::SetFieldValue(const LookupKey& InputKey, VmValue Input) {
         if (InputKey.Type != ValueType::String) {
             if (const auto Found = Shape->FieldSlots.find(*Key);
                 Found != Shape->FieldSlots.end()) {
-                Slots[Found->second] = Input;
+                Slots.Data[Found->second] = Input;
                 return Input;
             }
         }
         if (const auto Next = Shape->Transitions.find(*Key); Next != Shape->Transitions.end()) {
-            ResizeSlots(Slots.size() + 1);
-            Slots.back() = Input;
+            ResizeSlots(Slots.Count + 1);
+            Slots.Values().back() = Input;
             Shape = Next->second;
             return Input;
         }
@@ -189,13 +189,13 @@ VmValue ScriptObject::SetFieldValue(const LookupKey& InputKey, VmValue Input) {
         }
         auto NewShape = std::make_unique<ObjectShape>();
         NewShape->FieldSlots = Shape->FieldSlots;
-        const auto NewSlot = static_cast<std::uint32_t>(Slots.size());
+        const auto NewSlot = static_cast<std::uint32_t>(Slots.Count);
         NewShape->FieldSlots.emplace(*Key, NewSlot);
         auto* NextShape = NewShape.get();
         Owner->Shapes.push_back(std::move(NewShape));
         Shape->Transitions.emplace(std::move(*Key), NextShape);
-        ResizeSlots(Slots.size() + 1);
-        Slots.back() = Input;
+        ResizeSlots(Slots.Count + 1);
+        Slots.Values().back() = Input;
         Shape = NextShape;
         return Input;
     }

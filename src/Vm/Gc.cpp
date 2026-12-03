@@ -157,7 +157,7 @@ std::size_t Vm::CollectGarbageImpl() {
     while (!ScriptWork.empty() || !NativeWork.empty()) {
         while (!ScriptWork.empty()) {
             auto Script = ScriptWork.back(); ScriptWork.pop_back();
-            for (const auto& Entry : Script->Slots) MarkValue(Entry);
+            for (const auto& Entry : Script->Slots.Values()) MarkValue(Entry);
             if (Script->Members) for (const auto& [_, Entry] : *Script->Members) MarkValue(Entry);
             if (Script->Elements) for (auto Entry : *Script->Elements) MarkValue(Entry);
         }
@@ -193,7 +193,7 @@ GcStatistics Vm::GetGcStatistics() const {
         if (Script->Elements)
             Result.EstimatedScriptBytes += sizeof(*Script->Elements) + Script->Elements->capacity() * sizeof(VmValue);
         if (Script->Shape) {
-            Result.ScriptMemberCount += Script->Slots.size();
+            Result.ScriptMemberCount += Script->Slots.Count;
             if (Script->ExtraSlots) Result.EstimatedScriptBytes += Script->SlotCapacity * sizeof(VmValue);
         } else if (Script->Members) {
             Result.ScriptMemberCount += Script->Members->size();

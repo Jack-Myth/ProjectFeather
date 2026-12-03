@@ -1,4 +1,5 @@
 #include "FncLoader.hpp"
+#include "../Codegen/Analysis.hpp"
 #include "../Vm/Internal.hpp"
 #ifdef _WIN32
 #define NOMINMAX
@@ -75,35 +76,34 @@ void NativeImage::Bind(Vm& Machine, const std::string& Id) const {
     if (Bytes.size() != Descriptor->ImageSize || !std::equal(Bytes.begin(), Bytes.end(), Descriptor->Image))
         throw std::logic_error("bytecode changed before AOT binding");
     auto& Values = Id.empty() ? Machine.ConstantValues : Machine.LoadedModules.at(Id)->ConstantValues;
+    struct BoundImage {
+        std::shared_ptr<void> Library;
+        std::vector<const Codegen::SiteView*> Functions;
+    };
+    auto Bound = std::make_shared<BoundImage>();
+    Bound->Library = Library;
+    Bound->Functions.reserve(Descriptor->FunctionCount);
+    for (uint32_t I = 0; I < Descriptor->FunctionCount; ++I) {
+        auto* Callee = Values.at(Descriptor->Functions[I].Constant).NativeBox()->Script;
+        Callee->BindNativeSites();
+        Bound->Functions.push_back(&Callee->Sites);
+    }
+    // Publish only after every cache and table is ready. Rebinding replaces
+    // the entire entry pair, including an optional replay entry disappearing.
     for (uint32_t I = 0; I < Descriptor->FunctionCount; ++I) {
         const auto& F = Descriptor->Functions[I];
         auto& Runtime = *Values.at(F.Constant).NativeBox()->Script;
-        Runtime.AotLibrary = Library;
+        auto Entry = F.Entry;
 #ifdef FEATHER_TYPE_CONTRACTS
-        if (!Runtime.Body->ParameterTypes.empty()) continue;
+        if (Codegen::NeedsParameterCheck(*Runtime.Body)) Entry = nullptr;
 #endif
-        static_assert(sizeof(FunctionRuntime::ShapeSite) == sizeof(FeatherFieldSite));
-        static_assert(offsetof(FunctionRuntime::ShapeSite, Index) == offsetof(FeatherFieldSite, Slot));
-        static_assert(offsetof(FunctionRuntime::ShapeSite, AcceptedTypes) == offsetof(FeatherFieldSite, Types));
-        static_assert(sizeof(FunctionRuntime::Method) == 4 * sizeof(FeatherMethodEntry));
-        static_assert(offsetof(FunctionRuntime::MethodEntry, Target) == offsetof(FeatherMethodEntry, Target));
-        for (const auto& Instruction : Runtime.Body->Code) {
-            switch (Instruction.Code) {
-            case Op::GetGlobal: case Op::SetGlobal: case Op::CallGlobal:
-                if (Runtime.GlobalCache.empty()) Runtime.GlobalCache.resize(F.Instructions);
-                break;
-            case Op::GetField: case Op::SetField: case Op::CheckType:
-                if (Runtime.ShapeCache.empty()) Runtime.ShapeCache.resize(F.Instructions);
-                break;
-            case Op::ResolveMethod:
-                if (Runtime.MethodCache.empty()) Runtime.MethodCache.resize(F.Instructions);
-                break;
-            default: break;
-            }
-        }
-        Runtime.AotSites = {reinterpret_cast<const void*>(F.Entry), Runtime.GlobalCache.data(),
-                            Runtime.ShapeCache.data(), Runtime.MethodCache.data(), &FunctionRuntime::Method::ArrayReceiver};
-        Runtime.AotEntry = F.Entry;
+        const auto Kind = Entry && F.Replay && Runtime.Rooted ?
+            Codegen::ClassifyReplay(*Runtime.Body, *Runtime.Function->GetOwner()) : Codegen::ReplayKind::None;
+        Runtime.Sites.Functions = Bound->Functions.data();
+        Runtime.Sites.Replay = Kind == Codegen::ReplayKind::None ? nullptr : reinterpret_cast<const void*>(F.Replay);
+        Runtime.Sites.Pure = Kind == Codegen::ReplayKind::Pure;
+        Runtime.AotEntry = Entry;
+        Runtime.AotBinding = Bound;
     }
     Machine.ActivateAot();
 }

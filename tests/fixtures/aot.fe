@@ -40,3 +40,157 @@ def Recover(divisor: number) {
     } catch (err) { return sum * 10 + n; }
     return sum;
 }
+
+class Base { def Pick() { return 1; } }
+class Second extend Base { override def Pick() { return 2; } }
+class Third extend Base { override def Pick() { return 3; } }
+class Fourth extend Base { override def Pick() { return 4; } }
+def MakeBase() { return Base(); }
+def MakeSecond() { return Second(); }
+def MakeThird() { return Third(); }
+def MakeFourth() { return Fourth(); }
+def Dispatch(x) { return (x as Base).Pick(); }
+
+def CastNumber(x) { return x as number; }
+def CastBool(x) { return x as bool; }
+def CastNull(x) { return x as null; }
+def CastByte(x) { return x as byte; }
+def CastString(x) { return x as string; }
+def StoreAndRead(dict, key, value) { dict[key] = value; return dict[key]; }
+def EqualValues(a, b) { return a == b; }
+def UnequalValues(a, b) { return a != b; }
+def EqualBranch(a, b) {
+    if (a[0] == b[0]) { return object(); }
+    return;
+}
+def UnequalBranch(a, b) {
+    if (a[0] != b[0]) { return object(); }
+    return;
+}
+def BorrowedBranch(a, b) {
+    if (a[0] == b) { return object(); }
+    return;
+}
+
+def Tak(x, y, z) {
+    if (y < x) { return Tak(Tak(x - 1, y, z), Tak(y - 1, z, x), Tak(z - 1, x, y)); }
+    return z;
+}
+def Even(n) { if (n < 1) { return true; } return Odd(n - 1); }
+def Odd(n) { if (n < 1) { return false; } return Even(n - 1); }
+def Sqrt(value) {
+    var x = value as number;
+    var r = 1;
+    var i = 0;
+    while (i < 5) { r = 0.5 * (r + x / r); i = i + 1; }
+    return r;
+}
+def Deep(n) { if (n < 1) { return 0; } return 1 + Deep(n - 1); }
+def DefaultSum(x, y = 5) { return x + y; }
+var current = Twice;
+def Forward(x) { return current(x); }
+def Rebind(next) {
+    var before = Forward(3);
+    current = next;
+    return before * 10 + Forward(3);
+}
+def BumpBox(box) { box.n = box.n + 1; }
+def CallThenRead(fn, box) { fn(box); return box.n; }
+def MakeBox() { return Box(); }
+
+def FrameDeep(n,a,b,c,d,e,f,g,h,i,j,k) {
+    if (n < 1) {
+        var count = 0;
+        while (count < 192) {
+            var item = Box();
+            item.n = count;
+            count = count + 1;
+        }
+        return count + k;
+    }
+    return 1 + FrameDeep(n - 1,a,b,c,d,e,f,g,h,i,j,k);
+}
+def FrameOwner(n) {
+    var keep = Box();
+    keep.n = 23;
+    var result = FrameDeep(n,1,2,3,4,5,6,7,8,9,10,11);
+    return keep.n + result;
+}
+def FrameThrowLeaf(err) { throw Error(err as string); }
+def FrameThrowMiddle(err) { return 1 + FrameThrowLeaf(err); }
+def FrameThrowOuter(err) { return 2 + FrameThrowMiddle(err); }
+def FrameCatch(err) {
+    try { FrameThrowOuter(err); } catch (caught) { return caught.message; }
+    return "";
+}
+class FrameProperty {
+    var n: number;
+    def meta:index_set(key: string, value: number): void { this.n = value + 1; }
+    def Set(n: number) { var assigned = this.missing = n; return assigned + this.n; }
+}
+def FramePropertyCall(n: number) { return FrameProperty().Set(n); }
+def FramePair(box,n) { box.n = n; box.n = box.n + 1; return 2; }
+def FrameField() {
+    var holder = object();
+    holder.fn = FramePair;
+    var box = Box();
+    var result = holder.fn(box,6);
+    holder.fn(box,result + box.n);
+    return box.n;
+}
+def FrameTail(box,n) {
+    box.n = n;
+    if (n < 1) { return box.n; }
+    return FrameTail(box,n - 1);
+}
+
+class Holder { var child: Base; }
+def MakeHolder() { return Holder(); }
+def StoreChild(holder, value) { holder.child = value; return holder.child; }
+
+def FieldFacts(a, alias, other) {
+    a.x = 2;
+    alias.x = 5;
+    a.y = a.x + 3;
+    var first = a.y;
+    a = other;
+    a.x = first + 2;
+    return first * 10 + alias.x + a.x;
+}
+def ArrayFacts(a, alias, k) {
+    a[k] = 4;
+    alias[k] = 8;
+    return a[k] + alias[k];
+}
+def Grow(a, n) { a.Add(n); }
+def AcrossResize(a, grow, k) {
+    var first = a[k];
+    grow(a, first + 1);
+    a[k] = first + 2;
+    return a[k] * 10 + a[k + 1];
+}
+def WideExit(a,b,c,d,e,f,g,h,i,j,k,l,divisor) {
+    a = a + 1; b = b + 2; c = c + 3; d = d + 4;
+    e = e + 5; f = f + 6; g = g + 7; h = h + 8;
+    i = i + 9; j = j + 10; k = k + 11; l = l + 12;
+    return 1 / divisor + a+b+c+d+e+f+g+h+i+j+k+l;
+}
+
+class SiteDefaults { var n: number = 37; var label: string = "initialized"; }
+def NewDefault() { return SiteDefaults(); }
+def ApplyClass(f) { return f(7); }
+def InvalidConstruction() { return ApplyClass(SiteDefaults); }
+def JoinThree(a,b,c) { return (a + b) + c; }
+def ReadKey(receiver,key) { return receiver[key]; }
+def StoreThenMiss(receiver,key,missing) { receiver[key] = 42; return receiver[missing]; }
+def AppendAt(a,k,v) {
+    var before = a[k];
+    a.Add(v);
+    return before + a[k + 1];
+}
+def AddResult(receiver,v) { return receiver.Add(v); }
+class OtherAdd { var count: number = 0; def Add(v: number) { this.count = this.count + v; return this.count; } }
+def MakeOtherAdd() { return OtherAdd(); }
+
+def SquareValue(x) { return x * x; }
+def UpdateField(a) { a.x = a.x + 1; return a.x; }

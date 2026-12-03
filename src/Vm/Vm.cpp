@@ -10,6 +10,7 @@
 #include "../Codegen/RuntimeAbi.hpp"
 #if FEATHER_ENABLE_CODEGEN
 #include "../Codegen/RuntimeBridge.hpp"
+#include "../Codegen/Analysis.hpp"
 #endif
 #if FEATHER_ENABLE_JIT
 #include "../Jit/JitEngine.hpp"
@@ -22,6 +23,7 @@
 #include <cmath>
 #include <functional>
 #include <limits>
+#include <new>
 #include <unordered_set>
 #include <utility>
 
@@ -90,6 +92,7 @@ std::unique_ptr<std::uint64_t[]> FunctionRuntime::AnalyzeRegisters(const Functio
         case Op::GetField:
         case Op::GetIndex:
         case Op::GetIndexOffset:
+        case Op::NewInstance:
         case Op::Negate:
         case Op::ToByte:
         case Op::BranchEqual:
@@ -684,6 +687,9 @@ VmNativeBox* Vm::BoxNative(const std::shared_ptr<NativeObject>& Native, ModuleIn
                 Runtime.Globals = Instance ? &Instance->Globals : &Globals;
             }
             It->second.Script = &Runtime;
+#if FEATHER_ENABLE_CODEGEN
+            if (Runtime.Rooted) Runtime.Sites.Self = VmValue::FromNative(&It->second);
+#endif
             if (!Runtime.Rooted && !Fn->RegisteredForGc) {
                 try { RegisterNativeObject(Native); }
                 catch (...) { NativeHeap.erase(It); throw; }
@@ -753,6 +759,36 @@ Value Vm::ExportValue(VmValue Input) {
     std::construct_at(&Result.Data.Reference, Input.NativeBox()->Object);
     Result.Raised = Input.IsRaised();
     return Result;
+}
+
+// Only one union member is live at a time. The owning heap destroys live
+// objects before Pool releases its slabs, including during exception unwinding.
+union Vm::ObjectPool::Slot {
+    Slot* Next;
+    ScriptObject Object;
+    Slot() noexcept : Next(nullptr) {}
+    ~Slot() {}
+};
+
+ScriptObject* Vm::ObjectPool::Create(Vm& Machine) {
+    if (!Free) {
+        constexpr size_t Capacity = 256;
+        auto& Slab = Slabs.emplace_back(std::make_unique<Slot[]>(Capacity));
+        for (size_t I = Capacity; I-- > 0;) {
+            Slab[I].Next = Free;
+            Free = &Slab[I];
+        }
+    }
+    auto* Storage = Free;
+    Free = Storage->Next;
+    return ::new (&Storage->Object) ScriptObject(&Machine);
+}
+
+void Vm::ObjectPool::Release(ScriptObject* Object) noexcept {
+    auto* Storage = reinterpret_cast<Slot*>(Object);
+    std::destroy_at(Object);
+    Storage->Next = Free;
+    Free = Storage;
 }
 
 Vm::~Vm() = default;
@@ -860,7 +896,7 @@ std::vector<DebugProperty> VmDebugContext::GetProperties(const Value& Input) con
             Result.reserve(Script->Shape->FieldSlots.size());
             for (const auto& [Key, Slot] : Script->Shape->FieldSlots) {
                 auto PublicKey = Key.Type == ValueType::String ? Value::String(Key.Text) : Value::Number(Key.Number);
-                Result.push_back({std::move(PublicKey), Vm::ExportValue(Script->Slots[Slot])});
+                Result.push_back({std::move(PublicKey), Vm::ExportValue(Script->Slots.Data[Slot])});
             }
         } else {
             Result.reserve(Script->Members->size());
@@ -1039,7 +1075,7 @@ std::string Vm::GetActiveModuleId() const {
 ScriptObject* Vm::AllocateScriptObject() {
     MaybeCollectGarbage();
     if (ScriptHeap.size() >= ScriptObjectLimit) throw std::bad_alloc();
-    auto NewObject = std::unique_ptr<ScriptObject>(new ScriptObject(this));
+    auto NewObject = std::unique_ptr<ScriptObject, RecycleObject>(Pool.Create(*this));
     auto* Result = NewObject.get();
     ScriptHeap.push_back(std::move(NewObject));
     ++TotalAllocatedScriptObjects;
@@ -1064,7 +1100,7 @@ ScriptObject* Vm::CreateInstance(const std::shared_ptr<const Module>& Owner, std
     }
     auto* Instance = AllocateScriptObject();
     Instance->ResizeSlots(Layout.Defaults.size());
-    std::copy(Layout.Defaults.begin(), Layout.Defaults.end(), Instance->Slots.begin());
+    std::copy(Layout.Defaults.begin(), Layout.Defaults.end(), Instance->Slots.Data);
     Instance->Shape = Layout.Shape.get();
     Instance->ClassModule = Owner;
     Instance->ClassIndex = Index;
@@ -1384,6 +1420,48 @@ std::optional<SourceLocation> Vm::GetErrorLocation(const Value& Input) const {
     return Found->second.Source;
 }
 
+static constexpr char ArrayMethodReceiver = 0;
+
+#if FEATHER_ENABLE_CODEGEN
+void FunctionRuntime::BindNativeSites() const {
+    const auto Count = Body->Code.size();
+    for (const auto& I : Body->Code) {
+        switch (I.Code) {
+        case Op::GetGlobal: case Op::SetGlobal: case Op::CallGlobal:
+            if (GlobalCache.empty()) GlobalCache.resize(Count);
+            break;
+        case Op::CheckType:
+            if (PrimitiveTypeMask(Constants[I.Bx].AsString())) break;
+            [[fallthrough]];
+        case Op::GetField: case Op::SetField:
+            if (ShapeCache.empty()) ShapeCache.resize(Count);
+            break;
+        case Op::ResolveMethod:
+            if (MethodCache.empty()) MethodCache.resize(Count);
+            break;
+        default: break;
+        }
+    }
+    Sites.Arity = Body->ParameterCount;
+    Sites.Globals = GlobalCache.data();
+    Sites.Shapes = ShapeCache.data();
+    Sites.Methods = MethodCache.data();
+    Sites.Casts = CastShapes.data();
+    Sites.ArrayReceiver = &ArrayMethodReceiver;
+}
+#endif
+
+static VmValue FindCachedMethod(const Codegen::MethodSite& Site, const void* Receiver) {
+    for (const auto& Entry : Site.Entries)
+        if (Entry.Receiver == Receiver) return Entry.Target;
+    return {};
+}
+static void CacheMethod(Codegen::MethodSite& Site, const void* Receiver, VmValue Target) {
+    auto& Entries = Site.Entries;
+    std::move_backward(Entries.begin(), Entries.end() - 1, Entries.end());
+    Entries.front() = {Receiver, Target};
+}
+
 const VmValue* Vm::FindSiteMethod(const Frame& Current, std::size_t Pc,
                                 const ScriptObject& Receiver, const std::string& Name) {
     auto* Owner = Receiver.GetClassModule();
@@ -1392,7 +1470,7 @@ const VmValue* Vm::FindSiteMethod(const Frame& Current, std::size_t Pc,
     if (Cache.empty()) Cache.resize(Current.Runtime->Body->Code.size());
     auto& Entry = Cache[Pc];
     auto* Method = FindScriptMethod(Receiver, Name);
-    if (Method && Method->NativeBox()->Script->Rooted) Entry.Insert(Receiver.Shape, *Method);
+    if (Method && Method->NativeBox()->Script->Rooted) CacheMethod(Entry, Receiver.Shape, *Method);
     return Method;
 }
 
@@ -1428,10 +1506,8 @@ FEATHER_NOINLINE void FrameStack::Grow() {
 struct ScriptFault { VmValue Error; };
 
 // Per-run state shared by the dispatch loop and operations that can suspend it.
-struct Vm::Dispatch {
+struct Vm::Dispatch : NativeContext {
     using Continuation = Frame::Continuation;
-    Vm& Machine;
-    ExecutionState& Execution;
     FrameStack& Frames;
     std::vector<VmValue>& Values;
     std::vector<VmValue>& CallArguments;
@@ -1441,6 +1517,12 @@ struct Vm::Dispatch {
     const Instruction* Fetched;
     std::uint32_t SitePc() const { return static_cast<std::uint32_t>(Fetched - Context->Code); }
     VmValue* R;
+#if FEATHER_ENABLE_AOT
+    const FeatherRuntimeAbi* Abi = FeatherGetRuntimeAbi();
+#endif
+#if FEATHER_ENABLE_CODEGEN
+    bool NativeTail = false;
+#endif
 
     FEATHER_FORCEINLINE void SyncFrame();
     std::optional<SourceLocation> InstructionLocation() const;
@@ -1488,18 +1570,40 @@ struct Vm::Dispatch {
         else Registers[I.A] = Checked(Element);
         return true;
     }
+    bool TryArrayAdd(const Instruction& I) {
+        if (!ScriptObject::ArrayMethod::TryPreparedAdd(Machine, R + I.BC.B, I.BC.C)) return false;
+        FrameStack::Clear(Values, Current->LocalsBase + I.BC.B, Current->Extent());
+        if (!(I.Flags & Instruction::Discard)) R[I.A] = VmValue::FromBool(true);
+        return true;
+    }
+    bool TryConcat(const Instruction& I, VmValue Left, VmValue Right) {
+        if (!Left.IsString() || !Right.IsString()) return false;
+        R[I.A] = Machine.ConcatStrings(Left.AsString(), Right.AsString());
+        return true;
+    }
+    void NewInstance(const Instruction& I) {
+        R[I.A] = VmValue::FromScript(Machine.CreateInstance(Context->Function->GetOwner(), I.Bx));
+    }
     VmValue* ResolveGlobal(unsigned Name);
     void PrepareCallSlow(Frame& Next, std::size_t Count, const VmValue* SetterInput);
     FEATHER_FORCEINLINE void Enter(const FunctionRuntime& Callee, std::size_t Base, std::size_t First, std::size_t Count,
                Continuation Action, unsigned Dst, const VmValue* SetterInput = nullptr);
-    FEATHER_FORCEINLINE void Invoke(const Instruction& I, VmValue Callable, std::size_t Base, std::size_t First, bool ObserveDispatch);
+    FEATHER_FORCEINLINE bool EnterScript(const Instruction& I, const FunctionRuntime& Callee, ScriptCallWindow Window, bool Observed);
+    FEATHER_FORCEINLINE VmValue CallTarget(const Instruction& I, ScriptCallWindow Window);
+    VmValue ReturnValue(const Instruction& I);
+    FEATHER_FORCEINLINE Frame& Leave(VmValue Result);
+#if FEATHER_ENABLE_CODEGEN
+    bool HasNative(const FunctionRuntime& Function) const;
+    FEATHER_FORCEINLINE uint32_t RunNative(FeatherNativeActivation&, uint32_t Pc);
+    FEATHER_FORCEINLINE VmValue* FrameCall(uint32_t Budget);
+#endif
     void MemberCall(VmValue Target, std::initializer_list<VmValue> Args,
                     Continuation Action, unsigned Dst, VmValue Setter = {});
     void MemberSlow(const Instruction& I);
     void CallSlow(const Instruction& I, std::size_t Base, std::size_t First, std::size_t Count,
                   Continuation Action, VmValue Callable);
     void Rare(const Instruction& I);
-    void RememberLocalCast(FunctionRuntime::ShapeSite& Site, const std::string& Expected, const ScriptObject& Object);
+    void RememberLocalCast(Codegen::ShapeSite& Site, const std::string& Expected, const ScriptObject& Object);
     template<Op Operation>
     void Arithmetic(const Instruction& I, VmValue* Registers, const VmValue* Constants) {
         constexpr bool Immediate = Operation == Op::AddConst || Operation == Op::SubConst || Operation == Op::MulConst;
@@ -1609,25 +1713,28 @@ void Vm::Dispatch::MemberCall(VmValue Target, std::initializer_list<VmValue> Arg
     Enter(*Target.NativeBox()->Script, Base, Base, Args.size(), Action, Dst, Action == Continuation::IndexSetter ? &Setter : nullptr);
 }
 
-void Vm::Dispatch::RememberLocalCast(FunctionRuntime::ShapeSite& Site, const std::string& Expected, const ScriptObject& Object) {
-    const auto& Owner = Context->Function->GetOwner();
-    if (!Object.Shape || Object.GetClassModule() != Owner.get()) return;
-    // A match through an imported alias could change on the next binding.
-    const auto& Class = Owner->Classes[Object.GetClassIndex()];
-    if (Class.Name != Expected && std::ranges::find(Class.Supertypes, Expected) == Class.Supertypes.end()) return;
+// Imported aliases can change identity on a later binding. Only a local
+// declaration and a locally named inheritance edge give a stable shape proof.
+static bool StableLocalClass(const Module& Owner, const std::string& Expected, const ScriptObject& Object) {
+    if (Object.GetClassModule() != &Owner) return false;
+    const auto& Actual = Owner.Classes[Object.GetClassIndex()];
+    if (Actual.Name != Expected && std::ranges::find(Actual.Supertypes, Expected) == Actual.Supertypes.end()) return false;
+    return std::ranges::any_of(Owner.Classes, [&](const auto& C) { return C.Name == Expected && C.ImportAlias.empty(); });
+}
+
+void Vm::Dispatch::RememberLocalCast(Codegen::ShapeSite& Site, const std::string& Expected, const ScriptObject& Object) {
+    if (!StableLocalClass(*Context->Function->GetOwner(), Expected, Object)) return;
     auto& Shapes = Context->CastShapes;
     if (Site.Index == UINT32_MAX) {
-        if (std::ranges::none_of(Owner->Classes, [&](const auto& C) { return C.Name == Expected && C.ImportAlias.empty(); }))
-            return;
         Shapes.emplace_back();
+#if FEATHER_ENABLE_CODEGEN
+        Context->Sites.Casts = Shapes.data();
+#endif
         Site.Index = static_cast<std::uint32_t>(Shapes.size() - 1);
     }
     auto& Accepted = Shapes[Site.Index];
     std::move_backward(Accepted.begin(), Accepted.end() - 1, Accepted.end());
     Accepted.front() = Object.Shape;
-#if FEATHER_ENABLE_CODEGEN
-    Site.Shape = Object.Shape;
-#endif
 }
 
 FEATHER_NOINLINE VmValue* Vm::Dispatch::ResolveGlobal(unsigned Name) {
@@ -1756,12 +1863,7 @@ FEATHER_NOINLINE void Vm::Dispatch::Rare(const Instruction& I) {
             RememberLocalCast(Site, Expected, *Input.AsScriptObject());
         break;
     }
-    case Op::NewInstance: {
-        auto Id = I.Bx;
-        const auto& Owner = Context->Function->GetOwner();
-        Store(I.A, VmValue::FromScript(Machine.CreateInstance(Owner, Id)));
-        break;
-    }
+    case Op::NewInstance: NewInstance(I); break;
     case Op::ForeignFunction: {
         const auto& Type = Context->Function->GetOwner()->Classes[I.BC.B];
         auto It = Context->Function->GetOwner()->LinkedTypes.find(Type.Name);
@@ -1887,13 +1989,13 @@ FEATHER_NOINLINE void Vm::Dispatch::MemberSlow(const Instruction& I) {
                 auto& Cache = Context->MethodCache;
                 if (Cache.empty()) Cache.resize(Context->Body->Code.size());
                 auto& Entry = Cache[SitePc()];
-                if (auto Hit = Entry.Find(Class); !Hit.IsNull()) { Prepared(Hit); return; }
+                if (auto Hit = FindCachedMethod(Entry, Class); !Hit.IsNull()) { Prepared(Hit); return; }
                 if (Class->HasMethod(Key.AsString())) {
                     auto Target = Machine.ImportValue(Class->FindMethod(Key.AsString()));
                     // Registration is insert-only. A direct method is stable, while an
                     // inherited method could be shadowed by a later registration.
                     if (Class->GetMethods().contains(Key.AsString())) {
-                        Entry.Insert(Class, Target);
+                        CacheMethod(Entry, Class, Target);
                     }
                     Prepared(Target);
                     return;
@@ -1916,20 +2018,20 @@ FEATHER_NOINLINE void Vm::Dispatch::MemberSlow(const Instruction& I) {
             auto& Cache = Methods[SitePc()];
             auto Target = Machine.ImportValue(Value::FromObject(std::make_shared<ScriptObject::ArrayMethod::Prepared>(Machine, *Op)));
             Target.NativeBox()->PreparedArrayAdd = *Op == ScriptObject::ArrayMethod::Operation::Add;
-            Cache.Insert(&FunctionRuntime::Method::ArrayReceiver, Target);
+            CacheMethod(Cache, &ArrayMethodReceiver, Target);
             if (I.A + 1u != I.BC.B) R[I.A + 1] = Receiver;
             R[I.A] = Target;
             return;
         }
     }
     auto* Owner = Object.GetClassModule();
-    FunctionRuntime::ShapeSite* Cache = nullptr;
+    Codegen::ShapeSite* Cache = nullptr;
     if (Named && Object.Shape && !Object.Elements) {
         auto& Fields = Context->ShapeCache;
         if (Fields.empty()) Fields.resize(Context->Body->Code.size());
         Cache = &Fields[SitePc()];
         if (Method && !Virtual && Cache->Shape == Object.Shape) {
-            FieldResult(Object.Slots[Cache->Index]);
+            FieldResult(Object.Slots.Data[Cache->Index]);
             return;
         }
     }
@@ -1953,8 +2055,16 @@ FEATHER_NOINLINE void Vm::Dispatch::MemberSlow(const Instruction& I) {
             auto Found = Object.Shape->FieldSlots.find(std::string_view(Key.AsString()));
             if (Found != Object.Shape->FieldSlots.end()) {
                 auto Slot = Found->second;
-                auto Mask = Owner ? PrimitiveTypeMask(Owner->Classes[Object.ClassIndex].Fields[Slot].Type) : std::uint8_t(UINT8_MAX);
-                *Cache = {Object.Shape, Slot, Mask};
+                *Cache = {Object.Shape, Slot, UINT8_MAX};
+                if (Owner) {
+                    const auto& Type = Owner->Classes[Object.ClassIndex].Fields[Slot].Type;
+                    Cache->AcceptedTypes = PrimitiveTypeMask(Type);
+                    if (Set && !Cache->AcceptedTypes) {
+                        if (Owner->Accepts(Type, Value{})) Cache->AcceptedTypes = TypeBit(ValueType::Null);
+                        if (Result->IsScriptObject() && StableLocalClass(*Owner, Type, *Result->AsScriptObject()))
+                            Cache->AcceptedShape = Result->AsScriptObject()->Shape;
+                    }
+                }
             }
         }
         FieldResult(*Result);
@@ -1981,9 +2091,7 @@ FEATHER_NOINLINE void Vm::Dispatch::ArithmeticSlow(const Instruction& I, VmValue
     Checked(Right);
     if (Left.IsNumeric() && Right.IsNumeric())
         R[I.A] = VmValue::FromNumber(ArithmeticResult(I.Code, Left.NumericValue(), Right.NumericValue()));
-    else if (I.Code == Op::Add && Left.IsString() && Right.IsString())
-        R[I.A] = Machine.ConcatStrings(Left.AsString(), Right.AsString());
-    else Raise(Value::Error("invalid operands"));
+    else if (I.Code != Op::Add || !TryConcat(I, Left, Right)) Raise(Value::Error("invalid operands"));
 }
 
 template<bool Inclusive>
@@ -2029,48 +2137,182 @@ FEATHER_NOINLINE Value Vm::Dispatch::FinishRun(Frame& Finished, VmValue Result, 
     return Machine.ExportValue(Result);
 }
 
-void Vm::Dispatch::Invoke(const Instruction& I, VmValue Callable, std::size_t Base, std::size_t First,
-                          bool ObserveDispatch) {
-    const auto Count = I.BC.C;
-    const auto Action = I.Flags & Instruction::Discard ? Continuation::Discard : Continuation::Result;
-    if (Callable.IsNativeObject() && Callable.NativeBox()->Script) {
-        const auto& Callee = *Callable.NativeBox()->Script;
+VmValue Vm::Dispatch::CallTarget(const Instruction& I, ScriptCallWindow Window) {
+    if (I.Code == Op::CallGlobal) {
+        auto& Cache = Context->GlobalCache;
+        auto* Cell = Cache.empty() ? nullptr : Cache[SitePc()];
+        return Checked(*(Cell ? Cell : ResolveGlobal(I.BC.B)));
+    }
+    // A field call consumes [null, callable], a method consumes [callable, self].
+    return Checked(R[Window.First - 1]);
+}
+
+bool Vm::Dispatch::EnterScript(const Instruction& I, const FunctionRuntime& Callee,
+                               ScriptCallWindow Window, bool Observed) {
+    const auto Locals = Current->LocalsBase;
+    const auto First = Locals + Window.First;
 #ifndef FEATHER_TYPE_CONTRACTS
-        if ((I.Flags & Instruction::Tail) && !ObserveDispatch && !(Current->Flags & Frame::SlowReturnMask) &&
-            Count == Callee.SimpleArity) {
-            // Preserve the caller-facing continuation. Arguments slide down into this frame's locals.
-            auto Locals = Current->LocalsBase;
-            auto End = std::size_t{Locals} + Callee.RegisterCount;
-            if (End > Values.size()) {
-                Values.resize(End);
-            }
-            for (unsigned N = 0; N < Count; ++N) {
-                Values[Locals + N] = Values[First + N];
-            }
-            if (!Callee.Initialized) {
-                FrameStack::Clear(Values, Locals + Count, End);
-            }
-            Current->Runtime = Context = &Callee;
-            ResumeIp = Callee.Code;
-            R = Values.data() + Locals;
-            return;
-        }
+    if ((I.Flags & Instruction::Tail) && !Observed && !(Current->Flags & Frame::SlowReturnMask) &&
+        Window.Count == Callee.SimpleArity) {
+        const auto End = std::size_t{Locals} + Callee.RegisterCount;
+        if (End > Values.size()) Values.resize(End);
+        for (unsigned N = 0; N < Window.Count; ++N) Values[Locals + N] = Values[First + N];
+        if (!Callee.Initialized) FrameStack::Clear(Values, Locals + Window.Count, End);
+        Current->Runtime = Context = &Callee;
+        Current->SavedIp = Callee.Code + 1;
+        ResumeIp = Callee.Code;
+        R = Values.data() + Locals;
+        return true;
+    }
 #endif
-        Enter(Callee, Base, First, Count, Action, I.A);
-    } else {
-        ResumeIp = Fetched + 1;
-        CallSlow(I, Base, First, Count, Action, Callable);
+    const auto Action = I.Flags & Instruction::Discard ? Continuation::Discard : Continuation::Result;
+    Enter(Callee, Locals + Window.Base, First, Window.Count, Action, I.A);
+    return false;
+}
+
+VmValue Vm::Dispatch::ReturnValue(const Instruction& I) {
+    auto Result = I.Code == Op::ReturnNull ? VmValue::Null() : R[I.A];
+    if (Result.IsRaised()) Raise(Result, DebugErrorOrigin::FunctionReturn);
+#ifdef FEATHER_TYPE_CONTRACTS
+    if (!Context->Function->GetOwner()->Accepts(Context->Body->ReturnType, Machine.ExportValue(Result)))
+        Raise(Value::Error("expected return type " + Context->Body->ReturnType), DebugErrorOrigin::Operation);
+#endif
+    return Result;
+}
+
+Frame& Vm::Dispatch::Leave(VmValue Result) {
+    auto& Finished = *Current;
+    Frames.Pop();
+    if (!Frames.empty()) {
+        SyncFrame();
+        if (!Context->Initialized) FrameStack::Clear(Values, Finished.ReturnBase(), Current->Extent());
+        if (Finished.Flags & Frame::SlowReturnMask) ReturnSlow(Finished, Result);
+        else if (!(Finished.Flags & Frame::DiscardResult)) R[Finished.ResultRegister] = Result;
+    }
+    return Finished;
+}
+
+#if FEATHER_ENABLE_CODEGEN
+bool Vm::Dispatch::HasNative(const FunctionRuntime& Function) const {
+#if FEATHER_ENABLE_AOT
+    if (Function.AotEntry) return true;
+#endif
+#if FEATHER_ENABLE_JIT
+    return Function.Native && Machine.Lifetime->Jit.Mode != JitMode::Off;
+#else
+    return false;
+#endif
+}
+
+uint32_t Vm::Dispatch::RunNative(FeatherNativeActivation& Activation, uint32_t Pc) {
+#if FEATHER_ENABLE_AOT
+    if (Context->AotEntry)
+        return Context->AotEntry(Abi, &Context->Sites, R, &Machine.CollectionPending,
+                                 &Activation, Context->Constants, Pc);
+#endif
+#if FEATHER_ENABLE_JIT
+    return Context->Native->Entries[Pc](R, &Activation);
+#else
+    throw std::logic_error("missing native entry");
+#endif
+}
+
+VmValue* Vm::Dispatch::FrameCall(uint32_t Budget) {
+    const auto& I = *Fetched;
+    const auto Window = ScriptCallWindow::Decode(I, R);
+    const auto Callable = CallTarget(I, Window);
+    auto* Callee = Callable.IsNativeObject() ? Callable.NativeBox()->Script : nullptr;
+    if (!Budget || !Callee || !HasNative(*Callee) || Window.Count != Callee->Body->ParameterCount) return nullptr;
+#ifdef FEATHER_TYPE_CONTRACTS
+    if (Codegen::NeedsParameterCheck(*Callee->Body)) return nullptr;
+#endif
+    if (EnterScript(I, *Callee, Window, false)) {
+        NativeTail = true;
+        return nullptr;
+    }
+    FeatherNativeActivation Child{this, Budget - 1};
+    uint32_t At = 0;
+    for (;;) {
+        const auto Exit = RunNative(Child, At);
+        if (Exit == FEATHER_NATIVE_TRANSFER) {
+            if (!NativeTail) break;
+            NativeTail = false;
+            At = 0;
+            continue;
+        }
+        Fetched = Context->Code + Exit;
+        const auto OpCode = Fetched->Code;
+        if (!Machine.CollectionPending && (OpCode == Op::Return || OpCode == Op::ReturnNull)) {
+            Leave(ReturnValue(*Fetched));
+            return R;
+        }
+        ResumeIp = Fetched;
+        Current->SavedIp = Fetched + 1;
+        if (Machine.CollectionPending) {
+            Machine.MaybeCollectGarbage();
+            if (Machine.CollectionPending) break;
+            // A loop poll may have been the only reason for this exit.
+            At = Exit;
+            continue;
+        }
+        // Allocation and error creation/throw use VM-local handlers. Every
+        // other cold exit unwinds the native stack before host dispatch (a
+        // member access, for example, can call arbitrary embedding code).
+        if (OpCode != Op::NewObject &&
+            OpCode != Op::MakeError && OpCode != Op::Throw) break;
+        Rare(*Fetched);
+        At = Exit + 1;
+    }
+    return nullptr;
+}
+
+template<FeatherSiteOperation Operation>
+void* RuntimeBridge::Site(FeatherNativeActivation* Activation, uint32_t Pc) noexcept {
+    auto& D = *static_cast<Vm::Dispatch*>(Activation->Context);
+    D.Fetched = D.ResumeIp = D.Context->Code + Pc;
+    D.Current->SavedIp = D.Fetched + 1; // SitePc() selects the pre-instruction root map.
+    try {
+        if (D.Machine.CollectionPending) {
+            D.Machine.CollectGarbageIfSafe();
+            D.SyncFrame();
+            D.ResumeIp = D.Fetched;
+            if (D.Machine.CollectionPending) return nullptr;
+        }
+        const auto& I = *D.Fetched;
+        if constexpr (Operation == FeatherCall) return D.FrameCall(Activation->DepthBudget);
+        if constexpr (Operation == FeatherNewInstance) D.NewInstance(I);
+        if constexpr (Operation == FeatherConcat)
+            if (!D.TryConcat(I, D.R[I.BC.B], D.R[I.BC.C])) return nullptr;
+        if constexpr (Operation == FeatherStringIndexGet || Operation == FeatherStringIndexSet) {
+            constexpr Op Access = Operation == FeatherStringIndexGet ? Op::GetIndex : Op::SetIndex;
+            if (!D.R[I.BC.C].IsString() || !D.FastIndex<Access>(I, D.R)) return nullptr;
+        }
+        if constexpr (Operation == FeatherArrayAdd)
+            if (!D.TryArrayAdd(I)) return nullptr;
+        return D.R;
+    } catch (...) {
+        D.PublishFaultPc();
+        D.Execution.NativeException = std::current_exception();
+        return nullptr;
     }
 }
+
+template void* RuntimeBridge::Site<FeatherCall>(FeatherNativeActivation*, uint32_t) noexcept;
+template void* RuntimeBridge::Site<FeatherNewInstance>(FeatherNativeActivation*, uint32_t) noexcept;
+template void* RuntimeBridge::Site<FeatherConcat>(FeatherNativeActivation*, uint32_t) noexcept;
+template void* RuntimeBridge::Site<FeatherStringIndexGet>(FeatherNativeActivation*, uint32_t) noexcept;
+template void* RuntimeBridge::Site<FeatherStringIndexSet>(FeatherNativeActivation*, uint32_t) noexcept;
+template void* RuntimeBridge::Site<FeatherArrayAdd>(FeatherNativeActivation*, uint32_t) noexcept;
+#endif
 
 template<bool SingleStep, bool UseNative>
 Value Vm::Dispatch::Run(bool OuterRun, FeatherStepResult* Step) {
     bool Stepped = false;
+#if FEATHER_ENABLE_CODEGEN
+    bool ResumeCold = false;
+#endif
     const bool UnlimitedBudget = Machine.InstructionsRemaining == std::numeric_limits<std::size_t>::max();
     const bool ObserveDispatch = !UnlimitedBudget || (Machine.DebugController && Machine.DebugCallbackSuppression == 0);
-#if FEATHER_ENABLE_CODEGEN
-    const auto* Abi = UseNative ? FeatherGetRuntimeAbi() : nullptr;
-#endif
 ResumeFrame:
     if constexpr (SingleStep) {
         if (Stepped) {
@@ -2080,68 +2322,47 @@ ResumeFrame:
         Stepped = true;
     }
     const auto* Ip = ResumeIp;
+#if FEATHER_ENABLE_CODEGEN
+    bool Compiled = UseNative && HasNative(*Context);
+    FeatherNativeActivation Activation{this, static_cast<uint32_t>(std::min<size_t>(
+        FrameStack::Limit - Frames.size(), Codegen::SafeNativeDepthCap))};
+#endif
 #if FEATHER_ENABLE_JIT
-#if FEATHER_ENABLE_AOT
-    const bool AllowJit = UseNative && !Context->AotEntry && Machine.Lifetime->Jit.Mode != JitMode::Off;
-#else
-    constexpr bool AllowJit = UseNative;
+    auto Warm = [&] {
+        if (UseNative && !Compiled) Compiled = Machine.Lifetime->Jit.Warm(*Context, &Machine.CollectionPending) != nullptr;
+    };
+    if (Ip == Context->Code) Warm();
 #endif
-    auto* Native = AllowJit ? Context->Native : nullptr;
-    if (AllowJit && !Native && Ip == Context->Code) {
-        Fetched = Ip;
-        Native = Machine.Lifetime->Jit.Warm(*Context, &Machine.CollectionPending);
-    }
-#endif
-    auto* const Registers = R;
+    auto* Registers = R;
     const auto* Constants = Context->Constants;
     const auto& Runtime = *Context;
+#if FEATHER_ENABLE_CODEGEN
+    if (ResumeCold) {
+        ResumeCold = false;
+        Fetched = Ip;
+        Current->SavedIp = Ip + 1;
+        Machine.MaybeCollectGarbage();
+        goto InterpretSite;
+    }
+#endif
     for (;;) {
         Fetched = Ip;
         if (Machine.CollectionPending | ObserveDispatch) Observe(UnlimitedBudget);
-#if FEATHER_ENABLE_AOT
-        if (UseNative && Context->AotEntry && !Machine.CollectionPending) {
-            auto Pc = Context->AotEntry(Abi, Current, Registers, Constants, &Machine.CollectionPending, SitePc(),
-                static_cast<uint32_t>(Frames.size()), &Context->AotSites);
-            Fetched = Ip = Context->Code + Pc;
-            Current->SavedIp = Ip + 1;
-            // Keep the VM frame trampoline for all call and return continuations.
-            const auto Code = Ip->Code;
-            if (Code != Op::Call && Code != Op::CallMethod && Code != Op::CallGlobal &&
-                Code != Op::Return && Code != Op::ReturnNull) {
-                FeatherStepResult Next;
-                Abi->ExecuteInstruction(&Machine, &Execution, Current, Pc, &Next);
-                if (Next.Status == FeatherFault)
-                    std::rethrow_exception(std::exchange(Execution.NativeException, {}));
-                SyncFrame();
-                ResumeIp = Context->Code + Next.NextPc;
+#if FEATHER_ENABLE_CODEGEN
+        if (Compiled && !Machine.CollectionPending) {
+            const auto Exit = RunNative(Activation, SitePc());
+            if (Exit == FEATHER_NATIVE_TRANSFER) {
+                if (Execution.NativeException) std::rethrow_exception(std::exchange(Execution.NativeException, {}));
+                ResumeCold = !NativeTail;
+                NativeTail = false;
                 goto ResumeFrame;
             }
-        }
-#endif
-#if FEATHER_ENABLE_JIT
-        Jit::Activation NativeState;
-        bool Returning = false;
-        if (Native && !Machine.CollectionPending) {
-            NativeState.FrameDepth = Frames.size();
-            const auto Exit = Native->Entries[Ip - Context->Code](Registers, &NativeState);
-            Returning = (Exit & Jit::NativeReturn) != 0;
-            const auto Pc = Exit & ~Jit::NativeReturn;
-            Fetched = Ip = Context->Code + Pc;
+            Registers = R;
+            Fetched = Ip = Runtime.Code + Exit;
             Current->SavedIp = Ip + 1;
-            // Cold calls and returns use the common frame trampoline. All other
-            // exits execute exactly one cold instruction through the C ABI.
-            const auto OpCode = Ip->Code;
-            if (OpCode != Op::Call && OpCode != Op::CallGlobal && OpCode != Op::CallMethod &&
-                OpCode != Op::Return && OpCode != Op::ReturnNull) {
-                FeatherStepResult Next;
-                RuntimeBridge::Helper(*Abi, OpCode)(&Machine, &Execution, Current, Pc, &Next);
-                if (Next.Status == FeatherFault)
-                    std::rethrow_exception(std::exchange(Execution.NativeException, {}));
-                SyncFrame();
-                ResumeIp = Context->Code + Next.NextPc;
-                goto ResumeFrame;
-            }
+            Machine.MaybeCollectGarbage();
         }
+InterpretSite:
 #endif
         const auto& I = *Ip++;
         const auto Instruction = I.Code;
@@ -2233,60 +2454,24 @@ ResumeFrame:
         case Op::JumpIfFalse: case Op::JumpIfTrue:
             if (Checked(Registers[I.A]).IsTruthy() == (Instruction == Op::JumpIfTrue)) Ip += I.sBx;
             break;
-        case Op::Call: {
-            const auto Base = Current->LocalsBase + I.BC.B;
-            Invoke(I, Checked(Registers[I.BC.B]), Base, Base + 1, ObserveDispatch);
-            goto ResumeFrame;
-        }
-        case Op::CallGlobal: {
-            const auto Base = Current->LocalsBase + I.A;
-            auto& Cache = Runtime.GlobalCache;
-            auto* Cell = Cache.empty() ? nullptr : Cache[SitePc()];
-            Invoke(I, Checked(*(Cell ? Cell : ResolveGlobal(I.BC.B))), Base, Base, ObserveDispatch);
-            goto ResumeFrame;
-        }
-        case Op::CallMethod: {
-            const auto Base = Current->LocalsBase + I.BC.B;
-            const auto* Window = Registers + I.BC.B;
-            // A field call has [null, callable]; a method has [callable, self] and passes self.
-            const bool Field = Window[0].IsNull();
-            const auto First = Base + 1 + Field;
-            const auto Count = I.BC.C + unsigned(!Field);
-            const auto Action = I.Flags ? Continuation::Discard : Continuation::Result;
-            const auto Callable = Checked(Window[Field]);
+        case Op::Call: case Op::CallGlobal: case Op::CallMethod: {
+            const auto Window = ScriptCallWindow::Decode(I, Registers);
+            const auto Callable = CallTarget(I, Window);
             if (Callable.IsNativeObject() && Callable.NativeBox()->Script) {
-                Enter(*Callable.NativeBox()->Script, Base, First, Count, Action, I.A);
+                EnterScript(I, *Callable.NativeBox()->Script, Window, ObserveDispatch);
                 goto ResumeFrame;
             }
-            if (ScriptObject::ArrayMethod::TryPreparedAdd(Machine, Window, I.BC.C)) {
-                FrameStack::Clear(Values, Base, Current->Extent());
-                if (!I.Flags) {
-                    Registers[I.A] = VmValue::FromBool(true);
-                }
-                break;
-            }
+            if (Instruction == Op::CallMethod && TryArrayAdd(I)) break;
+            const auto Base = Current->LocalsBase + Window.Base;
             ResumeIp = Ip;
-            CallSlow(I, Base, First, Count, Action, Callable);
+            const auto Action = I.Flags & Instruction::Discard ? Continuation::Discard : Continuation::Result;
+            CallSlow(I, Base, Current->LocalsBase + Window.First, Window.Count, Action, Callable);
             goto ResumeFrame;
         }
         case Op::ReturnNull:
         case Op::Return: {
-            auto Returned =
-#if FEATHER_ENABLE_JIT
-                Returning ? NativeState.Result :
-#endif
-                Instruction == Op::ReturnNull ? VmValue::Null() : Registers[I.A];
-            if (Returned.IsRaised()) {
-                Raise(Returned, DebugErrorOrigin::FunctionReturn);
-            }
-#ifdef FEATHER_TYPE_CONTRACTS
-            if (!Context->Function->GetOwner()->Accepts(Context->Body->ReturnType, Machine.ExportValue(Returned))) {
-                Raise(Value::Error("expected return type " + Context->Body->ReturnType),
-                      DebugErrorOrigin::Operation);
-            }
-#endif
-            auto& Finished = *Current;
-            Frames.Pop();
+            auto Returned = ReturnValue(I);
+            auto& Finished = Leave(Returned);
             if (Frames.empty()) {
                 if constexpr (SingleStep) {
                     if (Finished.Flags & Frame::SlowReturnMask) ReleaseExtras(Finished, 1);
@@ -2294,22 +2479,6 @@ ResumeFrame:
                     return {};
                 }
                 return FinishRun(Finished, Returned, OuterRun);
-            }
-            SyncFrame();
-            if (Finished.Flags == 0) {
-                R[Finished.ResultRegister] = Returned;
-            }
-            // After SyncFrame the proof belongs to the caller whose call window was consumed.
-            if (!Context->Initialized) {
-                auto Base = Finished.ReturnBase();
-                // Preserve a result placed at the start of the consumed suffix.
-                if (Finished.Flags == 0 && Current->LocalsBase + Finished.ResultRegister == Base) {
-                    ++Base;
-                }
-                FrameStack::Clear(Values, Base, Current->Extent());
-            }
-            if (Finished.Flags & Frame::SlowReturnMask) {
-                ReturnSlow(Finished, Returned);
             }
             goto ResumeFrame;
         }
@@ -2354,7 +2523,7 @@ ResumeFrame:
                 const auto& Cache = Fields[SitePc()];
                 auto& Object = *Receiver.AsScriptObject();
                 if (Cache.Shape && Object.Shape == Cache.Shape) {
-                    auto& Slot = Object.Slots[Cache.Index];
+                    auto& Slot = Object.Slots.Data[Cache.Index];
                     if (Instruction == Op::GetField) { Registers[I.A] = Checked(Slot); break; }
                     if (Cache.AcceptedTypes & TypeBit(Registers[I.A].ValueTypeTag())) { Slot = Checked(Registers[I.A]); break; }
                 }
@@ -2371,8 +2540,8 @@ ResumeFrame:
                 auto& Object = *Receiver.AsScriptObject();
                 VmValue Target;
                 if (Object.Shape) {
-                    Target = Cache.Find(Object.Shape);
-                } else if (Object.IsArray()) Target = Cache.Find(&FunctionRuntime::Method::ArrayReceiver);
+                    Target = FindCachedMethod(Cache, Object.Shape);
+                } else if (Object.IsArray()) Target = FindCachedMethod(Cache, &ArrayMethodReceiver);
                 if (!Target.IsNull()) {
                     if (I.A + 1u != I.BC.B) Registers[I.A + 1] = Receiver;
                     Registers[I.A] = Target;
@@ -2390,7 +2559,7 @@ ResumeFrame:
             goto ResumeFrame;
         }
 #if FEATHER_ENABLE_JIT
-        if (AllowJit && !Native && Ip <= Fetched) Native = Machine.Lifetime->Jit.Warm(Runtime, &Machine.CollectionPending);
+        if (Ip <= Fetched) Warm();
 #endif
     }
 }
@@ -2403,30 +2572,12 @@ uint32_t RuntimeBridge::Safepoint(Vm& Machine, ExecutionState&, Frame& Frame, ui
 }
 
 void RuntimeBridge::Step(Vm& Machine, ExecutionState& Execution, Frame& Frame, uint32_t Pc,
-                         FeatherStepResult& Result, Operation Action) {
+                         FeatherStepResult& Result) {
     Frame.SavedIp = Frame.Runtime->Code + Pc + 1;
-    Vm::Dispatch D{Machine, Execution, Execution.Frames, Execution.Values, Execution.CallArguments};
+    Vm::Dispatch D{{Machine, Execution}, Execution.Frames, Execution.Values, Execution.CallArguments};
     D.SyncFrame();
-    D.Fetched = Frame.SavedIp - 1;
-    if (Action == Operation::Step || Machine.DebugController ||
-        Machine.InstructionsRemaining != std::numeric_limits<size_t>::max()
-#ifdef FEATHER_TYPE_CONTRACTS
-        || (Pc == 0 && !Frame.Runtime->Body->ParameterTypes.empty())
-#endif
-    ) {
-        D.ResumeIp = D.Fetched;
-        D.Run<true>(false, &Result);
-        return;
-    }
-    Machine.MaybeCollectGarbage();
-    const auto& I = *D.Fetched;
-    if (Action == Operation::Rare) D.Rare(I);
-    else if (Action == Operation::Member) D.MemberSlow(I);
-    else {
-        const bool Immediate = I.Code == Op::AddConst || I.Code == Op::SubConst || I.Code == Op::MulConst;
-        D.ArithmeticSlow(I, D.R[I.BC.B], Immediate ? D.Context->Constants[I.BC.C] : D.R[I.BC.C]);
-    }
-    Result = {static_cast<uint32_t>(D.ResumeIp - D.Context->Code), FeatherContinue, 0};
+    D.ResumeIp = Frame.SavedIp - 1;
+    D.Run<true>(false, &Result);
 }
 #endif
 
@@ -2455,7 +2606,7 @@ Value Vm::Execute(ExecutionState& Execution) {
     auto& Frames = Execution.Frames;
     auto& Values = Execution.Values;
     auto& CallArguments = Execution.CallArguments;
-    Dispatch D{*this, Execution, Frames, Values, CallArguments};
+    Dispatch D{{*this, Execution}, Frames, Values, CallArguments};
     D.SyncFrame();
     D.ResumeIp = D.Context->Code;
     try {

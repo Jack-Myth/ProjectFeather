@@ -1,8 +1,28 @@
 #pragma once
 #include <Feather/Runtime.hpp>
+#include "RuntimeAbi.hpp"
 namespace Feather::Codegen {
 inline constexpr unsigned LeafRegisterLimit = 32;
-bool ReplayableLeaf(const FunctionPrototype& Body, const Module& Owner);
+inline constexpr uint32_t SafeNativeDepthCap = 64;
+// Outside the domain of checked boxed results, including canonical NaNs.
+inline constexpr uint64_t ReplayMiss = UINT64_MAX;
+enum class ReplayKind { None, Pure, TailStore };
+#ifdef FEATHER_TYPE_CONTRACTS
+bool NeedsParameterCheck(const FunctionPrototype& Body);
+#endif
+ReplayKind ClassifyReplay(const FunctionPrototype& Body, const Module& Owner);
+
+// Cold alternatives to scalar instructions. Calls select their helper from
+// the live target; private replay never invokes a VM-owned operation.
+constexpr FeatherSiteOperation SiteOperation(Op Code) {
+    switch (Code) {
+    case Op::Add: return FeatherConcat;
+    case Op::GetIndex: return FeatherStringIndexGet;
+    case Op::SetIndex: return FeatherStringIndexSet;
+    case Op::NewInstance: return FeatherNewInstance;
+    default: return FeatherSiteCount;
+    }
+}
 
 struct NumericRegion {
     uint32_t Begin, End; // Half-open bytecode interval.
@@ -18,17 +38,34 @@ struct RegisterUsage {
 };
 struct InstructionInfo {
     uint32_t Target = UINT32_MAX;
+    uint32_t CallNameConstant = UINT32_MAX;
     bool Leader = false;
     bool LoopHeader = false;
     bool BackEdge = false;
+    bool InLoop = false; // Within the span of a backward branch.
+    // A dependent PC can only execute by fallthrough from its proof.
+    bool NeedsPrefix = false;
+    uint32_t LayoutSource = UINT32_MAX;
+    uint32_t FieldSource = UINT32_MAX; // Previous read of this name on the same proven layout.
+    bool KeepLayout = false;
+    uint8_t NumericOperands = 0; // Proven A/B/C before this instruction.
+    uint32_t DirtyIn = 0; // Possibly modified promoted slots on incoming edges.
     bool Numeric = false;
+    bool KnownNumber(const Instruction& I, unsigned Slot) const {
+        return ((NumericOperands & 1) && I.A == Slot) || ((NumericOperands & 2) && I.BC.B == Slot) ||
+               ((NumericOperands & 4) && I.BC.C == Slot);
+    }
     bool ConstantOperand = false;
     bool Safepoint = true;
 };
 // First/last operand uses, including implicit windows. Back-edges and handlers
 // can extend liveness beyond these hints.
 struct Analysis {
-    explicit Analysis(const FunctionPrototype& Function);
+    static constexpr unsigned PromotionLimit = 24;
+    Analysis(const FunctionPrototype& Function, const Module& Owner, unsigned Promote = 0);
+    const std::string& CallName(const Module& Owner, uint32_t Pc) const;
+    bool HasCalls = false;
+    bool HasSiteOperations = false;
     std::vector<InstructionInfo> Sites;
     std::vector<RegisterUsage> Registers;
     std::vector<NumericRegion> NumericRegions;

@@ -176,7 +176,11 @@ protected:
         auto Owner = shared_from_this();
         auto Result = std::shared_ptr<ObjectType>(
             new ObjectType(*this, std::forward<Arguments>(Input)...),
-            [Owner = std::move(Owner)](ObjectType* Object) { Owner->Destroy(Object); });
+            [Owner = std::move(Owner)](ObjectType* Object) mutable {
+                Owner->Destroy(Object);
+                // Weak references can keep this deleter alive after destruction.
+                Owner.reset();
+            });
         RegisterObject(Result);
         return Result;
     }
@@ -225,7 +229,7 @@ private:
     friend struct ObjectShape;
     friend struct NativeObjectLayout;
     friend class Value;
-    explicit ScriptObject(Vm* Owner);
+    explicit ScriptObject(Vm* Owner) noexcept;
     ScriptObject(const ScriptObject&) = delete;
     ScriptObject& operator=(const ScriptObject&) = delete;
     void ResizeSlots(std::size_t Count);
@@ -268,12 +272,16 @@ private:
     bool Indexed = false;
     // Arrays have no shaped fields. Their unused inline storage can expose a
     // vector-independent data/length pair to native code.
-    struct ArrayStorageView { VmValue* Data; size_t Count; };
+    struct StorageView {
+        VmValue* Data;
+        size_t Count;
+        std::span<VmValue> Values() const { return {Data, Count}; }
+    };
     union {
         VmValue InlineSlots[7]{};
-        ArrayStorageView ArrayView;
+        StorageView ArrayView;
     };
-    std::span<VmValue> Slots{InlineSlots, 0};
+    StorageView Slots{InlineSlots, 0};
     std::unique_ptr<VmValue[]> ExtraSlots;
     std::size_t SlotCapacity = std::size(InlineSlots);
     using MemberMap = std::unordered_map<Key, VmValue, KeyHash, std::equal_to<>>;
@@ -667,7 +675,17 @@ private:
     };
     std::map<std::pair<std::shared_ptr<const Module>, std::uint32_t>, ClassLayout> ClassLayouts;
     ObjectShape* RootShape = nullptr;
-    std::vector<std::unique_ptr<ScriptObject>> ScriptHeap;
+    struct ObjectPool {
+        union Slot;
+        std::vector<std::unique_ptr<Slot[]>> Slabs;
+        Slot* Free = nullptr;
+        ScriptObject* Create(Vm&);
+        void Release(ScriptObject*) noexcept;
+    } Pool;
+    struct RecycleObject {
+        void operator()(ScriptObject* Object) const noexcept { Object->Owner->Pool.Release(Object); }
+    };
+    std::vector<std::unique_ptr<ScriptObject, RecycleObject>> ScriptHeap;
     std::vector<std::unique_ptr<VmString>> StringHeap;
     std::unordered_multimap<std::size_t, VmString*> ShortStrings;
     std::unordered_map<const NativeObject*, VmNativeBox> NativeHeap;

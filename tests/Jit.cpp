@@ -1,11 +1,17 @@
 #include <Feather/Compiler.hpp>
 #include "../src/Codegen/Analysis.hpp"
 #include "../src/Jit/Backend.hpp"
+#include "NativeGuards.hpp"
+#include <fstream>
 #include "../src/Codegen/RuntimeAbi.hpp"
 #include <algorithm>
 #include <bit>
 #include <cmath>
 #include <iostream>
+#include <set>
+#if defined(_MSC_VER) && defined(_DEBUG)
+#include <crtdbg.h>
+#endif
 
 using namespace Feather;
 
@@ -20,6 +26,45 @@ struct DebugTrace final : VmDebugController {
     void OnError(const VmDebugContext&, const Value&, DebugErrorOrigin) override {}
     void OnExecutionFinished(bool) override {}
 };
+
+void CheckObjectPool(const CompiledProgram& Program) {
+    std::weak_ptr<const Module> Owner;
+    {
+        Vm Machine(Program.Program);
+        Machine.SetJitMode(JitMode::Off);
+        Require(!Program.Initialize(Machine).IsError(), "pool fixture initializer");
+        Owner = FunctionObject::FromObject(Machine.GetGlobal("NewDefault").AsObject())->GetOwner();
+        auto Keep = Machine.AddToRoot(Machine.Call(Machine.GetGlobal("NewDefault")));
+        Machine.CollectGarbage();
+        const auto Live = Machine.GetScriptObjectCount();
+        constexpr unsigned Batch = 1024;
+        std::set<ScriptObject*> Addresses;
+        Value Stale;
+        for (unsigned N = 0; N < Batch; ++N) {
+            auto* Object = Machine.CreateArray();
+            Object->AppendArray(Value::Number(N));
+            Stale = Value::FromScript(Object);
+            Addresses.insert(Object);
+        }
+        Require(Addresses.size() == Batch && Machine.CollectGarbage() == Batch, "multi-slab sweep");
+        for (unsigned N = 0; N < Batch; ++N) {
+            auto* Object = Machine.CreateScriptObject();
+            Require(Addresses.erase(Object) == 1 && !Object->IsArray() &&
+                    !Object->GetRaw(Value::String("key")), "recycled slot has old state");
+            Object->SetRaw(Value::String("key"), Value::Number(N));
+        }
+        bool Rejected = false;
+        try { Machine.ValidateOwnedValue(Stale); }
+        catch (const std::invalid_argument&) { Rejected = true; }
+        Require(Rejected && Machine.CollectGarbage() == Batch && Machine.GetScriptObjectCount() == Live,
+                "recycled allocation identity");
+        Require(Keep.Get().AsScriptObject()->GetRaw(Value::String("n"))->AsNumber() == 37,
+                "sweep corrupted a live neighbor");
+        // Leave live instances with shared module ownership for VM teardown.
+        for (unsigned N = 0; N < Batch; ++N) Machine.Call(Machine.GetGlobal("NewDefault"));
+    }
+    Require(Owner.expired(), "pool teardown leaked class instances");
+}
 
 void CheckModes(const CompiledProgram& Program) {
     for (auto Mode : {JitMode::Off, JitMode::Auto, JitMode::Eager}) {
@@ -108,14 +153,14 @@ void CheckNativeExit() {
     auto Native = Backend->Compile(Function.Runtime, &Pending, 65536);
     Require(Native != nullptr, "numeric region compilation");
     VmValue R[]{VmValue::FromNumber(0), VmValue::FromNumber(-INFINITY), VmValue::FromNumber(0)};
-    Jit::Activation State{{}, 1};
+    FeatherNativeActivation State{nullptr, 1};
     Require(Native->Entries[0](R, &State) == 1, "division exit PC");
     Require(R[0].Bits == VmValue::FromNumber(NAN).Bits && R[1].AsNumber() == -INFINITY,
             "canonical NaN and pre-division destination at exit");
     R[0] = VmValue::FromNumber(2);
     R[1] = VmValue::FromNumber(5);
     R[2] = VmValue::FromNumber(2);
-    Require(Native->Entries[0](R, &State) == (Jit::NativeReturn | 2u) && State.Result.AsNumber() == 5,
+    Require(Native->Entries[0](R, &State) == 2 && R[1].AsNumber() == 5,
             "numeric region completes natively");
 }
 
@@ -132,8 +177,8 @@ void CheckNativeLeaf() {
     bool Pending = false;
     auto Backend = Jit::CreateX64Backend();
     auto Leaf = Backend->Compile(Callee.Runtime, &Pending, 65536);
-    Require(Leaf && Leaf->Leaf, "direct leaf entry");
-    Callee.Runtime.LeafEntry = Leaf->Leaf;
+    Require(Leaf && Leaf->Replay, "direct leaf entry");
+    Callee.Runtime.Replay = Callee.Runtime.Pure = Leaf->Replay;
     VmNativeBox Box;
     Box.Script = &Callee.Runtime;
     auto Callable = VmValue::FromNative(&Box);
@@ -143,7 +188,7 @@ void CheckNativeLeaf() {
         Call.ABC(OpCode, 0, 0, OpCode == Op::CallMethod ? 1 : 2);
         Call.ABC(Op::Return, 0);
         auto CallerBody = std::make_shared<FunctionPrototype>();
-        CallerBody->MaxRegisters = 3;
+        CallerBody->MaxRegisters = 80;
         CallerBody->Code = std::move(Call).Finish();
         Owner->AddFunction(CallerBody);
         Owner->Validate();
@@ -151,12 +196,14 @@ void CheckNativeLeaf() {
         Caller.Runtime.GlobalCache = {&Callable, nullptr};
         auto Native = Backend->Compile(Caller.Runtime, &Pending, 65536);
         Require(Native != nullptr, "caller compilation");
-        VmValue R[]{Global ? VmValue::Null() : Callable, VmValue::FromNumber(Global ? 7 : 5), VmValue::FromNumber(7)};
-        Jit::Activation State{{}, FrameStack::Limit};
+        VmValue R[80]{Global ? VmValue::Null() : Callable, VmValue::FromNumber(Global ? 7 : 5), VmValue::FromNumber(7)};
+        R[79] = Callable;
+        FeatherNativeActivation State{nullptr, 0};
         Require(Native->Entries[0](R, &State) == 0, "full stack must replay the call");
-        State.FrameDepth = 1;
-        Require(Native->Entries[0](R, &State) == (Jit::NativeReturn | 1u) && State.Result.AsNumber() == 7,
+        State.DepthBudget = 1;
+        Require(Native->Entries[0](R, &State) == 1 && R[0].AsNumber() == 7,
                 "leaf completes without a VM dispatch");
+        Require(R[79].IsNull(), "wide caller suffix not cleared");
     }
 }
 
@@ -247,10 +294,10 @@ void CheckDebugger(const CompiledProgram& Program) {
 }
 }
 
-int main() {
+int main(int Count, char** Args) {
     try {
         const auto* Abi = FeatherGetRuntimeAbi();
-        Require(Abi->Version == 1 && Abi->StructSize == sizeof(*Abi) && Abi->ExecuteInstruction && Abi->Safepoint, "runtime ABI");
+        Require(Abi->Version == FeatherRuntimeAbiVersion && Abi->StructSize == sizeof(*Abi) && Abi->ExecuteInstruction && Abi->Safepoint, "runtime ABI");
         auto Program = Compile(R"(
             def Loop() { var n = 0; var sum = 0; while (n < 1000) { sum = sum + n; n = n + 1; } return sum; }
             def Fib(n) { if (n < 2) { return n; } return Fib(n - 1) + Fib(n - 2); }
@@ -302,12 +349,59 @@ int main() {
             }
         )");
         auto& Body = *Program.Program->Constants[Program.Functions.at("Loop")].Function;
-        Codegen::Analysis Info(Body);
+        Codegen::Analysis Info(Body, *Program.Program);
         Require(Info.Sites.front().Leader && std::ranges::any_of(Info.Sites, [](auto& S){ return S.BackEdge; }), "loop analysis");
         CheckLeafCalls(Program);
         CheckModes(Program);
         CheckNumbers(Program);
         CheckStorage(Program);
+        if (Count != 2) throw std::runtime_error("missing native guard fixture");
+        std::ifstream Input(Args[1]);
+        auto Guards = Compile(std::string(std::istreambuf_iterator<char>(Input), {}));
+        CheckObjectPool(Guards);
+#if defined(_MSC_VER) && defined(_DEBUG)
+        _CrtMemState Before{}, After{}, Difference{};
+        _CrtMemCheckpoint(&Before);
+        CheckObjectPool(Guards);
+        _CrtMemCheckpoint(&After);
+        Require(!_CrtMemDifference(&Difference, &Before, &After), "VM teardown leaked debug heap allocations");
+#endif
+        Vm GuardVm(Guards.Program, 48);
+        GuardVm.SetJitMode(JitMode::Eager);
+        Require(!Guards.Initialize(GuardVm).IsError(), "guard fixture initializer");
+        auto RunNative = [](const FunctionRuntime& F, uint32_t Pc, VmValue* Slots, VmValue& Result) {
+            Require(F.Native != nullptr, "missing compiled JIT function");
+            FeatherNativeActivation State{nullptr, 1};
+#ifdef FEATHER_TYPE_CONTRACTS
+            State.DepthBudget = 0;
+#endif
+            auto Exit = F.Native->Entries.at(Pc)(Slots, &State);
+            if (F.Code[Exit].Code == Op::Return) Result = Slots[F.Code[Exit].A];
+            return Exit;
+        };
+        TestNativeGuards(GuardVm, RunNative);
+        TestLayoutGuards(GuardVm, RunNative);
+        Vm Interpreter(Guards.Program);
+        Interpreter.SetJitMode(JitMode::Off);
+        Require(!Guards.Initialize(Interpreter).IsError(), "interpreter initializer");
+        TestPureCalls(GuardVm, Interpreter, [](const FunctionRuntime& F, VmValue* Slots, uint32_t Depth, const bool* Pending) {
+            Require(F.Pure != nullptr, "missing JIT pure entry");
+            return F.Pure(Slots, Depth, Pending);
+        });
+        auto Observe = [](const FunctionRuntime& F, uint32_t Pc, auto Test) {
+            static Jit::NativeEntry Original;
+            auto* Saved = F.Native;
+            Jit::NativeFunction Instrumented = *Saved;
+            Original = Instrumented.Entries.at(Pc);
+            Instrumented.Entries[Pc] = [](VmValue* R, FeatherNativeActivation* A) {
+                return NativeFrameProbe::Run(A, [&] { return Original(R, A); });
+            };
+            F.Native = &Instrumented;
+            Test();
+            F.Native = Saved;
+        };
+        TestSiteOperations(GuardVm, Observe);
+        TestNativeFrames(GuardVm, Interpreter, Observe);
         CheckNativeExit();
         CheckNativeLeaf();
         CheckFusedInstructions();

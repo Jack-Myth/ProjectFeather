@@ -1,6 +1,8 @@
 #pragma once
 
 #include "VmValue.hpp"
+#include "../Codegen/Sites.hpp"
+#include "../Codegen/RuntimeAbi.hpp"
 #if FEATHER_ENABLE_AOT
 #include "../Aot/Format.hpp"
 #endif
@@ -9,21 +11,6 @@
 #include <unordered_set>
 
 namespace Feather {
-
-constexpr std::uint8_t TypeBit(ValueType Type) {
-    return static_cast<std::uint8_t>(1u << static_cast<unsigned>(Type));
-}
-
-// Zero leaves the full module-dependent check to Module::Accepts.
-inline std::uint8_t PrimitiveTypeMask(std::string_view Type) {
-    if (Type.empty() || Type == "dynamic") return UINT8_MAX;
-    if (Type == "number") return TypeBit(ValueType::Number);
-    if (Type == "byte") return TypeBit(ValueType::Byte);
-    if (Type == "bool") return TypeBit(ValueType::Bool);
-    if (Type == "string") return TypeBit(ValueType::String);
-    if (Type == "null" || Type == "void") return TypeBit(ValueType::Null);
-    return 0;
-}
 
 inline void ScriptObject::AppendArrayValue(VmValue Input) {
     Elements->push_back(Input);
@@ -49,17 +36,28 @@ struct ObjectShape {
     std::unordered_map<ScriptObject::Key, ObjectShape*, ScriptObject::KeyHash, std::equal_to<>> Transitions;
 };
 
+struct ScriptCallWindow {
+    unsigned Base, First, Count;
+
+    static ScriptCallWindow Decode(const Instruction& I, const VmValue* Registers) {
+        if (I.Code == Op::CallGlobal) return {I.A, I.A, I.BC.C};
+        const unsigned Base = I.BC.B;
+        const bool Method = I.Code == Op::CallMethod;
+        const bool Field = Method && Registers[Base].IsNull();
+        return {Base, Base + 1 + Field, I.BC.C + unsigned(Method && !Field)};
+    }
+};
+
 namespace Jit {
 struct NativeFunction;
-struct Activation;
-using NativeEntry = uint32_t (*)(VmValue* Registers, Activation* State);
+using ReplayEntry = uint64_t (*)(VmValue* Window, uint32_t DepthBudget, const bool* CollectFlag);
+using NativeEntry = uint32_t (*)(VmValue* Registers, FeatherNativeActivation* State);
 }
 class FunctionObject;
 struct FunctionRuntime {
 #if FEATHER_ENABLE_AOT
-    mutable FeatherAotSites AotSites{};
     mutable FeatherAotEntry AotEntry = nullptr;
-    mutable std::shared_ptr<void> AotLibrary;
+    mutable std::shared_ptr<void> AotBinding;
 #endif
 #if FEATHER_ENABLE_JIT
     mutable unsigned Heat = 0;
@@ -86,38 +84,17 @@ struct FunctionRuntime {
     // A null table selects eager clearing, including for hand-written code that reads an unwritten slot.
     std::unique_ptr<std::uint64_t[]> Initialized;
 
-    // Each instruction uses its site for either a field slot or a checked type.
-    struct ShapeSite {
-        const ObjectShape* Shape = nullptr;
-        std::uint32_t Index = UINT32_MAX; // Field slot or index into CastShapes.
-        std::uint8_t AcceptedTypes = 0;
-    };
-    struct MethodEntry {
-        // ObjectShape, native class, or the shared identity for array methods.
-        const void* Receiver = nullptr;
-        VmValue Target;
-    };
-    struct Method {
-        inline static constexpr char ArrayReceiver = 0;
-        std::array<MethodEntry, 4> Entries{};
-
-        VmValue Find(const void* Receiver) const {
-            for (const auto& Entry : Entries)
-                if (Entry.Receiver == Receiver) return Entry.Target;
-            return {};
-        }
-        void Insert(const void* Receiver, VmValue Target) {
-            std::move_backward(Entries.begin(), Entries.end() - 1, Entries.end());
-            Entries.front() = {Receiver, Target};
-        }
-    };
-    static_assert(sizeof(Method) == 64);
-    mutable std::vector<ShapeSite> ShapeCache;
-    mutable std::vector<std::array<const ObjectShape*, 4>> CastShapes;
-    mutable std::vector<Method> MethodCache;
+    mutable std::vector<Codegen::ShapeSite> ShapeCache;
+    mutable std::vector<Codegen::LocalCastCache> CastShapes;
+    mutable std::vector<Codegen::MethodSite> MethodCache;
     mutable std::vector<VmValue*> GlobalCache;
+#if FEATHER_ENABLE_CODEGEN
+    mutable Codegen::SiteView Sites;
+    void BindNativeSites() const;
+#endif
 #if FEATHER_ENABLE_JIT
-    mutable Jit::NativeEntry LeafEntry = nullptr;
+    mutable Jit::ReplayEntry Replay = nullptr;
+    mutable Jit::ReplayEntry Pure = nullptr;
 #endif
 };
 
@@ -247,6 +224,11 @@ private:
     void Grow();
     std::vector<Frame> Slots;
     std::size_t Depth = 0;
+};
+
+struct NativeContext {
+    Vm& Machine;
+    ExecutionState& Execution;
 };
 
 struct ExecutionState {

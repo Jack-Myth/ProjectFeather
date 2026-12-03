@@ -1,4 +1,5 @@
 #include "../src/Aot/FncLoader.hpp"
+#include "NativeGuards.hpp"
 #include <bit>
 #include <cmath>
 #include <iostream>
@@ -16,10 +17,10 @@ struct Trace final : VmDebugController {
 };
 FeatherAotEntry Original;
 unsigned Entries;
-uint32_t Count(const FeatherRuntimeAbi* Abi, FeatherFrame* Frame, void* R, const void* Constants,
-               const bool* Pending, uint32_t Pc, uint32_t Depth, const FeatherAotSites* Sites) {
+uint32_t Count(const FeatherRuntimeAbi* Abi, const Codegen::SiteView* Sites, void* R, const bool* Pending,
+               FeatherNativeActivation* Activation, const void* Constants, uint32_t Pc) {
     ++Entries;
-    return Original(Abi, Frame, R, Constants, Pending, Pc, Depth, Sites);
+    return Original(Abi, Sites, R, Pending, Activation, Constants, Pc);
 }
 void Test(const std::filesystem::path& File) {
     auto Bundle = Aot::Bundle::Load(File);
@@ -55,8 +56,54 @@ void Test(const std::filesystem::path& File) {
                 std::bit_cast<uint64_t>(B.AsNumber()), Name);
         else Check(A.Equals(B), Name);
     };
+    auto Twice = std::ranges::find(Table, Program.Functions.at("Twice"), &FeatherAotFunction::Constant);
+    Check(Twice != Table.end() && Twice->Replay, "missing Twice replay entry");
+    auto SavedReplay = Twice->Replay;
+    Twice->Replay = nullptr;
+    Image.Bind(Machine);
+    auto& BoundTwice = FunctionObject::FromObject(Machine.GetGlobal("Twice").AsObject())->Runtime;
+    Check(!BoundTwice.Sites.Replay && !BoundTwice.Sites.Pure, "stale entry after image rebind");
+    Compare("Apply", {Value::Number(5)});
+    Twice->Replay = SavedReplay;
+    Image.Bind(Machine);
     Compare("Recover", {Value::Number(2)});
     Compare("Recover", {Value::Number(NAN)});
+    auto RunNative = [&](const FunctionRuntime& F, uint32_t Pc, VmValue* Slots, VmValue& Result) {
+        Check(F.AotEntry != nullptr, "missing bound AOT function");
+        bool Pending = false;
+        FeatherNativeActivation Activation{nullptr, 1};
+#ifdef FEATHER_TYPE_CONTRACTS
+        Activation.DepthBudget = 0;
+#endif
+        auto Exit = F.AotEntry(Runtime, &F.Sites, Slots, &Pending, &Activation, F.Constants, Pc);
+        if (F.Code[Exit].Code == Op::Return) Result = Slots[F.Code[Exit].A];
+        return Exit;
+    };
+    TestNativeGuards(Machine, RunNative);
+    TestLayoutGuards(Machine, RunNative);
+    const auto& Wide = *Program.Program->Constants[Program.Functions.at("WideExit")].Function;
+    Codegen::Analysis WidePlan(Wide, *Program.Program, Codegen::Analysis::PromotionLimit);
+    Check(WidePlan.HotRegisters.size() >= 12, "wide fixture must exercise SSA publication");
+    TestPureCalls(Machine, Reference, [&](const FunctionRuntime& F, VmValue* Slots, uint32_t Depth, const bool* Pending) {
+        Check(F.Sites.Replay && F.Sites.Pure, "missing AOT pure entry");
+        auto Entry = reinterpret_cast<FeatherAotReplay>(F.Sites.Replay);
+        return Entry(Runtime, &F.Sites, Slots, Pending, Depth);
+    });
+    auto Observe = [](const FunctionRuntime& F, uint32_t Pc, auto Test) {
+        static FeatherAotEntry Saved;
+        static uint32_t Site;
+        Saved = F.AotEntry;
+        Site = Pc;
+        F.AotEntry = [](const FeatherRuntimeAbi* Abi, const Codegen::SiteView* Sites, void* Registers,
+                        const bool* Pending, FeatherNativeActivation* A, const void* Constants, uint32_t Pc) {
+            auto Enter = [&] { return Saved(Abi, Sites, Registers, Pending, A, Constants, Pc); };
+            return Pc == Site ? NativeFrameProbe::Run(A, Enter) : Enter();
+        };
+        Test();
+        F.AotEntry = Saved;
+    };
+    TestSiteOperations(Machine, Observe);
+    TestNativeFrames(Machine, Reference, Observe);
     Compare("Loop");
     Check(Entries > 0, "AOT entry never executed");
     Compare("Fib", {Value::Number(10)});

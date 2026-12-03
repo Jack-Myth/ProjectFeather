@@ -1,6 +1,8 @@
 #include "../Backend.hpp"
+#include "../../Codegen/RuntimeAbi.hpp"
 #include "CallingConvention.hpp"
 #include "../../Codegen/Analysis.hpp"
+#include "../../Codegen/BoxedType.hpp"
 #include <asmjit/core/jit_runtime.h>
 #include <bit>
 
@@ -21,24 +23,30 @@ public:
 
 class Emitter {
 public:
-    Emitter(CodeHolder& Code, const FunctionRuntime& Function, const bool* CollectionPending)
-        : A(&Code), Function(Function), Info(*Function.Body), CollectionPending(CollectionPending) {
+    Emitter(CodeHolder& Code, const FunctionRuntime& Function, const Codegen::Analysis& Info, const bool* CollectionPending)
+        : A(&Code), Function(Function), Info(Info), CollectionPending(CollectionPending) {
         for (size_t I = 0; I < Info.Sites.size(); ++I) {
             Entries.push_back(A.new_label());
             Exits.push_back(A.new_label());
+            CallExits.emplace_back();
         }
     }
 
-    void Emit() {
-        // This entry is published only for the actual rooted VM-local target.
-        // The private window already contains exactly SimpleArity arguments.
-        if (Function.SimpleArity != SIZE_MAX &&
-#ifdef FEATHER_TYPE_CONTRACTS
-            Function.Body->ParameterTypes.empty() && Function.Body->ReturnType.empty() &&
-#endif
-            Codegen::ReplayableLeaf(*Function.Body, *Function.Function->GetOwner())) {
-            Leaf = A.new_label();
-            A.bind(Leaf);
+    void Emit(bool Private = false) {
+        Replay = Private;
+        if (Replay) {
+            Entry = A.new_label();
+            Miss = A.new_label();
+            A.bind(Entry);
+            SavesFlag = Info.HasCalls || std::ranges::any_of(Info.Sites, &Codegen::InstructionInfo::LoopHeader);
+            if (SavesFlag) {
+                A.push(rbx);
+                A.mov(rbx, X64::ThirdArgument);
+            }
+            Restart = A.new_label();
+            A.bind(Restart);
+            A.test(X64::State.r32(), X64::State.r32());
+            A.jz(Miss);
             if (!Function.Initialized) {
                 A.mov(rax, VmValue::NullTag);
                 for (unsigned N = Function.Body->ParameterCount; N < Function.RegisterCount; ++N)
@@ -48,9 +56,13 @@ public:
         auto Region = Info.NumericRegions.begin();
         for (Pc = 0; Pc < Entries.size(); ++Pc) {
             A.bind(Entries[Pc]);
+            if (Info.Sites[Pc].Leader) CachedLayout = UINT32_MAX;
 #ifdef FEATHER_TYPE_CONTRACTS
             // The VM validates parameters on every visit to PC zero.
-            if (Pc == 0 && !Function.Body->ParameterTypes.empty()) A.jmp(Cold());
+            if (Pc == 0 && Codegen::NeedsParameterCheck(*Function.Body)) {
+                A.xor_(eax, eax);
+                A.ret();
+            }
 #endif
             if (Region != Info.NumericRegions.end() && Region->Begin == Pc) {
                 EmitNumericRegion(*Region++);
@@ -59,28 +71,107 @@ public:
             if (Info.Sites[Pc].LoopHeader) Poll();
             EmitInstruction(Function.Code[Pc]);
         }
+        if (Replay) {
+            A.bind(Miss);
+            A.mov(rax, Codegen::ReplayMiss);
+            Return();
+            return;
+        }
+        // Interior resumes enter a checked suffix. These entries share tails
+        // and join the main stream as soon as no prefix proof is needed.
+        ScalarResume = true;
+        Transfer = A.new_label();
+        auto Resume = Entries;
+        for (Pc = 0; Pc < Entries.size(); ++Pc)
+            if (Info.Sites[Pc].NeedsPrefix) Resume[Pc] = A.new_label();
+        for (Pc = 0; Pc < Entries.size(); ++Pc) {
+            if (!Info.Sites[Pc].NeedsPrefix) continue;
+            A.bind(Resume[Pc]);
+            EmitInstruction(Function.Code[Pc]);
+            if (Pc + 1 < Entries.size() && !Info.Sites[Pc + 1].NeedsPrefix) A.jmp(Entries[Pc + 1]);
+        }
         for (Pc = 0; Pc < Exits.size(); ++Pc) {
+            const auto& Calls = CallExits[Pc];
+            if (Calls.Script.is_valid()) {
+                A.bind(Calls.Script);
+                A.cmp(dword_ptr(X64::State, offsetof(FeatherNativeActivation, DepthBudget)), 0);
+                A.je(Exits[Pc]);
+                InvokeSite(FeatherCall, Resume);
+            }
+            if (Calls.ArrayAdd.is_valid()) {
+                A.bind(Calls.ArrayAdd);
+                InvokeSite(FeatherArrayAdd, Resume);
+            }
             A.bind(Exits[Pc]);
+            const auto& I = Function.Code[Pc];
+            const auto Operation = Codegen::SiteOperation(I.Code);
+            auto Miss = A.new_label();
+            if (Operation != FeatherSiteCount && Pc + 1 < Entries.size()) {
+                auto String = [&](unsigned N) {
+                    A.mov(rax, Slot(N));
+                    A.shr(rax, 48);
+                    A.cmp(eax, VmValue::StringTag >> 48);
+                    A.jne(Miss);
+                };
+                if (Operation == FeatherConcat) String(I.BC.B);
+                if (Operation != FeatherNewInstance) String(I.BC.C);
+                InvokeSite(Operation, Resume);
+            }
+            A.bind(Miss);
             A.mov(eax, Pc);
             A.ret();
         }
+        A.bind(Transfer);
+        A.mov(eax, FEATHER_NATIVE_TRANSFER);
+        A.ret();
+        Entries = std::move(Resume);
     }
-    Label Leaf;
+    Label Entry;
     std::vector<Label> Entries;
 
 private:
+    bool Replay = false;
+    bool SavesFlag = false;
+    Label Miss, Restart;
+    void Return() {
+        if (SavesFlag) A.pop(rbx);
+        A.ret();
+    }
+    void InvokeSite(FeatherSiteOperation Operation, const std::vector<Label>& Resume) {
+        A.push(X64::State);
+        A.mov(Registers, X64::State);
+        A.mov(X64::State.r32(), Pc);
+        if (X64::ShadowSpace) A.sub(rsp, X64::ShadowSpace);
+        A.call(imm(reinterpret_cast<uintptr_t>(FeatherGetRuntimeAbi()->Sites[Operation])));
+        if (X64::ShadowSpace) A.add(rsp, X64::ShadowSpace);
+        A.pop(X64::State);
+        A.test(rax, rax);
+        A.jz(Transfer);
+        A.mov(Registers, rax);
+        A.jmp(Resume[Pc + 1]);
+    }
+    void LoadCollectFlag(Gp Into) {
+        if (Replay) A.mov(Into, rbx);
+        else A.mov(Into, reinterpret_cast<uintptr_t>(CollectionPending));
+    }
     Assembler A;
     const FunctionRuntime& Function;
-    Codegen::Analysis Info;
+    const Codegen::Analysis& Info;
     const bool* CollectionPending;
+    struct CallTargets { Label Script, ArrayAdd; };
+    std::vector<CallTargets> CallExits;
     std::vector<Label> Exits;
+    Label Transfer;
     uint32_t Pc = 0;
 
     const Codegen::NumericRegion* Active = nullptr;
+    bool ScalarResume = false;
+    uint32_t CachedLayout = UINT32_MAX; // R8 = slot base, XMM5 = shape or floating-point count.
     Label RegionTarget;
     std::vector<std::pair<uint32_t, Label>> Bailouts;
     Label Cold() {
-        if (!Active) return Exits[Pc];
+        if (Replay) return Miss;
+        if (!Active) return CallExits[Pc].Script.is_valid() ? CallExits[Pc].Script : Exits[Pc];
         if (Bailouts.empty() || Bailouts.back().first != Pc)
             Bailouts.emplace_back(Pc, A.new_label());
         return Bailouts.back().second;
@@ -88,7 +179,7 @@ private:
     const Label& Target() const { return Active ? RegionTarget : Entries[Info.Sites[Pc].Target]; }
     static Mem Slot(unsigned N) { return qword_ptr(Registers, static_cast<int>(N * sizeof(VmValue))); }
     void Poll() {
-        A.mov(r11, reinterpret_cast<uintptr_t>(CollectionPending));
+        LoadCollectFlag(r11);
         A.cmp(byte_ptr(r11), 0);
         A.jne(Cold());
     }
@@ -131,6 +222,10 @@ private:
             A.cmp(Slot(N), r10);
             A.jae(Cold());
         }
+        // Numeric instructions preserve the base in R8. If the third
+        // numeric resident borrows XMM5, park its layout key in R9.
+        bool SaveKey = CachedLayout != UINT32_MAX && Region.Residents.size() == 3;
+        if (SaveKey) A.movq(r9, xmm5);
         Active = &Region;
         for (auto& R : Region.Residents) A.movq(Resident(R.Slot), Slot(R.Slot));
         const auto Body = A.new_label(), Taken = A.new_label();
@@ -144,6 +239,7 @@ private:
             EmitInstruction(Function.Code[Pc]);
         }
         Spill();
+        if (SaveKey) A.movq(xmm5, r9);
         A.jmp(Entries[Region.End]);
         if (TargetPc != UINT32_MAX && TargetPc != Region.Begin) {
             A.bind(Taken);
@@ -166,9 +262,11 @@ private:
             return;
         }
         A.mov(rax, Slot(N));
-        A.mov(r10, VmValue::NullTag);
-        A.cmp(rax, r10);
-        A.jae(Cold());
+        if (ScalarResume || !Info.Sites[Pc].KnownNumber(Function.Code[Pc], N)) {
+            A.mov(r10, VmValue::NullTag);
+            A.cmp(rax, r10);
+            A.jae(Cold());
+        }
         A.movq(X, rax);
     }
     void Double(double N, Vec X) {
@@ -181,7 +279,8 @@ private:
         A.jae(Cold());
     }
     void StoreNumber(unsigned N) {
-        if (!Active) {
+        if (!Active && Replay) Canonicalize(xmm0);
+        else if (!Active) {
             // Replay with the original operands for NaN canonicalization.
             A.ucomisd(xmm0, xmm0);
             A.jp(Cold());
@@ -189,6 +288,7 @@ private:
         WriteDouble(N, xmm0);
     }
     void Receiver(unsigned N) {
+        CachedLayout = UINT32_MAX;
         A.mov(r8, Slot(N));
         A.mov(rax, r8);
         A.shr(rax, 48);
@@ -203,37 +303,93 @@ private:
         A.mov(Set ? Address : Slot(N), rax);
     }
 
-    void Field(const Instruction& I) {
-        auto& Cache = Function.ShapeCache;
-        if (Cache.empty()) Cache.resize(Entries.size());
-        auto& Site = Cache[Pc];
-        Receiver(I.BC.B);
-        A.mov(r11, reinterpret_cast<uintptr_t>(&Site));
-        A.mov(r9, qword_ptr(r11, offsetof(FunctionRuntime::ShapeSite, Shape)));
-        A.test(r9, r9);
-        A.jz(Cold());
-        A.cmp(r9, qword_ptr(r8, Layout::Shape));
-        A.jne(Cold());
-        A.cmp(qword_ptr(r8, Layout::Capacity), Layout::InlineCount);
-        A.jne(Cold());
-        A.mov(r9d, dword_ptr(r11, offsetof(FunctionRuntime::ShapeSite, Index)));
-        if (I.Code == Op::SetField) {
-            auto Accepted = A.new_label();
-            const auto Mask = byte_ptr(r11, offsetof(FunctionRuntime::ShapeSite, AcceptedTypes));
-            A.cmp(Mask, UINT8_MAX);
-            A.je(Accepted);
-            Number(I.A, xmm0);
+    // R8 holds the storage base until a different receiver, equality probe
+    // or call needs it. An evicted layout can be reconstructed from the
+    // register without repeating tag checks on the proven path.
+    void ReceiverStorage(const Instruction& I, bool Array, bool NeedShape = true) {
+        const auto& Fact = Info.Sites[Pc];
+        bool Proven = !ScalarResume && Fact.LayoutSource != UINT32_MAX;
+        if (Proven && CachedLayout == Fact.LayoutSource) {
+            if (!Array && NeedShape) A.movq(r9, xmm5);
+            return;
+        }
+        CachedLayout = UINT32_MAX;
+        if (Proven) {
+            A.mov(r8, Slot(I.BC.B));
+            A.mov(r10, VmValue::Payload);
+            A.and_(r8, r10);
+        } else Receiver(I.BC.B);
+        if (Array) {
+            if (!Proven) {
+                A.cmp(byte_ptr(r8, Layout::Indexed), 0);
+                A.je(Cold());
+            }
+            A.cvtsi2sd(xmm5, qword_ptr(r8, Layout::Count));
+            A.mov(r8, qword_ptr(r8, Layout::Data));
+        } else {
+            A.mov(r9, qword_ptr(r8, Layout::Shape));
+            if (!Proven) {
+                A.test(r9, r9);
+                A.jz(Cold());
+            }
+            A.mov(r8, qword_ptr(r8, Layout::Fields));
+        }
+        if (Proven || (!ScalarResume && Fact.KeepLayout)) {
+            if (!Array) A.movq(xmm5, r9);
+            CachedLayout = Proven ? Fact.LayoutSource : Pc;
+        }
+    }
+    void GuardFieldValue(unsigned N) {
+        auto Mask = byte_ptr(r11, offsetof(Codegen::ShapeSite, AcceptedTypes));
+        if (!ScalarResume && (Info.Sites[Pc].NumericOperands & 1)) {
             A.test(Mask, TypeBit(ValueType::Number));
             A.jz(Cold());
-            A.bind(Accepted);
+            return;
         }
-        AccessSlot(qword_ptr(r8, r9, 3, Layout::Inline), I.A, I.Code == Op::SetField);
+        auto Accepted = A.new_label(), NumberCase = A.new_label(), ObjectCase = A.new_label();
+        A.cmp(Mask, UINT8_MAX);
+        A.je(Accepted);
+        A.mov(rax, Slot(N));
+        A.mov(r10, VmValue::NullTag);
+        A.cmp(rax, r10);
+        A.jb(NumberCase);
+        A.jne(ObjectCase);
+        A.test(Mask, TypeBit(ValueType::Null));
+        A.jz(Cold());
+        A.jmp(Accepted);
+        A.bind(ObjectCase);
+        A.mov(r9, rax);
+        A.shr(r9, 48);
+        A.cmp(r9d, VmValue::ScriptTag >> 48);
+        A.jne(Cold());
+        A.mov(r10, VmValue::Payload);
+        A.and_(rax, r10);
+        A.mov(r9, qword_ptr(r11, offsetof(Codegen::ShapeSite, AcceptedShape)));
+        A.test(r9, r9);
+        A.jz(Cold());
+        A.cmp(r9, qword_ptr(rax, Layout::Shape));
+        A.jne(Cold());
+        A.jmp(Accepted);
+        A.bind(NumberCase);
+        A.test(Mask, TypeBit(ValueType::Number));
+        A.jz(Cold());
+        A.bind(Accepted);
+    }
+    void Field(const Instruction& I) {
+        auto Binding = ScalarResume ? UINT32_MAX : Info.Sites[Pc].FieldSource;
+        ReceiverStorage(I, false, Binding == UINT32_MAX);
+        A.mov(r11, reinterpret_cast<uintptr_t>(&Function.Sites.Shapes[Binding == UINT32_MAX ? Pc : Binding]));
+        if (Binding == UINT32_MAX) {
+            A.cmp(r9, qword_ptr(r11, offsetof(Codegen::ShapeSite, Shape)));
+            A.jne(Cold());
+        }
+        if (I.Code == Op::SetField) GuardFieldValue(I.A);
+        A.mov(r9d, dword_ptr(r11, offsetof(Codegen::ShapeSite, Index)));
+        AccessSlot(qword_ptr(r8, r9, 3), I.A, I.Code == Op::SetField);
     }
 
     void Index(const Instruction& I) {
-        Receiver(I.BC.B);
-        A.cmp(byte_ptr(r8, Layout::Indexed), 0);
-        A.je(Cold());
+        ReceiverStorage(I, true);
         Number(I.BC.C, xmm0);
         if (I.Code == Op::GetIndexOffset && I.Flags) {
             Double(std::bit_cast<int8_t>(I.Flags), xmm1);
@@ -242,21 +398,17 @@ private:
         A.xorpd(xmm1, xmm1);
         A.ucomisd(xmm0, xmm1);
         A.jb(Cold()); // Negative or unordered.
-        A.cvtsi2sd(xmm1, qword_ptr(r8, Layout::Count));
-        A.ucomisd(xmm1, xmm0);
+        A.ucomisd(xmm5, xmm0);
         A.jbe(Cold());
         A.cvttsd2si(r9, xmm0);
         A.cvtsi2sd(xmm1, r9);
         A.ucomisd(xmm0, xmm1);
         A.jp(Cold());
         A.jne(Cold());
-        A.mov(r8, qword_ptr(r8, Layout::Data));
         AccessSlot(qword_ptr(r8, r9, 3), I.A, I.Code == Op::SetIndex);
     }
 
     void ResolveMethod(const Instruction& I) {
-        auto& Cache = Function.MethodCache;
-        if (Cache.empty()) Cache.resize(Entries.size());
         Receiver(I.BC.B);
         A.mov(r9, qword_ptr(r8, Layout::Shape));
         auto HasShape = A.new_label();
@@ -264,50 +416,75 @@ private:
         A.jnz(HasShape);
         A.cmp(byte_ptr(r8, Layout::Indexed), 0);
         A.je(Cold());
-        A.mov(r9, reinterpret_cast<uintptr_t>(&FunctionRuntime::Method::ArrayReceiver));
+        A.mov(r9, reinterpret_cast<uintptr_t>(Function.Sites.ArrayReceiver));
         A.bind(HasShape);
-        // First entry is the most recently inserted receiver. The VM probes
-        // the remaining polymorphic entries on a miss.
-        A.mov(r11, reinterpret_cast<uintptr_t>(&Cache[Pc].Entries.front()));
-        A.cmp(r9, qword_ptr(r11, offsetof(FunctionRuntime::MethodEntry, Receiver)));
-        A.jne(Cold());
+        A.mov(r11, reinterpret_cast<uintptr_t>(&Function.Sites.Methods[Pc]));
+        ProbePic(sizeof(Codegen::MethodEntry));
         if (I.A + 1u != I.BC.B) {
             A.mov(rax, Slot(I.BC.B));
             A.mov(Slot(I.A + 1), rax);
         }
-        A.mov(rax, qword_ptr(r11, offsetof(FunctionRuntime::MethodEntry, Target)));
+        A.mov(rax, qword_ptr(r11, offsetof(Codegen::MethodEntry, Target)));
         A.mov(Slot(I.A), rax);
     }
 
-    void CheckType(const Instruction& I) {
-        auto& Cache = Function.ShapeCache;
-        if (Cache.empty()) Cache.resize(Entries.size());
-        auto Mask = PrimitiveTypeMask(Function.Constants[I.Bx].AsString());
-        if (Mask == UINT8_MAX) {
-            A.mov(rax, Slot(I.A));
-            Checked(rax);
-        } else if (Mask == TypeBit(ValueType::Number)) Number(I.A, xmm0);
-        else if (Mask == 0) {
-            Receiver(I.A);
-            A.mov(r11, reinterpret_cast<uintptr_t>(&Cache[Pc].Shape));
-            A.mov(rax, qword_ptr(r11));
-            A.test(rax, rax);
-            A.jz(Cold());
-            A.cmp(rax, qword_ptr(r8, Layout::Shape));
-            A.jne(Cold());
-        } else A.jmp(Cold());
+    // R9 is a non-null key. On a hit R11 points at the matching entry.
+    void ProbePic(int Stride) {
+        auto Hit = A.new_label();
+        for (unsigned N = 0; N < Codegen::PicEntries; ++N) {
+            A.cmp(r9, qword_ptr(r11));
+            if (N + 1 == Codegen::PicEntries) A.jne(Cold());
+            else {
+                A.je(Hit);
+                A.add(r11, Stride);
+            }
+        }
+        A.bind(Hit);
     }
 
-    void GlobalCell() {
-        auto& Cache = Function.GlobalCache;
-        if (Cache.empty()) Cache.resize(Entries.size());
-        A.mov(r11, reinterpret_cast<uintptr_t>(&Cache[Pc]));
-        A.mov(r9, qword_ptr(r11));
+    void CheckType(const Instruction& I) {
+        auto Range = Codegen::PrimitiveRange(Function.Constants[I.Bx].AsString());
+        if (Range.Limit) {
+            A.mov(rax, Slot(I.A));
+            if (Range.First) {
+                A.mov(r10, Range.First);
+                A.sub(rax, r10);
+            }
+            A.mov(r10, Range.Limit - Range.First);
+            A.cmp(rax, r10);
+            A.jae(Cold());
+            return;
+        }
+        Receiver(I.A);
+        A.mov(r9, qword_ptr(r8, Layout::Shape));
         A.test(r9, r9);
         A.jz(Cold());
+        A.mov(r11, reinterpret_cast<uintptr_t>(&Function.Sites.Shapes[Pc].Index));
+        A.mov(eax, dword_ptr(r11));
+        A.cmp(eax, -1);
+        A.je(Cold());
+        A.imul(rax, rax, sizeof(Codegen::LocalCastCache));
+        // The sparse cast table can grow between native entries.
+        A.mov(r11, reinterpret_cast<uintptr_t>(&Function.Sites.Casts));
+        A.mov(r11, qword_ptr(r11));
+        A.add(r11, rax);
+        ProbePic(sizeof(const ObjectShape*));
+    }
+
+    void GlobalCell(Label Failure) {
+        // The VM retains the address of a resolved cell. Rebinding updates
+        // its contents, which the generated code still loads on every read.
+        if (const auto* Cell = Function.Sites.Globals[Pc]) {
+            A.mov(r9, reinterpret_cast<uintptr_t>(Cell));
+            return;
+        }
+        A.mov(r11, reinterpret_cast<uintptr_t>(&Function.Sites.Globals[Pc]));
+        A.mov(r9, qword_ptr(r11));
+        A.test(r9, r9);
+        A.jz(Failure);
     }
     void Global(const Instruction& I) {
-        GlobalCell();
+        GlobalCell(Cold());
         if (I.Code == Op::SetGlobal) {
             // Native namespaces may have to (re)bind imported classes/enums.
             A.mov(r10, VmValue::NativeTag);
@@ -318,52 +495,117 @@ private:
     }
 
     // RAX is the boxed callable, R9 is the effective arity.
-    void GuardLeafTarget() {
-        // A full VM stack must take its normal tail-transfer or overflow path.
-        A.cmp(qword_ptr(X64::State, offsetof(Activation, FrameDepth)), FrameStack::Limit);
-        A.jae(Cold());
+    void GuardReplayTarget() {
         // Reading through the current callable guards identity even after rebinding.
         A.mov(r10, rax);
         A.shr(r10, 48);
         A.cmp(r10d, VmValue::NativeTag >> 48);
-        A.jne(Cold());
+        A.jne(Replay ? Miss : Exits[Pc]);
         A.mov(r10, VmValue::Payload);
         A.and_(rax, r10);
         A.mov(rax, qword_ptr(rax, offsetof(VmNativeBox, Script)));
         A.test(rax, rax);
-        A.jz(Cold());
-        A.cmp(r9, qword_ptr(rax, offsetof(FunctionRuntime, SimpleArity)));
-        A.jne(Cold());
-        A.mov(r11, qword_ptr(rax, offsetof(FunctionRuntime, LeafEntry)));
+        if (!Replay && Function.Code[Pc].Code == Op::CallMethod && Function.Code[Pc].BC.C == 1) {
+            auto& Add = CallExits[Pc].ArrayAdd;
+            if (!Add.is_valid()) Add = A.new_label();
+            A.jz(Add);
+        } else A.jz(Replay ? Miss : Exits[Pc]);
+        A.cmp(r9d, dword_ptr(rax, offsetof(FunctionRuntime, Sites) + offsetof(Codegen::SiteView, Arity)));
+        A.jne(Replay ? Miss : Exits[Pc]);
+        A.mov(r11, qword_ptr(rax, Replay ? offsetof(FunctionRuntime, Pure) : offsetof(FunctionRuntime, Replay)));
         A.test(r11, r11);
         A.jz(Cold());
     }
 
-    void LeafCall(const Instruction& I, bool Resolved = false) {
+    void ClearCallWindow(unsigned Base) {
+        if (Function.Initialized) return;
+        A.mov(r10, VmValue::NullTag);
+        if (Function.RegisterCount - Base <= 64) {
+            for (unsigned N = Base; N < Function.RegisterCount; ++N) A.mov(Slot(N), r10);
+        } else {
+            auto Loop = A.new_label();
+            A.mov(r8d, Base);
+            A.bind(Loop);
+            A.mov(qword_ptr(Registers, r8, 3), r10);
+            A.inc(r8d);
+            A.cmp(r8d, Function.RegisterCount);
+            A.jb(Loop);
+        }
+    }
+
+    const FunctionRuntime* KnownReplayTarget(const Instruction& I) const {
+        const bool Method = I.Code == Op::CallMethod;
+        VmValue Hint;
+        if (Method) {
+            if (!Pc || Function.Code[Pc - 1].Code != Op::ResolveMethod ||
+                Function.Code[Pc - 1].A != I.BC.B) return nullptr;
+            for (const auto& E : Function.Sites.Methods[Pc - 1].Entries) {
+                if (!E.Receiver) break;
+                if (!Hint.IsNull() && E.Target.Bits != Hint.Bits) return nullptr;
+                Hint = E.Target;
+            }
+        } else {
+            const auto& Name = Info.CallName(*Function.Function->GetOwner(), Pc);
+            if (Name.empty()) return nullptr;
+            if (Replay && Name == Function.Body->DebugName && Function.Body->ParameterCount == I.BC.C &&
+                !Function.Sites.Self.IsNull()) return &Function;
+            if (!Function.Globals) return nullptr;
+            auto It = Function.Globals->find(Name);
+            if (It != Function.Globals->end()) Hint = It->second;
+        }
+        if (!Hint.IsNativeObject() || Hint.IsRaised()) return nullptr;
+        auto* Callee = Hint.NativeBox()->Script;
+        if (!Callee || !Callee->Rooted || Callee->Body->ParameterCount != I.BC.C + unsigned(Method) ||
+            Callee->RegisterCount > Codegen::LeafRegisterLimit) return nullptr;
+        return Callee;
+    }
+
+    // A rooted target may warm after its caller. Its live entry slot also
+    // guards eligibility (in particular, purity for a nested call).
+    void LoadKnownEntry(const FunctionRuntime& Callee) {
+        const auto& Slot = Replay ? Callee.Pure : Callee.Replay;
+        A.mov(r11, reinterpret_cast<uintptr_t>(&Slot));
+        A.mov(r11, qword_ptr(r11));
+        A.test(r11, r11);
+        A.jz(Cold());
+    }
+
+    // RAX holds the live callable. A hint can select a direct entry only
+    // after its boxed identity matches. Misses always precede visible effects.
+    void ReplayCall(const Instruction& I, bool Resolved = false) {
+        CachedLayout = UINT32_MAX;
+        if (!Replay && Pc + 1 < Entries.size() && !CallExits[Pc].Script.is_valid()) CallExits[Pc].Script = A.new_label();
         const bool Method = I.Code == Op::CallMethod, Global = I.Code == Op::CallGlobal;
         const unsigned Base = Global ? I.A : I.BC.B;
-        if (I.BC.C > Codegen::LeafRegisterLimit || (!Function.Initialized && Function.RegisterCount - Base > 64)) {
+        if (I.BC.C > Codegen::LeafRegisterLimit) {
             if (Resolved) A.bind(Entries[Pc]);
             A.jmp(Cold());
             return;
         }
-        auto GuardTarget = A.new_label();
+        if (Replay && (I.Flags & Instruction::Tail)) Poll();
+        auto Known = KnownReplayTarget(I);
+        auto GuardTarget = A.new_label(), Done = A.new_label();
         if (Resolved) {
-            A.xor_(r8d, r8d);
-            A.mov(r9d, I.BC.C + 1);
-            A.jmp(GuardTarget);
-            // An independent resume may carry a callable field from a cold lookup.
+            if (Known) {
+                // A monomorphic PIC hit has already selected a method and self.
+                // A new receiver or independent resume uses the generic probe.
+                A.mov(r10, Known->Sites.Self.Bits);
+                A.cmp(rax, r10);
+                A.jne(Entries[Pc]);
+                InvokeReplay(I, Base, Known, false);
+                A.jmp(Done);
+            } else {
+                A.xor_(r8d, r8d);
+                A.mov(r9d, I.BC.C + 1);
+                A.jmp(GuardTarget);
+            }
             A.bind(Entries[Pc]);
         }
         if (Global) {
-            GlobalCell();
+            GlobalCell(Cold());
             A.mov(rax, qword_ptr(r9));
         } else A.mov(rax, Slot(Base));
         A.mov(r9d, I.BC.C + unsigned(Method));
-
-        // Keep explicit arguments at fixed offsets. A method prepends self,
-        // whereas a callable field starts its private window one word later.
-        constexpr int Window = X64::ShadowSpace;
         if (Method) {
             A.mov(r10, VmValue::NullTag);
             A.cmp(rax, r10);
@@ -371,59 +613,129 @@ private:
             A.sete(r8b);
             A.movzx(r8d, r8b);
             A.sub(r9d, r8d);
+            Known = nullptr;
         }
         A.bind(GuardTarget);
-        GuardLeafTarget();
+        if (Known) {
+            A.mov(r10, Known->Sites.Self.Bits);
+            A.cmp(rax, r10);
+            A.jne(Cold());
+        } else GuardReplayTarget();
+        InvokeReplay(I, Base, Known, Method);
+        A.bind(Done);
+    }
 
-        constexpr int Saved = Window + (Codegen::LeafRegisterLimit + 1) * sizeof(VmValue);
-        constexpr int FrameSize = Saved + 16; // entry RSP is 8 mod 16
-        static_assert(FrameSize % 16 == 8);
+    void InvokeReplay(const Instruction& I, unsigned Base, const FunctionRuntime* Known, bool MaybeField) {
+        const bool Self = Replay && Known == &Function;
+        const auto Direct = Known ? (Replay ? Known->Pure : Known->Replay) : nullptr;
+        if (Known && !Self && !Direct) LoadKnownEntry(*Known);
+        constexpr int Window = X64::ShadowSpace;
+        const unsigned First = Base + unsigned(I.Code != Op::CallGlobal);
+        if (Self && (I.Flags & Instruction::Tail)) {
+            // Arguments slide down in the same private window. Re-enter the
+            // budget guard even when the interpreter cannot reuse its frame.
+            for (unsigned N = 0; N < I.BC.C; ++N) {
+                A.mov(rax, Slot(First + N));
+                A.mov(Slot(N), rax);
+            }
+            A.dec(X64::State.r32());
+            A.jmp(Restart);
+            return;
+        }
+
+        const int Slots = Known ? Known->RegisterCount : Codegen::LeafRegisterLimit + 1;
+        const int Bytes = Window + Slots * sizeof(VmValue);
+        const int Alignment = SavesFlag ? 0 : 8;
+        const int FrameSize = ((Bytes + 15 - Alignment) & ~15) + Alignment;
+        A.push(Registers);
+        A.push(X64::State);
         A.sub(rsp, FrameSize);
-        A.mov(qword_ptr(rsp, Saved), Registers);
-        A.mov(qword_ptr(rsp, Saved + 8), X64::State);
-        if (Method) {
-            A.mov(rax, Slot(Base + 1));
-            A.mov(qword_ptr(rsp, Window), rax);
-        }
-        const unsigned First = Base + unsigned(!Global) + unsigned(Method);
-        for (unsigned N = 0; N < I.BC.C; ++N) {
+        const unsigned Count = I.BC.C + unsigned(I.Code == Op::CallMethod);
+        for (unsigned N = 0; N < Count; ++N) {
             A.mov(rax, Slot(First + N));
-            A.mov(qword_ptr(rsp, Window + 8 * (N + unsigned(Method))), rax);
+            A.mov(qword_ptr(rsp, Window + 8 * N), rax);
         }
-        if (Method) A.lea(Registers, ptr(rsp, r8, 3, Window));
+        if (MaybeField) A.lea(Registers, ptr(rsp, r8, 3, Window));
         else A.lea(Registers, ptr(rsp, Window));
-        // No helper, allocation or poll can observe the private window. A cold
-        // callee exit discards it and replays the original call with its roots.
-        A.call(r11);
-        A.mov(Registers, qword_ptr(rsp, Saved));
-        A.mov(X64::State, qword_ptr(rsp, Saved + 8));
+        if (Replay) A.dec(X64::State.r32());
+        else A.mov(X64::State.r32(), dword_ptr(X64::State, offsetof(FeatherNativeActivation, DepthBudget)));
+        LoadCollectFlag(X64::ThirdArgument);
+        if (Self) A.call(Entry);
+        else if (Direct) A.call(imm(reinterpret_cast<uintptr_t>(Direct)));
+        else A.call(r11);
         A.add(rsp, FrameSize);
-        A.test(eax, eax);
-        A.jns(Cold());
-        if (!Function.Initialized) {
-            A.mov(rax, VmValue::NullTag);
-            for (unsigned N = Base; N < Function.RegisterCount; ++N) A.mov(Slot(N), rax);
-        }
-        if (!(I.Flags & Instruction::Discard)) {
-            A.mov(rax, qword_ptr(X64::State, offsetof(Activation, Result)));
-            A.mov(Slot(I.A), rax);
-        }
+        A.pop(X64::State);
+        A.pop(Registers);
+        A.cmp(rax, imm(Codegen::ReplayMiss));
+        A.je(Cold());
+        ClearCallWindow(Base);
+        if (!(I.Flags & Instruction::Discard)) A.mov(Slot(I.A), rax);
+    }
+
+    // Numeric pairs use IEEE equality. With a null or boolean operand, boxed
+    // identity is sufficient even if the other operand is a heap reference.
+    void Equality(unsigned Left, unsigned Right, unsigned Release) {
+        CachedLayout = UINT32_MAX;
+        auto Tagged = A.new_label(), Immediate = A.new_label(), Done = A.new_label();
+        A.mov(r8, Slot(Left));
+        A.mov(r9, Slot(Right));
+        A.mov(r10, VmValue::NullTag);
+        A.cmp(r8, r10);
+        A.jae(Tagged);
+        A.cmp(r9, r10);
+        A.jae(Tagged);
+        A.movq(xmm0, r8);
+        A.movq(xmm1, r9);
+        A.ucomisd(xmm0, xmm1);
+        A.sete(al);
+        A.setnp(r10b);
+        A.and_(al, r10b);
+        A.jmp(Done);
+
+        A.bind(Tagged);
+        Checked(r8);
+        Checked(r9);
+        A.mov(r10, VmValue::NullTag);
+        A.mov(r11, VmValue::ByteTag - VmValue::NullTag);
+        A.mov(rax, r8);
+        A.sub(rax, r10);
+        A.cmp(rax, r11);
+        A.jb(Immediate);
+        A.mov(rax, r9);
+        A.sub(rax, r10);
+        A.cmp(rax, r11);
+        A.jae(Cold());
+        A.bind(Immediate);
+        A.cmp(r8, r9);
+        A.sete(al);
+        if (Release & Instruction::ReleaseA) ReleaseReference(Left, r8);
+        if (Release & Instruction::ReleaseB) ReleaseReference(Right, r9);
+        A.bind(Done);
+    }
+    void ReleaseReference(unsigned SlotIndex, Gp Bits) {
+        auto Keep = A.new_label();
+        A.mov(r11, VmValue::ScriptTag);
+        A.cmp(Bits, r11);
+        A.jb(Keep);
+        A.mov(r11, VmValue::NullTag);
+        A.mov(Slot(SlotIndex), r11);
+        A.bind(Keep);
     }
 
     void Compare(const Instruction& I, bool Branch) {
-        const bool Equal = I.Code == Op::Equal || I.Code == Op::NotEqual ||
-            I.Code == Op::BranchEqual || I.Code == Op::BranchNotEqual;
-        Number(Branch ? I.A : I.BC.B, xmm0);
-        if (I.Code == Op::BranchLessConst) Double(Function.Constants[I.BC.B].NumericValue(), xmm1);
-        else Number(Branch ? I.BC.B : I.BC.C, xmm1);
-        A.ucomisd(xmm1, xmm0);
-        if (Equal) {
-            A.sete(al);
-            A.setnp(r9b);
-            A.and_(al, r9b);
+        unsigned Left = Branch ? I.A : I.BC.B, Right = Branch ? I.BC.B : I.BC.C;
+        if (I.Code == Op::Equal || I.Code == Op::NotEqual ||
+            I.Code == Op::BranchEqual || I.Code == Op::BranchNotEqual) {
+            Equality(Left, Right, Branch ? I.Flags : 0);
             if (I.Code == Op::NotEqual || I.Code == Op::BranchNotEqual) A.xor_(al, 1);
-        } else if (I.Code == Op::LessEqual) A.setae(al);
-        else A.seta(al);
+        } else {
+            Number(Left, xmm0);
+            if (I.Code == Op::BranchLessConst) Double(Function.Constants[I.BC.B].NumericValue(), xmm1);
+            else Number(Right, xmm1);
+            A.ucomisd(xmm1, xmm0);
+            if (I.Code == Op::LessEqual) A.setae(al);
+            else A.seta(al);
+        }
         if (Branch) {
             A.test(al, al);
             if (I.Flags & Instruction::Invert) A.jz(Target());
@@ -464,7 +776,7 @@ private:
         // Keep the induction variable in XMM0 until fallthrough or a GC poll.
         if (Info.Sites[Pc].Target == Pc) {
             auto Loop = A.new_label(), Done = A.new_label();
-            A.mov(r11, reinterpret_cast<uintptr_t>(CollectionPending));
+            LoadCollectFlag(r11);
             A.bind(Loop);
             A.addsd(xmm0, xmm1);
             A.ucomisd(xmm2, xmm0);
@@ -546,13 +858,12 @@ private:
             break;
         }
         case Op::Return: case Op::ReturnNull:
-            if (I.Code == Op::Return) {
+            if (!Replay) A.mov(eax, Pc);
+            else if (I.Code == Op::Return) {
                 A.mov(rax, Slot(I.A));
                 Checked(rax);
             } else A.mov(rax, VmValue::NullTag);
-            A.mov(qword_ptr(X64::State, offsetof(Activation, Result)), rax);
-            A.mov(eax, Pc | NativeReturn);
-            A.ret();
+            Return();
             break;
         case Op::ResolveMethod:
             ResolveMethod(I);
@@ -561,10 +872,10 @@ private:
                 // The method IC hit left a non-null callable in RAX. Its pair
                 // is already materialized, so a miss resumes at the call PC.
                 ++Pc;
-                LeafCall(Function.Code[Pc], true);
+                ReplayCall(Function.Code[Pc], true);
             }
             break;
-        case Op::Call: case Op::CallGlobal: case Op::CallMethod: LeafCall(I); break;
+        case Op::Call: case Op::CallGlobal: case Op::CallMethod: ReplayCall(I); break;
         case Op::CheckType: CheckType(I); break;
         case Op::GetField: case Op::SetField: Field(I); break;
         case Op::GetGlobal: case Op::SetGlobal: Global(I); break;
@@ -584,18 +895,29 @@ struct X64Function final : NativeFunction {
 class X64Backend final : public Backend {
 public:
     std::unique_ptr<NativeFunction> Compile(const FunctionRuntime& Function, const bool* CollectionPending, size_t Budget) override {
+        Function.BindNativeSites();
         CodeHolder Code;
         if (Code.init(Runtime.environment()) != Error::kOk) return {};
         EmitErrors Errors;
         Code.set_error_handler(&Errors);
-        Emitter Generate(Code, Function, CollectionPending);
+        Codegen::Analysis Info(*Function.Body, *Function.Function->GetOwner());
+        Emitter Generate(Code, Function, Info, CollectionPending);
         Generate.Emit();
+        const auto Kind = Function.Rooted ? Codegen::ClassifyReplay(*Function.Body, *Function.Function->GetOwner())
+                                          : Codegen::ReplayKind::None;
+        Label Replay;
+        if (Kind != Codegen::ReplayKind::None) {
+            Emitter Private(Code, Function, Info, CollectionPending);
+            Private.Emit(true);
+            Replay = Private.Entry;
+        }
         if (Errors.Failed || Code.code_size() > Budget) return {};
         auto Result = std::make_unique<X64Function>(Runtime);
         Result->Entries.reserve(Generate.Entries.size());
         if (Runtime.add(&Result->Base, &Code) != Error::kOk) return {};
-        if (Generate.Leaf.is_valid())
-            Result->Leaf = reinterpret_cast<NativeEntry>(Result->Base + Code.label_offset_from_base(Generate.Leaf));
+        if (Replay.is_valid())
+            Result->Replay = reinterpret_cast<ReplayEntry>(Result->Base + Code.label_offset_from_base(Replay));
+        Result->Pure = Kind == Codegen::ReplayKind::Pure;
         Result->Bytes = Code.code_size();
         for (auto Entry : Generate.Entries)
             Result->Entries.push_back(reinterpret_cast<NativeEntry>(Result->Base + Code.label_offset_from_base(Entry)));

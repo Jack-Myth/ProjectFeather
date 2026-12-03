@@ -1,27 +1,18 @@
 #pragma once
 #include "../Codegen/RuntimeAbi.hpp"
 
+namespace Feather::Codegen { struct SiteView; }
+
 // Fixed-width C ABI. The loader owns the mapped image for every live binding.
-struct FeatherAotSites {
-    const void* Entry;
-    const void* Globals;
-    const void* Fields;
-    const void* Methods;
-    const void* ArrayReceiver;
-};
-struct FeatherFieldSite {
-    const void* Shape;
-    uint32_t Slot;
-    uint8_t Types;
-};
-struct FeatherMethodEntry { const void* Shape; uint64_t Target; };
-using FeatherAotEntry = uint32_t (*)(const FeatherRuntimeAbi*, FeatherFrame*, void* Registers,
-                                    const void* Constants, const bool* CollectionPending, uint32_t Pc,
-                                    uint32_t Depth, const FeatherAotSites*);
+using FeatherAotEntry = uint32_t (*)(const FeatherRuntimeAbi*, const Feather::Codegen::SiteView*, void* Registers,
+                                    const bool* CollectFlag, FeatherNativeActivation* Activation, const void* Constants, uint32_t Pc);
+using FeatherAotReplay = uint64_t (*)(const FeatherRuntimeAbi*, const Feather::Codegen::SiteView*, void* Arguments,
+                                      const bool* CollectionPending, uint32_t DepthBudget);
 struct FeatherAotFunction {
     uint32_t Constant;
     uint32_t Instructions;
     FeatherAotEntry Entry;
+    FeatherAotReplay Replay;
 };
 struct FeatherAotModule {
     const char* Path;
@@ -37,6 +28,6 @@ struct FeatherAotBundle {
 };
 namespace Feather::Aot {
 inline constexpr uint32_t Magic = 0x31434e46;
-inline constexpr uint32_t FormatVersion = 1;
+inline constexpr uint32_t FormatVersion = 6;
 inline constexpr uint32_t WindowsX64 = 1;
 }

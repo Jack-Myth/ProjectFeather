@@ -199,7 +199,7 @@ test('cli-delegate-bytecode', FeatherVmCli, args : [DelegateTestBytecode], depen
 
 if JitEnabled
   JitTests = executable('jit-tests', 'Jit.cpp', dependencies : FeatherDependency)
-  test('jit-equivalence', JitTests)
+  test('jit-equivalence', JitTests, args : files('fixtures/aot.fe'))
   test('jit-workers-eager', FeatherVmCli, args : ['--jit=eager', ThreadArtifacts[0]],
     depends : ThreadArtifacts + [ThreadsNativeModule, StdioNativeModule])
   foreach Mode : ['off', 'auto', 'eager']

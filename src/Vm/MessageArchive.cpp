@@ -25,7 +25,7 @@ public:
         for (std::size_t I = 0; I < Objects.size(); ++I) {
             if (!Objects[I].IsScriptObject()) continue;
             const auto* Object = Objects[I].AsScriptObject();
-            for (const auto& Data : Object->Slots) Track(Source, Vm::ExportValue(Data));
+            for (const auto& Data : Object->Slots.Values()) Track(Source, Vm::ExportValue(Data));
             if (Object->Members)
                 for (const auto& [_, Data] : *Object->Members) Track(Source, Vm::ExportValue(Data));
             if (Object->Elements) for (auto Element : *Object->Elements) Track(Source, Vm::ExportValue(Element));
@@ -49,7 +49,7 @@ public:
                 for (const auto& [Key, Slot] : Object->Shape->FieldSlots) {
                     WriteValue(Source, Key.Type == ValueType::String ? Value::String(Key.Text)
                                                                    : Value::Number(Key.Number));
-                    WriteValue(Source, Vm::ExportValue(Object->Slots[Slot]));
+                    WriteValue(Source, Vm::ExportValue(Object->Slots.Data[Slot]));
                 }
             } else {
                 WriteCount(Object->Members->size());

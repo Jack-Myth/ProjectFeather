@@ -1,10 +1,14 @@
 #include "LlvmEmitter.hpp"
 #include "Format.hpp"
 #include "../Codegen/Analysis.hpp"
-#include "../Vm/VmValue.hpp"
+#include "../Codegen/Sites.hpp"
+#include "../Codegen/BoxedType.hpp"
 #include "Linker.hpp"
+#include <bit>
+#include <map>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/IRBuilder.h>
+#include <llvm/IR/MDBuilder.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/Target/TargetMachine.h>
@@ -17,44 +21,86 @@ using Block = llvm::BasicBlock;
 using C = llvm::Constant;
 constexpr auto Internal = llvm::GlobalValue::InternalLinkage;
 
+llvm::FunctionType* ReplaySignature(IR& B) {
+    auto P = B.getPtrTy();
+    return llvm::FunctionType::get(B.getInt64Ty(), {P, P, P, P, B.getInt32Ty()}, false);
+}
+
 struct NativeBody {
     const Script& Unit;
     const FunctionPrototype& Body;
     llvm::Function* Entry;
+    llvm::Function* Replay;
+    Codegen::ReplayKind Kind;
+    uint32_t BindingIndex;
 };
 
-using LeafFunctions = std::unordered_map<std::string, std::vector<const NativeBody*>>;
+using ReplayFunctions = std::unordered_map<std::string, std::vector<const NativeBody*>>;
 
 class FunctionEmitter {
 public:
-    FunctionEmitter(const NativeBody& F, const LeafFunctions& Functions)
-        : F(F), Functions(Functions), Info(F.Body), B(F.Entry->getContext()) {}
+    FunctionEmitter(const NativeBody& F, const ReplayFunctions& Functions, const Codegen::Analysis& Info, bool Private)
+        : F(F), Functions(Functions), Replay(Private), Entry(Private ? F.Replay : F.Entry),
+          Info(Info), B(Entry->getContext()) {}
     void Emit() {
+        if (!Replay && (Info.HasCalls || Info.HasSiteOperations)) EmitFrameDriver();
+        // The driver owns relocation and host calls. A native region borrows
+        // a disjoint window (the argument buffer for private replay).
+        Entry->addParamAttr(1, llvm::Attribute::NoAlias);
+        Entry->addParamAttr(1, llvm::Attribute::ReadOnly);
+        Entry->addParamAttr(2, llvm::Attribute::NoAlias);
+        if (!Replay) {
+            Entry->addParamAttr(5, llvm::Attribute::NoAlias);
+            Entry->addParamAttr(5, llvm::Attribute::ReadOnly);
+        }
+        llvm::MDBuilder MD(B.getContext());
+        auto Root = MD.createTBAARoot("Feather native storage");
+        auto Tag = [&](const char* Name) {
+            auto Type = MD.createTBAAScalarTypeNode(Name, Root);
+            return MD.createTBAAStructTagNode(Type, Type, 0);
+        };
+        MetadataTag = Tag("layout and site metadata");
+        ValueTag = Tag("boxed value cells");
+        Layouts.resize(Info.Sites.size());
         auto Start = NewBlock();
         B.SetInsertPoint(Start);
         // Private scalar locations give mem2reg a single definition chain per slot.
         // Every entry PC imports the current VM window. Double-typed allocas
         // preserve all boxed bits through bitcasts and give loop PHIs an FP type.
         Locals.resize(F.Body.MaxRegisters);
-        for (auto N : Info.HotRegisters) {
-            Locals[N] = B.CreateAlloca(B.getDoubleTy());
-            Write(N, B.CreateLoad(B.getInt64Ty(), Address(F.Entry->getArg(2), N)));
-        }
-        auto Invalid = NewBlock();
-        llvm::IRBuilder<>(Invalid).CreateUnreachable();
-        auto Switch = B.CreateSwitch(F.Entry->getArg(5), Invalid, static_cast<unsigned>(Info.Sites.size()));
         for (size_t N = 0; N < Info.Sites.size(); ++N) Blocks.push_back(NewBlock());
-        auto ResumeCold = NewBlock();
-        llvm::IRBuilder<>(ResumeCold).CreateRet(F.Entry->getArg(5));
+        llvm::SwitchInst* Switch = nullptr;
+        if (Replay) {
+            if (!Info.HasCalls && F.Body.Code.size() <= 32) Entry->addFnAttr(llvm::Attribute::AlwaysInline);
+            for (unsigned N = 0; N < Locals.size(); ++N) {
+                Locals[N] = B.CreateAlloca(B.getDoubleTy());
+                V* Initial = B.getInt64(VmValue::NullTag);
+                if (N < F.Body.ParameterCount) Initial = B.CreateLoad(B.getInt64Ty(), Address(Window(), N));
+                Write(N, Initial);
+            }
+            Guard(B.CreateIsNotNull(Budget()));
+            B.CreateBr(Blocks.front());
+        } else {
+            for (auto N : Info.HotRegisters) {
+                Locals[N] = B.CreateAlloca(B.getDoubleTy());
+                Write(N, B.CreateLoad(B.getInt64Ty(), Address(Window(), N)));
+            }
+            auto Invalid = NewBlock();
+            llvm::IRBuilder<>(Invalid).CreateUnreachable();
+            Switch = B.CreateSwitch(Entry->getArg(6), Invalid, static_cast<unsigned>(Info.Sites.size()));
+        }
+        std::vector<Block*> Resumes(Blocks.size());
         auto Region = Info.NumericRegions.begin();
         for (Pc = 0; Pc < Blocks.size(); ++Pc) {
             B.SetInsertPoint(Blocks[Pc]);
             Cold = nullptr;
             if (Region != Info.NumericRegions.end() && Pc == Region->End) ++Region;
             const bool Inside = Region != Info.NumericRegions.end() && Region->Begin <= Pc;
-            // Only entry through the header establishes the numeric guards. A mid-region entry
-            // returns its unexecuted PC with the original window intact.
-            Switch->addCase(B.getInt32(Pc), Inside && Pc != Region->Begin ? ResumeCold : Blocks[Pc]);
+            // Direct resumes lack both prefix proofs and numeric-region entry guards.
+            if (Switch) {
+                if (Info.Sites[Pc].NeedsPrefix || (Inside && Pc != Region->Begin)) Resumes[Pc] = NewBlock();
+                Switch->addCase(B.getInt32(Pc), Resumes[Pc] ? Resumes[Pc] : Blocks[Pc]);
+            }
             Active = nullptr;
             if (Inside && Pc == Region->Begin) {
                 for (auto N : Region->Inputs)
@@ -66,7 +112,7 @@ public:
             }
             if (Inside) Active = &*Region;
             if (Info.Sites[Pc].LoopHeader) {
-                auto Poll = B.CreateLoad(B.getInt8Ty(), F.Entry->getArg(4), true);
+                auto Poll = B.CreateLoad(B.getInt8Ty(), CollectFlag(), true);
                 Guard(B.CreateICmpEQ(Poll, B.getInt8(0)));
             }
             BranchTarget = nullptr;
@@ -79,20 +125,51 @@ public:
                 else B.CreateUnreachable();
             }
         }
+        // Independently resumed PCs have no dominating receiver or tag proof.
+        // Share their checked suffixes and rejoin the hot path at the first
+        // independent instruction.
+        ScalarResume = true;
+        Active = nullptr;
+        for (Pc = 0; Pc < Resumes.size(); ++Pc) {
+            if (!Resumes[Pc]) continue;
+            B.SetInsertPoint(Resumes[Pc]);
+            Cold = nullptr;
+            if (Info.Sites[Pc].Target != UINT32_MAX) BranchTarget = Blocks[Info.Sites[Pc].Target];
+            EmitSite(F.Body.Code[Pc]);
+            if (!B.GetInsertBlock()->getTerminator()) {
+                const auto Next = Pc + 1;
+                B.CreateBr(Resumes[Next] ? Resumes[Next] : Blocks[Next]);
+            }
+        }
+        if (!Replay && (Info.HasCalls || Info.HasSiteOperations) && !Entry->hasFnAttribute(llvm::Attribute::NoInline))
+            Entry->addFnAttr(llvm::Attribute::AlwaysInline);
     }
 private:
     const NativeBody& F;
-    const LeafFunctions& Functions;
-    Codegen::Analysis Info;
+    const ReplayFunctions& Functions;
+    bool Replay;
+    bool ScalarResume = false;
+    llvm::Function* Entry;
+    V* Outgoing = nullptr;
+    V* Abi() const { return Entry->getArg(0); }
+    V* Sites() const { return Entry->getArg(1); }
+    V* Window() const { return Entry->getArg(2); }
+    V* CollectFlag() const { return Entry->getArg(3); }
+    // Replay entries and framed regions both receive the scalar depth budget.
+    V* Budget() const { return Entry->getArg(4); }
+    const Codegen::Analysis& Info;
     IR B;
     std::vector<Block*> Blocks;
     std::vector<V*> Locals;
+    struct Storage { V* Data; V* Key; }; // Field base and shape, or array base and count.
+    std::vector<Storage> Layouts;
+    llvm::MDNode *MetadataTag = nullptr, *ValueTag = nullptr;
     const Codegen::NumericRegion* Active = nullptr;
     Block* LoopBody = nullptr;
     Block* BranchTarget = nullptr;
     Block* Cold = nullptr;
     uint32_t Pc = 0;
-    Block* NewBlock() { return Block::Create(B.getContext(), {}, F.Entry); }
+    Block* NewBlock() { return Block::Create(B.getContext(), {}, Entry); }
     Block* Exit() {
         if (!Cold) {
             Cold = NewBlock();
@@ -102,39 +179,133 @@ private:
         }
         return Cold;
     }
-    void ReturnPc() {
-        // The interpreter may observe any initialized slot at this exact PC.
+    // Equal publication masks share one cold epilogue; mem2reg supplies
+    // incoming scalar values and only the returned PC needs an explicit PHI.
+    std::map<uint32_t, llvm::PHINode*> Publications;
+    void Publish(uint32_t ExitCode) {
         BoxResidents();
-        for (auto N : Info.HotRegisters)
-            B.CreateStore(Read(N), Address(F.Entry->getArg(2), N));
-        B.CreateRet(B.getInt32(Pc));
+        auto Mask = Info.Sites[Pc].DirtyIn;
+        if (!Mask) { B.CreateRet(B.getInt32(ExitCode)); return; }
+        auto& Site = Publications[Mask];
+        if (!Site) {
+            IR::InsertPointGuard Restore(B);
+            B.SetInsertPoint(NewBlock());
+            Site = B.CreatePHI(B.getInt32Ty(), 2);
+            while (Mask) {
+                auto N = Info.HotRegisters[std::countr_zero(Mask)];
+                B.CreateStore(Read(N), Address(Window(), N));
+                Mask &= Mask - 1;
+            }
+            B.CreateRet(Site);
+        }
+        Site->addIncoming(B.getInt32(ExitCode), B.GetInsertBlock());
+        B.CreateBr(Site->getParent());
     }
-    void Guard(V* Ok) {
+    void ReturnPc() {
+        if (Replay) { B.CreateRet(B.getInt64(Codegen::ReplayMiss)); return; }
+        const auto& I = F.Body.Code[Pc];
+        const auto Operation = Codegen::SiteOperation(I.Code);
+        if (Operation == FeatherNewInstance) { RequestSite(Operation); return; }
+        if (Operation != FeatherSiteCount) {
+            auto String = [&](unsigned N) {
+                return B.CreateICmpEQ(B.CreateLShr(Read(N), 48), B.getInt64(VmValue::StringTag >> 48));
+            };
+            V* Match = String(I.BC.C);
+            if (Operation == FeatherConcat) Match = B.CreateAnd(Match, String(I.BC.B));
+            auto Miss = NewBlock();
+            B.CreateCondBr(Match, SiteBlock(Operation), Miss);
+            B.SetInsertPoint(Miss);
+        }
+        Publish(Pc);
+    }
+    static constexpr uint32_t SiteExit = 1u << 31;
+
+    // Keep the region's alias contract local to one invocation. The driver
+    // owns the activation across frame growth, GC and the next region entry.
+    void EmitFrameDriver() {
+        auto Driver = Entry;
+        auto P = B.getPtrTy();
+        auto U32 = B.getInt32Ty();
+        auto Signature = llvm::FunctionType::get(U32, {P,P,P,P,U32,P,U32,P}, false);
+        Entry = llvm::Function::Create(Signature, Internal, Driver->getName() + ".region", Driver->getParent());
+        auto BlockInDriver = [&] { return Block::Create(B.getContext(), {}, Driver); };
+        auto Start = BlockInDriver(), Run = BlockInDriver(), Done = BlockInDriver();
+        auto Invoke = BlockInDriver(), Resume = BlockInDriver(), Transfer = BlockInDriver();
+        B.SetInsertPoint(Start);
+        auto Requested = B.CreateAlloca(P);
+        auto State = Driver->getArg(4);
+        auto Depth = LoadAt(State, offsetof(FeatherNativeActivation, DepthBudget), U32);
+        B.CreateBr(Run);
+        B.SetInsertPoint(Run);
+        auto Registers = B.CreatePHI(P, 2);
+        auto Pc = B.CreatePHI(U32, 2);
+        Registers->addIncoming(Driver->getArg(2), Start);
+        Pc->addIncoming(Driver->getArg(6), Start);
+        auto Exit = B.CreateCall(Entry, {Driver->getArg(0), Driver->getArg(1), Registers, Driver->getArg(3),
+                                        Depth, Driver->getArg(5), Pc, Requested});
+        auto Site = B.CreateAnd(Exit, B.getInt32(~SiteExit));
+        B.CreateCondBr(B.CreateICmpNE(Exit, Site), Invoke, Done);
+        B.SetInsertPoint(Done);
+        B.CreateRet(Site);
+        B.SetInsertPoint(Invoke);
+        auto CallType = llvm::FunctionType::get(P, {P, U32}, false);
+        auto Window = B.CreateCall(CallType, B.CreateLoad(P, Requested), {State, Site});
+        B.CreateCondBr(B.CreateIsNotNull(Window), Resume, Transfer);
+        B.SetInsertPoint(Transfer);
+        B.CreateRet(B.getInt32(FEATHER_NATIVE_TRANSFER));
+        B.SetInsertPoint(Resume);
+        Registers->addIncoming(Window, Resume);
+        Pc->addIncoming(B.CreateAdd(Site, B.getInt32(1)), Resume);
+        B.CreateBr(Run);
+    }
+
+    void RequestSite(FeatherSiteOperation Operation) {
+        auto Offset = offsetof(FeatherRuntimeAbi, Sites) + Operation * sizeof(FeatherSiteHelper);
+        B.CreateStore(LoadAt(Abi(), Offset, B.getPtrTy()), Entry->getArg(7));
+        Publish(Pc | SiteExit);
+    }
+    Block* SiteBlock(FeatherSiteOperation Operation) {
+        IR::InsertPointGuard Restore(B);
+        auto Invoke = NewBlock();
+        B.SetInsertPoint(Invoke);
+        if (Operation == FeatherCall) {
+            auto Miss = NewBlock();
+            Guard(B.CreateIsNotNull(Budget()), Miss);
+            IR::InsertPointGuard Point(B);
+            B.SetInsertPoint(Miss);
+            Publish(Pc);
+        }
+        RequestSite(Operation);
+        return Invoke;
+    }
+    void Guard(V* Ok, Block* Failure = nullptr) {
         auto Pass = NewBlock();
-        B.CreateCondBr(Ok, Pass, Exit());
+        B.CreateCondBr(Ok, Pass, Failure ? Failure : Exit());
         B.SetInsertPoint(Pass);
     }
     V* Address(V* Base, uint32_t N) { return B.CreateConstGEP1_32(B.getInt64Ty(), Base, N); }
     V* Read(unsigned N) {
         if (Locals[N]) return B.CreateBitCast(B.CreateLoad(B.getDoubleTy(), Locals[N]), B.getInt64Ty());
-        return B.CreateLoad(B.getInt64Ty(), Address(F.Entry->getArg(2), N));
+        return B.CreateLoad(B.getInt64Ty(), Address(Window(), N));
     }
     void Write(unsigned N, V* Bits) {
         if (Locals[N]) B.CreateStore(B.CreateBitCast(Bits, B.getDoubleTy()), Locals[N]);
-        else B.CreateStore(Bits, Address(F.Entry->getArg(2), N));
+        else B.CreateStore(Bits, Address(Window(), N));
     }
     V* Constant(uint32_t N) {
         const auto& K = F.Unit.Program.Program->Constants[N];
         if (K.Type == Feather::Constant::Kind::Number) return B.getInt64(VmValue::FromNumber(K.Numeric).Bits);
         if (K.Type == Feather::Constant::Kind::Byte) return B.getInt64(VmValue::FromByte(K.ByteValue).Bits);
-        return B.CreateLoad(B.getInt64Ty(), Address(F.Entry->getArg(3), N));
+        return B.CreateLoad(B.getInt64Ty(), Address(Entry->getArg(5), N));
     }
     V* Checked(V* Bits) {
         Guard(B.CreateICmpULT(Bits, B.getInt64(VmValue::RaisedTag)));
         return Bits;
     }
-    V* Number(V* Bits) {
-        if (!Active) Guard(B.CreateICmpULT(Bits, B.getInt64(VmValue::NullTag)));
+    V* Number(unsigned Slot) {
+        auto Bits = Read(Slot);
+        if (!Active && (ScalarResume || !Info.Sites[Pc].KnownNumber(F.Body.Code[Pc], Slot)))
+            Guard(B.CreateICmpULT(Bits, B.getInt64(VmValue::NullTag)));
         return B.CreateBitCast(Bits, B.getDoubleTy());
     }
     V* NumericConstant(unsigned N) {
@@ -171,24 +342,41 @@ private:
     void Branch(V* Taken) {
         B.CreateCondBr(Taken, MaterializedEdge(BranchTarget), MaterializedEdge(Blocks.at(Pc+1)));
     }
-    V* LeafTarget(V* Callable, V* Arity) {
+    V* ScriptTarget(V* Callable, Block* Fallback) {
         auto P = B.getPtrTy();
-        auto Target = LoadAt(F.Entry->getArg(0), offsetof(FeatherRuntimeAbi, LeafTarget), P);
-        auto Type = llvm::FunctionType::get(P, {P, B.getInt64Ty(), B.getInt32Ty()}, false);
-        auto Call = B.CreateCall(Type, Target, {F.Entry->getArg(1), Callable, Arity});
-        // This lookup only reads callable metadata. In particular it cannot
-        // invalidate field guards, relocate registers or service a safepoint.
-        Call->setOnlyReadsMemory();
-        Call->setDoesNotThrow();
-        return Call;
+        Guard(B.CreateICmpEQ(B.CreateLShr(Callable, 48), B.getInt64(VmValue::NativeTag >> 48)), Fallback);
+        auto Box = B.CreateIntToPtr(B.CreateAnd(Callable, B.getInt64(VmValue::Payload)), P);
+        return B.CreateLoad(P, ObjectField(Box, offsetof(FeatherObjectOffsets, BoxScript)));
+    }
+    V* ReplayTarget(V* Callable, V* Arity, Block* Fallback, Block* HostMethod) {
+        auto Runtime = ScriptTarget(Callable, Fallback);
+        Guard(B.CreateIsNotNull(Runtime), HostMethod ? HostMethod : Fallback);
+        auto Bound = ObjectField(Runtime, offsetof(FeatherObjectOffsets, RuntimeSites));
+        Guard(B.CreateICmpEQ(Arity, LoadAt(Bound, offsetof(Codegen::SiteView, Arity), B.getInt32Ty())), Fallback);
+        if (Replay) Guard(B.CreateIsNotNull(LoadAt(Bound, offsetof(Codegen::SiteView, Pure), B.getInt8Ty())));
+        return Bound;
     }
     V* Offset(V* P, size_t Bytes) { return B.CreateConstGEP1_64(B.getInt8Ty(), P, Bytes); }
-    V* LoadAt(V* P, size_t Bytes, llvm::Type* Type) { return B.CreateLoad(Type, Offset(P, Bytes)); }
-    V* Site(size_t Member, size_t Stride) {
-        return Offset(LoadAt(F.Entry->getArg(7), Member, B.getPtrTy()), Pc * Stride);
+    V* Metadata(V* Address, llvm::Type* Type) {
+        auto Load = B.CreateLoad(Type, Address);
+        Load->setMetadata(llvm::LLVMContext::MD_tbaa, MetadataTag);
+        return Load;
     }
+    V* LoadAt(V* P, size_t Bytes, llvm::Type* Type) { return Metadata(Offset(P, Bytes), Type); }
+    V* LoadCell(V* Address) {
+        auto Load = B.CreateLoad(B.getInt64Ty(), Address);
+        Load->setMetadata(llvm::LLVMContext::MD_tbaa, ValueTag);
+        return Checked(Load);
+    }
+    void StoreCell(V* Address, V* Bits) {
+        B.CreateStore(Bits, Address)->setMetadata(llvm::LLVMContext::MD_tbaa, ValueTag);
+    }
+    V* SiteAt(uint32_t At, size_t Member, size_t Stride) {
+        return Offset(LoadAt(Sites(), Member, B.getPtrTy()), At * Stride);
+    }
+    V* Site(size_t Member, size_t Stride) { return SiteAt(Pc, Member, Stride); }
     V* Layout(size_t Member) {
-        auto Offsets = LoadAt(F.Entry->getArg(0), offsetof(FeatherRuntimeAbi, ObjectOffsets), B.getPtrTy());
+        auto Offsets = LoadAt(Abi(), offsetof(FeatherRuntimeAbi, ObjectOffsets), B.getPtrTy());
         return LoadAt(Offsets, Member, B.getInt32Ty());
     }
     V* ObjectField(V* Object, size_t Member) {
@@ -199,40 +387,82 @@ private:
         return B.CreateIntToPtr(B.CreateAnd(Bits, B.getInt64(VmValue::Payload)), B.getPtrTy());
     }
     V* GlobalSlot() {
-        auto Cell = B.CreateLoad(B.getPtrTy(), Site(offsetof(FeatherAotSites, Globals), sizeof(void*)));
+        auto Cell = Metadata(Site(offsetof(Codegen::SiteView, Globals), sizeof(void*)), B.getPtrTy());
         Guard(B.CreateIsNotNull(Cell));
         return Cell;
     }
-    V* FieldSlot(const Instruction& I) {
+    Storage ReceiverStorage(const Instruction& I, bool Array) {
+        const auto& Fact = Info.Sites[Pc];
+        if (!ScalarResume && Fact.LayoutSource != UINT32_MAX) return Layouts[Fact.LayoutSource];
         auto Object = Receiver(Read(I.BC.B));
-        auto Cache = Site(offsetof(FeatherAotSites, Fields), sizeof(FeatherFieldSite));
-        auto Shape = B.CreateLoad(B.getPtrTy(), Cache);
-        Guard(B.CreateIsNotNull(Shape));
-        Guard(B.CreateICmpEQ(Shape, B.CreateLoad(B.getPtrTy(), ObjectField(Object, offsetof(FeatherObjectOffsets, Shape)))));
-        auto Capacity = B.CreateLoad(B.getInt64Ty(), ObjectField(Object, offsetof(FeatherObjectOffsets, Capacity)));
-        Guard(B.CreateICmpEQ(Capacity, B.CreateZExt(Layout(offsetof(FeatherObjectOffsets, InlineCount)), B.getInt64Ty())));
-        if (I.Code == Op::SetField) {
-            auto Mask = LoadAt(Cache, offsetof(FeatherFieldSite, Types), B.getInt8Ty());
-            auto Numeric = B.CreateICmpULT(Read(I.A), B.getInt64(VmValue::NullTag));
-            Guard(B.CreateOr(B.CreateICmpEQ(Mask, B.getInt8(255)), B.CreateAnd(Numeric,
-                B.CreateICmpNE(B.CreateAnd(Mask,B.getInt8(1u << unsigned(ValueType::Number))), B.getInt8(0)))));
+        auto Member = [&](size_t Offset, llvm::Type* T) { return Metadata(ObjectField(Object, Offset), T); };
+        Storage S;
+        if (Array) {
+            Guard(B.CreateIsNotNull(Member(offsetof(FeatherObjectOffsets, Indexed), B.getInt8Ty())));
+            S.Key = Member(offsetof(FeatherObjectOffsets, Count), B.getInt64Ty());
+            S.Data = Member(offsetof(FeatherObjectOffsets, Data), B.getPtrTy());
+        } else {
+            S.Key = Member(offsetof(FeatherObjectOffsets, Shape), B.getPtrTy());
+            Guard(B.CreateIsNotNull(S.Key));
+            S.Data = Member(offsetof(FeatherObjectOffsets, Fields), B.getPtrTy());
         }
-        auto Index = LoadAt(Cache, offsetof(FeatherFieldSite, Slot), B.getInt32Ty());
-        return B.CreateGEP(B.getInt64Ty(), ObjectField(Object, offsetof(FeatherObjectOffsets, Inline)), B.CreateZExt(Index,B.getInt64Ty()));
+        if (!ScalarResume && Fact.KeepLayout) Layouts[Pc] = S;
+        return S;
+    }
+    void GuardFieldValue(V* Cache, V* Bits) {
+        auto Mask = LoadAt(Cache, offsetof(Codegen::ShapeSite, AcceptedTypes), B.getInt8Ty());
+        auto Allows = [&](ValueType Type) { return B.CreateIsNotNull(B.CreateAnd(Mask, B.getInt8(TypeBit(Type)))); };
+        if (!ScalarResume && (Info.Sites[Pc].NumericOperands & 1)) {
+            Guard(Allows(ValueType::Number));
+            return;
+        }
+        auto Numeric = B.CreateAnd(B.CreateICmpULT(Bits, B.getInt64(VmValue::NullTag)), Allows(ValueType::Number));
+        auto Null = B.CreateAnd(B.CreateICmpEQ(Bits, B.getInt64(VmValue::NullTag)), Allows(ValueType::Null));
+        auto Accepted = NewBlock(), ObjectCase = NewBlock();
+        B.CreateCondBr(B.CreateOr(B.CreateICmpEQ(Mask, B.getInt8(UINT8_MAX)), B.CreateOr(Numeric, Null)), Accepted, ObjectCase);
+        B.SetInsertPoint(ObjectCase);
+        auto Expected = LoadAt(Cache, offsetof(Codegen::ShapeSite, AcceptedShape), B.getPtrTy());
+        Guard(B.CreateIsNotNull(Expected));
+        auto Object = Receiver(Bits);
+        Guard(B.CreateICmpEQ(Expected, Metadata(ObjectField(Object, offsetof(FeatherObjectOffsets, Shape)), B.getPtrTy())));
+        B.CreateBr(Accepted);
+        B.SetInsertPoint(Accepted);
+    }
+    V* FieldSlot(const Instruction& I) {
+        auto S = ReceiverStorage(I, false);
+        auto Binding = ScalarResume ? UINT32_MAX : Info.Sites[Pc].FieldSource;
+        auto Cache = SiteAt(Binding == UINT32_MAX ? Pc : Binding, offsetof(Codegen::SiteView, Shapes), sizeof(Codegen::ShapeSite));
+        if (Binding == UINT32_MAX) Guard(B.CreateICmpEQ(S.Key, Metadata(Cache, B.getPtrTy())));
+        if (I.Code == Op::SetField) GuardFieldValue(Cache, Read(I.A));
+        auto Index = LoadAt(Cache, offsetof(Codegen::ShapeSite, Index), B.getInt32Ty());
+        return B.CreateGEP(B.getInt64Ty(), S.Data, B.CreateZExt(Index, B.getInt64Ty()));
     }
     V* ArraySlot(const Instruction& I) {
-        auto Object = Receiver(Read(I.BC.B));
-        Guard(B.CreateICmpNE(B.CreateLoad(B.getInt8Ty(), ObjectField(Object, offsetof(FeatherObjectOffsets, Indexed))), B.getInt8(0)));
-        auto Key = Number(Read(I.BC.C));
+        auto S = ReceiverStorage(I, true);
+        auto Key = Number(I.BC.C);
         if (I.Code == Op::GetIndexOffset && I.Flags)
             Key = B.CreateFAdd(Key, llvm::ConstantFP::get(B.getDoubleTy(), std::bit_cast<int8_t>(I.Flags)));
-        auto Count = B.CreateLoad(B.getInt64Ty(), ObjectField(Object, offsetof(FeatherObjectOffsets, Count)));
         Guard(B.CreateFCmpOGE(Key, llvm::ConstantFP::get(B.getDoubleTy(), 0.0)));
-        Guard(B.CreateFCmpOLT(Key, B.CreateSIToFP(Count, B.getDoubleTy())));
+        Guard(B.CreateFCmpOLT(Key, B.CreateSIToFP(S.Key, B.getDoubleTy())));
         auto Index = B.CreateFPToSI(Key, B.getInt64Ty());
         Guard(B.CreateFCmpOEQ(B.CreateSIToFP(Index, B.getDoubleTy()), Key));
-        auto Data = B.CreateLoad(B.getPtrTy(), ObjectField(Object, offsetof(FeatherObjectOffsets, Data)));
-        return B.CreateGEP(B.getInt64Ty(), Data, Index);
+        return B.CreateGEP(B.getInt64Ty(), S.Data, Index);
+    }
+    // All hits join the same continuation with their selected entry. In
+    // particular an adjacent method call can still inline any guarded leaf.
+    V* ProbePic(V* Cache, V* Key, size_t Stride) {
+        auto Hit = NewBlock();
+        auto Selected = llvm::PHINode::Create(B.getPtrTy(), Codegen::PicEntries, {}, Hit);
+        for (unsigned N = 0; N < Codegen::PicEntries; ++N) {
+            auto Entry = Offset(Cache, N * Stride);
+            auto Match = B.CreateICmpEQ(Key, B.CreateLoad(B.getPtrTy(), Entry));
+            Selected->addIncoming(Entry, B.GetInsertBlock());
+            auto Miss = N + 1 == Codegen::PicEntries ? Exit() : NewBlock();
+            B.CreateCondBr(Match, Hit, Miss);
+            B.SetInsertPoint(Miss);
+        }
+        B.SetInsertPoint(Hit);
+        return Selected;
     }
     void ResolveMethod(const Instruction& I) {
         auto Self = Read(I.BC.B);
@@ -241,86 +471,176 @@ private:
         auto Indexed = B.CreateLoad(B.getInt8Ty(), ObjectField(Object, offsetof(FeatherObjectOffsets, Indexed)));
         Guard(B.CreateOr(B.CreateIsNotNull(Shape), B.CreateICmpNE(Indexed, B.getInt8(0))));
         auto ReceiverKey = B.CreateSelect(B.CreateIsNotNull(Shape), Shape,
-            LoadAt(F.Entry->getArg(7), offsetof(FeatherAotSites, ArrayReceiver), B.getPtrTy()));
-        auto Cache = Site(offsetof(FeatherAotSites, Methods), 4 * sizeof(FeatherMethodEntry));
-        Guard(B.CreateICmpEQ(ReceiverKey, B.CreateLoad(B.getPtrTy(), Cache)));
+            LoadAt(Sites(), offsetof(Codegen::SiteView, ArrayReceiver), B.getPtrTy()));
+        auto Cache = Site(offsetof(Codegen::SiteView, Methods), sizeof(Codegen::MethodSite));
+        auto Entry = ProbePic(Cache, ReceiverKey, sizeof(Codegen::MethodEntry));
         Write(I.A + 1, Self);
-        Write(I.A, LoadAt(Cache, offsetof(FeatherMethodEntry, Target), B.getInt64Ty()));
+        Write(I.A, LoadAt(Entry, offsetof(Codegen::MethodEntry, Target), B.getInt64Ty()));
     }
     void CheckType(const Instruction& I) {
         const auto& Name = F.Unit.Program.Program->Constants[I.Bx].Text;
         auto Input = Read(I.A);
-        if (Name.empty() || Name == "dynamic") { Checked(Input); return; }
-        if (Name == "number") { Number(Input); return; }
+        auto Range = Codegen::PrimitiveRange(Name);
+        if (Range.Limit) {
+            Guard(B.CreateICmpULT(B.CreateSub(Input, B.getInt64(Range.First)), B.getInt64(Range.Limit - Range.First)));
+            return;
+        }
         auto Object = Receiver(Input);
-        auto Cache = Site(offsetof(FeatherAotSites, Fields), sizeof(FeatherFieldSite));
-        auto Shape = B.CreateLoad(B.getPtrTy(), Cache);
+        auto Shape = B.CreateLoad(B.getPtrTy(), ObjectField(Object, offsetof(FeatherObjectOffsets, Shape)));
         Guard(B.CreateIsNotNull(Shape));
-        Guard(B.CreateICmpEQ(Shape, B.CreateLoad(B.getPtrTy(), ObjectField(Object, offsetof(FeatherObjectOffsets, Shape)))));
+        auto SiteInfo = Site(offsetof(Codegen::SiteView, Shapes), sizeof(Codegen::ShapeSite));
+        auto Index = LoadAt(SiteInfo, offsetof(Codegen::ShapeSite, Index), B.getInt32Ty());
+        Guard(B.CreateICmpNE(Index, B.getInt32(UINT32_MAX)));
+        auto Table = LoadAt(Sites(), offsetof(Codegen::SiteView, Casts), B.getPtrTy());
+        auto Bytes = B.CreateMul(B.CreateZExt(Index, B.getInt64Ty()), B.getInt64(sizeof(Codegen::LocalCastCache)));
+        ProbePic(B.CreateGEP(B.getInt8Ty(), Table, Bytes), Shape, sizeof(const ObjectShape*));
+    }
+    void ClearCallWindow(unsigned Base) {
+        auto Null = B.getInt64(VmValue::NullTag);
+        const auto End = F.Body.MaxRegisters;
+        if (End - Base <= 64) {
+            for (unsigned N = Base; N < End; ++N) Write(N, Null);
+            return;
+        }
+        // A normal caller can have a much wider window than its callee. Keep
+        // code size bounded and synchronize promoted slots with the cleared suffix.
+        for (auto N : Info.HotRegisters) if (N >= Base) Write(N, Null);
+        auto Start = B.GetInsertBlock(), Loop = NewBlock(), Done = NewBlock();
+        B.CreateBr(Loop);
+        B.SetInsertPoint(Loop);
+        auto Index = B.CreatePHI(B.getInt32Ty(), 2);
+        Index->addIncoming(B.getInt32(Base), Start);
+        B.CreateStore(Null, B.CreateGEP(B.getInt64Ty(), Window(), Index));
+        auto Next = B.CreateAdd(Index, B.getInt32(1));
+        Index->addIncoming(Next, Loop);
+        B.CreateCondBr(B.CreateICmpNE(Next, B.getInt32(End)), Loop, Done);
+        B.SetInsertPoint(Done);
+    }
+    V* CallArguments(const Instruction& I, unsigned Base, V* Field, bool Tail) {
+        // Every entry receives space for 32 arguments. A tail transfer can
+        // forward that storage after reading all operands into private locals.
+        if (!Tail && !Outgoing) {
+            IR Prologue(&Entry->getEntryBlock(), Entry->getEntryBlock().begin());
+            Outgoing = Prologue.CreateAlloca(B.getInt64Ty(), B.getInt32(Codegen::LeafRegisterLimit + 1));
+        }
+        V* Args = Tail ? Window() : Outgoing;
+        if (Field) B.CreateStore(Read(Base + 1), Args);
+        const unsigned First = Base + unsigned(I.Code != Op::CallGlobal) + unsigned(Field != nullptr);
+        for (unsigned N = 0; N < I.BC.C; ++N)
+            B.CreateStore(Read(First + N), Address(Args, N + unsigned(Field != nullptr)));
+        if (Field) Args = B.CreateSelect(Field, Address(Args, 1), Args);
+        return Args;
     }
     void EmitCall(const Instruction& I) {
-        // Name-based speculation must guard the actual VM-local callable. Globals
-        // can be rebound, namespaces can alias exports, and methods can dispatch.
-        std::string Name;
-        const bool Global = I.Code == Op::CallGlobal;
-        const bool Method = I.Code == Op::CallMethod;
+        const bool Global = I.Code == Op::CallGlobal, Method = I.Code == Op::CallMethod;
+        const bool Tail = Replay && (I.Flags & Instruction::Tail);
         const unsigned Base = Global ? I.A : I.BC.B;
-        if (Global) Name = F.Unit.Program.Program->Constants[I.BC.B].Text;
-        else for (uint32_t N = Pc; N > 0 && Pc - N < 16; --N) {
-            const auto& Load = F.Body.Code[N-1];
-            if (Load.A != Base) continue;
-            if (Load.Code == Op::GetGlobal) Name = F.Unit.Program.Program->Constants[Load.Bx].Text;
-            if (Load.Code == Op::ResolveMethod || Load.Code == Op::GetField)
-                Name = F.Unit.Program.Program->Constants[Load.BC.C].Text;
-            break;
-        }
-        std::vector<const NativeBody*> Candidates;
-        auto Found = Functions.find(Name);
-        if (Found != Functions.end()) for (auto Target : Found->second) {
-            if (Target->Body.ParameterCount == I.BC.C || (Method && Target->Body.ParameterCount == I.BC.C + 1u))
-                Candidates.push_back(Target);
-        }
-        if (Candidates.empty() || F.Body.MaxRegisters - Base > 64) { B.CreateBr(Exit()); return; }
-        Guard(B.CreateICmpULT(F.Entry->getArg(6), B.getInt32(1024)));
         auto Callable = Global ? B.CreateLoad(B.getInt64Ty(), GlobalSlot()) : Read(Base);
         V* Arity = B.getInt32(I.BC.C);
+        V* Field = nullptr;
         if (Method) {
-            auto Field = B.CreateICmpEQ(Callable, B.getInt64(VmValue::NullTag));
+            Field = B.CreateICmpEQ(Callable, B.getInt64(VmValue::NullTag));
             Callable = B.CreateSelect(Field, Read(Base + 1), Callable);
             Arity = B.CreateSelect(Field, Arity, B.getInt32(I.BC.C + 1u));
         }
-        auto CalleeSites = LeafTarget(Callable, Arity);
-        Guard(B.CreateIsNotNull(CalleeSites));
-        auto Target = LoadAt(CalleeSites, offsetof(FeatherAotSites, Entry), B.getPtrTy());
-        for (auto Candidate : Candidates) {
-            const auto Count = Candidate->Body.ParameterCount;
-            const auto First = Base + unsigned(!Global) + unsigned(Method && Count == I.BC.C);
-            auto Match = NewBlock(), Miss = NewBlock();
-            B.CreateCondBr(B.CreateICmpEQ(Target, Candidate->Entry), Match, Miss);
-            B.SetInsertPoint(Match);
-            llvm::IRBuilder<> Prologue(&F.Entry->getEntryBlock(), F.Entry->getEntryBlock().begin());
-            auto Window = Prologue.CreateAlloca(B.getInt64Ty(), B.getInt32(std::max(1u, Candidate->Body.MaxRegisters)));
-            for (uint32_t N = 0; N < Candidate->Body.MaxRegisters; ++N)
-                B.CreateStore(N < Count ? Read(First + N) : B.getInt64(VmValue::NullTag), Address(Window, N));
-            auto Result = B.CreateCall(Candidate->Entry, {F.Entry->getArg(0), F.Entry->getArg(1), Window,
-                F.Entry->getArg(3), F.Entry->getArg(4), B.getInt32(0), F.Entry->getArg(6), CalleeSites});
-            Result->addFnAttr(llvm::Attribute::AlwaysInline);
-            Guard(B.CreateICmpEQ(Result, B.getInt32(static_cast<uint32_t>(Candidate->Body.Code.size()-1))));
-            const auto& Ret = Candidate->Body.Code.back();
-            auto Value = Ret.Code == Op::Return ? Checked(B.CreateLoad(B.getInt64Ty(), Address(Window, Ret.A))) :
-                                                  B.getInt64(VmValue::NullTag);
-            for (uint32_t N = Base; N < F.Body.MaxRegisters; ++N) Write(N, B.getInt64(VmValue::NullTag));
-            if (!(I.Flags & Instruction::Discard)) Write(I.A, Value);
-            B.CreateBr(Blocks.at(Pc+1));
-            B.SetInsertPoint(Miss);
+        auto* Fallback = Replay ? nullptr : Exit();
+        if (!Replay && Pc + 1 < Blocks.size()) Cold = SiteBlock(FeatherCall);
+        if (I.BC.C > Codegen::LeafRegisterLimit) {
+            B.CreateBr(Exit());
+            return;
         }
-        B.CreateBr(Exit());
+        const auto& Name = Info.CallName(*F.Unit.Program.Program, Pc);
+        std::vector<const NativeBody*> Candidates;
+        auto Found = Functions.find(Name);
+        if (Found != Functions.end()) for (auto* Body : Found->second) {
+            if (Replay && Body->Kind != Codegen::ReplayKind::Pure) continue;
+            const auto Count = Body->Body.ParameterCount;
+            if (Count == I.BC.C || (Method && Count == I.BC.C + 1u)) Candidates.push_back(Body);
+        }
+        const bool Self = Replay && !Method && !Name.empty() && Name == F.Body.DebugName && F.Body.ParameterCount == I.BC.C;
+        const auto* Local = Candidates.size() == 1 && &Candidates.front()->Unit == &F.Unit ? Candidates.front() : nullptr;
+        // Keep a monomorphic replay loop and its inlined callee independent
+        // of the frame driver. Indirect and framed loops can inline the driver.
+        if (Local && !Replay && Info.Sites[Pc].InLoop) Entry->addFnAttr(llvm::Attribute::NoInline);
+        auto HostMethod = !Replay && Method && I.BC.C == 1 ? SiteBlock(FeatherArrayAdd) : nullptr;
+        V* CalleeSites;
+        if (Self) {
+            Guard(B.CreateICmpEQ(Callable, LoadAt(Sites(), offsetof(Codegen::SiteView, Self), B.getInt64Ty())));
+            CalleeSites = Sites();
+        } else if (Local) {
+            auto Table = LoadAt(Sites(), offsetof(Codegen::SiteView, Functions), B.getPtrTy());
+            CalleeSites = LoadAt(Table, Local->BindingIndex * sizeof(void*), B.getPtrTy());
+            Block* Mismatch = Cold;
+            if (HostMethod) {
+                IR::InsertPointGuard Restore(B);
+                Mismatch = NewBlock();
+                B.SetInsertPoint(Mismatch);
+                B.CreateCondBr(B.CreateIsNull(ScriptTarget(Callable, Fallback)), HostMethod, Cold);
+            }
+            Guard(B.CreateICmpEQ(Callable, LoadAt(CalleeSites, offsetof(Codegen::SiteView, Self), B.getInt64Ty())), Mismatch);
+            if (Method) Guard(B.CreateICmpEQ(Arity, B.getInt32(Local->Body.ParameterCount)));
+            Guard(B.CreateICmpEQ(Local->Replay, LoadAt(CalleeSites, offsetof(Codegen::SiteView, Replay), B.getPtrTy())));
+        } else CalleeSites = ReplayTarget(Callable, Arity, Fallback, HostMethod);
+
+        if (Tail) Guard(B.CreateIsNull(B.CreateLoad(B.getInt8Ty(), CollectFlag(), true)));
+        auto Args = CallArguments(I, Base, Field, Tail);
+        auto Depth = Replay ? B.CreateSub(Budget(), B.getInt32(1)) : Budget();
+        auto Done = Tail ? nullptr : NewBlock();
+        auto Result = Done ? llvm::PHINode::Create(B.getInt64Ty(), 2, {}, Done) : nullptr;
+        auto Invoke = [&](V* Target) {
+            auto Call = B.CreateCall(ReplaySignature(B), Target, {Abi(), CalleeSites, Args, CollectFlag(), Depth});
+            if (Tail) {
+                Call->setTailCallKind(llvm::CallInst::TCK_MustTail);
+                B.CreateRet(Call);
+            } else {
+                Result->addIncoming(Call, B.GetInsertBlock());
+                B.CreateBr(Done);
+            }
+        };
+        if (Self) Invoke(F.Replay);
+        else if (Local) Invoke(Local->Replay);
+        else {
+            auto Target = LoadAt(CalleeSites, offsetof(Codegen::SiteView, Replay), B.getPtrTy());
+            for (auto* Candidate : Candidates) {
+                auto Hit = NewBlock(), Next = NewBlock();
+                B.CreateCondBr(B.CreateICmpEQ(Target, Candidate->Replay), Hit, Next);
+                B.SetInsertPoint(Hit);
+                Invoke(Candidate->Replay);
+                B.SetInsertPoint(Next);
+            }
+            if (!Candidates.empty()) B.CreateBr(Exit());
+            else {
+                Guard(B.CreateIsNotNull(Target));
+                Invoke(Target);
+            }
+        }
+        if (Tail) return;
+        B.SetInsertPoint(Done);
+        Guard(B.CreateICmpNE(Result, B.getInt64(Codegen::ReplayMiss)));
+        ClearCallWindow(Base);
+        if (!(I.Flags & Instruction::Discard)) Write(I.A, Result);
+    }
+    V* Equality(V* L, V* R) {
+        auto Null = B.getInt64(VmValue::NullTag);
+        auto BothNumbers = B.CreateAnd(B.CreateICmpULT(L, Null), B.CreateICmpULT(R, Null));
+        auto Immediate = [&](V* Bits) {
+            return B.CreateICmpULT(B.CreateSub(Bits, Null), B.getInt64(VmValue::ByteTag - VmValue::NullTag));
+        };
+        Guard(B.CreateOr(BothNumbers, B.CreateOr(Immediate(L), Immediate(R))));
+        Checked(L);
+        Checked(R);
+        auto NumericEqual = B.CreateFCmpOEQ(B.CreateBitCast(L, B.getDoubleTy()), B.CreateBitCast(R, B.getDoubleTy()));
+        return B.CreateSelect(BothNumbers, NumericEqual, B.CreateICmpEQ(L, R));
+    }
+    void ReleaseReference(unsigned Slot, V* Bits) {
+        Write(Slot, B.CreateSelect(B.CreateICmpUGE(Bits, B.getInt64(VmValue::ScriptTag)),
+                                   B.getInt64(VmValue::NullTag), Bits));
     }
     void EmitSite(const Instruction& I) {
         auto OpCode = I.Code;
         switch (OpCode) {
         case Op::Move:
-            if (Active) WriteNumber(I.A, Number(Read(I.BC.B)));
+            if (Active) WriteNumber(I.A, Number(I.BC.B));
             else Write(I.A, Checked(Read(I.BC.B)));
             break;
         case Op::LoadConst: Write(I.A, Constant(I.Bx)); break;
@@ -332,8 +652,8 @@ private:
             break;
         case Op::Add: case Op::Sub: case Op::Mul: case Op::Div:
         case Op::AddConst: case Op::SubConst: case Op::MulConst: {
-            auto L = Number(Read(I.BC.B));
-            auto R = Info.Sites[Pc].ConstantOperand ? NumericConstant(I.BC.C) : Number(Read(I.BC.C));
+            auto L = Number(I.BC.B);
+            auto R = Info.Sites[Pc].ConstantOperand ? NumericConstant(I.BC.C) : Number(I.BC.C);
             V* Result;
             if (OpCode == Op::Add || OpCode == Op::AddConst) Result = B.CreateFAdd(L, R);
             else if (OpCode == Op::Sub || OpCode == Op::SubConst) Result = B.CreateFSub(L, R);
@@ -345,28 +665,35 @@ private:
             WriteNumber(I.A, Result);
             break;
         }
-        case Op::Negate: Write(I.A, Box(B.CreateFNeg(Number(Read(I.BC.B))))); break;
+        case Op::Negate: Write(I.A, Box(B.CreateFNeg(Number(I.BC.B)))); break;
         case Op::MinAssign: {
             auto L = Read(I.A), R = Read(I.BC.B);
-            Write(I.A, B.CreateSelect(B.CreateFCmpOLT(Number(R), Number(L)), R, L));
+            Write(I.A, B.CreateSelect(B.CreateFCmpOLT(Number(I.BC.B), Number(I.A)), R, L));
             break;
         }
-        case Op::Equal: case Op::NotEqual: case Op::Less: case Op::LessEqual:
-        case Op::BranchEqual: case Op::BranchNotEqual: case Op::BranchLess: case Op::BranchLessConst: {
+        case Op::Equal: case Op::NotEqual: case Op::BranchEqual: case Op::BranchNotEqual: {
+            bool Jumps = OpCode == Op::BranchEqual || OpCode == Op::BranchNotEqual;
+            auto L = Read(Jumps ? I.A : I.BC.B), R = Read(Jumps ? I.BC.B : I.BC.C);
+            auto Test = Equality(L, R);
+            if (OpCode == Op::NotEqual || OpCode == Op::BranchNotEqual) Test = B.CreateNot(Test);
+            if (Jumps) {
+                if (I.Flags & Instruction::ReleaseA) ReleaseReference(I.A, L);
+                if (I.Flags & Instruction::ReleaseB) ReleaseReference(I.BC.B, R);
+                Branch(I.Flags & Instruction::Invert ? B.CreateNot(Test) : Test);
+            } else Write(I.A, Boolean(Test));
+            break;
+        }
+        case Op::Less: case Op::LessEqual: case Op::BranchLess: case Op::BranchLessConst: {
             bool Jumps = Info.Sites[Pc].Target != UINT32_MAX;
-            auto L = Number(Read(Jumps ? I.A : I.BC.B));
-            auto R = OpCode == Op::BranchLessConst ? NumericConstant(I.BC.B) : Number(Read(Jumps ? I.BC.B : I.BC.C));
-            V* Test;
-            if (OpCode == Op::Equal || OpCode == Op::BranchEqual) Test = B.CreateFCmpOEQ(L,R);
-            else if (OpCode == Op::NotEqual || OpCode == Op::BranchNotEqual) Test = B.CreateFCmpUNE(L,R);
-            else if (OpCode == Op::LessEqual) Test = B.CreateFCmpOLE(L,R);
-            else Test = B.CreateFCmpOLT(L,R);
+            auto L = Number(Jumps ? I.A : I.BC.B);
+            auto R = OpCode == Op::BranchLessConst ? NumericConstant(I.BC.B) : Number(Jumps ? I.BC.B : I.BC.C);
+            auto Test = OpCode == Op::LessEqual ? B.CreateFCmpOLE(L,R) : B.CreateFCmpOLT(L,R);
             if (Jumps) Branch(I.Flags & Instruction::Invert ? B.CreateNot(Test) : Test);
             else Write(I.A, Boolean(Test));
             break;
         }
         case Op::IncrementBranchLessConst: {
-            auto Counter = Number(Read(I.A));
+            auto Counter = Number(I.A);
             auto R = NumericConstant(I.BC.B);
             auto One = llvm::ConstantFP::get(B.getDoubleTy(), 1.0);
             if (Info.Sites[Pc].Target == Pc) {
@@ -379,7 +706,7 @@ private:
                 auto Next = B.CreateFAdd(Induction, One);
                 B.CreateCondBr(B.CreateFCmpOLT(Next, R), Poll, Done);
                 B.SetInsertPoint(Poll);
-                auto Pending = B.CreateLoad(B.getInt8Ty(), F.Entry->getArg(4), true);
+                auto Pending = B.CreateLoad(B.getInt8Ty(), CollectFlag(), true);
                 B.CreateCondBr(B.CreateICmpNE(Pending, B.getInt8(0)), Suspend, Loop);
                 Induction->addIncoming(Next, Poll);
                 B.SetInsertPoint(Suspend);
@@ -404,18 +731,22 @@ private:
             Branch(OpCode == Op::JumpIfTrue ? Truth : B.CreateNot(Truth));
             break;
         }
-        case Op::GetField: Write(I.A, Checked(B.CreateLoad(B.getInt64Ty(), FieldSlot(I)))); break;
-        case Op::SetField: B.CreateStore(Checked(Read(I.A)), FieldSlot(I)); break;
+        case Op::GetField: Write(I.A, LoadCell(FieldSlot(I))); break;
+        case Op::SetField: StoreCell(FieldSlot(I), Checked(Read(I.A))); break;
         case Op::GetIndex: case Op::GetIndexOffset:
-            Write(I.A, Checked(B.CreateLoad(B.getInt64Ty(), ArraySlot(I)))); break;
-        case Op::SetIndex: B.CreateStore(Checked(Read(I.A)), ArraySlot(I)); break;
-        case Op::GetGlobal: Write(I.A, Checked(B.CreateLoad(B.getInt64Ty(), GlobalSlot()))); break;
+            Write(I.A, LoadCell(ArraySlot(I))); break;
+        case Op::SetIndex: StoreCell(ArraySlot(I), Checked(Read(I.A))); break;
+        case Op::GetGlobal: Write(I.A, LoadCell(GlobalSlot())); break;
         case Op::SetGlobal: {
             auto Bits = Read(I.A);
             Guard(B.CreateICmpULT(Bits, B.getInt64(VmValue::NativeTag)));
-            B.CreateStore(Bits, GlobalSlot());
+            StoreCell(GlobalSlot(), Bits);
             break;
         }
+        case Op::Return: case Op::ReturnNull:
+            if (Replay) B.CreateRet(OpCode == Op::Return ? Checked(Read(I.A)) : B.getInt64(VmValue::NullTag));
+            else B.CreateBr(Exit());
+            break;
         case Op::CheckType: CheckType(I); break;
         case Op::ResolveMethod: ResolveMethod(I); break;
         case Op::Call: case Op::CallMethod: case Op::CallGlobal: EmitCall(I); break;
@@ -437,8 +768,9 @@ void BuildModule(llvm::Module& M, std::span<const Script> Scripts, bool Standalo
     IR B(M.getContext());
     auto P = B.getPtrTy();
     auto U32 = B.getInt32Ty();
-    auto Entry = llvm::FunctionType::get(U32, {P,P,P,P,P,U32,U32,P}, false);
-    auto Binding = llvm::StructType::get(U32,U32,P);
+    auto Entry = llvm::FunctionType::get(U32, {P,P,P,P,P,P,U32}, false);
+    auto ReplayType = ReplaySignature(B);
+    auto Binding = llvm::StructType::get(U32,U32,P,P);
     auto Image = llvm::StructType::get(P,P,P,P,P,U32,U32,U32);
     auto Header = llvm::StructType::get(U32,U32,U32,U32,U32,U32,P);
     std::vector<NativeBody> Bodies;
@@ -454,17 +786,12 @@ void BuildModule(llvm::Module& M, std::span<const Script> Scripts, bool Standalo
             if (Pool[N].Type != Feather::Constant::Kind::Function) continue;
             const auto& Body = *Pool[N].Function;
             auto F = llvm::Function::Create(Entry, Internal, Body.DebugName + ".native", M);
-            // Each region receives a disjoint register window and immutable constants.
-            F->addParamAttr(2, llvm::Attribute::NoAlias);
-            // Constants and the site descriptor are separate runtime allocations.
-            // Cache cells and heap objects reached through them may still alias.
-            for (unsigned Arg : {3u, 7u}) {
-                F->addParamAttr(Arg, llvm::Attribute::NoAlias);
-                F->addParamAttr(Arg, llvm::Attribute::ReadOnly);
-            }
-            Bodies.push_back({Script, Body, F});
+            auto Kind = Codegen::ClassifyReplay(Body, *Script.Program.Program);
+            auto Replay = Kind == Codegen::ReplayKind::None ? nullptr :
+                llvm::Function::Create(ReplayType, Internal, Body.DebugName + ".replay", M);
+            Bodies.push_back({Script, Body, F, Replay, Kind, static_cast<uint32_t>(Table.size())});
             Table.push_back(llvm::ConstantStruct::get(Binding, B.getInt32(N),
-                B.getInt32(static_cast<uint32_t>(Body.Code.size())), F));
+                B.getInt32(static_cast<uint32_t>(Body.Code.size())), F, Replay ? static_cast<C*>(Replay) : llvm::ConstantPointerNull::get(P)));
         }
         auto Bytes = SerializeProgram(Script.Program);
         auto Symbols = SerializeSymbols(Script.Program);
@@ -475,14 +802,18 @@ void BuildModule(llvm::Module& M, std::span<const Script> Scripts, bool Standalo
             B.getInt32(static_cast<uint32_t>(Bytes.size())), B.getInt32(static_cast<uint32_t>(Symbols.size())),
             B.getInt32(static_cast<uint32_t>(Table.size()))));
     }
-    LeafFunctions Leaves;
-    for (const auto& Body : Bodies) if (Codegen::ReplayableLeaf(Body.Body, *Body.Unit.Program.Program)) {
+    ReplayFunctions Targets;
+    for (const auto& Body : Bodies) if (Body.Replay) {
         auto [It, End] = Names.equal_range(&Body.Body);
-        for (; It != End; ++It) Leaves[It->second].push_back(&Body);
+        for (; It != End; ++It) Targets[It->second].push_back(&Body);
     }
-    for (auto& Body : Bodies) FunctionEmitter(Body, Leaves).Emit();
+    for (auto& Body : Bodies) {
+        Codegen::Analysis Info(Body.Body, *Body.Unit.Program.Program, Codegen::Analysis::PromotionLimit);
+        FunctionEmitter(Body, Targets, Info, false).Emit();
+        if (Body.Replay) FunctionEmitter(Body, Targets, Info, true).Emit();
+    }
     auto Descriptor = Data(M, llvm::ConstantStruct::get(Header, B.getInt32(Magic), B.getInt32(FormatVersion),
-        B.getInt32(TargetId), B.getInt32(1), B.getInt32(sizeof(FeatherRuntimeAbi)),
+        B.getInt32(TargetId), B.getInt32(FeatherRuntimeAbiVersion), B.getInt32(sizeof(FeatherRuntimeAbi)),
         B.getInt32(static_cast<uint32_t>(Modules.size())), Array(M, Image, Modules)));
     if (Standalone) {
         auto Startup = M.getOrInsertFunction("FeatherAotMain", llvm::FunctionType::get(U32, {P}, false));
