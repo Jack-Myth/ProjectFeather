@@ -29,3 +29,4 @@ option('type_contracts', type : 'feature', value : 'auto',
 option('jit', type : 'feature', value : 'disabled', description : 'Enable the AsmJit native JIT backend')
 option('aot', type : 'feature', value : 'disabled', description : 'Enable the LLVM AOT compiler (.fnc and standalone executable)')
 option('llvm_prefix', type : 'string', value : '', description : 'Install prefix of LLVM used by the AOT backend')
+option('build_tests', type : 'boolean', value : true, description : 'Build and register the Feather test suite and its fixtures')

@@ -86,7 +86,7 @@ The ABI also provides these frame operations.
 
 ## LLVM AOT on Windows x64
 
-Configure from an x64 Native Tools prompt with a matching LLVM 21 installation. The Release configuration below uses the MSVC DLL CRT. A debug build against the same Release LLVM installation also needs `-Db_vscrt=md`. The build queries `llvm-config` only when AOT is enabled. Only `featherc` links LLVM. The runners use the platform dynamic loader.
+Configure from an x64 Native Tools prompt with a matching LLVM 21 installation. The Release configuration below uses the MSVC DLL CRT. A debug build against the same Release LLVM installation also needs `-Db_vscrt=md`. The build queries `llvm-config` only when AOT is enabled. The optional `feather-aot.dll` contains the LLVM components and exports the compiler through a versioned C entry point. The Windows x64 `featherc` loads this DLL from its executable directory for native compilation. Bytecode compilation and the runners operate independently of the DLL.
 
 ```text
 meson setup build/native --buildtype=release -Daot=enabled -Dllvm_prefix=C:/path/to/llvm

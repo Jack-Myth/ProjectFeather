@@ -68,10 +68,20 @@ endif
 JitLibraries = []
 JitIncludes = []
 JitArguments = []
+# CMake otherwise selects /MDd for Debug even when Meson uses the LLVM SDK's /MD.
+PlatformCMakeDefines = {}
+if meson.get_compiler('cpp').get_id() == 'msvc'
+  CrtNames = {'md': 'MultiThreadedDLL', 'mdd': 'MultiThreadedDebugDLL',
+              'mt': 'MultiThreaded', 'mtd': 'MultiThreadedDebug'}
+  Crt = get_option('b_vscrt')
+  if CrtNames.has_key(Crt)
+    PlatformCMakeDefines = {'CMAKE_POLICY_DEFAULT_CMP0091': 'NEW', 'CMAKE_MSVC_RUNTIME_LIBRARY': CrtNames[Crt]}
+  endif
+endif
 if JitEnabled
   CMake = import('cmake')
   AsmOptions = CMake.subproject_options()
-  AsmOptions.add_cmake_defines({'ASMJIT_STATIC': true, 'ASMJIT_NO_AARCH64': true,
+  AsmOptions.add_cmake_defines(PlatformCMakeDefines + {'ASMJIT_STATIC': true, 'ASMJIT_NO_AARCH64': true,
     'ASMJIT_NO_COMPILER': true, 'ASMJIT_NO_BUILDER': true, 'ASMJIT_NO_NATVIS': true,
     'ASMJIT_NO_INSTALL': true, 'ASMJIT_NO_CUSTOM_FLAGS': true, 'CMAKE_POLICY_DEFAULT_CMP0156': 'NEW'})
   AsmProject = CMake.subproject('asmjit', options : AsmOptions)
@@ -150,9 +160,7 @@ FeatherCli = executable('feather', FeatherCliSources, link_args : PgoLinkArgs,
   cpp_args : FeatherCliArguments,
   dependencies : [FeatherBundledDependency, NativeLoaderSystemDependency] + SocketSystemDependencies,
   install : true)
-AotSources = []
 CompilerLinkDepends = []
-AotDependencies = []
 if AotEnabled
   LlvmPrefix = get_option('llvm_prefix')
   LlvmConfig = find_program(LlvmPrefix == '' ? 'llvm-config' : LlvmPrefix / 'bin/llvm-config.exe')
@@ -166,7 +174,7 @@ if AotEnabled
     LlvmArgs += LlvmLibDir / Lib
   endforeach
   LlvmArgs += run_command(LlvmConfig, '--system-libs', '--link-static', 'x86', 'passes', check : true).stdout().strip().split()
-  AotDependencies += declare_dependency(compile_args : ['/external:I' + LlvmInclude, '/external:W0'],
+  LlvmDependency = declare_dependency(compile_args : ['/external:I' + LlvmInclude, '/external:W0'],
     link_args : LlvmArgs)
   SdkDeps = []
   foreach Dep : FfiDependencies
@@ -182,13 +190,18 @@ if AotEnabled
   Config.set_quoted('FEATHER_LLD_PATH', run_command(LlvmConfig, '--bindir', check : true).stdout().strip().replace('\\', '/') / 'lld-link.exe')
   Config.set_quoted('FEATHER_SDK_NAME', import('fs').name(AotSdk.full_path()))
   configure_file(input : 'src/Aot/AotConfig.hpp.in', output : 'AotConfig.hpp', configuration : Config)
-  AotSources += files('src/Aot/Compiler.cpp', 'src/Aot/LlvmEmitter.cpp', 'src/Aot/Linker.cpp')
+  AotBackend = shared_module('feather-aot', 'src/Aot/Compiler.cpp', 'src/Aot/LlvmEmitter.cpp',
+    'src/Aot/Linker.cpp', 'src/Cli/File.cpp', 'src/Cli/NativeModules.cpp',
+    name_prefix : '', cpp_args : '-DFEATHER_CLI_SOURCE_LOADER=1',
+    dependencies : [FeatherDependency, NativeLoaderSystemDependency, LlvmDependency],
+    install : true, install_dir : get_option('bindir'))
+  CompilerLinkDepends += AotBackend
 endif
 FeatherCompilerCli = executable('featherc', 'src/Cli/CompilerMain.cpp',
-  'src/Cli/File.cpp', 'src/Cli/NativeModules.cpp', AotSources, cpp_args : '-DFEATHER_CLI_SOURCE_LOADER=1',
+  'src/Cli/File.cpp', 'src/Cli/NativeModules.cpp', cpp_args : '-DFEATHER_CLI_SOURCE_LOADER=1',
   link_args : PgoLinkArgs,
   link_depends : CompilerLinkDepends,
-  dependencies : [FeatherDependency, NativeLoaderSystemDependency] + AotDependencies, install : true)
+  dependencies : [FeatherDependency, NativeLoaderSystemDependency], install : true)
 FeatherVmCli = executable('feathervm', FeatherVmCliSources,
   link_args : PgoLinkArgs,
   dependencies : [FeatherDependency, NativeLoaderSystemDependency],
@@ -202,5 +215,7 @@ if get_option('debugger')
 endif
 
 subdir('modules')
-subdir('tests')
+if get_option('build_tests')
+  subdir('tests')
+endif
 subdir('benchmarks')

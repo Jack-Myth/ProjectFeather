@@ -5,6 +5,7 @@
 #include "../Cli/NativeModules.hpp"
 #include "../FileModulePath.hpp"
 #include <map>
+#include <iostream>
 #include <random>
 #include <set>
 
@@ -42,7 +43,7 @@ struct WorkDirectory {
 };
 }
 
-int CompileCommand(std::span<const std::filesystem::path> Arguments) {
+static int CompileCommand(std::span<const std::filesystem::path> Arguments) {
     bool Standalone = false;
     std::filesystem::path Output, EntryArgument;
     std::vector<std::filesystem::path> Inputs;
@@ -118,4 +119,17 @@ int CompileCommand(std::span<const std::filesystem::path> Arguments) {
     std::filesystem::rename(Artifact, Output);
     return 0;
 }
+}
+
+extern "C" __declspec(dllexport) FeatherAotCompile FeatherAotCompileV1;
+extern "C" __declspec(dllexport) int FeatherAotCompileV1(int Count, const wchar_t* const* Arguments) noexcept {
+    try {
+        std::vector<std::filesystem::path> Paths(Arguments, Arguments + Count);
+        return Feather::Aot::CompileCommand(Paths);
+    } catch (const std::exception& Error) {
+        std::cerr << "featherc: " << Error.what() << '\n';
+    } catch (...) {
+        std::cerr << "featherc: unexpected AOT compiler failure\n";
+    }
+    return 1;
 }

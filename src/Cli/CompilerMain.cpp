@@ -1,5 +1,6 @@
 #include "Support.hpp"
-#if FEATHER_ENABLE_AOT
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+#define FEATHER_CLI_AOT_LOADER 1
 #include "../Aot/Compiler.hpp"
 #endif
 
@@ -13,6 +14,15 @@
 #endif
 
 namespace {
+#if defined(FEATHER_CLI_AOT_LOADER)
+// Loaded only for AOT or usage discovery. The CLI keeps the module until process exit.
+auto LoadAotCompiler() {
+    const auto Path = Feather::Cli::ExecutablePath().parent_path() / L"feather-aot.dll";
+    const auto Backend = LoadLibraryExW(Path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+    return Backend ? reinterpret_cast<FeatherAotCompile*>(
+        GetProcAddress(Backend, "FeatherAotCompileV1")) : nullptr;
+}
+#endif
 bool SameFile(const std::filesystem::path& A, const std::filesystem::path& B) {
     const bool ExistsA = std::filesystem::exists(A);
     const bool ExistsB = std::filesystem::exists(B);
@@ -37,21 +47,20 @@ int main(int ArgCount, char** Arguments) {
     const bool HasOutput = ArgCount >= 3 && std::string_view(Arguments[2]) == "-o";
     const bool HasSymbols = ArgCount == 6 && std::string_view(Arguments[4]) == "--symbols";
 #endif
-#if FEATHER_ENABLE_AOT
+#if defined(FEATHER_CLI_AOT_LOADER)
     if (ArgCount > 1 && std::filesystem::path(Arguments[1]) == "--aot") {
-        try {
-            std::vector<std::filesystem::path> Args(Arguments + 2, Arguments + ArgCount);
-            return Feather::Aot::CompileCommand(Args);
-        } catch (const std::exception& Error) {
-            std::cerr << "featherc: " << Error.what() << '\n';
-            return 1;
-        }
+        if (auto Compile = LoadAotCompiler()) return Compile(ArgCount - 2, Arguments + 2);
+        const DWORD Error = GetLastError();
+        std::cerr << "featherc: AOT unavailable: cannot load a compatible feather-aot.dll beside featherc.exe"
+                  << " (Windows error " << Error << ")\n";
+        return 1;
     }
 #endif
     if ((ArgCount != 4 && !HasSymbols) || !HasOutput) {
         std::cerr << "usage: featherc <source.fe> -o <program.fbc> [--symbols <program.fbs>]\n";
-#if FEATHER_ENABLE_AOT
-        std::cerr << "       featherc --aot [--exe|--standalone] <entry.fe|entry.fbc> [scripts...] [-o output]\n";
+#if defined(FEATHER_CLI_AOT_LOADER)
+        if (LoadAotCompiler())
+            std::cerr << "       featherc --aot [--exe|--standalone] <entry.fe|entry.fbc> [scripts...] [-o output]\n";
 #endif
         return 2;
     }

@@ -115,9 +115,9 @@ function Collect-Build([string]$Build, [string]$Output, [bool]$UseVariantDirecto
 
     $Pgo = $Options['msvc_pgo']
     if ($Pgo -eq 'generate') { throw "Cannot collect a PGO training build: $Build" }
-    $Variant = if ($Pgo -eq 'use') { 'release-pgo' } else { 'release' }
-    if ($UseVariantDirectory -and $Options['buildtype'] -ne 'release') {
-        throw "Expected a Release build in $Build. For a custom package, specify -OutputDirectory as well."
+    $Variant = $Options['buildtype']
+    if ($UseVariantDirectory -and $Variant -notin 'release', 'debug') {
+        throw "Expected a Release or Debug build in $Build. For a custom package, specify -OutputDirectory as well."
     }
     if ($ExpectedVariant -and $Variant -ne $ExpectedVariant) {
         throw "Expected a $ExpectedVariant build in $Build. Check its Meson configuration."
@@ -137,7 +137,11 @@ function Collect-Build([string]$Build, [string]$Output, [bool]$UseVariantDirecto
 
     $Files = @()
     $Sdk = @()
-    if ($Options['aot'] -eq 'enabled') { $Sdk += 'feather-standalone' }
+    if ($Options['aot'] -eq 'enabled') {
+        $Sdk += 'feather-standalone'
+        # Older build directories embedded the backend in featherc.
+        if ($Targets.name -contains 'feather-aot') { $Sdk += 'feather-aot' }
+    }
     foreach ($Name in ($Executables + $Modules + $Sdk)) {
         $Candidates = @($Targets | Where-Object {
             $_.name -eq $Name -and $_.installed -and -not $_.subproject
@@ -146,8 +150,9 @@ function Collect-Build([string]$Build, [string]$Output, [bool]$UseVariantDirecto
 
         $Target = $Candidates[0]
         $IsModule = $Modules -contains $Name
-        $ExpectedType = if ($IsModule) { 'shared module' } elseif ($Name -eq 'feather-standalone') { 'static library' } else { 'executable' }
-        $Extension = if ($IsModule) { '.dll' } elseif ($Name -eq 'feather-standalone') { '.a' } else { '.exe' }
+        $IsDll = $IsModule -or $Name -eq 'feather-aot'
+        $ExpectedType = if ($IsDll) { 'shared module' } elseif ($Name -eq 'feather-standalone') { 'static library' } else { 'executable' }
+        $Extension = if ($IsDll) { '.dll' } elseif ($Name -eq 'feather-standalone') { '.a' } else { '.exe' }
         if ($Target.type -ne $ExpectedType -or @($Target.filename).Count -ne 1) {
             throw "Unexpected product target layout: $Name"
         }
@@ -263,11 +268,11 @@ $Builds = [ordered]@{}
 if ($ExplicitBuild) {
     $Builds[''] = FullPath $BuildDirectory
 } else {
-    foreach ($Variant in @('release', 'release-pgo')) {
-        $Build = Join-Path $Project "build\$Variant"
+    foreach ($Variant in @('release', 'debug')) {
+        $Build = Join-Path $Project "build/$Variant"
         if (Test-Path -LiteralPath $Build) { $Builds[$Variant] = $Build }
     }
-    if ($Builds.Count -eq 0) { throw 'No Release builds found. Run build-release.ps1 or build-pgo.ps1 first.' }
+    if ($Builds.Count -eq 0) { throw 'No builds found. Run scripts\build.ps1 first.' }
 }
 
 foreach ($Build in $Builds.Values) {

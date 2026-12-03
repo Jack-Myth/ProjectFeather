@@ -87,14 +87,14 @@ foreach Name : ['delegate']
     install_dir : get_option('bindir') / 'modules')
 endforeach
 
-HelperSource = configure_file(input : '../tests/fixtures/helper.fe',
-  output : 'helper.fe', copy : true)
-configure_file(input : '../tests/fixtures/stdio-shadow.fe',
-  output : 'stdio.fe', copy : true)
-HelperBytecode = custom_target('helper-bytecode',
-  input : '../tests/fixtures/helper.fe', output : 'helper.fbc',
-  command : [FeatherCompilerCli, '@INPUT@', '-o', '@OUTPUT@'],
-  build_by_default : true)
+if get_option('build_tests')
+  configure_file(input : '../tests/fixtures/helper.fe', output : 'helper.fe', copy : true)
+  configure_file(input : '../tests/fixtures/stdio-shadow.fe', output : 'stdio.fe', copy : true)
+  HelperBytecode = custom_target('helper-bytecode',
+    input : '../tests/fixtures/helper.fe', output : 'helper.fbc',
+    command : [FeatherCompilerCli, '@INPUT@', '-o', '@OUTPUT@'],
+    build_by_default : true)
+endif
 
 if get_option('network')
   subdir('network')

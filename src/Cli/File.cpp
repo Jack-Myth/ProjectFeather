@@ -15,7 +15,6 @@
 
 namespace Feather::Cli {
 
-namespace {
 std::filesystem::path ExecutablePath() {
 #ifdef _WIN32
     std::wstring Buffer(260, L'\0');
@@ -40,7 +39,6 @@ std::filesystem::path ExecutablePath() {
 #endif
 }
 
-}
 std::filesystem::path DefaultModulePath() { return ExecutablePath().parent_path() / "modules"; }
 
 std::string PathText(const std::filesystem::path& Path) {

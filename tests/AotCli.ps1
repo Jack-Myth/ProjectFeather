@@ -18,7 +18,9 @@ function Invoke-Checked($Bin, $Arguments, $Expected = '') {
         $Output = $Process.StandardOutput.ReadToEnd()
         $Process.WaitForExit()
         if ($Expected.Length) { $Expected += "`r`n" }
-        if ($Process.ExitCode -ne 0 -or $Output -cne $Expected) {
+        # Native linkers can report successful LTCG progress on stdout.
+        # Runtime invocations pass Expected explicitly to check program output.
+        if ($Process.ExitCode -ne 0 -or ($PSBoundParameters.ContainsKey('Expected') -and $Output -cne $Expected)) {
             throw "$Bin $Arguments returned $($Process.ExitCode) and '$Output', expected '$Expected'"
         }
     } finally { $Process.Dispose() }
@@ -27,6 +29,13 @@ try {
     Push-Location $Source
     try {
         'export def Twice(n) { return n * 2; }' | Set-Content a.fe -Encoding ascii
+        $BytecodeCompiler = Join-Path $Run 'featherc.exe'
+        Copy-Item $Compiler $BytecodeCompiler
+        Invoke-Checked $BytecodeCompiler @('a.fe', '-o', 'isolated.fbc', '--symbols', 'isolated.fbs')
+        $Disabled = Start-Process -FilePath $BytecodeCompiler -ArgumentList '--aot','a.fe' -PassThru -Wait -WindowStyle Hidden -RedirectStandardError disabled.log
+        if ($Disabled.ExitCode -ne 1 -or !(Select-String -Quiet -Path disabled.log -Pattern 'AOT unavailable')) {
+            throw 'Expected missing AOT backend diagnostic'
+        }
         'import a from "./a"; export def Four(n) { return a.Twice(a.Twice(n)); }' | Set-Content b.fe -Encoding ascii
         'import stdio; import a from "./a"; import b from "./b"; def main() { stdio.Console.PrintLine(a.Twice(3) + b.Four(9)); }' | Set-Content entry.fe -Encoding ascii
         Invoke-Checked $Feather @('run', '--jit=off', 'entry.fe') '42'

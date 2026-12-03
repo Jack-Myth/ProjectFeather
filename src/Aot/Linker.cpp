@@ -62,6 +62,7 @@ void Link(const std::filesystem::path& Object, const std::filesystem::path& Outp
     std::vector<std::string> Args{Cli::PathText(Linker), "/nologo", "/machine:x64", "/incremental:no",
         "/opt:ref", "/out:" + Cli::PathText(Output), Cli::PathText(Object)};
     if (Standalone) {
+        if (FEATHER_MSVC_LTCG) Args.push_back("/ltcg:nostatus");
         const auto Sdk = Cli::DefaultModulePath().parent_path() / FEATHER_SDK_NAME;
         Args.insert(Args.end(), {Cli::PathText(Sdk), "/subsystem:console", "kernel32.lib", "user32.lib",
             "advapi32.lib", "shell32.lib", "ole32.lib", "uuid.lib", "ws2_32.lib"});

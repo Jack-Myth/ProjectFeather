@@ -28,29 +28,31 @@ build\native\feather run main.fnc
 build\native\featherc --aot --exe main.fe -o app.exe
 ```
 
+启用 AOT 时，构建会把所需 LLVM 组件和 Feather AOT 编译器链接进一个 `feather-aot.dll`。把它放在 `featherc.exe` 旁边即可启用 `--aot`。省略该 DLL 时，`featherc` 仍能生成 `.fbc` 和调试符号；显式调用 `--aot` 会报告后端不可用。生成本机产物还需要可用的链接器。
+
 `featherc --aot` 接受 `.fe` 和 `.fbc`，默认生成同名 `.fnc`。每个 `.fnc` 都是可执行本机代码，内含该模块的字节码和函数入口，只加载可信产物。多个独立模块可分别编译后按原有目录结构存放。调试器和有限指令预算使用内嵌字节码。JIT 模式 `off`、`auto`、`eager` 控制即时编译。
 
 `--exe`（别名 `--standalone`）递归收集静态导入，也接受额外脚本参数。生成的控制台程序包含脚本、VM 和 `stdio`，可单独复制到目标机器。可选 Native 模块按需随程序分发。构建独立程序时，`featherc` 使用同目录下的 `libfeather-standalone.a`，并需要 MSVC 工具链及 Windows SDK。生成的程序使用构建配置对应的 MSVC/UCRT 运行库。格式和执行机制见 [SPEC-jit-aot.md](SPEC-jit-aot.md)。
 
-Windows Release 脚本会启用三级优化、LTO 与 `NDEBUG`，并在构建后运行测试。默认使用构建工具的并行度，传入 `-Jobs 1` 可限制构建和测试的并行度。可加 `-WithoutDebugger`，此时产物位于 `build/release-nodebug/`。
+在 Windows PowerShell 中，统一入口 `scripts/build.ps1` 默认构建完整的 x64 Release，启用 PGO、LTO、JIT、AOT 和所有项目模块，并运行测试。脚本会初始化 MSVC x64 工具环境。首次配置时，如果 LLVM 21 的 `llvm-config` 不在 PATH 上，请用 `-D 'llvm_prefix=C:/SDK/LLVM 21'` 指定 SDK，Meson 会在该构建目录中记住路径。
+
+| PowerShell 命令 | 构建配置 | 默认目录 |
+| --- | --- | --- |
+| `.\scripts\build.ps1` | Release，PGO 训练及优化链接 | `build/release/` |
+| `.\scripts\build.ps1 -NoPgo` | Release，跳过 PGO，保留 LTO | `build/release/` |
+| `.\scripts\build.ps1 -Debug` | Debug，带符号和断言，关闭 PGO 和 LTO | `build/debug/` |
+
+`-Help` 列出全部开关。`-ProjectOnly` 跳过测试目标及测试执行，PGO 仍构建训练所需的 `runtime-bench`。`-SkipTests` 仅跳过测试执行。`-Jobs N` 限制构建和测试并行度。用 `-MesonOption`（简写 `-D`）传入一组 `key=value`，或用 `-BuildDirectory` 指定单独的构建目录。
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1 -Jobs 1
+.\scripts\build.ps1 -Help
+.\scripts\build.ps1 -ProjectOnly -D 'llvm_prefix=C:/SDK/LLVM 21'
+.\scripts\build.ps1 -Debug -D 'aot=disabled','render2d=disabled'
 ```
 
-如需 MSVC x64 的 PGO + LTO 构建，可在 PowerShell 中运行以下脚本。脚本用 mixed、extended 和运行时基准训练三个命令行工具及 `runtime-bench`，合并各自的配置数据后重新链接并测试，默认输出到 `build/release-pgo/`。支持 `-BuildDirectory`、`-WithoutDebugger`、`-WithoutFfi` 和 `-Jobs`，可用 `-SkipTests` 跳过最后的测试。
+运行 `.\scripts\collect-dist.ps1` 会把已有的 `build/release/`、`build/debug/` 分别收集到 `dist/release/`、`dist/debug/`。两种 Release 共用同一个发行目录。收集器通过 Meson 配置识别构建类型，拒绝打包 PGO 插桩阶段的产物，并为每份包生成 SHA-256 清单。
 
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts\build-pgo.ps1
-```
-
-构建完成后，运行 `scripts\collect-dist.ps1` 会将已有的 `build/release` 和 `build/release-pgo` 分别收集到 `dist/release/` 和 `dist/release-pgo/`。只构建一种时只收集该版本。每个目录都有独立的运行程序、模块和 SHA-256 清单。脚本拒绝收集 PGO 训练阶段的构建。
-
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts\collect-dist.ps1
-```
-
-单独指定 `-OutputDirectory` 可更换两个发行包的父目录。单独指定 `-BuildDirectory` 可收集自定义构建，脚本根据 Meson 的 PGO 配置选择发行子目录。同时指定两者时，发行包直接写入指定的输出目录。重新收集会替换对应的旧包，已有清单的旧版平铺输出会自动迁移到新布局。应用脚本、图片、字体及目标机器所需的 MSVC/UCRT 运行库需自行准备。
+单独指定 `-OutputDirectory` 可更换发行包的父目录。单独指定 `-BuildDirectory` 可仅收集一个构建。同时指定两者时，发行包直接写入指定的输出目录。重新收集会替换对应的旧包。应用脚本、图片、字体及目标机器所需的 MSVC/UCRT 运行库需自行准备。
 
 ## 性能基准
 

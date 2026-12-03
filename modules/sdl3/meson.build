@@ -1,5 +1,4 @@
 CMake = import('cmake')
-PlatformCMakeDefines = {}
 if host_machine.system() == 'windows'
   ResourceCompiler = find_program('rc', required : false)
   ManifestTool = find_program('mt', required : false)

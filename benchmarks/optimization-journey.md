@@ -139,9 +139,9 @@
 
 ---
 
-## 四、通用构建期优化：一键 MSVC PGO + LTO 管线（`scripts/build-pgo.ps1`）
+## 四、通用构建期优化：一键 MSVC PGO + LTO 管线（`scripts/build.ps1`）
 
-在完成全部源码与 VM 架构优化之后，作为通用的构建期优化手段，在 `-Db_lto=true`（`/GL` + `/LTCG`）之上启用 MSVC PGO（[scripts/build-pgo.ps1](file:///c:/Users/JackMyth/Documents/ProjectFeather/scripts/build-pgo.ps1)）。脚本自动初始化 x64 MSVC 环境，针对 `feather`、`feathervm`、`featherc`、`runtime-bench` 独立插桩训练、合并 `.pgd` 并链接无插桩终版。
+在完成全部源码与 VM 架构优化之后，作为通用的构建期优化手段，在 `-Db_lto=true`（`/GL` + `/LTCG`）之上启用 MSVC PGO（[scripts/build.ps1](../scripts/build.ps1)）。脚本自动初始化 x64 MSVC 环境，针对 `feather`、`feathervm`、`featherc`、`runtime-bench` 独立插桩训练、合并 `.pgd` 并链接无插桩终版。
 
 * **均衡训练语料**：除 `benchmarks/mixed/workloads.fe` 与 `benchmarks/extended/workloads.fe` 外，新增自校验训练脚本 [`benchmarks/pgo/features.fe`](pgo/features.fe)，覆盖 `enum` 状态机、`is` 类型测试、`type` 反射、`typedef` 回调、`byref`、深尾递归、零参 `CallGlobal`、`<=`/`>=`/`>` 比较循环、异常处理、`ByteBuffer` 与数组操作。`feather`、`featherc`、`feathervm` 均在三组语料上完成训练，避免 PGO 过度偏科单一负载。
 * **最终 7 组配对 A/B 实测（Release + LTO vs Release + PGO + LTO vs PUC-Lua 5.4.8）**：每组交替安排两个 Feather 构建的先后顺序，并同机运行 Lua 5.4.8、核对全部校验值。表中为中位数耗时，PGO 在全部 11 项负载上均取得进一步提速（−3.3% 至 −20.8%），并有 **8/11 项反超 PUC-Lua 5.4.8**：
