@@ -20,6 +20,26 @@ void Reject(std::string_view Source, const char* Message) {
     }
     throw std::runtime_error(Message);
 }
+void CheckStringMethodLifetime() {
+    auto Program = Compile("def Bind(s: string) { return s.Split; }");
+    Value Split;
+    {
+        Vm Machine(Program.Program);
+        auto Live = Machine.GetScriptObjectCount();
+        Split = Machine.Run(Program.Functions.at("Bind"), {Value::String(std::string("a\0b", 3))});
+        Machine.CollectGarbage();
+        {
+            auto Result = Machine.Call(Split, {Value::String(std::string(1, '\0'))});
+            auto* Parts = Result.AsScriptObject();
+            Check(Parts->GetArrayLength() == 2 && Parts->GetArrayElement(0).AsString() == "a" &&
+                  Parts->GetArrayElement(1).AsString() == "b", "bound Split lost its bytes across GC");
+        }
+        Machine.CollectGarbage();
+        Check(Machine.GetScriptObjectCount() == Live, "Split result survived without a root");
+    }
+    Check(Split.AsNativeObject()->Call({Value::String(",")}).IsError(), "bound Split used an expired VM");
+}
+
 class EditParameter final : public VmDebugController {
 public:
     void OnSafePoint(const VmDebugContext& Context) override {
@@ -71,6 +91,7 @@ private:
 
 int main() {
     try {
+        CheckStringMethodLifetime();
         auto Compiled = Compile(R"(
             // Every function is available when top-level statements run.
             def sum(n, base = 3) {
@@ -420,6 +441,11 @@ int main() {
         try { Compiled.Initialize(AssignmentVm); throw std::runtime_error("foreign module accepted"); }
         catch (const std::invalid_argument&) {}
 
+        Reject(R"(def f(s: string) { return s.Equals(1); })", "wrong string argument type accepted");
+        Reject(R"(def f(s: string) { return s.Substring(); })", "missing string method argument accepted");
+        Reject(R"(def f(s: string) { return s.Trim(1); })", "extra string method argument accepted");
+        Reject(R"(def f(s: string, x: number) { return s.Substring(byref x); })", "string byref argument accepted");
+        Reject(R"(def f(s: string): bool { return s.Length; })", "incorrect string property type accepted");
         Reject("fn old() {}", "old function keyword accepted");
         Reject("let old = 1;", "old variable keyword accepted");
         Reject("def a(x, x) {}", "duplicate parameter accepted");

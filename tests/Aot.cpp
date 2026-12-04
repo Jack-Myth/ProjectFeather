@@ -26,7 +26,7 @@ void Test(const std::filesystem::path& File) {
     auto Bundle = Aot::Bundle::Load(File);
     auto Image = Bundle->Entry();
     auto Runtime = FeatherGetRuntimeAbi();
-    FeatherAotBundle Header{Aot::Magic, Aot::FormatVersion, Aot::WindowsX64, Runtime->Version,
+    FeatherAotBundle Header{Aot::Magic, Aot::FormatVersion, Aot::CurrentTarget(), Runtime->Version,
                            Runtime->StructSize, 1, Image.Descriptor};
     for (auto Field : {&FeatherAotBundle::Magic, &FeatherAotBundle::Version, &FeatherAotBundle::Target,
                        &FeatherAotBundle::AbiVersion, &FeatherAotBundle::AbiSize}) {

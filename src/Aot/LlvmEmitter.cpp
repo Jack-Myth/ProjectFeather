@@ -172,6 +172,11 @@ public:
             }
         }
         for (auto [Loop, Preheader] : Versions) EmitLoop(*Loop, Preheader, Standard, Resumes);
+        for (auto [At, Path] : StringPaths) {
+            Pc = At;
+            B.SetInsertPoint(Path);
+            EmitString(Resumes[At + 1] ? Resumes[At + 1] : Standard[At + 1]);
+        }
         if (!Replay && (Info.HasCalls || Info.HasSiteOperations) && !Entry->hasFnAttribute(llvm::Attribute::NoInline))
             Entry->addFnAttr(llvm::Attribute::AlwaysInline);
     }
@@ -190,11 +195,11 @@ private:
     V* Sites() const { return Entry->getArg(1); }
     V* Window() const { return Entry->getArg(2); }
     V* CollectFlag() const { return Entry->getArg(3); }
-    // Replay entries and framed regions both receive the scalar depth budget.
     V* Budget() const { return Entry->getArg(4); }
     const Codegen::Analysis& Info;
     IR B;
     std::vector<Block*> Blocks;
+    std::map<uint32_t, Block*> StringPaths;
     std::vector<V*> Locals;
     struct Storage { V* Data; V* Key; }; // Field base and shape, or array base and count.
     std::vector<Storage> Layouts;
@@ -245,19 +250,36 @@ private:
     void ReturnPc() {
         if (Replay) { B.CreateRet(B.getInt64(Codegen::ReplayMiss)); return; }
         const auto& I = F.Body.Code[Pc];
-        const auto Operation = Codegen::SiteOperation(I.Code);
-        if (Operation == FeatherNewInstance) { RequestSite(Operation); return; }
-        if (Operation != FeatherSiteCount) {
-            auto String = [&](unsigned N) {
-                return B.CreateICmpEQ(B.CreateLShr(Read(N), 48), B.getInt64(VmValue::StringTag >> 48));
-            };
-            V* Match = String(I.BC.C);
-            if (Operation == FeatherConcat) Match = B.CreateAnd(Match, String(I.BC.B));
-            auto Miss = NewBlock();
-            B.CreateCondBr(Match, SiteBlock(Operation), Miss);
-            B.SetInsertPoint(Miss);
+        if (I.Code == Op::NewInstance) { RequestSite(FeatherNewInstance); return; }
+        auto Operation = Codegen::StringOperation(I.Code);
+        if (Operation != FeatherStringCount && Pc + 1 < Blocks.size()) {
+            Block* Target;
+            if (Info.Sites[Pc].TryStringLeaf) {
+                auto& Path = StringPaths[Pc];
+                if (!Path) Path = NewBlock();
+                Target = MaterializedEdge(Path);
+            } else Target = SiteBlock(FeatherStringSlow);
+            auto Other = NewBlock();
+            auto Match = B.CreateICmpEQ(B.CreateLShr(Read(I.BC.C), 48), B.getInt64(VmValue::StringTag >> 48));
+            B.CreateCondBr(Match, Target, Other);
+            B.SetInsertPoint(Other);
         }
         Publish(Pc);
+    }
+    void EmitString(Block* Next) {
+        const auto& I = F.Body.Code[Pc];
+        auto Operation = Codegen::StringOperation(I.Code);
+        auto P = B.getPtrTy();
+        auto U64 = B.getInt64Ty();
+        auto Helper = LoadAt(Abi(), offsetof(FeatherRuntimeAbi, Strings) + Operation * sizeof(FeatherStringHelper), P);
+        auto Type = llvm::FunctionType::get(U64, {P, U64, U64, U64}, false);
+        auto Hit = B.CreateCall(Type, Helper, {Entry->getArg(8), Read(I.BC.B), Read(I.BC.C),
+            Operation == FeatherStringIndexSet ? Read(I.A) : B.getInt64(0)});
+        Hit->setDoesNotThrow();
+        if (Operation != FeatherStringIndexSet) Hit->setOnlyReadsMemory();
+        Guard(B.CreateICmpNE(Hit, B.getInt64(UINT64_MAX)), SiteBlock(FeatherStringSlow));
+        if (Operation != FeatherStringIndexSet) Write(I.A, Hit);
+        B.CreateBr(Next);
     }
     static constexpr uint32_t SiteExit = 1u << 31;
 
@@ -267,7 +289,7 @@ private:
         auto Driver = Entry;
         auto P = B.getPtrTy();
         auto U32 = B.getInt32Ty();
-        auto Signature = llvm::FunctionType::get(U32, {P,P,P,P,U32,P,U32,P}, false);
+        auto Signature = llvm::FunctionType::get(U32, {P,P,P,P,U32,P,U32,P,P}, false);
         Entry = llvm::Function::Create(Signature, Internal, Driver->getName() + ".region", Driver->getParent());
         auto BlockInDriver = [&] { return Block::Create(B.getContext(), {}, Driver); };
         auto Start = BlockInDriver(), Run = BlockInDriver(), Done = BlockInDriver();
@@ -284,7 +306,7 @@ private:
         Registers->addIncoming(Driver->getArg(2), Start);
         Pc->addIncoming(Driver->getArg(6), Start);
         auto Exit = B.CreateCall(Entry, {Driver->getArg(0), Driver->getArg(1), Registers, Driver->getArg(3),
-                                        Depth, Driver->getArg(5), Pc, Requested});
+                                        Depth, Driver->getArg(5), Pc, Requested, State});
         auto Site = B.CreateAnd(Exit, B.getInt32(~SiteExit));
         B.CreateCondBr(B.CreateICmpNE(Exit, Site), Invoke, Done);
         B.SetInsertPoint(Done);

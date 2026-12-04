@@ -13,8 +13,17 @@
 namespace Feather {
 namespace Codegen { struct ReplayPlan; }
 
+inline VmValue* ScriptObject::FindDictionarySlot(const VmString& Key) noexcept {
+    auto Found = Members->find(Key);
+    return Found == Members->end() ? nullptr : &Found->second;
+}
+
+inline bool ScriptObject::NeedsWriteBarrier(VmValue Input) const noexcept {
+    return Input.IsScriptObject() && Age == ScriptAge::Old;
+}
+
 inline void ScriptObject::WriteBarrier(VmValue Input) noexcept {
-    if (Input.IsScriptObject() && Age == ScriptAge::Old) [[unlikely]] Owner->Remember(this);
+    if (NeedsWriteBarrier(Input)) [[unlikely]] Owner->Remember(this);
 }
 
 inline void ScriptObject::AppendArrayValue(VmValue Input) {

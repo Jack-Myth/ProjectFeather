@@ -1,5 +1,5 @@
 #include "Support.hpp"
-#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+#if (defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))) || (defined(__linux__) && defined(__x86_64__))
 #define FEATHER_CLI_AOT_LOADER 1
 #include "../Aot/Compiler.hpp"
 #endif
@@ -11,16 +11,31 @@
 #ifdef _WIN32
 #define NOMINMAX
 #include <windows.h>
+#elif defined(FEATHER_CLI_AOT_LOADER)
+#include <dlfcn.h>
 #endif
 
 namespace {
 #if defined(FEATHER_CLI_AOT_LOADER)
 // Loaded only for AOT or usage discovery. The CLI keeps the module until process exit.
-auto LoadAotCompiler() {
+auto LoadAotCompiler(std::string* Diagnostic = nullptr) {
+#ifdef _WIN32
     const auto Path = Feather::Cli::ExecutablePath().parent_path() / L"feather-aot.dll";
     const auto Backend = LoadLibraryExW(Path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
-    return Backend ? reinterpret_cast<FeatherAotCompile*>(
-        GetProcAddress(Backend, "FeatherAotCompileV1")) : nullptr;
+    if (!Backend) {
+        if (Diagnostic) *Diagnostic = "Windows error " + std::to_string(GetLastError());
+        return static_cast<FeatherAotCompile*>(nullptr);
+    }
+    return reinterpret_cast<FeatherAotCompile*>(GetProcAddress(Backend, "FeatherAotCompileV1"));
+#else
+    const auto Path = Feather::Cli::ExecutablePath().parent_path() / "feather-aot.so";
+    const auto Backend = dlopen(Path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!Backend) {
+        if (Diagnostic) *Diagnostic = dlerror();
+        return static_cast<FeatherAotCompile*>(nullptr);
+    }
+    return reinterpret_cast<FeatherAotCompile*>(dlsym(Backend, "FeatherAotCompileV1"));
+#endif
 }
 #endif
 bool SameFile(const std::filesystem::path& A, const std::filesystem::path& B) {
@@ -49,10 +64,10 @@ int main(int ArgCount, char** Arguments) {
 #endif
 #if defined(FEATHER_CLI_AOT_LOADER)
     if (ArgCount > 1 && std::filesystem::path(Arguments[1]) == "--aot") {
-        if (auto Compile = LoadAotCompiler()) return Compile(ArgCount - 2, Arguments + 2);
-        const DWORD Error = GetLastError();
-        std::cerr << "featherc: AOT unavailable: cannot load a compatible feather-aot.dll beside featherc.exe"
-                  << " (Windows error " << Error << ")\n";
+        std::string Error;
+        if (auto Compile = LoadAotCompiler(&Error)) return Compile(ArgCount - 2, Arguments + 2);
+        std::cerr << "featherc: AOT unavailable: cannot load a compatible feather-aot module beside featherc ("
+                  << Error << ")\n";
         return 1;
     }
 #endif

@@ -184,6 +184,17 @@ test('cli-anonymous-function', FeatherCli, args : ['run', files('fixtures/anonym
 AnonymousFunctionBytecode = custom_target('anonymous-function-bytecode', depends : NativeDeclarationFiles, input : 'fixtures/anonymous-function.fe', output : 'anonymous-function.fbc', command : [FeatherCompilerCli, '@INPUT@', '-o', '@OUTPUT@'], build_by_default : true)
 test('cli-anonymous-function-bytecode', FeatherVmCli, args : [AnonymousFunctionBytecode], depends : [StdioNativeModule, AnonymousFunctionBytecode])
 
+StringSource = files('fixtures/strings.fe')
+test('string-interpreter', FeatherCli, args : ['run', '--jit=off', StringSource])
+if JitEnabled
+  test('string-jit', FeatherCli, args : ['run', '--jit=eager', StringSource])
+endif
+if AotEnabled
+  StringNative = custom_target('string-fnc', input : StringSource, output : 'strings.fnc',
+    command : [FeatherCompilerCli, '--aot', '@INPUT@', '-o', '@OUTPUT@'], build_by_default : true)
+  test('string-aot', FeatherVmCli, args : ['--jit=off', StringNative])
+endif
+
 ExceptionSource = files('fixtures/exceptions.fe')
 test('exception-source', FeatherCli, args : ['run', ExceptionSource])
 ExceptionBytecode = custom_target('exception-bytecode', input : ExceptionSource, output : 'exceptions.fbc',
@@ -214,11 +225,14 @@ if AotEnabled
   AotFixture = custom_target('aot-fixture', input : 'fixtures/aot.fe', output : 'fixture.fnc', build_by_default : true,
     command : [FeatherCompilerCli, '--aot', '@INPUT@', '-o', '@OUTPUT@'])
   AotTests = executable('aot-tests', 'Aot.cpp', dependencies : FeatherDependency)
-  AotInvalid = shared_module('aot-wrong-abi', 'AotInvalid.cpp')
+  AotInvalid = shared_module('aot-wrong-abi', 'AotInvalid.cpp', include_directories : include_directories('../include'))
   test('aot-equivalence', AotTests, args : [AotFixture])
-  test('aot-artifacts', find_program('powershell'), args : ['-NoProfile', '-ExecutionPolicy', 'Bypass',
-    '-File', files('AotCli.ps1'), FeatherCompilerCli, FeatherCli, FeatherVmCli, AotInvalid],
-    depends : [AotSdk, StdioNativeModule] + NativeDeclarationFiles, timeout : 90)
+  PowerShell = find_program('pwsh', 'powershell', required : false)
+  if PowerShell.found()
+    test('aot-artifacts', PowerShell, args : ['-NoProfile', '-ExecutionPolicy', 'Bypass',
+      '-File', files('AotCli.ps1'), FeatherCompilerCli, FeatherCli, FeatherVmCli, AotInvalid],
+      depends : [AotSdk, StdioNativeModule] + NativeDeclarationFiles, timeout : 90)
+  endif
 endif
 
 if AudioEnabled
@@ -235,8 +249,11 @@ if AudioEnabled
 endif
 
 if FfiEnabled
-  FfiFixture = shared_library('ffi-fixture', 'FfiFixture.cpp', name_prefix : '', install : false)
-  FfiSource = files('fixtures/ffi.fe')
+  FfiFixture = shared_library('ffi-fixture', 'FfiFixture.cpp',
+    include_directories : include_directories('../include'), name_prefix : '', install : false)
+  FfiConfig = configuration_data()
+  FfiConfig.set('FFI_FIXTURE', './' + import('fs').name(FfiFixture.full_path()))
+  FfiSource = configure_file(input : 'fixtures/ffi.fe', output : 'ffi.fe', configuration : FfiConfig)
   FfiBytecode = custom_target('ffi-bytecode', depends : NativeDeclarationFiles, input : FfiSource, output : 'ffi.fbc', build_by_default : true,
     command : [FeatherCompilerCli, '@INPUT@', '-o', '@OUTPUT@'])
   test('ffi-source', FeatherCli, args : ['run', FfiSource],

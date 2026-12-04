@@ -25,15 +25,13 @@ bool NeedsParameterCheck(const FunctionPrototype& Body);
 #endif
 ReplayPlan ClassifyReplay(const FunctionPrototype& Body, const Module& Owner);
 
-// Cold alternatives to scalar instructions. Calls select their helper from
-// the live target; private replay never invokes a VM-owned operation.
-constexpr FeatherSiteOperation SiteOperation(Op Code) {
+// Framed alternatives to scalar arithmetic and indexed array access.
+constexpr FeatherStringOperation StringOperation(Op Code) {
     switch (Code) {
     case Op::Add: return FeatherConcat;
     case Op::GetIndex: return FeatherStringIndexGet;
     case Op::SetIndex: return FeatherStringIndexSet;
-    case Op::NewInstance: return FeatherNewInstance;
-    default: return FeatherSiteCount;
+    default: return FeatherStringCount;
     }
 }
 
@@ -87,6 +85,7 @@ struct InstructionInfo {
         return ((NumericOperands & 1) && I.A == Slot) || ((NumericOperands & 2) && I.BC.B == Slot) ||
                ((NumericOperands & 4) && I.BC.C == Slot);
     }
+    bool TryStringLeaf = false;
     bool ConstantOperand = false;
     bool Safepoint = true;
 };

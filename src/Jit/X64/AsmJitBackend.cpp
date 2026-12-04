@@ -142,20 +142,20 @@ public:
             }
             A.bind(Exits[Pc]);
             const auto& I = Function.Code[Pc];
-            const auto Operation = Codegen::SiteOperation(I.Code);
-            auto Miss = A.new_label();
-            if (Operation != FeatherSiteCount && Pc + 1 < Entries.size()) {
-                auto String = [&](unsigned N) {
-                    A.mov(rax, Slot(N));
+            if (Pc + 1 < Entries.size()) {
+                if (I.Code == Op::NewInstance) InvokeSite(FeatherNewInstance, Resume);
+                auto Operation = Codegen::StringOperation(I.Code);
+                if (Operation != FeatherStringCount) {
+                    auto NonString = A.new_label();
+                    A.mov(rax, Slot(I.BC.C));
                     A.shr(rax, 48);
                     A.cmp(eax, VmValue::StringTag >> 48);
-                    A.jne(Miss);
-                };
-                if (Operation == FeatherConcat) String(I.BC.B);
-                if (Operation != FeatherNewInstance) String(I.BC.C);
-                InvokeSite(Operation, Resume);
+                    A.jne(NonString);
+                    if (Info.Sites[Pc].TryStringLeaf) TryString(I, Operation, Resume[Pc + 1]);
+                    InvokeSite(FeatherStringSlow, Resume);
+                    A.bind(NonString);
+                }
             }
-            A.bind(Miss);
             A.mov(eax, Pc);
             A.ret();
         }
@@ -191,6 +191,26 @@ private:
         A.jz(Transfer);
         A.mov(Registers, rax);
         A.jmp(Resume[Pc + 1]);
+    }
+    void TryString(const Instruction& I, FeatherStringOperation Operation, Label Next) {
+        A.push(Registers);
+        A.push(X64::State);
+        A.mov(rax, Slot(I.BC.B));
+        A.mov(X64::ThirdArgument, Slot(I.BC.C));
+        if (Operation == FeatherStringIndexSet) A.mov(X64::FourthArgument, Slot(I.A));
+        A.mov(Registers, qword_ptr(rsp)); // activation
+        A.mov(X64::State, rax);
+        A.sub(rsp, X64::ShadowSpace + 8);
+        A.call(imm(reinterpret_cast<uintptr_t>(FeatherGetRuntimeAbi()->Strings[Operation])));
+        A.add(rsp, X64::ShadowSpace + 8);
+        A.pop(X64::State);
+        A.pop(Registers);
+        auto Miss = A.new_label();
+        A.cmp(rax, -1);
+        A.je(Miss);
+        if (Operation != FeatherStringIndexSet) A.mov(Slot(I.A), rax);
+        A.jmp(Next);
+        A.bind(Miss);
     }
     void LoadCollectFlag(Gp Into) {
         if (Replay) A.mov(Into, rbx);
@@ -232,7 +252,8 @@ private:
         LoadCollectFlag(r11);
         A.cmp(byte_ptr(r11), 0);
         if (Failure.is_valid()) A.jne(Failure);
-        else if (Replay || Active || Codegen::SiteOperation(Function.Code[Pc].Code) == FeatherSiteCount) A.jne(Cold());
+        else if (Replay || Active || (Function.Code[Pc].Code != Op::NewInstance &&
+                                      Codegen::StringOperation(Function.Code[Pc].Code) == FeatherStringCount)) A.jne(Cold());
         else {
             auto Continue = A.new_label();
             A.je(Continue);

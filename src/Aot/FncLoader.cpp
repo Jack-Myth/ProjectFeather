@@ -29,12 +29,8 @@ std::shared_ptr<Bundle> Bundle::Load(const std::filesystem::path& Path) {
 
 std::shared_ptr<Bundle> Bundle::Open(const FeatherAotBundle* Info, std::shared_ptr<void> Owner) {
     const auto& Abi = *FeatherGetRuntimeAbi();
-#if defined(_WIN32) && defined(_M_X64)
-    constexpr auto Target = WindowsX64;
-#else
-    constexpr uint32_t Target = 0;
-#endif
-    if (!Info || Info->Magic != Magic || Info->Version != FormatVersion || Info->Target != Target ||
+    constexpr auto Target = CurrentTarget();
+    if (!Info || !Target || Info->Magic != Magic || Info->Version != FormatVersion || Info->Target != Target ||
         Info->AbiVersion != Abi.Version || Info->AbiSize > Abi.StructSize || !Info->ModuleCount ||
         Info->ModuleCount > 65536 || !Info->Modules)
         throw std::runtime_error("incompatible .fnc format, target or runtime ABI");

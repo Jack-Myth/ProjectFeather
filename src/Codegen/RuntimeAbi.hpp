@@ -16,7 +16,7 @@ typedef struct FeatherNativeContext FeatherNativeContext;
 typedef struct FeatherFrame FeatherFrame;
 #endif
 
-enum { FeatherRuntimeAbiVersion = 8 };
+enum { FeatherRuntimeAbiVersion = 9 };
 #define FEATHER_NATIVE_TRANSFER UINT32_MAX
 // Nested native calls consume DepthBudget. On transfer, the host resumes the active VM frame.
 typedef struct FeatherNativeActivation {
@@ -47,15 +47,18 @@ typedef struct FeatherObjectOffsets {
 // Both backends index the same helper table. Each operation reads its operands at the verified Pc.
 typedef void* (*FeatherSiteHelper)(FeatherNativeActivation*, uint32_t Pc);
 enum FeatherSiteOperation {
-    FeatherCall, FeatherNewInstance, FeatherConcat, FeatherStringIndexGet,
-    FeatherStringIndexSet, FeatherArrayAdd, FeatherSiteCount
+    FeatherCall, FeatherNewInstance, FeatherArrayAdd, FeatherStringSlow, FeatherSiteCount
 };
+// Leaf operations consume boxed operands directly. UINT64_MAX requests VM execution at the same PC.
+typedef uint64_t (*FeatherStringHelper)(FeatherNativeActivation*, uint64_t Left, uint64_t Right, uint64_t Input);
+enum FeatherStringOperation { FeatherConcat, FeatherStringIndexGet, FeatherStringIndexSet, FeatherStringCount };
 typedef struct FeatherRuntimeAbi {
     uint32_t Version;
     uint32_t StructSize;
     // Return the refreshed caller window on completion. A null result transfers
     // control to the host at the active frame and PC published by the helper.
     FeatherSiteHelper Sites[FeatherSiteCount];
+    FeatherStringHelper Strings[FeatherStringCount];
     // Publish the pre-instruction root map and service a pending collection.
     uint32_t (*Safepoint)(FeatherVm*, FeatherExecution*, FeatherFrame*, uint32_t);
     // Operands and site caches belong to the verified image. Reacquire all

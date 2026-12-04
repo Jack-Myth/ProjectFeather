@@ -30,4 +30,14 @@ namespace Feather::Aot {
 inline constexpr uint32_t Magic = 0x31434e46;
 inline constexpr uint32_t FormatVersion = 8;
 inline constexpr uint32_t WindowsX64 = 1;
+inline constexpr uint32_t LinuxX64 = 2;
+inline constexpr uint32_t CurrentTarget() {
+#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+    return WindowsX64;
+#elif defined(__linux__) && defined(__x86_64__)
+    return LinuxX64;
+#else
+    return 0;
+#endif
+}
 }

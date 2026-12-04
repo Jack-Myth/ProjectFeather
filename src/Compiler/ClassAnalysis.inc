@@ -560,6 +560,20 @@ class ClassAnalysis {
                     Key.Literal.AsString() != "message") Fail(Key.At, "Error exposes only its read-only message");
                 return "string";
             }
+            if (Owner == "string" && Key.Kind == NodeKind::Literal && Key.Literal.GetType() == ValueType::String) {
+                const auto& Name = Key.Literal.AsString();
+                if (Name == "Length" && !Call && !Writing) return "number";
+                if (auto* Method = StringMembers::Find(Name); Method && Call) {
+                    auto Count = N.Children.size() - 1;
+                    if (!Method->AcceptsCount(Count)) Fail(N.At, "wrong argument count for string." + Name);
+                    for (size_t I = 0; I < Count; ++I) {
+                        auto& Arg = *N.Children[I + 1];
+                        if (Arg.ByRef) Fail(Arg.At, "string methods take arguments by value");
+                        Check(Arg.At, Method->Parameters[I], Analyze(Arg));
+                    }
+                    return Method->Result;
+                }
+            }
             if (Owner == "ByteBuffer") {
                 if (Key.Kind != NodeKind::Literal || Key.Literal.GetType() != ValueType::String)
                     Fail(Key.At, "ByteBuffer member requires a name");

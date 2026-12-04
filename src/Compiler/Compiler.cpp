@@ -1,4 +1,5 @@
 #include "../FunctionType.hpp"
+#include "../Value/StringMembers.hpp"
 #include <cmath>
 #ifdef FEATHER_ENABLE_FFI
 #include "../ForeignAbi.hpp"

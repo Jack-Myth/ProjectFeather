@@ -571,6 +571,27 @@ void TestSiteOperations(Vm& Machine, WithProbe Observe) {
     auto* Map = Dictionary.Get().AsScriptObject();
     for (unsigned N = 0; N <= ObjectShape::MaxFields; ++N)
         Map->SetRaw(Value::String(std::to_string(N)), Value::Number(N));
+    // The operand-only ABI also works without an active frame or published register window.
+    Machine.CollectGarbage();
+    ExecutionState State;
+    NativeContext Context{Machine, State};
+    FeatherNativeActivation Activation{&Context, 0};
+    auto& Leaf = FeatherGetRuntimeAbi()->Strings;
+    auto Bits = [&](const Value& V) { return Machine.ImportValue(V).Bits; };
+    auto Left = Bits(Value::String("leaf.")), Right = Bits(Value::String("probe"));
+    Check(Leaf[FeatherConcat](&Activation, Left, Right, 0) == UINT64_MAX, "intern miss must defer allocation");
+    auto Joined = Bits(Value::String("leaf.probe"));
+    Check(Leaf[FeatherConcat](&Activation, Left, Right, 0) == Joined, "intern hit");
+    auto Receiver = Bits(Dictionary.Get()), ZeroKey = Bits(Value::String("0"));
+    Check(Leaf[FeatherStringIndexSet](&Activation, Receiver, Joined, Bits(Value::Number(1))) == UINT64_MAX &&
+          !Map->GetRaw(Value::String("leaf.probe")), "leaf inserted a dictionary key");
+    auto Child = Bits(Value::FromScript(Machine.CreateScriptObject()));
+    Check(Leaf[FeatherStringIndexSet](&Activation, Receiver, ZeroKey, Child) == UINT64_MAX &&
+          Map->GetRaw(Value::String("0"))->AsNumber() == 0, "leaf committed a store requiring a barrier");
+    auto One = Bits(Value::Number(1));
+    Check(Leaf[FeatherStringIndexSet](&Activation, Receiver, ZeroKey, One) == One &&
+          Leaf[FeatherStringIndexGet](&Activation, Receiver, ZeroKey, 0) == One, "existing dictionary slot");
+
     auto Key = Value::String("new key");
     Call("StoreAndRead", {Dictionary.Get(), Value::String("warm"), Value::Number(0)});
     for (double N : {12., 34.})

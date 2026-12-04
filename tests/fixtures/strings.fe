@@ -1,0 +1,89 @@
+def Check(ok: bool) { if (ok == false) { throw Error("string assertion"); } }
+
+def Bad(s, test) {
+    if (test == 0) { return s.Substring(1, 0); }
+    if (test == 1) { return s.Substring(0, 1); }
+    if (test == 2) { return s.Substring(-1); }
+    if (test == 3) { return s.Substring(0, 4); }
+    if (test == 4) { return s.Substring(3, 1); }
+    if (test == 5) { return s.IndexOf("", 4); }
+    if (test == 6) { return s.LastIndexOf("", 0.5); }
+    if (test == 7) { return s.Split(""); }
+    if (test == 8) { return s.Replace("", "!"); }
+    if (test == 9) { return s.Equals(3); }
+    if (test == 10) { return s.ToUpper(1); }
+    if (test == 11) { return s.Contains(); }
+    if (test == 12) { return s.StartsWith(false); }
+    if (test == 13) { return s.EndsWith(null); }
+    if (test == 14) { return s.Missing; }
+    if (test == 15) { s.Length = 3; }
+    if (test == 16) { return s.Substring("0"); }
+    if (test == 17) { return s.Replace("x", 1); }
+    if (test == 18) { return s[0]; }
+    if (test == 19) { return s.IndexOf("", 0 / 0); }
+    if (test == 20) { return s.LastIndexOf("", 1 / 0); }
+    if (test == 21) { s.Contains = 1; }
+}
+
+def main() {
+    var s: string = "A中🙂A";
+    Check(s.Length == 9);
+    Check("".Length == 0);
+    Check(s.Equals("A中" + "🙂A"));
+    Check(s != s.ToLower());
+    Check(s.Equals("a中🙂a") == false);
+    Check(s.Contains("") == true);
+    Check(s.Contains("中🙂"));
+    Check(s.Contains("中A") == false);
+    Check(s.StartsWith("A中"));
+    Check(s.EndsWith("🙂A"));
+    Check(s.StartsWith(""));
+    Check(s.EndsWith(""));
+    Check(s.IndexOf("A") == 0);
+    Check(s.IndexOf("A", 1) == 8);
+    Check(s.IndexOf("中", 2) == -1);
+    Check(s.LastIndexOf("中", 2) == 1);
+    Check(s.LastIndexOf("A") == 8);
+    Check(s.LastIndexOf("A", 7) == 0);
+    Check(s.LastIndexOf("x") == -1);
+    Check(s.IndexOf("", 9) == 9);
+    Check(s.LastIndexOf("") == 9);
+    Check(s.LastIndexOf("", 2) == 2);
+    Check(s.Substring(1, 7) == "中🙂");
+    Check(s.Substring(4) == "🙂A");
+    Check(s.Substring(9) == "");
+    Check(s.Substring(1, 0) == "");
+    var pieces: Array = "中x中中".Split("中");
+    Check(pieces.Length == 4);
+    Check(pieces[0] == "");
+    Check(pieces[1] == "x");
+    Check(pieces[2] == "");
+    Check(pieces[3] == "");
+    pieces = "".Split(",");
+    Check(pieces.Length == 1);
+    Check(pieces[0] == "");
+    Check("unchanged".Split(",")[0] == "unchanged");
+    var space = " \t中 \n\r";
+    Check(space.Trim() == "中 ");
+    Check(space.TrimStart() == "中 \n\r");
+    Check(space.TrimEnd() == " \t中 ");
+    Check(" \t\r".TrimEnd() == "");
+    Check("".Trim() == "");
+    Check("ZäA中a".ToLower() == "zäa中a");
+    Check("zäß中a".ToUpper() == "Zäß中A");
+    Check("aaaaa".Replace("aa", "b") == "bba");
+    Check("中a中".Replace("中", "") == "a");
+    Check("a".Replace("a", "aa") == "aa");
+    Check("".Replace("x", "y") == "");
+    var equals = s.Equals;
+    s = "";
+    Check(equals("A中🙂A") == true);
+    var i = 0;
+    while (i < 22) {
+        var caught = false;
+        try { Bad("中", i); } catch (err: Error) { caught = true; }
+        Check(caught);
+        i = i + 1;
+    }
+    return 0;
+}

@@ -46,8 +46,9 @@ const FeatherRuntimeAbi* FeatherGetRuntimeAbi(void) {
 #endif
     static constexpr FeatherRuntimeAbi Abi{FeatherRuntimeAbiVersion, sizeof(FeatherRuntimeAbi),
         {Feather::RuntimeBridge::Site<FeatherCall>, Feather::RuntimeBridge::Site<FeatherNewInstance>,
-         Feather::RuntimeBridge::Site<FeatherConcat>, Feather::RuntimeBridge::Site<FeatherStringIndexGet>,
-         Feather::RuntimeBridge::Site<FeatherStringIndexSet>, Feather::RuntimeBridge::Site<FeatherArrayAdd>},
+         Feather::RuntimeBridge::Site<FeatherArrayAdd>, Feather::RuntimeBridge::Site<FeatherStringSlow>},
+        {Feather::RuntimeBridge::String<FeatherConcat>, Feather::RuntimeBridge::String<FeatherStringIndexGet>,
+         Feather::RuntimeBridge::String<FeatherStringIndexSet>},
         FeatherSafepoint, FeatherExecuteInstruction, FeatherActiveFrame, FeatherNewArray,
 #if FEATHER_ENABLE_AOT
         &Offsets,

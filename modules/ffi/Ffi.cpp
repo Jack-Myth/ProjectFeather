@@ -5,14 +5,21 @@
 #include "../../src/Vm/LocalReference.hpp"
 #include "../../src/Vm/Internal.hpp"
 #include "../../src/ForeignRuntime.hpp"
+#include "../../src/FileModulePath.hpp"
 #include <Feather/ByteBuffer.hpp>
+#include <Feather/Utf8.hpp>
 #include <array>
 #include <atomic>
+#include <thread>
 #include <unordered_set>
 
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
 
 #include <cmath>
 #include <cstring>
@@ -81,14 +88,24 @@ struct Ref final : Host {
     Value Val;
 };
 
-std::wstring Wide(const std::string& Text) {
-    if (Text.empty()) return {};
-    Require(Text.size() <= INT_MAX, "FFI string too long");
-    int Length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, Text.data(), int(Text.size()), nullptr, 0);
-    Require(Length > 0, "invalid UTF-8 string");
-    std::wstring Result(Length, L'\0');
-    Require(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, Text.data(), int(Text.size()),
-                                Result.data(), Length) == Length, "invalid UTF-8 string");
+std::u16string Utf16(const std::string& Text) {
+    ValidateUtf8(Text);
+    std::u16string Result;
+    Result.reserve(Text.size());
+    for (size_t I = 0; I < Text.size();) {
+        uint32_t C = static_cast<unsigned char>(Text[I++]);
+        if (C >= 0x80) {
+            unsigned Count = C < 0xE0 ? 1 : C < 0xF0 ? 2 : 3;
+            C &= 0x7Fu >> (Count + 1);
+            while (Count--) C = (C << 6) | (static_cast<unsigned char>(Text[I++]) & 0x3Fu);
+        }
+        if (C < 0x10000) Result.push_back(static_cast<char16_t>(C));
+        else {
+            C -= 0x10000;
+            Result.push_back(static_cast<char16_t>(0xD800 + (C >> 10)));
+            Result.push_back(static_cast<char16_t>(0xDC00 + (C & 0x3FF)));
+        }
+    }
     return Result;
 }
 const std::string& TextOf(const Value& V) {
@@ -103,7 +120,7 @@ public:
     bool IsCallback() const override { return true; }
     const std::string Signature;
     Callback(NativeObjectType& T, Factory& F, Value Function, const std::string& Abi)
-        : Pointer(T, nullptr, {}), Signature(Abi), Objects(F), Thread(GetCurrentThreadId()), Target(std::move(Function)) {
+        : Pointer(T, nullptr, {}), Signature(Abi), Objects(F), Thread(std::this_thread::get_id()), Target(std::move(Function)) {
         SetGcVisibleMember("target", Target);
         auto Typespec = Foreign::CallbackAbi(Abi);
         Result.Base = Foreign::Lookup(Typespec.Result)->Base;
@@ -132,7 +149,7 @@ private:
     static void Enter(ffi_cif*, void* Out, void** Raw, void* Self) noexcept {
         auto& C = *static_cast<Callback*>(Self);
         Scalar Return;
-        if (GetCurrentThreadId() != C.Thread) C.WrongThread = true;
+        if (std::this_thread::get_id() != C.Thread) C.WrongThread = true;
         else try {
             std::vector<Value> Arguments;
             std::vector<Value> Slots;
@@ -181,7 +198,7 @@ private:
         }
     }
     Factory& Objects;
-    DWORD Thread;
+    std::thread::id Thread;
     std::atomic<bool> WrongThread{false};
     Value Target, Failure;
     Spec Result{Kind::Void};
@@ -192,7 +209,7 @@ private:
 };
 struct Slot {
     Scalar Argument, Pointee;
-    std::wstring WideText;
+    std::u16string WideText;
     std::vector<uint8_t> Bytes;
 };
 class Bound final : public Host {
@@ -200,7 +217,7 @@ public:
     Bound(NativeObjectType& Type, Factory& F, const std::vector<Value>& Args)
         : Host(Type), Objects(F) {
         Require(Args.size() >= 3, "ffi.Bind expects library, symbol and return type");
-        const auto Path = std::filesystem::path(Wide(TextOf(Args[0])));
+        const auto Path = FileModulePath::FromUtf8(TextOf(Args[0]));
         Name = TextOf(Args[1]);
         Require(!Path.empty() && !Name.empty(), "empty FFI library or symbol name");
         for (size_t I = 2; I < Args.size(); ++I) {
@@ -222,13 +239,20 @@ public:
         Require(ffi_prep_cif(&Cif, FFI_DEFAULT_ABI, static_cast<unsigned>(Types.size()),
                              Result.Abi(), Types.data()) == FFI_OK, "invalid FFI signature");
         auto File = Path.has_parent_path() ? std::filesystem::absolute(Path) : Path;
+#ifdef _WIN32
         DWORD Flags = LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
         if (File.is_absolute()) Flags |= LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR;
         HMODULE H = LoadLibraryExW(File.c_str(), nullptr, Flags);
         if (!H) throw std::runtime_error("cannot load " + Args[0].AsString() +
                                          " (Windows error " + std::to_string(GetLastError()) + ")");
         Library = {H, [](void* P) { FreeLibrary(static_cast<HMODULE>(P)); }};
-        Entry = GetProcAddress(H, Name.c_str());
+        Entry = reinterpret_cast<void*>(GetProcAddress(H, Name.c_str()));
+#else
+        void* H = dlopen(File.c_str(), RTLD_NOW | RTLD_LOCAL);
+        if (!H) throw std::runtime_error("cannot load " + Args[0].AsString() + ": " + dlerror());
+        Library = {H, dlclose};
+        Entry = dlsym(H, Name.c_str());
+#endif
         if (!Entry) throw std::runtime_error("missing export " + Name + " in " + Args[0].AsString());
     }
     bool IsCallable() const override { return true; }
@@ -294,7 +318,7 @@ private:
                 if (V.GetType() == ValueType::Null) Slot.Argument.Put(static_cast<void*>(nullptr));
                 else if (S.Base == Kind::Utf8) Slot.Argument.Put(TextOf(V).c_str());
                 else {
-                    Slot.WideText = Wide(TextOf(V));
+                    Slot.WideText = Utf16(TextOf(V));
                     Slot.Argument.Put(Slot.WideText.c_str());
                 }
             } else WriteScalar(Slot.Argument, S.Base, V);
@@ -322,7 +346,7 @@ private:
     Factory& Objects;
     std::string Name;
     std::shared_ptr<void> Library;
-    FARPROC Entry{};
+    void* Entry{};
     Spec Result{Kind::Void};
     bool NeedsAuxiliary = false;
     std::vector<Spec> Params;

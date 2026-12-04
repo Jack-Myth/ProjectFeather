@@ -59,7 +59,7 @@ A normal return validates the value, completes the frame's result or discard con
 
 Allocation, error creation, throws and pending collection can use the published real frames inside a native call. Other cold exits transfer the active frame and its exact unexecuted PC to the VM. The host completes member continuations and unwinds faults using the same saved call sites as interpreted execution. A pending collection that cannot be serviced keeps execution in the interpreter.
 
-## Runtime ABI version 8
+## Runtime ABI version 9
 
 Script objects retain stable slab addresses across collections. Generic native field and array stores test the script tag and the receiver's age byte. Only an unremembered old receiver calls `WriteBarrier(vm, owner)`. The owner identifies its VM even in a private native entry. Promotion reserves remembered-set capacity, so this helper cannot allocate, move the frame window or trigger GC. Proven numeric stores omit the barrier. The host supplies the age and owner VM offsets in `FeatherObjectOffsets`.
 
@@ -68,11 +68,13 @@ Script objects retain stable slab addresses across collections. Generic native f
 The `Sites` table takes an activation and bytecode PC. Framed native code publishes its register window before invoking a site. The helper sets `SavedIp = Code + Pc + 1` so GC sees the pre-instruction roots, services pending collection and reads the operands from that frame. On success it returns the current register window and native execution continues at `Pc + 1` through a checked entry. Array data pointers, bounds and other block-local proofs must be reacquired. Private replay frames cannot invoke site operations.
 
 - `FeatherCall` resolves the callable from the published call window or global and enters a real script frame.
-- `FeatherNewInstance` uses the VM's default class construction and literal field initializers. `FeatherConcat` joins two boxed strings through the interpreter's string allocator.
-- `FeatherStringIndexGet` and `FeatherStringIndexSet` use the boxed key's cached hash for a dictionary lookup. The setter checks its input before inserting or overwriting. A missing dictionary key on a read raises the ordinary member error at that PC.
+- `FeatherNewInstance` uses the VM's default class construction and literal field initializers.
+- `FeatherStringSlow` executes a deferred concatenation or dictionary access in the VM. Allocation, insertion, write barriers and exceptions use the normal VM implementations.
 - `FeatherArrayAdd` checks the prepared callable, receiver and arity. Success appends once, consumes the call window and honors the result or discard flag.
 
 A null window transfers control to the host. A guard miss leaves the instruction unexecuted at its original PC. A fault records the exception for the host unwinder. A committed operation can only advance or fault. Each VM recycles swept script-object storage in fixed-size slabs. Allocation IDs, heap order and reachability continue to determine ownership and lifetime.
+
+The separate `Strings` table takes boxed operands. `FeatherConcat` returns an interned short string on a hit. `FeatherStringIndexGet` and `FeatherStringIndexSet` probe an existing dictionary slot with the key's cached hash. A successful call preserves the register window and cannot allocate or collect. Pending GC, a required write barrier, raised values, and other misses return `UINT64_MAX` before any mutation. The VM then executes the original instruction.
 
 The object-offset table exposes the field storage base and its current slot count. These offsets describe both inline and overflow storage.
 

@@ -333,6 +333,15 @@ void FindGuardFacts(Analysis& Info, const FunctionPrototype& Body, const Module&
             }
             if (Origin == None) Origin = InRegion ? Region->Begin : Pc;
         };
+        if (StringOperation(I.Code) != FeatherStringCount) {
+            // A numeric literal cannot normally be a string. An independent entry with a
+            // different value still has the full VM site. Speculative array guards are not literals.
+            auto NumericLiteral = [&](unsigned Slot) {
+                auto From = Facts[Slot].Number;
+                return From < Pc && Body.Code[From].Code == Op::LoadConst;
+            };
+            Site.TryStringLeaf = !NumericLiteral(I.BC.C) && (I.Code != Op::Add || !NumericLiteral(I.BC.B));
+        }
         bool NumericResult = false;
         uint32_t Definition = Pc;
         switch (I.Code) {
@@ -608,7 +617,7 @@ Analysis::Analysis(const FunctionPrototype& Function, const Module& Owner, unsig
     for (uint32_t Pc = 0; Pc < Sites.size(); ++Pc) {
         const auto& I = Function.Code[Pc];
         const auto& D = Describe(I.Code);
-        HasSiteOperations |= SiteOperation(I.Code) != FeatherSiteCount;
+        HasSiteOperations |= I.Code == Op::NewInstance || StringOperation(I.Code) != FeatherStringCount;
         HasCalls |= I.Code == Op::Call || I.Code == Op::CallGlobal || I.Code == Op::CallMethod;
         auto& Site = Sites[Pc];
         if (D.Control == Flow::Branch || D.Control == Flow::Jump) {

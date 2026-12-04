@@ -1,8 +1,9 @@
+#include <Feather/Export.hpp>
 #include <cstdint>
 #include <cstring>
 #include <thread>
 
-#define EXPORT extern "C" __declspec(dllexport)
+#define EXPORT extern "C" FEATHER_NATIVE_EXPORT
 
 EXPORT double Mixed(int8_t A, float B, int16_t C, double D, uint32_t E) {
     return A + B + C + D + E;
@@ -15,7 +16,7 @@ EXPORT void Fill(uint8_t* A, uint8_t* B) {
     A[0] = 123;
     B[1] = A == B ? 255 : 0;
 }
-EXPORT int Strings(const char* A, const wchar_t* B) {
+EXPORT int Strings(const char* A, const char16_t* B) {
     return std::strcmp(A, "\xe9\x9b\xaa\xf0\x9f\x98\x80") == 0 &&
         B[0] == 0x96ea && B[1] == 0xd83d && B[2] == 0xde00 && B[3] == 0;
 }
@@ -46,4 +47,21 @@ EXPORT int32_t InvokeReference(int32_t (*Callback)(int32_t*, int32_t*)) {
     int32_t N = 10;
     auto Result = Callback(&N, &N);
     return N == Result ? N : -1;
+}
+EXPORT int32_t Utf16Len(const char16_t* Text) {
+    int32_t Length = 0;
+    while (Text && Text[Length] != 0) ++Length;
+    return Length;
+}
+EXPORT int32_t Enumerate(int32_t (*Callback)(void*, uint32_t, intptr_t),
+                         uint32_t Flags, intptr_t Data, void* Reserved) {
+    return Callback(Reserved, Flags, Data) == 0 ? 1 : 0;
+}
+EXPORT uint32_t CurrentProcessId() { return 4242; }
+static int FakeProcessHandle = 1;
+EXPORT void* CurrentProcess() { return &FakeProcessHandle; }
+EXPORT int32_t ExitCode(void* Handle, uint32_t* Code) {
+    if (Handle != &FakeProcessHandle || !Code) return 0;
+    *Code = 259;
+    return 1;
 }

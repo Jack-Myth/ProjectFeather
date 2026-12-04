@@ -159,6 +159,26 @@ var answer = @{ return add(41); };
 var result = answer();
 ```
 
+## 字符串
+
+`string` 是不可变的 UTF-8 字节序列。两个字符串用 `+` 拼接，`==`、`!=` 和 `Equals` 按字节比较。所有字符串成员只读，名称区分大小写。读取未知成员或写入成员会引发可捕获的 `Error`。对已知类型的直接调用，编译器检查实参数量和类型。通过未标注类型的接收者或提取的绑定方法调用时，运行时执行同样的检查。
+
+| 成员 | 语义 |
+| --- | --- |
+| `Length: number` | UTF-8 字节数。 |
+| `Equals(other: string): bool` | 内容完全相同。 |
+| `Contains(value: string): bool` | 包含指定子串。 |
+| `StartsWith(prefix: string): bool`、`EndsWith(suffix: string): bool` | 匹配指定前缀或后缀。空串始终匹配。 |
+| `IndexOf(value: string, start?: number): number` | 返回起点大于等于 `start` 的首个匹配的字节位置。默认从 0 开始。 |
+| `LastIndexOf(value: string, start?: number): number` | 返回起点小于等于 `start` 的最后一个匹配的字节位置。默认从 `Length` 开始。 |
+| `Substring(start: number, length?: number): string` | 从字节位置 `start` 取 `length` 字节，省略长度则取到末尾。起点和终点必须都在 UTF-8 字符边界上。 |
+| `Split(separator: string): Array` | 从左向右按非空分隔符切分，保留首尾和相邻分隔符之间的空字段。空输入得到只含一个空串的数组。空分隔符引发 `Error`。 |
+| `Trim(): string`、`TrimStart(): string`、`TrimEnd(): string` | 去掉两端、开头或末尾的 ASCII 空白（空格及 0x09–0x0D）。 |
+| `ToLower(): string`、`ToUpper(): string` | 只转换 ASCII 字母，保留其他所有字节。 |
+| `Replace(oldValue: string, newValue: string): string` | 从左到右替换全部不重叠的匹配。空 `oldValue` 引发 `Error`，空 `newValue` 删除匹配内容。 |
+
+索引和长度必须是有限的非负整数，越界会引发 `Error`。搜索的起点可取 0 到 `Length`（含两端）的任何字节位置，找不到返回 `-1`，搜索空串返回起点。提取子串时，即使长度为零也要检查两个端点。
+
 ## Arrays
 
 `array()` returns an empty, zero-indexed array. `a[i] = value` replaces an existing element and returns the assigned value. Both reads and writes outside the array bounds return Error. Named members, including `Length`, are read-only; unknown members return Error. Indices must be finite non-negative integers. Arrays can hold any Feather value and `a is Array` returns true. Ordinary `object()` values use numeric keys as properties.

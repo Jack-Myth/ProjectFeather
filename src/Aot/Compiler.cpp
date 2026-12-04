@@ -1,6 +1,7 @@
 #include "Compiler.hpp"
 #include "Linker.hpp"
 #include "LlvmEmitter.hpp"
+#include <Feather/Export.hpp>
 #include "../Cli/Support.hpp"
 #include "../Cli/NativeModules.hpp"
 #include "../FileModulePath.hpp"
@@ -61,7 +62,12 @@ static int CompileCommand(std::span<const std::filesystem::path> Arguments) {
     }
     if (Inputs.empty() || (!Standalone && Inputs.size() != 1))
         throw std::invalid_argument("usage: featherc --aot [--exe] entry.fe [scripts...] [-o output]");
-    if (Output.empty()) Output = EntryArgument.replace_extension(Standalone ? ".exe" : ".fnc");
+#ifdef _WIN32
+    constexpr const char* ExecutableExtension = ".exe";
+#else
+    constexpr const char* ExecutableExtension = "";
+#endif
+    if (Output.empty()) Output = EntryArgument.replace_extension(Standalone ? ExecutableExtension : ".fnc");
     Output = std::filesystem::absolute(Output);
     const auto Root = Inputs.front().parent_path();
     std::vector<Script> Scripts;
@@ -112,8 +118,13 @@ static int CompileCommand(std::span<const std::filesystem::path> Arguments) {
         if (Name != ImportNames.end()) Script.ImportName = Name->second;
     }
     WorkDirectory Work(Output.parent_path());
+#ifdef _WIN32
     auto Object = Work.Path / "program.obj";
     auto Artifact = Work.Path / (Standalone ? "program.exe" : "program.fnc");
+#else
+    auto Object = Work.Path / "program.o";
+    auto Artifact = Work.Path / (Standalone ? "program" : "program.fnc");
+#endif
     EmitObject(Scripts, Object, Standalone);
     Link(Object, Artifact, Standalone);
     std::filesystem::rename(Artifact, Output);
@@ -121,8 +132,9 @@ static int CompileCommand(std::span<const std::filesystem::path> Arguments) {
 }
 }
 
-extern "C" __declspec(dllexport) FeatherAotCompile FeatherAotCompileV1;
-extern "C" __declspec(dllexport) int FeatherAotCompileV1(int Count, const wchar_t* const* Arguments) noexcept {
+extern "C" FEATHER_NATIVE_EXPORT FeatherAotCompile FeatherAotCompileV1;
+extern "C" FEATHER_NATIVE_EXPORT int FeatherAotCompileV1(int Count,
+    const std::filesystem::path::value_type* const* Arguments) noexcept {
     try {
         std::vector<std::filesystem::path> Paths(Arguments, Arguments + Count);
         return Feather::Aot::CompileCommand(Paths);

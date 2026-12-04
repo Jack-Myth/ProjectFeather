@@ -17,6 +17,7 @@
 #endif
 #include "LocalReference.hpp"
 #include "../Bytecode/Instruction.hpp"
+#include "../Value/StringMembers.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -701,28 +702,36 @@ VmNativeBox* Vm::BoxNative(const std::shared_ptr<NativeObject>& Native, ModuleIn
     return &It->second;
 }
 
+VmValue Vm::FindShortString(std::string_view Text) const {
+    auto It = ShortStrings.find(Text);
+    return It == ShortStrings.end() ? VmValue{} : VmValue::FromString(It->second);
+}
+
 VmValue Vm::BoxString(std::string_view Text, const std::shared_ptr<const std::string>& Storage) {
-    const auto Hash = std::hash<std::string_view>{}(Text);
-    const bool Short = Text.size() <= ShortStringLength;
-    if (Short) {
-        auto [It, End] = ShortStrings.equal_range(Hash);
-        for (; It != End; ++It)
-            if (*It->second->Text == Text) return VmValue::FromString(It->second);
+    if (Text.size() <= ShortStringLength) {
+        auto Hit = FindShortString(Text);
+        if (!Hit.IsNull()) return Hit;
     }
+    const auto Hash = std::hash<std::string_view>{}(Text);
     auto Box = std::make_unique<VmString>(Storage ? Storage : std::make_shared<const std::string>(Text), Hash);
     auto Result = VmValue::FromString(Box.get());
     StringHeap.push_back(std::move(Box));
     if (StringHeap.size() + NativeHeap.size() >= NextWrapperSweep) CollectionPending = true;
-    if (Short && ShortStrings.size() < ShortStringCapacity) ShortStrings.emplace(Hash, Result.StringBox());
+    if (Text.size() <= ShortStringLength && ShortStrings.size() < ShortStringCapacity)
+        ShortStrings.emplace(Result.AsString(), Result.StringBox());
     return Result;
 }
 
+template<bool Allocate>
 VmValue Vm::ConcatStrings(const std::string& Left, const std::string& Right) {
     if (Left.size() <= ShortStringLength && Right.size() <= ShortStringLength - Left.size()) {
         char Buffer[ShortStringLength];
         std::copy(Right.begin(), Right.end(), std::copy(Left.begin(), Left.end(), Buffer));
-        return BoxString({Buffer, Left.size() + Right.size()});
+        std::string_view Text(Buffer, Left.size() + Right.size());
+        if constexpr (Allocate) return BoxString(Text);
+        return FindShortString(Text);
     }
+    if constexpr (!Allocate) return {};
     auto Joined = std::make_shared<const std::string>(Left + Right);
     return BoxString(*Joined, Joined);
 }
@@ -1561,15 +1570,15 @@ struct Vm::Dispatch : NativeContext {
             if (Key.IsString() && Object.Members) {
                 // Probe with the boxed string's cached hash for both interpreter and native index sites.
                 const auto& Text = *Key.StringBox();
-                auto Found = Object.Members->find(Text);
+                auto* Slot = Object.FindDictionarySlot(Text);
                 if constexpr (Operation == Op::SetIndex) {
                     const auto Value = Checked(Registers[I.A]);
                     Object.WriteBarrier(Value);
-                    if (Found != Object.Members->end()) Found->second = Value;
+                    if (Slot) *Slot = Value;
                     else Object.Members->emplace(ScriptObject::Key{ValueType::String, *Text.Text}, Value);
                 } else {
-                    if (Found == Object.Members->end()) Raise(Value::Error("member does not exist"));
-                    Registers[I.A] = Checked(Found->second);
+                    if (!Slot) Raise(Value::Error("member does not exist"));
+                    Registers[I.A] = Checked(*Slot);
                 }
                 return true;
             }
@@ -1599,7 +1608,7 @@ struct Vm::Dispatch : NativeContext {
     }
     bool TryConcat(const Instruction& I, VmValue Left, VmValue Right) {
         if (!Left.IsString() || !Right.IsString()) return false;
-        R[I.A] = Machine.ConcatStrings(Left.AsString(), Right.AsString());
+        R[I.A] = Machine.ConcatStrings<true>(Left.AsString(), Right.AsString());
         return true;
     }
     void NewInstance(const Instruction& I) {
@@ -1987,14 +1996,21 @@ FEATHER_NOINLINE void Vm::Dispatch::MemberSlow(const Instruction& I) {
     }
     const auto& Key = Instruction == Op::GetIndexOffset ? OffsetKey : Operand;
     if (Set) Checked(R[I.A]);
-    if (Receiver.ValueTypeTag() != ValueType::Object)
-        Raise(Value::Error(Virtual ? "invalid method receiver" : "value has no members"), DebugErrorOrigin::Operation);
     const auto Action = Method ? Continuation::MethodField :
                         Set && I.Flags ? Continuation::Discard : Continuation::Result;
     auto FieldResult = [&](VmValue Result) {
         Checked(Result);
         Complete(Action, I.A, Result);
     };
+    if (Receiver.IsString() && !Virtual) {
+        if (Set) Raise(Value::Error("string members are read-only"));
+        if (!Key.IsString()) Raise(Value::Error("string member requires a name"));
+        auto Result = StringMembers::Get(Machine, Machine.Lifetime, Machine.ExportValue(Receiver), Key.AsString());
+        FieldResult(Machine.ImportValue(Result));
+        return;
+    }
+    if (Receiver.ValueTypeTag() != ValueType::Object)
+        Raise(Value::Error(Virtual ? "invalid method receiver" : "value has no members"), DebugErrorOrigin::Operation);
     auto Prepared = [&](VmValue Target) {
         Checked(Target);
         VmValue Self = Receiver;
@@ -2304,11 +2320,12 @@ void* RuntimeBridge::Site(FeatherNativeActivation* Activation, uint32_t Pc) noex
         const auto& I = *D.Fetched;
         if constexpr (Operation == FeatherCall) return D.FrameCall(Activation->DepthBudget);
         if constexpr (Operation == FeatherNewInstance) D.NewInstance(I);
-        if constexpr (Operation == FeatherConcat)
-            if (!D.TryConcat(I, D.R[I.BC.B], D.R[I.BC.C])) return nullptr;
-        if constexpr (Operation == FeatherStringIndexGet || Operation == FeatherStringIndexSet) {
-            constexpr Op Access = Operation == FeatherStringIndexGet ? Op::GetIndex : Op::SetIndex;
-            if (!D.R[I.BC.C].IsString() || !D.FastIndex<Access>(I, D.R)) return nullptr;
+        if constexpr (Operation == FeatherStringSlow) {
+            if (I.Code == Op::Add) {
+                if (!D.TryConcat(I, D.R[I.BC.B], D.R[I.BC.C])) return nullptr;
+            } else if (I.Code == Op::GetIndex) {
+                if (!D.FastIndex<Op::GetIndex>(I, D.R)) return nullptr;
+            } else if (!D.FastIndex<Op::SetIndex>(I, D.R)) return nullptr;
         }
         if constexpr (Operation == FeatherArrayAdd)
             if (!D.TryArrayAdd(I)) return nullptr;
@@ -2322,10 +2339,34 @@ void* RuntimeBridge::Site(FeatherNativeActivation* Activation, uint32_t Pc) noex
 
 template void* RuntimeBridge::Site<FeatherCall>(FeatherNativeActivation*, uint32_t) noexcept;
 template void* RuntimeBridge::Site<FeatherNewInstance>(FeatherNativeActivation*, uint32_t) noexcept;
-template void* RuntimeBridge::Site<FeatherConcat>(FeatherNativeActivation*, uint32_t) noexcept;
-template void* RuntimeBridge::Site<FeatherStringIndexGet>(FeatherNativeActivation*, uint32_t) noexcept;
-template void* RuntimeBridge::Site<FeatherStringIndexSet>(FeatherNativeActivation*, uint32_t) noexcept;
+template void* RuntimeBridge::Site<FeatherStringSlow>(FeatherNativeActivation*, uint32_t) noexcept;
 template void* RuntimeBridge::Site<FeatherArrayAdd>(FeatherNativeActivation*, uint32_t) noexcept;
+
+template<FeatherStringOperation Operation>
+uint64_t RuntimeBridge::String(FeatherNativeActivation* Activation, uint64_t Left, uint64_t Right, uint64_t Input) noexcept {
+    VmValue L{Left}, R{Right}, V{Input};
+    auto& Machine = Activation->Context->Machine;
+    if (!R.IsString() || Machine.CollectionPending) return UINT64_MAX;
+    if constexpr (Operation == FeatherConcat) {
+        if (!L.IsString()) return UINT64_MAX;
+        auto Hit = Machine.ConcatStrings<false>(L.AsString(), R.AsString());
+        return Hit.IsNull() ? UINT64_MAX : Hit.Bits;
+    } else {
+        if (!L.IsScriptObject()) return UINT64_MAX;
+        auto& Object = *L.AsScriptObject();
+        if (!Object.Members) return UINT64_MAX;
+        auto* Slot = Object.FindDictionarySlot(*R.StringBox());
+        if (!Slot) return UINT64_MAX;
+        if constexpr (Operation == FeatherStringIndexSet) {
+            if (V.IsRaised() || Object.NeedsWriteBarrier(V)) return UINT64_MAX;
+            *Slot = V;
+        }
+        return Slot->IsRaised() ? UINT64_MAX : Slot->Bits;
+    }
+}
+template uint64_t RuntimeBridge::String<FeatherConcat>(FeatherNativeActivation*, uint64_t, uint64_t, uint64_t) noexcept;
+template uint64_t RuntimeBridge::String<FeatherStringIndexGet>(FeatherNativeActivation*, uint64_t, uint64_t, uint64_t) noexcept;
+template uint64_t RuntimeBridge::String<FeatherStringIndexSet>(FeatherNativeActivation*, uint64_t, uint64_t, uint64_t) noexcept;
 #endif
 
 template<bool SingleStep, bool UseNative>
