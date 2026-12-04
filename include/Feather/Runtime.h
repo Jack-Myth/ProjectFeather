@@ -213,10 +213,14 @@ public:
     Value SetRaw(const Value& Key, const Value& Input);
     void AppendArray(const Value& Input);
     bool RemoveArrayAt(std::size_t Index);
+    void SwapArrayElements(std::size_t First, std::size_t Second);
     std::size_t GetArrayLength() const;
     bool IsArray() const noexcept { return static_cast<bool>(Elements); }
     Value GetArrayElement(std::size_t Index) const;
     std::vector<Value> ExportArrayElements() const;
+    // Unordered shallow snapshot of stored fields. Script references follow Value::FromScript
+    // lifetime rules. Use ExportArrayElements() for arrays.
+    std::vector<std::pair<Value, Value>> GetOwnEntries() const;
     const std::shared_ptr<const Module>& GetClassOwner() const { return ClassModule; }
     const Module* GetClassModule() const { return ClassModule.get(); }
     std::uint32_t GetClassIndex() const { return ClassIndex; }
@@ -537,9 +541,9 @@ class FEATHER_API IdleRegistration final {
     explicit IdleRegistration(std::function<Value(double)> Hook) : Hook(std::move(Hook)) {}
     std::function<Value(double)> Hook;
 };
-class FEATHER_API IdleCallbackFault final : public std::exception {
+class IdleCallbackFault final : public std::exception {
 public:
-    explicit IdleCallbackFault(std::exception_ptr Cause);
+    FEATHER_API explicit IdleCallbackFault(std::exception_ptr Cause);
     const char* what() const noexcept override { return Message.c_str(); }
     std::exception_ptr GetCause() const noexcept { return Cause; }
 private:
@@ -557,6 +561,10 @@ public:
                 std::size_t MaxScriptObjects = std::numeric_limits<std::size_t>::max(),
                 std::size_t MaxInstructionsPerInvocation = std::numeric_limits<std::size_t>::max());
     ~Vm();
+    void SetScriptArgs(std::vector<std::string> Arguments);
+    const std::vector<std::string>& GetScriptArgs() const;
+    void SetExitCode(int Code);
+    int GetExitCode() const;
     void SetJitMode(JitMode Mode);
     JitMode GetJitMode() const;
     std::size_t GetJitCompiledFunctionCount() const;
@@ -719,7 +727,7 @@ private:
     const VmValue* FindSiteMethod(const Frame& Current, std::size_t Pc, const ScriptObject& Receiver,
                                 const std::string& Name);
     VmValue BuiltinArray;
-    VmValue BuiltinByteBuffer;
+    VmValue BuiltinByteBuffer; // Fixed-length writable storage, also used by native modules.
     VmValue BuiltinVmModule;
     std::unordered_map<std::string, VmValue> Globals;
     std::unordered_map<std::string, std::shared_ptr<ModuleInstance>> LoadedModules;
@@ -749,6 +757,8 @@ private:
     std::shared_ptr<ModuleImportCallback> ImportCallback;
     std::uint32_t ActiveNativeCalls = 0;
     ExecutionState* ActiveExecution = nullptr;
+    std::vector<std::string> ScriptArgs;
+    int ExitCode = 0;
     std::size_t ScriptObjectLimit;
     std::size_t NextMinorCollectionCount = 0, NextMajorCollectionCount = 0;
     std::size_t MinorCollectionCount = 0, MajorCollectionCount = 0;

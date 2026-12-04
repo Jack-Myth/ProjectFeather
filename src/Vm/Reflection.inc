@@ -2,8 +2,8 @@ using ReflectionArgs = const std::vector<Value>&;
 
 class ReflectionFunction final : public NativeObject {
 public:
-    ReflectionFunction(NativeObjectType& Type, unsigned Arity, std::function<Value(ReflectionArgs)> Body)
-        : NativeObject(Type), Arity(Arity), Body(std::move(Body)) {}
+    ReflectionFunction(NativeObjectType& Type, unsigned Min, unsigned Max, std::function<Value(ReflectionArgs)> Body)
+        : NativeObject(Type), MinArity(Min), MaxArity(Max), Body(std::move(Body)) {}
     ObjectType GetObjectType() const override {
         return ObjectType::Host;
     }
@@ -13,14 +13,14 @@ public:
     }
 
     Value Call(ReflectionArgs Args) override {
-        if (Args.size() != Arity) {
+        if (Args.size() < MinArity || Args.size() > MaxArity) {
             return Value::Error("wrong reflection argument count");
         }
         return Body(Args);
     }
 
 private:
-    unsigned Arity;
+    unsigned MinArity, MaxArity;
     std::function<Value(ReflectionArgs)> Body;
 };
 
@@ -44,8 +44,11 @@ public:
     }
 
     void Method(std::string Name, unsigned Arity, std::function<Value(ReflectionArgs)> Body) {
+        Method(std::move(Name), Arity, Arity, std::move(Body));
+    }
+    void Method(std::string Name, unsigned Min, unsigned Max, std::function<Value(ReflectionArgs)> Body) {
         Members.emplace(std::move(Name), Value::FromObject(std::make_shared<ReflectionFunction>(
-                                             *GetNativeObjectType(), Arity, std::move(Body))));
+                                             *GetNativeObjectType(), Min, Max, std::move(Body))));
     }
     std::map<std::string, Value> Members;
     std::map<std::string, std::function<Value()>> Properties;
@@ -61,6 +64,53 @@ public:
     using Entries = std::vector<std::pair<std::string, Value>>;
     std::map<std::string, Entries> Metadata;
 };
+
+Value ParseDecimal(ReflectionArgs Args) {
+    if (Args[0].GetType() != ValueType::String) return Value::Error("expected decimal string");
+    std::string_view Text = Args[0].AsString();
+    if (Text.starts_with('+')) {
+        Text.remove_prefix(1);
+        if (Text.starts_with('-')) return Value::Error("invalid decimal sign");
+    }
+    double Number;
+    auto End = Text.data() + Text.size();
+    auto [Ptr, Error] = std::from_chars(Text.data(), End, Number);
+    if (Error != std::errc{} || Ptr != End || !std::isfinite(Number)) return Value::Error("invalid finite decimal");
+    return Value::Number(Number);
+}
+
+Value ParseInteger(ReflectionArgs Args, bool Byte) {
+    if (Args[0].GetType() != ValueType::String) return Value::Error("expected integer string");
+    int Radix = 10;
+    if (Args.size() == 2) {
+        if (!Args[1].IsNumeric()) return Value::Error("expected numeric radix");
+        double Base = Args[1].AsNumber();
+        if (Base != std::trunc(Base) || Base < 0 || Base == 1 || Base > 36)
+            return Value::Error("radix must be 0 or 2..36");
+        Radix = static_cast<int>(Base);
+    }
+    std::string_view Text = Args[0].AsString();
+    bool Negative = Text.starts_with('-');
+    if (Negative || Text.starts_with('+')) Text.remove_prefix(1);
+    if (Radix == 0) {
+        Radix = 10;
+        if (Text.starts_with("0x") || Text.starts_with("0X")) Radix = 16;
+        if (Text.starts_with("0o") || Text.starts_with("0O")) Radix = 8;
+        if (Text.starts_with("0b") || Text.starts_with("0B")) Radix = 2;
+        if (Radix != 10) Text.remove_prefix(2);
+    }
+    std::uint64_t Magnitude;
+    auto End = Text.data() + Text.size();
+    auto [Ptr, Error] = std::from_chars(Text.data(), End, Magnitude, Radix);
+    if (Error != std::errc{} || Ptr != End || Magnitude > 9007199254740991ULL)
+        return Value::Error("invalid or out-of-range integer");
+    if (Byte) {
+        if (Magnitude > 255 || (Negative && Magnitude)) return Value::Error("byte out of range");
+        return Value::Byte(static_cast<std::uint8_t>(Magnitude));
+    }
+    double Number = static_cast<double>(Magnitude);
+    return Value::Number(Negative ? -Number : Number);
+}
 
 class TypeModule final : public ReflectionRecord {
 public:
@@ -114,6 +164,21 @@ private:
                 Kind = "native";
             }
             Slot = Make(Name, Kind, {}, 0, nullptr);
+            auto& D = Descriptor(Slot);
+            if (Name == "number") {
+                D.Method("Parse", 1, ParseDecimal);
+                D.Method("ParseInt", 1, 2, [](ReflectionArgs A) { return ParseInteger(A, false); });
+            } else if (Name == "byte") {
+                D.Method("Parse", 1, 2, [](ReflectionArgs A) { return ParseInteger(A, true); });
+            } else if (Name == "bool") {
+                D.Method("Parse", 1, [](ReflectionArgs A) {
+                    if (A[0].GetType() == ValueType::String) {
+                        if (A[0].AsString() == "true") return Value::Bool(true);
+                        if (A[0].AsString() == "false") return Value::Bool(false);
+                    }
+                    return Value::Error("expected true or false");
+                });
+            }
         }
         return Slot;
     }

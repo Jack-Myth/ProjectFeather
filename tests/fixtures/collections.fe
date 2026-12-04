@@ -1,0 +1,91 @@
+import collections;
+import math;
+
+class Enemy { var HP: number; }
+def Check(ok, message: string) { if (ok == false) { throw Error(message); } }
+def Bad(a, b) { throw Error("comparison failed"); }
+def ByHp(a: Enemy, b: Enemy) { return a.HP - b.HP; }
+var comparisons = 0;
+def FailLater(a, b) {
+    comparisons = comparisons + 1;
+    if (comparisons == 2) { throw Error("comparison failed"); }
+    return a - b;
+}
+
+def main() {
+    var m = collections.Map<string, Enemy>.Create();
+    var boss = Enemy(); boss.HP = 2;
+    var pet = Enemy(); pet.HP = 1;
+    Check(m.IsEmpty(), "empty map");
+    m["boss"] = boss; m["Count"] = pet; m["Get"] = boss;
+    var name = "Count";
+    var e: Enemy = m[name];
+    Check(e == pet && m.Count == 3, "property and bracket namespaces");
+    e = m["boss"];
+    Check(e.HP == 2 && m.Set("boss", pet) == pet, "read and overwrite");
+    Check(m.Keys()[0] == "boss" && m.Values()[0] == pet, "parallel order");
+    Check(m.Remove("boss") && m.Remove("boss") == false, "remove");
+    m["boss"] = boss;
+    Check(m.Has("boss") && m.Keys()[2] == "boss", "reinsertion order");
+    var entries = m.Entries();
+    Check(entries[0].Key == "Count" && entries[2].Value == boss, "entries");
+    Check(m.GetOrDefault("absent", pet) == pet && m.GetOrDefault("boss", pet) == boss, "fallback");
+    var caught = false;
+    try { m.Get("absent"); } catch (err) { caught = true; }
+    Check(caught, "missing key");
+    m.Clear(); Check(m.Count == 0, "clear map");
+
+    var n = collections.Set<number>.Create();
+    Check(n.IsEmpty() && n.Add(-0) && n.Add(0) == false, "signed zero");
+    n.Add(2); n.Add(1);
+    var other = collections.Set<number>.Create(); other.Add(1); other.Add(3);
+    var u = n.Union(other); var inter = n.Intersect(other); var diff = n.Difference(other);
+    var ordered = collections.Sort(u.ToArray());
+    Check(ordered[0] == 0 && ordered[3] == 3, "typed array sorting");
+    Check(u.Count == 4 && u.ToArray()[3] == 3 && inter.Count == 1 && inter.Has(1), "set algebra");
+    Check(diff.Count == 2 && diff.ToArray()[1] == 2 && n.Count == 3, "ordered difference");
+    n.Remove(2); n.Add(2); Check(n.ToArray()[2] == 2, "ordered reinsertion");
+    n.Clear(); Check(n.IsEmpty(), "clear set");
+
+    var keys = collections.Map<dynamic, number>.Create();
+    keys.Set(byte(0), 1); keys.Set(-0, 2); keys.Set(false, 3); keys.Set(null, 4);
+    var obj = object(); var buf = ByteBuffer(2); var errKey = Error("key");
+    keys.Set(obj, 5); keys.Set(buf, 6); keys.Set(errKey, 7); keys.Set(Bad, 8);
+    Check(keys.Count == 7 && keys.Get(0) == 2 && keys.Get(false) == 3 && keys.Get(null) == 4, "primitive keys");
+    Check(keys.Get(obj) == 5 && keys.Get(buf) == 6 && keys.Get(errKey) == 7 && keys.Get(Bad) == 8, "identity keys");
+    var nan = math.Sqrt(-1);
+    caught = false; try { keys.Set(nan, 9); } catch (err) { caught = true; } Check(caught, "NaN insert");
+    caught = false; try { keys.Has(nan); } catch (err) { caught = true; } Check(caught, "NaN query");
+    caught = false; try { n.Add(nan); } catch (err) { caught = true; } Check(caught, "NaN element");
+
+    var a = array(); a.Add(9); a.Add(byte(1)); a.Add(-2);
+    Check(collections.Sort(a) == a && a[0] == -2 && a[2] == 9, "numeric sort");
+    Check(collections.BinarySearch(a, 1) == 1 && collections.BinarySearch(a, 7) == -1, "binary search");
+    Check(collections.Reverse(a) == a && a[0] == 9 && a[2] == -2, "reverse");
+    var words = array(); words.Add("雪"); words.Add("ba"); words.Add("b");
+    collections.Sort(words); Check(words[0] == "b" && words[2] == "雪", "UTF-8 sort");
+    var tied = Enemy(); tied.HP = 2;
+    var party = array(); party.Add(boss); party.Add(pet); party.Add(tied);
+    collections.Sort(party, ByHp);
+    Check(party[0] == pet && party[1] == boss && party[2] == tied, "stable sort");
+    Check(collections.BinarySearch(party, pet, ByHp) == 0, "custom binary search");
+    caught = false;
+    try { collections.Sort(a, FailLater); } catch (err) { caught = err.message == "comparison failed"; }
+    Check(caught && a[0] == 9 && a[1] == 1 && a[2] == -2, "sort rollback and error identity");
+    caught = false;
+    try { collections.BinarySearch(a, 4, Bad); } catch (err) { caught = err.message == "comparison failed"; }
+    Check(caught, "search comparator error");
+    caught = false;
+    try { collections.Sort(a, @(x, y) { return math.Log(0); }); } catch (err) { caught = true; }
+    Check(caught, "non-finite comparator result");
+    caught = false;
+    try { collections.Sort(a, @(x, y) { return "bad"; }); } catch (err) { caught = true; }
+    Check(caught, "non-numeric comparator result");
+    var trivial = array();
+    Check(collections.Sort(trivial) == trivial && collections.BinarySearch(trivial, 0) == -1, "empty array");
+    trivial.Add(object()); Check(collections.Sort(trivial) == trivial, "single element");
+    caught = false; a.Add(nan); try { collections.Sort(a); } catch (err) { caught = true; }
+    Check(caught && a[0] == 9, "NaN sort");
+    a.RemoveAt(3); a.Add("mixed");
+    caught = false; try { collections.Sort(a); } catch (err) { caught = true; } Check(caught, "mixed sort");
+}

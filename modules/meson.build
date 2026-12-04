@@ -21,8 +21,6 @@ StdioNativeModule = shared_module('stdio.felib', 'stdio/StdIo.cpp',
   install : true,
   install_dir : get_option('bindir') / 'modules')
 
-
-
 subdir('time')
 TimeNativeModule = shared_module('time.felib', TimeModuleSources,
   name_prefix : '',
@@ -31,18 +29,11 @@ TimeNativeModule = shared_module('time.felib', TimeModuleSources,
   install : true,
   install_dir : get_option('bindir') / 'modules')
 
-Render2DOption = get_option('render2d')
-AudioEnabled = get_option('audio')
-if not Render2DOption.disabled() or AudioEnabled
-  subdir('sdl3')
-endif
-if not Render2DOption.disabled()
-  subdir('render2d')
-endif
+subdir('sdl3')
+subdir('render2d')
 
 SdlRuntimeDependencies = []
-if host_machine.system() == 'windows' and (AudioEnabled or
-    (not Render2DOption.disabled() and Render2DModuleAvailable))
+if IsWindows
   SdlSharedTarget = SdlProject.target('SDL3-shared')
   Fs = import('fs')
   SdlRuntimeName = Fs.name(SdlSharedTarget.full_path())
@@ -53,60 +44,73 @@ if host_machine.system() == 'windows' and (AudioEnabled or
     build_by_default : true, install : true, install_dir : get_option('bindir') / 'modules')]
 endif
 
-if not Render2DOption.disabled()
-  if Render2DModuleAvailable
-    Render2DNativeModule = shared_module('render2d.felib',
-      Render2DModuleSources,
-      name_prefix : '',
-      name_suffix : NativeModuleSuffix,
-      include_directories : Render2DModuleIncludes,
-      cpp_args : Render2DModuleCppArgs,
-      dependencies : Render2DModuleDependencies,
-      link_depends : SdlRuntimeDependencies,
-      install : true,
-      install_dir : get_option('bindir') / 'modules')
-  endif
-endif
-
-if AudioEnabled
-  subdir('audio')
-  AudioNativeModule = shared_module('audio.felib', AudioSource,
+if Render2DModuleAvailable
+  RenderNativeModule = shared_module('render.felib',
+    'render/Module.cpp', 'render/Device.cpp', 'render/Draw.cpp', 'render/Buffers.cpp',
+    'render/Pipeline.cpp', 'render/Textures.cpp', 'render/Image.cpp', 'render/Font.cpp', 'render/Text.cpp',
+    'render/Mesh.cpp', 'render/Gltf.cpp',
+    include_directories : Render2DModuleIncludes,
+    cpp_args : Render2DModuleCppArgs,
     name_prefix : '', name_suffix : NativeModuleSuffix,
-    dependencies : [FeatherDependency, Sdl3Dependency, OpusFile],
+    dependencies : [FeatherDependency, BgfxDependency, NativeLoaderSystemDependency],
+    install : true, install_dir : get_option('bindir') / 'modules')
+  Render2DNativeModule = shared_module('render2d.felib',
+    Render2DModuleSources,
+    name_prefix : '',
+    name_suffix : NativeModuleSuffix,
+    include_directories : Render2DModuleIncludes,
+    cpp_args : Render2DModuleCppArgs,
+    dependencies : Render2DModuleDependencies,
     link_depends : SdlRuntimeDependencies,
-    install : true, install_dir : get_option('bindir') / 'modules')
+    install : true,
+    install_dir : get_option('bindir') / 'modules')
 endif
 
-if get_option('network')
-  subdir('network')
-  NetworkNativeModule = shared_module('network.felib', NetworkSources, NetworkEntrySource,
-    name_prefix : '', name_suffix : NativeModuleSuffix,
-    dependencies : NetworkDependencies,
-    install : true, install_dir : get_option('bindir') / 'modules')
+WindowNativeModule = shared_module('window.felib',
+  'window/Window.cpp', 'window/SdlWindow.cpp', 'window/WindowModule.cpp',
+  name_prefix : '', name_suffix : NativeModuleSuffix,
+  dependencies : [FeatherDependency, Sdl3Dependency], link_depends : SdlRuntimeDependencies,
+  install : true, install_dir : get_option('bindir') / 'modules')
 
-endif
+subdir('audio')
+AudioNativeModule = shared_module('audio.felib', AudioSource,
+  name_prefix : '', name_suffix : NativeModuleSuffix,
+  dependencies : [FeatherDependency, Sdl3Dependency, OpusFile],
+  link_depends : SdlRuntimeDependencies,
+  install : true, install_dir : get_option('bindir') / 'modules')
+
+subdir('network')
+NetworkNativeModule = shared_module('network.felib', NetworkSources, NetworkEntrySource,
+  name_prefix : '', name_suffix : NativeModuleSuffix,
+  dependencies : NetworkDependencies,
+  install : true, install_dir : get_option('bindir') / 'modules')
 
 TextNativeModule = shared_module('text.felib', 'text/TextModule.cpp',
   dependencies : FeatherDependency, name_prefix : '', name_suffix : NativeModuleSuffix,
   install : true, install_dir : get_option('bindir') / 'modules')
-if FfiEnabled
-  install_data('ffi/THIRD-PARTY.txt', rename : 'ffi-licenses.txt',
-    install_dir : get_option('bindir') / 'modules')
-endif
 
-if not CompilerEnabled
+SystemModules = []
+SystemModuleTargets = []
+ProcessPlatform = IsWindows ? 'process/Windows.cpp' : 'process/Posix.cpp'
+foreach Entry : [['math', ['math/Math.cpp', 'math/Random.cpp', 'math/LinearAlgebra.cpp']], ['json', ['json/Json.cpp']], ['os', ['os/Os.cpp']],
+                 ['process', ['process/Process.cpp', ProcessPlatform]],
+                 ['collections', ['collections/Collections.cpp', 'collections/Algorithms.cpp']]]
+  Name = Entry[0]
+  Target = shared_module(Name + '.felib', Entry[1],
+    dependencies : [FeatherDependency, ThreadDependency], name_prefix : '', name_suffix : NativeModuleSuffix,
+    install : true, install_dir : get_option('bindir') / 'modules')
+  SystemModules += [[Name, Target]]
+  SystemModuleTargets += Target
+endforeach
+
+DelegateSource = configure_file(input : '../script_modules/delegate.fe', output : 'delegate.fe',
+  copy : true, install : true, install_dir : get_option('bindir') / 'modules')
+if not (CompilerEnabled and get_option('build_cli'))
   subdir_done()
 endif
-
-foreach Name : ['delegate']
-  Source = configure_file(input : '../script_modules/' + Name + '.fe',
-    output : Name + '.fe', copy : true, install : true,
-    install_dir : get_option('bindir') / 'modules')
-  DelegateModuleBytecode = custom_target('script-module-' + Name, input : Source, output : Name + '.fbc',
-    command : [FeatherCompilerCli, '@INPUT@', '-o', '@OUTPUT@'],
-    build_by_default : true, install : true,
-    install_dir : get_option('bindir') / 'modules')
-endforeach
+DelegateModuleBytecode = custom_target('script-module-delegate', input : DelegateSource, output : 'delegate.fbc',
+  command : [FeatherCompilerCli, '@INPUT@', '-o', '@OUTPUT@'],
+  build_by_default : true, install : true, install_dir : get_option('bindir') / 'modules')
 
 if get_option('build_tests')
   configure_file(input : '../tests/fixtures/helper.fe', output : 'helper.fe', copy : true)
@@ -117,15 +121,11 @@ if get_option('build_tests')
     build_by_default : true)
 endif
 
-DeclaredModules = [['time', TimeNativeModule], ['stdio', StdioNativeModule], ['threads', ThreadsNativeModule], ['text', TextNativeModule]]
-if get_option('network')
-  DeclaredModules += [['network', NetworkNativeModule]]
-endif
-if not Render2DOption.disabled() and Render2DModuleAvailable
-  DeclaredModules += [['render2d', Render2DNativeModule]]
-endif
-if AudioEnabled
-  DeclaredModules += [['audio', AudioNativeModule]]
+DeclaredModules = SystemModules + [['time', TimeNativeModule], ['stdio', StdioNativeModule], ['threads', ThreadsNativeModule],
+                   ['text', TextNativeModule], ['network', NetworkNativeModule], ['audio', AudioNativeModule],
+                   ['window', WindowNativeModule]]
+if Render2DModuleAvailable
+  DeclaredModules += [['render2d', Render2DNativeModule], ['render', RenderNativeModule]]
 endif
 NativeDeclarationFiles = []
 foreach Entry : DeclaredModules

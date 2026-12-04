@@ -6,6 +6,9 @@
 #include <fstream>
 #include <iostream>
 #include <span>
+#include <random>
+#include <chrono>
+#include <cmath>
 #include <sstream>
 #include <stdexcept>
 
@@ -30,6 +33,72 @@ Value Member(Value Object, const char* Name) {
     return Native->GetMember(Value::String(Name));
 }
 
+struct TempTree {
+    std::filesystem::path Root;
+    TempTree() {
+        do {
+            Root = std::filesystem::temp_directory_path() / ("feather-stdio-" + std::to_string(std::random_device{}()));
+        } while (!std::filesystem::create_directory(Root));
+    }
+    ~TempTree() {
+        std::error_code Ignored;
+        std::filesystem::remove_all(Root, Ignored);
+    }
+};
+
+Value PathValue(const std::filesystem::path& Path) {
+    auto Bytes = Path.u8string();
+    return Value::String(std::string(Bytes.begin(), Bytes.end()));
+}
+
+void CheckFiles(Value IO, const std::filesystem::path& Root, Value Buffer) {
+    auto Directory = Root / u8"文件" / u8"目录";
+    auto Dir = PathValue(Directory);
+    auto Path = PathValue(Directory / u8"雪.txt");
+    auto Copy = PathValue(Directory / u8"副本");
+    auto Temp = Call(IO, "TempDir");
+    Check(std::filesystem::equivalent(std::filesystem::path(std::u8string(Temp.AsString().begin(), Temp.AsString().end())),
+                                      std::filesystem::temp_directory_path()), "TempDir");
+    Check(!Call(IO, "Exists", {Dir}).AsBool(), "absent directory");
+    Check(Call(IO, "Stat", {Dir}).IsError(), "missing stat");
+    Check(Call(IO, "CreateDirectories", {Dir}).AsBool(), "nested directory");
+    Check(Call(IO, "WriteAllBytes", {Path, Buffer}).AsBool(), "write all bytes");
+    Check(Call(IO, "ReadAllText", {Path}).IsError(), "invalid UTF-8 file");
+    auto Bytes = Call(IO, "ReadAllBytes", {Path});
+    Check(Call(Bytes, "Get", {Value::Number(0)}).AsByte() == 0 &&
+          Call(Bytes, "Get", {Value::Number(1)}).AsByte() == 255, "binary round trip");
+    auto Entries = Call(IO, "ListDir", {Dir});
+    Check(Entries.AsScriptObject()->GetArrayLength() == 1 &&
+          Entries.AsScriptObject()->GetArrayElement(0).Equals(PathValue(std::filesystem::path(u8"雪.txt"))), "directory names");
+    auto Info = Call(IO, "Stat", {Path});
+    auto Field = [&](const char* Name) { return Info.AsScriptObject()->GetRaw(Value::String(Name)).value(); };
+    Check(Field("Exists").AsBool() && Field("IsFile").AsBool() && !Field("IsDirectory").AsBool() &&
+          !Field("IsSymlink").AsBool() && Field("Size").AsNumber() == 2, "file metadata");
+    double Now = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+    Check(std::abs(Now - Field("ModifiedTime").AsNumber()) < 60, "Unix timestamp");
+    Check(Call(IO, "CopyFile", {Path, Copy}).AsBool(), "copy");
+    Check(Call(IO, "CopyFile", {Path, Copy}).IsError(), "copy overwrote existing destination");
+    Check(Call(IO, "CopyFile", {Path, Copy, Value::Bool(true)}).AsBool(), "explicit overwrite");
+    auto Content = Value::String("雪\r\n\nlast");
+    Check(Call(IO, "WriteAllText", {Path, Content}).AsBool(), "write text");
+    Check(Call(IO, "Rename", {Path, Copy}).AsBool() && !Call(IO, "Exists", {Path}).AsBool(), "replace destination");
+    Check(Call(IO, "ReadAllText", {Copy}).Equals(Content), "UTF-8 round trip");
+    auto Handle = Call(IO, "OpenFile", {Copy, Value::String("r+")});
+    Check(Call(IO, "Flush", {Handle}).AsBool(), "flush");
+    Check(Call(IO, "ReadLine", {Handle}).AsString() == "雪", "CRLF line");
+    Check(Call(IO, "ReadLine", {Handle}).AsString().empty(), "blank line");
+    Check(Call(IO, "ReadLine", {Handle}).AsString() == "last", "unterminated last line");
+    Check(Call(IO, "ReadLine", {Handle}).GetType() == ValueType::Null, "line EOF");
+    Check(Call(IO, "CloseFile", {Handle}).AsBool() && Call(IO, "Flush", {Handle}).IsError(), "closed flush");
+    Check(Call(IO, "RemoveDirectory", {Copy}).IsError(), "directory removal accepted file");
+    Check(Call(IO, "RemoveFile", {Copy}).AsBool(), "remove file");
+    Check(Call(IO, "RemoveFile", {Dir}).IsError(), "file removal accepted directory");
+    Check(Call(IO, "RemoveDirectory", {Dir}).AsBool(), "remove directory");
+    Check(Call(IO, "CreateDirectories", {Dir}).AsBool(), "recreate nested directory");
+    Check(Call(IO, "RemoveAll", {PathValue(Directory.parent_path())}).AsBool() && !Call(IO, "Exists", {Dir}).AsBool(),
+          "recursive removal");
+}
+
 } // namespace
 
 int main() {
@@ -43,6 +112,12 @@ int main() {
         Check(!Call(Console, "Print", {Value::String("prompt: ")}).IsError(), "Print failed");
         Check(!Call(Console, "PrintLine", {Value::Number(42)}).IsError(), "PrintLine failed");
         Check(Output.str() == "prompt: 42\n", "console output mismatch");
+        std::ostringstream Errors;
+        auto* Original = std::cerr.rdbuf(Errors.rdbuf());
+        auto Plain = Call(Console, "PrintError", {Value::String("error ")});
+        auto Line = Call(Console, "PrintErrorLine", {Value::Number(42)});
+        std::cerr.rdbuf(Original);
+        Check(!Plain.IsError() && !Line.IsError() && Errors.str() == "error 42\n", "stderr output mismatch");
         Check(Call(Console, "InputLine").AsString() == "first line", "InputLine mismatch");
         Check(Call(Console, "InputLine").GetType() == ValueType::Null, "EOF should return null");
         Check(Call(Console, "Print", {Member(Stdio, "IO")}).IsError(), "printing objects should fail");
@@ -68,8 +143,9 @@ int main() {
         RegisterModuleImport(Machine, [&ScriptLibrary](std::string_view, std::string_view Specifier) {
             return Specifier == "stdio" ? ScriptLibrary.GetModule() : Value{};
         });
-        auto Path = std::filesystem::temp_directory_path() / "feather-stdio-test.bin";
-        Machine.SetGlobal("testPath", Value::String(Path.string()));
+        TempTree Tree;
+        auto Path = Tree.Root / "script.bin";
+        Machine.SetGlobal("testPath", PathValue(Path));
         auto Result = Program.Initialize(Machine);
         Check(!Result.IsError(), "script initializer failed");
         Check(Machine.GetGlobal("Console").IsError() && Machine.GetGlobal("IO").IsError(),
@@ -92,7 +168,7 @@ int main() {
             Binary.write("\0\xff", 2);
         }
         auto IO = Member(Stdio, "IO");
-        auto Handle = Call(IO, "OpenFile", {Value::String(Path.string()), Value::String("r")});
+        auto Handle = Call(IO, "OpenFile", {PathValue(Path), Value::String("r")});
         Check(!Handle.IsError(), "binary file open failed");
         auto Buffer = Call(IO, "Read", {Handle, Value::Number(2)});
         Check(Call(Buffer, "Get", {Value::Number(1)}).AsNumber() == 255,
@@ -108,6 +184,7 @@ int main() {
               "another library must reject a foreign file handle");
         Check(Call(IO, "CloseFile", {Handle}).AsBool(), "binary file close failed");
         Check(Call(IO, "CloseFile", {Handle}).IsError(), "double close should fail");
+        CheckFiles(IO, Tree.Root, Buffer);
 
         Check(Call(IO, "OpenFile", {Value::String("unused"), Value::String("invalid")}).IsError(),
               "invalid mode should fail");

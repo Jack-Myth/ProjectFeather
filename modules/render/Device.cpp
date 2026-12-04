@@ -1,0 +1,215 @@
+#include "Render.hpp"
+#include <atomic>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
+
+namespace Feather::Render {
+namespace {
+std::atomic_flag InUse{};
+using Backend = bgfx::RendererType;
+constexpr std::pair<const char*, Backend::Enum> Backends[] = {
+    {"auto", Backend::Count},       {"noop", Backend::Noop},     {"d3d11", Backend::Direct3D11},
+    {"d3d12", Backend::Direct3D12}, {"vulkan", Backend::Vulkan}, {"opengl", Backend::OpenGL},
+    {"metal", Backend::Metal}};
+
+GetWindowSurfaceV1 ResolveWindow(const Value& W) {
+    Check(W.GetType() == ValueType::Object && !W.IsScriptObject(), "expected window.Window");
+    // Locate the provider of this native instance, including RTLD_LOCAL modules.
+    const void* Address = &typeid(*W.AsNativeObject());
+#ifdef _WIN32
+    HMODULE Module{};
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(Address), &Module))
+        return reinterpret_cast<GetWindowSurfaceV1>(GetProcAddress(Module, WindowSurfaceEntry));
+#else
+    Dl_info Info{};
+    if (dladdr(Address, &Info)) {
+        if (auto Module = dlopen(Info.dli_fname, RTLD_NOW | RTLD_NOLOAD)) {
+            auto Fn = reinterpret_cast<GetWindowSurfaceV1>(dlsym(Module, WindowSurfaceEntry));
+            dlclose(Module);
+            return Fn;
+        }
+    }
+#endif
+    return nullptr;
+}
+WindowSurfaceV1 Surface(Device& D) {
+    WindowSurfaceV1 S{};
+    Check(D.Query && D.Query(&D.Window, &S, sizeof S) && S.Open, "expected open window.Window");
+    return S;
+}
+Value Create(Frame& F) {
+    auto D = std::make_shared<Device>();
+    D->Window = F.ArgumentOrDefault(0);
+    auto& Config = F.ArgumentOrDefault(1);
+    auto Requested = Option(Config, "Backend", Null(D->Window) ? "noop" : "auto");
+    bgfx::Init Init;
+    auto It =
+        std::find_if(std::begin(Backends), std::end(Backends), [&](auto B) { return Requested == B.first; });
+    Check(It != std::end(Backends), "unknown render backend");
+    Init.type = It->second;
+    uint32_t W = 1, H = 1;
+    if (!Null(D->Window)) {
+        D->Query = ResolveWindow(D->Window);
+        auto S = Surface(*D);
+        Check(S.Window || Init.type == Backend::Noop, "window has no native surface");
+        Init.swapChain.ndt = reinterpret_cast<void*>(S.Display);
+        Init.swapChain.nwh = reinterpret_cast<void*>(S.Window);
+        if (S.Platform == WindowPlatform::Wayland)
+            Init.platformData.type = bgfx::NativeWindowHandleType::Wayland;
+        W = std::max(1, S.PixelWidth);
+        H = std::max(1, S.PixelHeight);
+    }
+    if (auto V = Field(Config, "Width"))
+        W = Dimension(*V);
+    if (auto V = Field(Config, "Height"))
+        H = Dimension(*V);
+    Check(W <= UINT16_MAX && H <= UINT16_MAX, "surface too large");
+    Init.swapChain.width = W;
+    Init.swapChain.height = H;
+    D->Swap = Init.swapChain;
+    Init.reset = D->ResetFlags = Flag(Config, "VSync", true) ? BGFX_RESET_VSYNC : BGFX_RESET_NONE;
+    Check(!InUse.test_and_set(), "a render device is already open");
+    if (!bgfx::init(Init)) {
+        InUse.clear();
+        throw std::runtime_error("bgfx initialization failed");
+    }
+    D->Open = true;
+    Check(Init.type == Backend::Count || bgfx::getRendererType() == Init.type, "requested backend unavailable");
+    return Wrap(F, D);
+}
+struct Clear {
+    uint16_t Flags{};
+    uint32_t Color{};
+    float Depth{1};
+    uint8_t Stencil{};
+};
+float Unit(const Value& V) {
+    auto N = V.AsNumber();
+    Check(N >= 0 && N <= 1, "expected component in [0,1]");
+    return static_cast<float>(N);
+}
+Clear ParseClear(const Value& Config) {
+    Clear C;
+    if (auto V = Field(Config, "Color")) {
+        C.Color = ParseColor(*V);
+        C.Flags |= BGFX_CLEAR_COLOR;
+    }
+    if (auto V = Field(Config, "Depth")) {
+        C.Flags |= BGFX_CLEAR_DEPTH;
+        C.Depth = Unit(*V);
+    }
+    if (auto V = Field(Config, "Stencil")) {
+        C.Flags |= BGFX_CLEAR_STENCIL;
+        C.Stencil = uint8_t(UInt(*V, 0, 255));
+    }
+    return C;
+}
+} // namespace
+uint32_t ParseColor(const Value& V) {
+    uint32_t Color = 0;
+    bool IsArray = V.IsScriptObject() && V.AsScriptObject()->IsArray();
+    if (IsArray)
+        Check(Array(V).GetArrayLength() == 4, "expected four color components");
+    const char* Names[] = {"R", "G", "B", "A"};
+    for (int I = 0; I < 4; ++I) {
+        auto Component = IsArray ? Array(V).GetArrayElement(I) : Required(V, Names[I]);
+        Color = (Color << 8) | uint32_t(std::lround(Unit(Component) * 255));
+    }
+    return Color;
+}
+void Device::Close() {
+    if (!Open)
+        return;
+    Text.reset();
+    Bound = {};
+    ActiveTarget.reset();
+    while (!Resources.empty())
+        Resources.front()->Dispose();
+    bgfx::shutdown();
+    Open = FrameOpen = PassOpen = false;
+    Window = {};
+    InUse.clear();
+}
+void ExportDevice(NativeRegistry& R) {
+    auto C = R.Class<Ptr<Device>>(Device::Name);
+    C.StaticMethod("Create", {C.Key.Id, {{"win", T::Dynamic, Value{}}, {"config", T::Dynamic, Value{}}}},
+                   Create);
+    Method(C, "IsOpen", {T::Bool, {}}, [](Device& D, Frame&) { return Value::Bool(D.Open); });
+    Method(C, "Close", {T::Void, {}}, [](Device& D, Frame&) { D.Close(); });
+    Method(C, "GetBackend", {T::String, {}}, [](Device& D, Frame&) {
+        D.Require();
+        for (auto [Name, Type] : Backends)
+            if (bgfx::getRendererType() == Type)
+                return Value::String(Name);
+        return Value::String(bgfx::getRendererName(bgfx::getRendererType()));
+    });
+    Method(C, "GetSize", {T::Unspecified, {}}, [](Device& D, Frame& F) {
+        D.Require();
+        auto* O = F.Machine().CreateScriptObject();
+        O->SetRaw(Value::String("Width"), Value::Number(D.Swap.width));
+        O->SetRaw(Value::String("Height"), Value::Number(D.Swap.height));
+        return Value::FromScript(O);
+    });
+    Method(C, "Resize", {T::Void, {{"width", T::Number}, {"height", T::Number}}}, [](Device& D, Frame& F) {
+        D.Require();
+        Check(!D.FrameOpen, "resize between frames");
+        auto W = Dimension(F.Argument(0)), H = Dimension(F.Argument(1));
+        D.Swap.width = W;
+        D.Swap.height = H;
+        // Noop has no physical swap chain or BACKBUFFER-capable texture format.
+        if (bgfx::getRendererType() != Backend::Noop)
+            bgfx::reset(D.ResetFlags, &D.Swap);
+    });
+    Method(C, "BeginFrame", {T::Void, {}}, [](Device& D, Frame&) {
+        D.Require();
+        Check(!D.FrameOpen, "frame already open");
+        if (D.Query)
+            Surface(D);
+        PruneText(D);
+        D.NextView = 0;
+        D.FrameOpen = true;
+    });
+    Method(C, "EndFrame", {T::Void, {}}, [](Device& D, Frame&) {
+        Check(D.FrameOpen && !D.PassOpen, "expected frame with no active pass");
+        bgfx::frame();
+        D.FrameOpen = false;
+    });
+    Method(C, "BeginPass", {T::Void, {{"target", Key<Target>().Id, Value{}}, {"clear", T::Dynamic, Value{}}}},
+           [](Device& D, Frame& F) {
+               Check(D.FrameOpen && !D.PassOpen, "expected frame with no active pass");
+               Check(D.NextView < bgfx::getCaps()->limits.maxViews, "too many passes");
+               auto& V = F.ArgumentOrDefault(0);
+               auto TargetPtr = Null(V) ? nullptr : Get<Target>(F, V);
+               if (TargetPtr)
+                   D.Own(*TargetPtr);
+               auto Clear = ParseClear(F.ArgumentOrDefault(1));
+               D.ActiveTarget = TargetPtr;
+               D.View = static_cast<bgfx::ViewId>(D.NextView++);
+               bgfx::resetView(D.View);
+               bgfx::setViewMode(D.View, bgfx::ViewMode::Sequential);
+               bgfx::setViewFrameBuffer(D.View, {TargetPtr ? TargetPtr->Id : bgfx::kInvalidHandle});
+               D.HasViewTransform = false;
+               D.ViewWidth = uint16_t(TargetPtr ? TargetPtr->Width : D.Swap.width);
+               D.ViewHeight = uint16_t(TargetPtr ? TargetPtr->Height : D.Swap.height);
+               bgfx::setViewRect(D.View, 0, 0, D.ViewWidth, D.ViewHeight);
+               bgfx::setViewClear(D.View, Clear.Flags, Clear.Color, Clear.Depth, Clear.Stencil);
+               bgfx::touch(D.View);
+               D.PassOpen = true;
+           });
+    Method(C, "EndPass", {T::Void, {}}, [](Device& D, Frame&) {
+        D.Pass();
+        D.Bound = {};
+        D.ActiveTarget.reset();
+        D.PassOpen = false;
+    });
+    ExportDraw(C);
+    ExportText(C);
+}
+} // namespace Feather::Render

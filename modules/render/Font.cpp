@@ -1,0 +1,239 @@
+#include "Assets.hpp"
+#include <Feather/Utf8.hpp>
+#include <unordered_set>
+#define STBTT_STATIC
+#define STB_TRUETYPE_IMPLEMENTATION
+#include <stb/stb_truetype.h>
+
+namespace Feather::Render {
+struct Font {
+    static constexpr auto Name = "Font";
+    std::string Data;
+    stbtt_fontinfo Info{};
+};
+Ptr<Font> FontArg(Frame& F) {
+    return Get<Font>(F, F.Argument(0));
+}
+float Kern(Font& P, int LeftGlyph, int RightGlyph, float Scale) {
+    return stbtt_GetGlyphKernAdvance(&P.Info, LeftGlyph, RightGlyph) * Scale;
+}
+static Value Decode(Frame& F, std::string Data) {
+    Check(Data.size() >= 12 && Data.size() <= INT_MAX, "invalid font header");
+    auto P = std::make_shared<Font>();
+    P->Data = std::move(Data);
+    auto B = reinterpret_cast<const unsigned char*>(P->Data.data());
+    auto U32 = [](const unsigned char* S) {
+        return uint32_t(S[0]) << 24 | uint32_t(S[1]) << 16 | uint32_t(S[2]) << 8 | S[3];
+    };
+    int Index = UInt(F.ArgumentOrDefault(1), 0, INT_MAX);
+    if (U32(B) == 0x74746366) {
+        uint32_t Faces = U32(B + 8);
+        Check(Faces <= (P->Data.size() - 12) / 4 && uint32_t(Index) < Faces, "invalid TTC face directory");
+    }
+    int Offset = stbtt_GetFontOffsetForIndex(B, Index);
+    Check(Offset >= 0 && size_t(Offset) <= P->Data.size() - 12, "invalid font face index or offset");
+    auto Face = B + Offset;
+    Check(U32(Face) == 0x00010000 || U32(Face) == 0x4f54544f || U32(Face) == 0x74727565, "expected TTF or OTF");
+    int Tables = Face[4] * 256 + Face[5];
+    Check(size_t(Offset) + 12u + 16u * Tables <= P->Data.size(), "truncated font directory");
+    for (int I = 0; I < Tables; ++I) {
+        auto Entry = Face + 12 + I * 16;
+        auto Start = U32(Entry + 8), Length = U32(Entry + 12);
+        Check(uint64_t(Start) + Length <= P->Data.size(), "truncated font table");
+        std::string_view Tag(reinterpret_cast<const char*>(Entry), 4);
+        if (Tag == "head")
+            Check(Length >= 54, "truncated font header table");
+        if (Tag == "hhea")
+            Check(Length >= 36, "truncated horizontal metrics header");
+        if (Tag == "maxp")
+            Check(Length >= 6, "truncated glyph count");
+        if (Tag == "cmap") {
+            Check(Length >= 4, "truncated character map");
+            auto Map = B + Start;
+            unsigned Records = unsigned(Map[2]) * 256 + Map[3];
+            Check(Records <= (Length - 4) / 8, "truncated character map directory");
+            for (unsigned J = 0; J < Records; ++J)
+                Check(U32(Map + 8 + 8 * J) <= Length - 4, "invalid character map offset");
+        }
+    }
+    Check(stbtt_InitFont(&P->Info, B, Offset) != 0, "unsupported font");
+    return Wrap(F, P);
+}
+std::vector<int> Codepoints(const std::string& Text) {
+    ValidateUtf8(Text);
+    std::vector<int> Result;
+    for (size_t I = 0; I < Text.size();) {
+        unsigned char C = Text[I++];
+        int Extra = C < 128 ? 0 : C < 224 ? 1 : C < 240 ? 2 : 3;
+        int Point = Extra ? C & (127 >> (Extra + 1)) : C;
+        while (Extra--)
+            Point = (Point << 6) | (Text[I++] & 63);
+        Result.push_back(Point);
+    }
+    return Result;
+}
+int Point(const Value& V) {
+    int C = UInt(V, 0, 0x10ffff);
+    Check(C < 0xd800 || C > 0xdfff, "invalid Unicode scalar");
+    return C;
+}
+Metrics::Metrics(Font& P, const Value& Size) {
+    double S = Size.AsNumber();
+    Check(S > 0 && S <= 65535, "invalid font size");
+    Scale = stbtt_ScaleForPixelHeight(&P.Info, float(S));
+    int A, D, G;
+    stbtt_GetFontVMetrics(&P.Info, &A, &D, &G);
+    Check(std::isfinite(Scale) && Scale > 0, "invalid font metrics");
+    Ascent = A * Scale;
+    Descent = D * Scale;
+    Gap = G * Scale;
+    Line = Ascent - Descent + Gap;
+}
+Glyph::Glyph(Font& P, int C, float Scale) {
+    Id = stbtt_FindGlyphIndex(&P.Info, C);
+    int Right, Bottom, Ax, Bearing;
+    stbtt_GetGlyphBitmapBox(&P.Info, Id, Scale, Scale, &X, &Y, &Right, &Bottom);
+    W = Right - X;
+    H = Bottom - Y;
+    stbtt_GetGlyphHMetrics(&P.Info, Id, &Ax, &Bearing);
+    Advance = Ax * Scale;
+}
+void Glyph::Paint(Font& P, float Scale, Image& Out, int Left, int Top) const {
+    if (W && H)
+        stbtt_MakeGlyphBitmap(
+            &P.Info, reinterpret_cast<unsigned char*>(Out.Pixels.data()) + size_t(Top) * Out.Width + Left, W, H,
+            Out.Width, Scale, Scale, Id);
+}
+Value Glyph::Fields(Frame& F) const {
+    return Record(
+        F,
+        {{"Width", N(W)}, {"Height", N(H)}, {"Advance", N(Advance)}, {"BearingX", N(X)}, {"BearingY", N(-Y)}});
+}
+Value Atlas(Font& P, Frame& F) {
+    auto& Input = F.Argument(0);
+    std::vector<int> Points;
+    if (Input.GetType() == ValueType::String)
+        Points = Codepoints(Input.AsString());
+    else {
+        auto& A = Array(Input);
+        for (size_t I = 0; I < A.GetArrayLength(); ++I)
+            Points.push_back(Point(A.GetArrayElement(I)));
+    }
+    Metrics M(P, F.Argument(1));
+    int W = Dimension(F.ArgumentOrDefault(2)), H = Dimension(F.ArgumentOrDefault(3)),
+        Pad = UInt(F.ArgumentOrDefault(4), 0, 65535);
+    auto Format = F.ArgumentOrDefault(5).AsString();
+    Check(Format == "R8" || Format == "RGBA8", "expected R8 or RGBA8");
+    auto Img = BlankImage(W, H, 1);
+    auto Entries = F.Machine().CreateArray();
+    std::unordered_set<int> Seen;
+    int X = Pad, Y = Pad, Row = 0;
+    for (int C : Points) {
+        if (!Seen.insert(C).second)
+            continue;
+        Glyph G(P, C, M.Scale);
+        int Left = 0, Top = 0;
+        if (G.W && G.H) {
+            Check(G.W <= W - 2 * Pad, "glyph exceeds atlas width");
+            if (X > W - G.W - Pad) {
+                X = Pad;
+                Y += Row + Pad;
+                Row = 0;
+            }
+            Check(Y <= H - G.H - Pad, "font atlas is full");
+            Left = X;
+            Top = Y;
+            G.Paint(P, M.Scale, *Img, X, Y);
+            X += G.W + Pad;
+            Row = std::max(Row, G.H);
+        }
+        auto Entry = G.Fields(F);
+        auto Set = [&](const char* Key, double V) { Entry.AsScriptObject()->SetRaw(Value::String(Key), N(V)); };
+        Set("Codepoint", C);
+        Set("X", Left);
+        Set("Y", Top);
+        Set("U0", double(Left) / W);
+        Set("V0", double(Top) / H);
+        Set("U1", double(Left + G.W) / W);
+        Set("V1", double(Top + G.H) / H);
+        Entries->AppendArray(Entry);
+    }
+    if (Format == "RGBA8") {
+        auto Rgba = BlankImage(W, H, 4);
+        WriteWhiteCoverage(reinterpret_cast<uint8_t*>(Rgba->Pixels.data()), Img->Pixels);
+        Img = std::move(Rgba);
+    }
+    return Record(F, {{"Image", Wrap(F, Img)},
+                      {"Width", N(W)},
+                      {"Height", N(H)},
+                      {"Ascent", N(M.Ascent)},
+                      {"Descent", N(M.Descent)},
+                      {"LineHeight", N(M.Line)},
+                      {"Glyphs", Value::FromScript(Entries)}});
+}
+void ExportFont(NativeRegistry& R) {
+    auto C = R.Class<Ptr<Font>>(Font::Name);
+    C.StaticMethod("Load", {C.Key.Id, {{"path", T::String}, {"faceIndex", T::Number, N(0)}}},
+                   [](Frame& F) { return Decode(F, ReadAsset(AssetPath(F.Argument(0).AsString()))); });
+    C.StaticMethod("Decode", {C.Key.Id, {{"bytes", T::Buffer}, {"faceIndex", T::Number, N(0)}}},
+                   [](Frame& F) { return Decode(F, Bytes(F.Argument(0))); });
+    Method(C, "GetKerning",
+           {T::Number, {{"codepoint1", T::Number}, {"codepoint2", T::Number}, {"size", T::Number}}},
+           [](Font& P, Frame& F) {
+               Metrics M(P, F.Argument(2));
+               return N(stbtt_GetCodepointKernAdvance(&P.Info, Point(F.Argument(0)), Point(F.Argument(1))) *
+                        M.Scale);
+           });
+    Method(C, "GetMetrics", {T::Unspecified, {{"size", T::Number}}}, [](Font& P, Frame& F) {
+        Metrics M(P, F.Argument(0));
+        return Record(F, {{"Ascent", N(M.Ascent)},
+                          {"Descent", N(M.Descent)},
+                          {"LineGap", N(M.Gap)},
+                          {"LineHeight", N(M.Line)}});
+    });
+    Method(C, "MeasureText", {T::Unspecified, {{"text", T::String}, {"size", T::Number}}},
+           [](Font& P, Frame& F) {
+               Metrics M(P, F.Argument(1));
+               double Width = 0, Line = 0;
+               int Lines = 1, Prev = -1;
+               for (int Cp : Codepoints(F.Argument(0).AsString())) {
+                   if (Cp == '\n') {
+                       Width = std::max(Width, Line);
+                       Line = 0;
+                       ++Lines;
+                       Prev = -1;
+                       continue;
+                   }
+                   int Id = stbtt_FindGlyphIndex(&P.Info, Cp), Advance, Bearing;
+                   stbtt_GetGlyphHMetrics(&P.Info, Id, &Advance, &Bearing);
+                   if (Prev >= 0)
+                       Line += stbtt_GetGlyphKernAdvance(&P.Info, Prev, Id) * M.Scale;
+                   Line += Advance * M.Scale;
+                   Prev = Id;
+               }
+               return Record(F, {{"Width", N(std::max(Width, Line))},
+                                 {"Height", N(Lines * M.Line)},
+                                 {"Baseline", N(M.Ascent)},
+                                 {"LineHeight", N(M.Line)}});
+           });
+    Method(C, "RasterizeGlyph", {T::Unspecified, {{"codepoint", T::Number}, {"size", T::Number}}},
+           [](Font& P, Frame& F) {
+               Metrics M(P, F.Argument(1));
+               Glyph G(P, Point(F.Argument(0)), M.Scale);
+               auto I = BlankImage(G.W, G.H, 1);
+               G.Paint(P, M.Scale, *I, 0, 0);
+               auto Result = G.Fields(F);
+               Result.AsScriptObject()->SetRaw(Value::String("Image"), Wrap(F, I));
+               return Result;
+           });
+    Method(C, "BakeAtlas",
+           {T::Unspecified,
+            {{"textOrCodepoints", T::Dynamic},
+             {"size", T::Number},
+             {"atlasWidth", T::Number, N(512)},
+             {"atlasHeight", T::Number, N(512)},
+             {"padding", T::Number, N(1)},
+             {"format", T::String, Value::String("R8")}}},
+           Atlas);
+}
+} // namespace Feather::Render

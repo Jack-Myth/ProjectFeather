@@ -1,5 +1,6 @@
 #include <Feather/NativeModule.h>
 #include <cmath>
+#include <charconv>
 #include <Feather/ByteBuffer.h>
 
 
@@ -58,8 +59,88 @@ std::string FromUtf16(std::string_view Bytes) {
     }
     return Out;
 }
+std::string NumberText(double Number, int Precision = -1) {
+    char Buffer[512]; // Largest finite double in fixed notation plus up to 100 decimals.
+    auto Result = Precision < 0
+        ? std::to_chars(Buffer, Buffer + sizeof Buffer, Number)
+        : std::to_chars(Buffer, Buffer + sizeof Buffer, Number, std::chars_format::fixed, Precision);
+    if (Result.ec != std::errc{}) throw std::invalid_argument("number formatting failed");
+    return {Buffer, Result.ptr};
+}
+
+std::string PrimitiveText(const Value& Input) {
+    switch (Input.GetType()) {
+    case ValueType::Null: return "null";
+    case ValueType::Bool: return Input.AsBool() ? "true" : "false";
+    case ValueType::Byte: return std::to_string(Input.AsByte());
+    case ValueType::Number: return NumberText(Input.AsNumber());
+    case ValueType::String: return Input.AsString();
+    default: throw std::invalid_argument("Format expects primitive values");
+    }
+}
+
+Value Format(NativeCallFrame& Frame) {
+    const auto& Pattern = Frame.Argument(0).AsString();
+    auto Values = Frame.Arguments().subspan(1);
+    std::string Out;
+    size_t Next = 0;
+    for (size_t I = 0; I < Pattern.size();) {
+        char C = Pattern[I++];
+        if (C != '{' && C != '}') {
+            Out += C;
+        } else if (I < Pattern.size() && Pattern[I] == C) {
+            Out += C;
+            ++I;
+        } else {
+            size_t End = Pattern.find('}', I);
+            if (C == '}' || End == std::string::npos) return Value::Error("unmatched format brace");
+            size_t Index;
+            if (End == I) {
+                Index = Next++;
+            } else {
+                auto [Ptr, Error] = std::from_chars(Pattern.data() + I, Pattern.data() + End, Index);
+                if (Error != std::errc{} || Ptr != Pattern.data() + End) return Value::Error("invalid format index");
+            }
+            if (Index >= Values.size()) return Value::Error("missing format argument");
+            Out += PrimitiveText(Values[Index]);
+            I = End + 1;
+        }
+    }
+    return Value::String(std::move(Out));
+}
+
 void ExportText(NativeRegistry& Module) {
     using T = NativeValueType;
+    Module.Function("Format", {T::String, {{"template", T::String}}, NativeParameter{"values", T::Dynamic}}, Format);
+    Module.Function("FormatNumber", {T::String, {{"value", T::Number}, {"precision", T::Number, Value::Number(-1)}}}, [](NativeCallFrame& Frame) {
+        double Precision = Frame.ArgumentOrDefault(1).AsNumber();
+        if (Precision != std::trunc(Precision) || Precision < -1 || Precision > 100)
+            return Value::Error("precision must be -1 or 0..100");
+        return Value::String(NumberText(Frame.Argument(0).AsNumber(), static_cast<int>(Precision)));
+    });
+    Module.Function("FormatInt", {T::String, {{"value", T::Number}, {"radix", T::Number, Value::Number(10)}}}, [](NativeCallFrame& Frame) {
+        double Number = Frame.Argument(0).AsNumber();
+        double Radix = Frame.ArgumentOrDefault(1).AsNumber();
+        if (Number != std::trunc(Number) || std::abs(Number) > 9007199254740991.0)
+            return Value::Error("FormatInt expects a safe integer");
+        if (Radix != std::trunc(Radix) || Radix < 2 || Radix > 36) return Value::Error("radix must be 2..36");
+        char Buffer[66];
+        auto Result = std::to_chars(Buffer, Buffer + sizeof Buffer, static_cast<std::int64_t>(Number), static_cast<int>(Radix));
+        return Value::String(std::string(Buffer, Result.ptr));
+    });
+    Module.Function("Join", {T::String, {{"items", T::Dynamic}, {"separator", T::String}}}, [](NativeCallFrame& Frame) {
+        const auto& Items = Frame.Argument(0);
+        if (!Items.IsScriptObject() || !Items.AsScriptObject()->IsArray()) return Value::Error("Join expects an array");
+        const auto* Array = Items.AsScriptObject();
+        std::string Out;
+        for (size_t I = 0; I < Array->GetArrayLength(); ++I) {
+            auto Item = Array->GetArrayElement(I);
+            if (Item.GetType() != ValueType::String) return Value::Error("Join expects string elements");
+            if (I) Out += Frame.Argument(1).AsString();
+            Out += Item.AsString();
+        }
+        return Value::String(std::move(Out));
+    });
     Module.Constant("UTF8", T::String, Value::String("UTF-8"));
     Module.Constant("UTF16LE", T::String, Value::String("UTF-16LE"));
     for (bool Z : {false, true}) {

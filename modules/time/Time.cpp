@@ -64,6 +64,7 @@ TimeLibrary::TimeLibrary(Vm& Machine)
     : TimeLibrary(Machine, CreateSystemTimeHost()) {}
 
 void ExportTime(NativeRegistry& Registry) {
+    ExportCalendar(Registry);
     using Type = NativeValueType;
     auto Clocks = Registry.Class<Clock>("Clock");
     Clocks.Method<&Clock::Tick>("Tick");

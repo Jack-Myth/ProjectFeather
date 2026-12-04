@@ -1,0 +1,211 @@
+import math;
+import time;
+
+def Check(ok, message: string) {
+    if (ok == false) { throw Error(message); }
+}
+
+def Near(x: number, y: number) { return math.Abs(x - y) < 0.000000001; }
+
+def Reject(which) {
+    try {
+        if (which == 0) { math.Clamp(0, 2, 1); }
+        if (which == 1) { math.Random.Range(1, 0); }
+        if (which == 2) { math.Random.Range(0, math.Log(0)); }
+        if (which == 3) { math.Random.Int(2, 1); }
+        if (which == 4) { math.Random.Int(0, 0.5); }
+        if (which == 5) { math.Random.Bool(-1); }
+        if (which == 6) { math.Random.Bool(1.1); }
+        if (which == 7) { math.Random.Choice(array()); }
+        if (which == 8) { math.Random.Choice(object()); }
+        if (which == 9) { math.Random.Shuffle(object()); }
+        if (which == 10) { math.Random.Bytes(-1); }
+        if (which == 11) { math.Random.Bytes(1.5); }
+        if (which == 12) { math.Random.Seed(0.1); }
+        if (which == 13) { math.Random.Create(0.1); }
+        if (which == 14) { time.FromUtc(1900, 2, 29); }
+        if (which == 15) { time.FromLocal(2023, 2, 29); }
+        if (which == 16) { time.ParseIso8601("2024-02-30T00:00:00Z"); }
+        if (which == 17) { time.ParseIso8601("2024-13-01T00:00:00Z"); }
+        if (which == 18) { time.ParseIso8601("2024-01-01T24:00:00Z"); }
+        if (which == 19) { time.ParseIso8601("2024-01-01T00:60:00Z"); }
+        if (which == 20) { time.ParseIso8601("2024-01-01T00:00:60Z"); }
+        if (which == 21) { time.ParseIso8601("2024-01-01T00:00:00.Z"); }
+        if (which == 22) { time.ParseIso8601("2024-01-01T00:00:00+24:00"); }
+        if (which == 23) { time.ParseIso8601("2024-01-01T00:00:00-08:60"); }
+        if (which == 24) { time.ParseIso8601("2024-01-01T00:00:00"); }
+        if (which == 25) { time.ParseIso8601("2024-01-01T00:00:00Z!"); }
+        if (which == 26) { time.FromUtc(2024, 1, 1, 0, 0, 0, 1000); }
+        if (which == 27) { time.ToUtc(math.Sqrt(-1)); }
+        if (which == 28) { math.Random.Bool(math.Sqrt(-1)); }
+        if (which == 29) { time.FromLocal(2000, 2.5, 1); }
+        if (which == 30) { math.Mat4.FromArray(array()); }
+        if (which == 31) { math.Mat4.Identity().Get(1.5, 0); }
+        if (which == 32) { math.Vec2.Zero().Normalize(); }
+        if (which == 33) { math.Quat.FromAxisAngle(math.Vec3.Zero(), 1); }
+        if (which == 34) { math.Mat4.LookAt(math.Vec3.Zero(), math.Vec3.UnitZ(), math.Vec3.UnitZ()); }
+        if (which == 35) { math.Mat4.Perspective(1, 0, 1, 10); }
+        if (which == 36) { math.Mat4.Ortho(-1, 1, -1, 1, 2, 2); }
+    } catch (err) { return; }
+    throw Error("expected invalid input to raise Error");
+}
+
+def CheckLinearAlgebra() {
+    var a = math.Vec2.Create(3, 4);
+    Check(a.Length() == 5, "Vec2 length");
+    Check(a.LengthSquared() == 25, "Vec2 squared length");
+    Check(a.Distance(math.Vec2.Zero()) == 5, "Vec2 distance");
+    Check(a.Sub(math.Vec2.One()).Add(math.Vec2.One()).Dot(a) == 25, "Vec2 arithmetic");
+    Check(a.Lerp(math.Vec2.Zero(), 0.5).ToArray()[1] == 2, "Vec2 lerp");
+    Check(a.X == 3, "Vec2 immutability");
+    var x = math.Vec3.UnitX();
+    var y = math.Vec3.UnitY();
+    var z = math.Vec3.UnitZ();
+    Check(x.Cross(y).Dot(z) == 1, "right-handed cross product");
+    Check(z.Scale(5).Normalize().ToArray()[2] == 1, "Vec3 normalization");
+    var v = math.Vec4.Create(1, 2, 3, 4);
+    Check(v.Mul(v).ToArray()[3] == 16, "Vec4 component product");
+    Check(math.Vec4.One().Sub(math.Vec4.Zero()).Length() == 2, "Vec4 constants");
+
+    var q = math.Quat.FromAxisAngle(z, math.Pi / 2);
+    Check(Near(q.RotateVec3(x).Y, 1), "quaternion rotation");
+    Check(Near(math.Quat.Identity().Slerp(q, 0.5).RotateVec3(x).Y, math.Sqrt(0.5)), "short arc");
+    Check(Near(math.Quat.FromEuler(0, 0, math.Pi / 2).W, q.W), "Euler roll");
+    Check(Near(q.Mul(q.Inverse()).W, 1), "quaternion inverse");
+    Check(Near(q.Conjugate().Z, -q.Z), "quaternion conjugate");
+    Check(math.Quat.Create().W == 1, "quaternion defaults");
+
+    var p = math.Vec3.Create(4, 5, 6);
+    var s = math.Vec3.Create(2, 3, 4);
+    var m = math.Mat4.TRS(p, q, s);
+    var point = m.TransformPoint(x);
+    Check(Near(point.Y, 7), "TRS point");
+    Check(Near(m.TransformDirection(x).Y, 2), "TRS direction");
+    Check(Near(m.Inverse().TransformPoint(point).Distance(x), 0), "inverse round trip");
+    Check(Near(math.Mat4.Translate(p).Mul(q.ToMat4()).Mul(math.Mat4.Scale(s)).TransformPoint(x).Distance(point), 0), "matrix composition");
+    Check(m.ToArray()[13] == 5, "column-major translation");
+    Check(math.Mat4.FromArray(m.ToArray()).Transpose().Get(3, 2) == 6, "transpose and indexing");
+    Check(math.Mat4.Identity().TransformVec4(v).W == 4, "homogeneous vector");
+    Check(Near(math.Mat4.RotateAxis(z, math.Pi / 2).TransformDirection(x).Y, 1), "axis matrix");
+    Check(Near(math.Mat4.RotateX(math.Pi / 2).TransformPoint(y).Z, 1), "X rotation");
+    Check(Near(math.Mat4.RotateY(math.Pi / 2).TransformPoint(z).X, 1), "Y rotation");
+    Check(Near(math.Mat4.RotateZ(math.Pi / 2).TransformPoint(x).Y, 1), "Z rotation");
+    var view = math.Mat4.LookAt(z.Scale(3), math.Vec3.Zero(), y);
+    Check(view.TransformPoint(math.Vec3.Zero()).Z == -3, "view forward");
+    var proj = math.Mat4.Perspective(math.Pi / 2, 2, 1, 5);
+    Check(Near(proj.TransformPoint(z.Scale(-1)).Z, -1), "near clip plane");
+    Check(Near(proj.TransformPoint(z.Scale(-5)).Z, 1), "far clip plane");
+    var ortho = math.Mat4.Ortho(-2, 2, -1, 1, 1, 5);
+    Check(Near(ortho.TransformPoint(math.Vec3.Create(2, 1, -5)).Distance(math.Vec3.One()), 0), "orthographic corner");
+    try { math.Mat4.Scale(math.Vec3.Zero()).Inverse(); }
+    catch (err) { return; }
+    throw Error("singular matrix inverse succeeded");
+}
+
+def main() {
+    CheckLinearAlgebra();
+    var nan = math.Sqrt(-1);
+    var inf = math.Abs(math.Log(0));
+    Check(math.IsNaN(nan), "classification");
+    Check(math.IsInfinite(inf), "classification");
+    Check(math.IsFinite(math.E), "classification");
+    Check(math.IsNaN(math.Clamp(nan, 0, 1)), "NaN propagation");
+    Check(math.IsNaN(math.Lerp(1, 2, nan)), "NaN propagation");
+    Check(math.Min(nan, 7) == 7, "numeric min/max");
+    Check(math.Max(8, nan) == 8, "numeric min/max");
+    Check(math.Clamp(7, 1, 4) == 4, "clamp and extrapolate");
+    Check(math.Lerp(-4, 4, 1.5) == 8, "clamp and extrapolate");
+    Check(math.Sign(-3) == -1, "sign");
+    Check(math.Sign(0) == 0, "sign");
+    Check(math.Sign(inf) == 1, "sign");
+    Check(math.Floor(-1.2) == -2, "rounding");
+    Check(math.Ceil(-1.2) == -1, "rounding");
+    Check(math.Trunc(-1.9) == -1, "rounding");
+    Check(math.Round(-1.5) == -2, "rounding");
+    Check(Near(math.Cbrt(-27), -3), "powers");
+    Check(math.Pow(2, 4) == 16, "powers");
+    Check(math.Hypot(3, 4) == 5, "powers");
+    Check(Near(math.Exp(1), math.E), "logarithms");
+    Check(Near(math.Log(math.E), 1), "logarithms");
+    Check(Near(math.Log2(8), 3), "logarithms");
+    Check(Near(math.Log10(100), 2), "logarithms");
+    Check(math.Tau == 2 * math.Pi, "angles");
+    Check(Near(math.Radians(180), math.Pi), "angles");
+    Check(Near(math.Degrees(math.Pi), 180), "angles");
+    Check(Near(math.Sin(math.Pi / 2), 1), "trigonometry");
+    Check(Near(math.Cos(math.Pi), -1), "trigonometry");
+    Check(Near(math.Tan(math.Pi / 4), 1), "trigonometry");
+    Check(Near(math.Asin(1), math.Pi / 2), "inverse trigonometry");
+    Check(Near(math.Acos(-1), math.Pi), "inverse trigonometry");
+    Check(Near(math.Atan(1), math.Pi / 4), "inverse trigonometry");
+    Check(Near(math.Atan2(1, 0), math.Pi / 2), "inverse trigonometry");
+
+    var r = math.Random.Create(1);
+    math.Random.Seed(1);
+    Check(r.NextFloat() == 0.7029218331588505, "seed vector");
+    Check(math.Random.NextFloat() == 0.7029218331588505, "seed vector");
+    Check(r.Int(-5, 5) == 2, "integer vector");
+    Check(math.Random.Int(-5, 5) == 2, "integer vector");
+    Check(math.Random.Create().NextFloat() >= 0, "entropy seed");
+    r.Seed(1);
+    Check(r.Int(-5, 5) == 5, "independent reset");
+    Check(math.Random.NextFloat() == 0.5741057000197225, "independent reset");
+    Check(r.Range(4, 4) == 4, "equal bounds");
+    Check(r.Int(-3, -3) == -3, "equal bounds");
+    Check(r.Bool(0) == false, "probability endpoints");
+    Check(r.Bool(1), "probability endpoints");
+    var items = array();
+    items.Add(1); items.Add(2); items.Add(4); items.Add(8);
+    r.Seed(1);
+    Check(r.Shuffle(items) == items, "in-place permutation");
+    Check(items[0] == 4, "fixed-seed permutation");
+    Check(items[1] == 1, "fixed-seed permutation");
+    Check(items[2] == 8, "fixed-seed permutation");
+    Check(items[3] == 2, "fixed-seed permutation");
+    var i = 0;
+    while (i < 64) {
+        var x = r.Range(-9, -1);
+        var n = r.Int(-2, 2);
+        var c = r.Choice(items);
+        Check(x >= -9, "sample bounds");
+        Check(x < -1, "sample bounds");
+        Check(n >= -2, "sample bounds");
+        Check(n <= 2, "sample bounds");
+        Check(math.Trunc(n) == n, "sample bounds");
+        Check((c - 1) * (c - 2) * (c - 4) * (c - 8) == 0, "choice membership");
+        i = i + 1;
+    }
+    r.Seed(1); math.Random.Seed(1);
+    Check(r.Bool() == math.Random.Bool(), "default probability");
+    Check(r.Bytes(0).Length == 0, "byte buffer lengths");
+    Check(r.Bytes(9).Length == 9, "byte buffer lengths");
+
+    var stamp = time.FromUtc(2024, 2, 29, 12, 34, 56, 789);
+    var utc = time.ToUtc(stamp);
+    Check(utc.Year == 2024, "UTC calendar");
+    Check(utc.Month == 2, "UTC calendar");
+    Check(utc.Day == 29, "UTC calendar");
+    Check(utc.DayOfWeek == 4, "UTC calendar");
+    Check(utc.DayOfYear == 60, "UTC calendar");
+    Check(utc.OffsetSeconds == 0, "UTC calendar");
+    Check(utc.Hour == 12, "UTC clock");
+    Check(utc.Minute == 34, "UTC clock");
+    Check(utc.Second == 56, "UTC clock");
+    Check(utc.Millisecond == 789, "UTC clock");
+    Check(time.ToUtc(time.FromUtc(2000, 2, 29)).DayOfYear == 60, "century leap years");
+    Check(time.ToUtc(time.FromUtc(1900, 3, 1)).DayOfYear == 60, "century leap years");
+    var local = time.ToLocal(stamp);
+    Check(time.FromLocal(local.Year as number, local.Month as number, local.Day as number, local.Hour as number, local.Minute as number, local.Second as number, local.Millisecond as number) == stamp, "local round trip");
+    Check(local.OffsetSeconds == time.LocalOffsetSeconds(stamp), "local offset");
+    Check(time.FromUtc(local.Year as number, local.Month as number, local.Day as number, local.Hour as number, local.Minute as number, local.Second as number, local.Millisecond as number) - stamp == local.OffsetSeconds, "offset direction");
+    Check(time.FormatIso8601(stamp) == "2024-02-29T12:34:56.789Z", "UTC format");
+    Check(time.ParseIso8601(time.FormatIso8601(stamp, false)) == stamp, "local ISO round trip");
+    Check(time.ParseIso8601("1969-12-31T23:59:59.999Z") == -0.001, "negative fractional parse");
+    Check(time.FormatIso8601(-0.001) == "1969-12-31T23:59:59.999Z", "pre-epoch millisecond");
+    Check(time.FormatIso8601(0) == "1970-01-01T00:00:00Z", "epoch");
+    Check(time.ParseIso8601("1970-01-01T05:30:00+05:30") == 0, "signed offsets");
+    Check(time.ParseIso8601("1969-12-31T20:30:00-03:30") == 0, "signed offsets");
+    Check(Near(time.ParseIso8601("1970-01-01T00:00:00.123456z"), 0.123456), "fractional parse");
+    i = 0;
+    while (i < 37) { Reject(i); i = i + 1; }
+}

@@ -47,6 +47,7 @@ inline JitMode ParseJitMode(const std::filesystem::path& Option) {
 }
 struct RunOptions {
     std::optional<JitMode> Mode;
+    std::vector<std::string> Arguments;
 #if FEATHER_ENABLE_DEBUGGER
     std::shared_ptr<VmDebugController> Debugger;
 #endif
@@ -54,6 +55,22 @@ struct RunOptions {
     std::shared_ptr<const Aot::NativeImage> EntryImage;
 #endif
 };
+template<class Char>
+std::filesystem::path ParseRunArguments(int Count, Char** Args, int Index, RunOptions& Options) {
+    if (Index < Count && PathText(Args[Index]).starts_with("--jit="))
+        Options.Mode = ParseJitMode(Args[Index++]);
+    if (Index == Count) throw std::invalid_argument("missing program path");
+    std::filesystem::path Program(Args[Index++]);
+    bool Separated = Index < Count && std::filesystem::path(Args[Index]) == "--";
+    if (Separated) ++Index;
+    for (; Index < Count; ++Index) {
+        auto Arg = PathText(Args[Index]);
+        if (!Separated && Arg.starts_with("--"))
+            throw std::invalid_argument("use -- before script options");
+        Options.Arguments.push_back(std::move(Arg));
+    }
+    return Program;
+}
 int RunProgram(const CompiledProgram& Program, const std::filesystem::path& EntryPath,
                ModuleFileKind Kind, RunOptions Options = {});
 

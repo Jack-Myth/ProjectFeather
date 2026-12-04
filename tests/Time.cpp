@@ -48,6 +48,13 @@ int main() {
         };
         Check(Call(Time, "Monotonic").AsNumber() == 10, "monotonic time mismatch");
         Check(Call(Time, "UnixTime").AsNumber() == 1000, "Unix time mismatch");
+        auto Offset = Call(Time, "LocalOffsetSeconds", {Value::Number(Fake->Wall)});
+        Check(!Offset.IsError() && Offset.Equals(Call(Time, "LocalOffsetSeconds")) &&
+              Offset.Equals(Call(Time, "LocalOffsetSeconds", {Value{}})), "current offset must use host clock");
+        Check(Call(Time, "FromUtc", {Value::Number(1900), Value::Number(2), Value::Number(29)}).IsError(),
+              "invalid leap day accepted");
+        Check(Call(Time, "ParseIso8601", {Value::String("1969-12-31T23:59:59.500Z")}).AsNumber() == -0.5,
+              "negative fractional Unix timestamp");
         auto Clock = Call(Time, "CreateClock");
         Check(!Call(Time, "Sleep", {Value::Number(0.25)}).IsError(), "sleep failed");
         Check(std::abs(Method("Tick", Clock).AsNumber() - 0.25) < 1e-9,

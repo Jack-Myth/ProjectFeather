@@ -1,4 +1,4 @@
-#include <Feather/NativeModule.h>
+#include "GenericFixture.hpp"
 
 namespace {
 using namespace Feather;
@@ -10,7 +10,7 @@ Value Create(const NativeModuleContext&) {
 }
 
 extern "C" FEATHER_NATIVE_EXPORT void FeatherExportTypesV2(Feather::NativeRegistry& Registry) {
-    Registry.Function("Read", {NativeValueType::Number, {}}, [](NativeCallFrame&) { return Value::Number(1); });
+    RegisterGenericFixture(Registry);
 }
 
 extern "C" FEATHER_NATIVE_EXPORT const Feather::NativeModuleDescriptor* FeatherNativeModuleV2() {

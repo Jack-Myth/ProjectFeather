@@ -1,0 +1,152 @@
+import stdio;
+import os;
+import process;
+import json;
+import text;
+import type;
+
+def Check(ok, message: string) {
+    if (ok == false) { throw Error(message); }
+}
+
+def Reject(which, executable: string) {
+    var a = array();
+    var o = object();
+    try {
+        if (which == 0) { a.Add(o); o.loop = a; json.Stringify(a); }
+        if (which == 1) { o[2] = "bad"; json.Stringify(o); }
+        if (which == 2) { json.Stringify(1 / 0); }
+        if (which == 3) { json.Stringify(0 / 0); }
+        if (which == 4) { json.Stringify(Check); }
+        if (which == 5) { json.Parse("[1,]"); }
+        if (which == 6) { json.Stringify(o, -1); }
+        if (which == 7) { stdio.Paths.RealPath("missing/absent.json"); }
+        if (which == 8) { a.Add(true); process.Run(executable, a); }
+        if (which == 9) { process.Run("feather-missing-executable-7a93c7"); }
+        if (which == 11) { o.Cwd = 3; process.Run(executable, null, o); }
+        if (which == 12) { o.Env = o; o.bad = 7; process.Run(executable, null, o); }
+        if (which == 13) { os.SetEnv("BAD=NAME", "x"); }
+        if (which == 10) { json.Stringify(stdio.IO); }
+    } catch (err) { return; }
+    throw Error(text.Format("expected error in case {}", which));
+}
+
+def Payload() {
+    var block = "0123456789abcdef";
+    while (block.Length < 131072) { block = block + block; }
+    return "雪" + block;
+}
+
+def Child(args) {
+    Check(args.Length == 6, "child argument count");
+    Check(args[1] == "含 空格\"尾\\", "quoted argument");
+    Check(args[2] == "", "empty argument");
+    Check(args[3] == "--wait-debugger", "literal option");
+    Check(os.GetEnv("FEATHER_P0_ENV") == "覆盖", "child environment");
+    Check(os.GetEnv("FEATHER_P0_NEW") == "追加", "new child environment variable");
+    Check(os.GetEnv("FEATHER_P0_KEEP") == "保留", "inherited environment variable");
+    Check(stdio.Paths.RealPath(os.Cwd()) == args[4], "child cwd");
+    var manifest = json.Parse(stdio.IO.ReadAllText(args[5] as string));
+    Check(manifest.Files[0] == "雪42.txt", "child manifest");
+    var block = Payload();
+    stdio.Console.PrintError(block);
+    stdio.Console.Print(block);
+    os.SetExitCode(37);
+    Check(os.GetExitCode() == 37, "cooperative exit code");
+}
+
+def main() {
+    var args = os.Args();
+    if (args[0] == "child") { Child(args); return; }
+    Check(args.Length == 3, "parent argument count");
+    Check(os.Arch().Length > 0, "architecture");
+    Check(os.GetExitCode() == 0, "default exit code");
+    if (os.Platform() == "windows") {
+        Check(stdio.Paths.IsAbsolute("C:/资源"), "drive absolute");
+        Check(stdio.Paths.IsAbsolute("C:资源") == false, "drive relative");
+        Check(stdio.Paths.IsAbsolute("\\\\server\\share\\资源"), "UNC absolute");
+        Check(stdio.Paths.Relative("C:/目录/雪", "c:/目录") == "雪", "drive letter case");
+        Check(stdio.Paths.Relative("//HOST/share/雪", "//host/Share") == "雪", "UNC share");
+        Check(stdio.Paths.Normalize("//host/share/../../雪") == "\\\\host\\share\\雪", "UNC share root");
+        var different = false;
+        try { stdio.Paths.Relative("//host/other", "//host/share"); } catch (err) { different = true; }
+        Check(different, "different UNC shares");
+        Check(stdio.Paths.Normalize("C:/资源\\a/../b") == "C:\\资源\\b", "mixed separators");
+    }
+    var i = 0;
+    var executable = stdio.Paths.RealPath(args[1] as string);
+    while (i < 14) { Reject(i, executable); i = i + 1; }
+    var usage = process.Run(executable);
+    Check(usage.ExitCode == 2, "default child arguments");
+    Check(usage.Stderr.Length > 0, "captured usage message");
+    Check(json.Stringify(json.Parse("[]")) == "[]", "empty array");
+    Check(json.Stringify(json.Parse("{}")) == "{}", "empty object");
+    var shared = json.Parse("[null,true,42,\"\\ud83d\\ude00\"]");
+    var repeated = array();
+    repeated.Add(shared);
+    repeated.Add(shared);
+    Check(json.Stringify(repeated) == "[[null,true,42,\"😀\"],[null,true,42,\"😀\"]]", "shared value and Unicode");
+    Check(json.Stringify(json.Parse("{\"a\":[1]}"), 2) == "{\n  \"a\": [\n    1\n  ]\n}", "indentation");
+
+    var root = stdio.Paths.Join(os.Cwd(), text.Format("系统库-{}", args[0]));
+    var dir = stdio.Paths.Join(root, "资源");
+    Check(stdio.IO.Exists(root) == false, "test directory already exists");
+    stdio.IO.CreateDirectories(dir);
+    var cwd = os.Cwd();
+    os.SetCwd(dir);
+    Check(stdio.Paths.RealPath(".") == stdio.Paths.RealPath(dir), "SetCwd");
+    os.SetCwd(cwd);
+    var name = text.Format("雪{}.txt", type.Number.ParseInt("2a", 16));
+    var path = stdio.Paths.Join(root, "资源", name);
+    Check(stdio.Paths.Parent(path) == dir, "parent");
+    Check(stdio.Paths.FileName(path) == name, "filename");
+    Check(stdio.Paths.Stem(path) == "雪42", "stem");
+    Check(stdio.Paths.Extension(path) == ".txt", "extension");
+    Check(stdio.Paths.Extension(".profile") == "", "dotfile");
+    Check(stdio.Paths.Relative(path, dir) == name, "relative");
+    stdio.IO.WriteAllText(path, "雪");
+    var files = stdio.IO.ListDir(dir);
+    Check(files.Length == 1, "resource enumeration");
+    var manifest = object();
+    manifest.Files = files;
+    var temp = stdio.Paths.Join(root, "清单.tmp");
+    var finalPath = stdio.Paths.Join(root, "清单.json");
+    stdio.IO.WriteAllText(finalPath, "旧版本");
+    stdio.IO.WriteAllText(temp, json.Stringify(manifest, 2));
+    stdio.IO.Rename(temp, finalPath);
+    Check(stdio.IO.Exists(temp) == false, "renamed temporary file");
+    Check(json.Parse(stdio.IO.ReadAllText(finalPath)).Files[0] == name, "readback");
+
+    os.SetEnv("FEATHER_P0_ENV", "");
+    Check(os.GetEnv("FEATHER_P0_ENV") == "", "empty environment value");
+    os.SetEnv("FEATHER_P0_ENV", "父");
+    os.SetEnv("FEATHER_P0_KEEP", "保留");
+    var env = object();
+    env.FEATHER_P0_NEW = "追加";
+    env.FEATHER_P0_ENV = "覆盖";
+    var options = object();
+    options.Env = env;
+    options.Cwd = dir;
+    var launch = array();
+    if (args[0] != "vm") { launch.Add("run"); }
+    launch.Add(stdio.Paths.RealPath(args[2] as string));
+    launch.Add("--");
+    launch.Add("child");
+    launch.Add("含 空格\"尾\\");
+    launch.Add("");
+    launch.Add("--wait-debugger");
+    launch.Add(stdio.Paths.RealPath(dir));
+    launch.Add(finalPath);
+    var result = process.Run(executable, launch, options);
+    if (result.ExitCode != 37) { throw Error(result.Stderr as string); }
+    Check(result.Stderr == Payload(), "large stderr");
+    Check(result.Stdout == Payload(), "large stdout");
+    Check(os.GetEnv("FEATHER_P0_ENV") == "父", "parent environment");
+    os.UnsetEnv("FEATHER_P0_ENV");
+    os.UnsetEnv("FEATHER_P0_KEEP");
+    Check(os.GetEnv("FEATHER_P0_ENV") == null, "missing environment variable");
+    stdio.IO.RemoveFile(path);
+    stdio.IO.RemoveFile(finalPath);
+    stdio.IO.RemoveDirectory(dir);
+    stdio.IO.RemoveDirectory(root);
+}

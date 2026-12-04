@@ -48,7 +48,9 @@ int main() {
         auto Throwing = Machine.RegisterIdleHook([](double) -> Value { throw std::runtime_error("callback fault"); });
         bool Threw = false;
         try { Machine.Idle(0); } catch (const IdleCallbackFault& E) {
-            Threw = std::string(E.what()) == "callback fault";
+            Check(std::string(E.what()) == "callback fault" && E.GetCause(), "idle fault lost its cause");
+            try { std::rethrow_exception(E.GetCause()); }
+            catch (const std::runtime_error& Cause) { Threw = std::string(Cause.what()) == E.what(); }
         }
         Check(Threw, "idle native fault swallowed");
         Throwing.reset();

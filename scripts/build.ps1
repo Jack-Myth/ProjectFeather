@@ -2,6 +2,11 @@ param(
     [Alias('DebugBuild')][switch]$Debug,
     [Alias('WithoutPgo')][switch]$NoPgo,
     [string]$BuildDirectory,
+    [ValidateSet('static', 'shared', 'both')][string]$Library = 'static',
+    [switch]$LibraryOnly,
+    [switch]$WithoutCompiler,
+    [switch]$WithoutModules,
+    [string]$InstallPrefix,
     [switch]$WithoutDebugger,
     [switch]$WithoutFfi,
     [ValidateRange(0, 1024)]
@@ -17,7 +22,8 @@ if ($args.Count) { throw "Unexpected build argument(s): $args. Use -Help to list
 if ($Help) {
     @"
 build.ps1 [-Debug] [-NoPgo] [-BuildDirectory PATH] [-Jobs N] [-WithoutDebugger]
-          [-WithoutFfi] [-ProjectOnly] [-SkipTests] [-MesonOption KEY=VALUE,...] [-Help]
+          [-Library static|shared|both] [-LibraryOnly] [-WithoutCompiler] [-WithoutModules]
+          [-InstallPrefix PATH] [-WithoutFfi] [-ProjectOnly] [-SkipTests] [-MesonOption KEY=VALUE,...] [-Help]
 
   Default          Full Windows x64 Release build with PGO, LTO, all modules,
                    JIT, AOT and tests. Requires MSVC and the LLVM 21 SDK.
@@ -25,7 +31,13 @@ build.ps1 [-Debug] [-NoPgo] [-BuildDirectory PATH] [-Jobs N] [-WithoutDebugger]
   -NoPgo           Skip profile training. Release retains optimization and LTO.
   -BuildDirectory  Defaults to build/release or build/debug in the repository root.
                    Re-running the script reconfigures the same directory.
+                   license.txt contains the notices for the configured build.
   -Jobs N          Parallel compile and test jobs, 0 (default) uses tool defaults.
+  -Library         Build static (default), shared or both forms of libfeather.
+  -LibraryOnly     Build libfeather without CLI, modules, tests or PGO.
+  -WithoutCompiler Omit the source compiler and source tools.
+  -WithoutModules  Skip native and script modules.
+  -InstallPrefix   Install the configured SDK into PATH after building.
   -WithoutDebugger Disable debugger support and the TCP debugger executable.
   -WithoutFfi      Disable foreign calls and FFI utilities.
   -SkipTests       Build test targets but skip execution.
@@ -39,12 +51,10 @@ build.ps1 [-Debug] [-NoPgo] [-BuildDirectory PATH] [-Jobs N] [-WithoutDebugger]
   build_cli=true   Build the CLI distribution alongside libfeather.
   compiler=true    Build the source compiler and its tools.
   debugger=true    Build the debugger CLI and bundle debugger support.
-  network=true     Build the TCP/UDP module.
-  audio=true       Build SDL3 WAV and Ogg Opus playback.
+  build_modules=true Build native .felib and script modules.
   build_tests=true Build the project's tests and fixtures.
   jit=enabled      Build the AsmJit x86-64 JIT.
   aot=enabled      Build the .fnc loader and LLVM backend in featherc.
-  render2d=enabled Build the SDL3/bgfx renderer.
   ffi=auto         Enable foreign calls on Windows x64.
   type_contracts=auto  Check VM call contracts in Debug.
                    Feature values: enabled, disabled, auto. Booleans: true, false.
@@ -57,7 +67,7 @@ build.ps1 [-Debug] [-NoPgo] [-BuildDirectory PATH] [-Jobs N] [-WithoutDebugger]
 
   .\scripts\build.ps1 -D 'llvm_prefix=C:/SDK/LLVM 21'
   .\scripts\build.ps1 -NoPgo -ProjectOnly
-  .\scripts\build.ps1 -Debug -D 'aot=disabled','render2d=disabled'
+  .\scripts\build.ps1 -LibraryOnly -Library both -WithoutCompiler -WithoutDebugger -InstallPrefix C:/SDK/Feather
 "@
     return
 }
@@ -76,7 +86,6 @@ if ($Overrides.ContainsKey('buildtype')) {
     }
 }
 $Release = $Configuration -eq 'release'
-$UsePgo = $Release -and -not $NoPgo
 $Settings = [ordered]@{
     buildtype = $Configuration
     optimization = if ($Release) { '3' } else { '0' }
@@ -84,19 +93,27 @@ $Settings = [ordered]@{
     b_ndebug = $Release.ToString().ToLowerInvariant()
     b_vscrt = 'md'
     build_cli = 'true'
-    compiler = 'true'
+    default_library = $Library.ToLowerInvariant()
+    compiler = (-not $WithoutCompiler).ToString().ToLowerInvariant()
     debugger = (-not $WithoutDebugger).ToString().ToLowerInvariant()
     ffi = if ($WithoutFfi) { 'disabled' } else { 'auto' }
     jit = 'enabled'
     aot = 'enabled'
-    render2d = 'enabled'
-    network = 'true'
-    audio = 'true'
+    build_modules = (-not $WithoutModules).ToString().ToLowerInvariant()
     type_contracts = 'auto'
     build_tests = (-not $ProjectOnly).ToString().ToLowerInvariant()
 }
 foreach ($Key in $Overrides.Keys) { $Settings[$Key] = $Overrides[$Key] }
-if ($Settings.compiler -eq 'false' -or $Settings.build_cli -eq 'false') { $UsePgo = $false } # The training workloads require source compilation.
+if ($LibraryOnly) {
+    $Settings.build_cli = 'false'
+    $Settings.build_modules = 'false'
+    $Settings.build_tests = 'false'
+}
+if ($InstallPrefix) {
+    $Settings.prefix = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallPrefix)
+}
+$UsePgo = $Release -and -not $NoPgo -and $Settings.compiler -eq 'true' -and
+    $Settings.build_cli -eq 'true' -and $Settings.build_modules -eq 'true'
 if ($ProjectOnly -and $Settings.build_tests -ne 'false') { throw '-ProjectOnly requires build_tests=false.' }
 if ($UsePgo -and $Settings.b_lto -ne 'true') { throw 'PGO requires b_lto=true. Use -NoPgo to disable it.' }
 $SourceDirectory = (Get-Item -LiteralPath $PSScriptRoot).Parent.FullName
@@ -114,20 +131,32 @@ if ($env:VSCMD_ARG_TGT_ARCH -ne 'x64' -or $env:VSCMD_ARG_HOST_ARCH -ne 'x64') {
     if (-not $Installation) { throw 'Visual Studio with MSVC x64 tools is required.' }
     & (Join-Path $Installation 'Common7\Tools\Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
 }
+$Stage = if ($UsePgo) { 'generate' } else { 'off' }
+$Options = @("-Dmsvc_pgo=$Stage")
+foreach ($Key in $Settings.Keys) { $Options += "-D$Key=$($Settings[$Key])" }
 $SetupArguments = @('setup', $Build, $SourceDirectory)
-foreach ($Key in $Settings.Keys) { $SetupArguments += "-D$Key=$($Settings[$Key])" }
+if (Test-Path -LiteralPath (Join-Path $Build 'meson-private/coredata.dat')) {
+    # configure refreshes project option definitions before applying new -D arguments.
+    $OptionInfo = Join-Path $Build 'meson-info/intro-buildoptions.json'
+    Invoke-Checked meson (@('configure', $Build) + $Options)
+    $Current = (Get-Content -LiteralPath $OptionInfo -Raw | ConvertFrom-Json).name
+    # setup replays cmd_line.txt. Drop retired root options, preserving machine and subproject settings.
+    $SavedArguments = Join-Path $Build 'meson-private/cmd_line.txt'
+    $Lines = Get-Content -LiteralPath $SavedArguments
+    $InOptions = $false
+    $Kept = foreach ($Line in $Lines) {
+        if ($Line -match '^\[(.+)\]$') { $InOptions = $Matches[1] -eq 'options' }
+        if ($InOptions -and $Line -match '^(\w+)\s*=' -and $Matches[1] -notin $Current) { continue }
+        $Line
+    }
+    if ($Kept.Count -ne $Lines.Count) { [IO.File]::WriteAllLines($SavedArguments, [string[]]$Kept) }
+    $SetupArguments += '--reconfigure'
+} else {
+    $SetupArguments += $Options
+}
+Invoke-Checked meson $SetupArguments
 $CompileArguments = @('compile', '-C', $Build)
 if ($Jobs -gt 0) { $CompileArguments += @('--jobs', $Jobs.ToString()) }
-if (Test-Path -LiteralPath (Join-Path $Build 'meson-private\coredata.dat')) {
-    $SetupArguments += '--reconfigure'
-    # Older build/release caches validate -D arguments before discovering new project options.
-    $CachedOptions = Get-Content -LiteralPath (Join-Path $Build 'meson-info/intro-buildoptions.json') -Raw | ConvertFrom-Json
-    if ($CachedOptions.name -notcontains 'build_tests') {
-        Invoke-Checked meson @('setup', '--reconfigure', $Build, $SourceDirectory)
-    }
-}
-$Stage = if ($UsePgo) { 'generate' } else { 'off' }
-Invoke-Checked meson ($SetupArguments + "-Dmsvc_pgo=$Stage")
 
 function Build-WithPgo {
     $ToolDirectory = Split-Path (Get-Command cl.exe -CommandType Application).Source
@@ -199,4 +228,5 @@ if (-not $SkipTests -and $Settings.build_cli -eq 'true' -and $Settings.build_tes
     if ($Jobs -gt 0) { $TestArguments += @('--num-processes', $Jobs.ToString()) }
     Invoke-Checked meson $TestArguments
 }
+if ($InstallPrefix) { Invoke-Checked meson @('install', '-C', $Build, '--no-rebuild') }
 Write-Host "ProjectFeather $Configuration build is ready at $Build"

@@ -6,12 +6,22 @@
 namespace Feather {
 
 struct NativeValueType {
-    enum Kind { Void, Bool, Number, Byte, String, Dynamic, Buffer, Instance, Unspecified } Tag;
+    enum Kind { Void, Bool, Number, Byte, String, Dynamic, Buffer, Instance, Unspecified, Array } Tag;
     std::optional<NativeTypeId> Class;
     NativeValueType(Kind Tag) : Tag(Tag) {
         if (Tag == Instance) throw std::invalid_argument("native class ID required");
     }
     NativeValueType(NativeTypeId Id) : Tag(Instance), Class(std::move(Id)) {}
+    // The existing optional name carries the declaration spelling. The tag selects
+    // the erased runtime contract and keeps the V2 parameter layout intact.
+    static NativeValueType Generic(NativeModuleGuid Module, std::string Spelling) {
+        const auto Open = Spelling.find('<');
+        NativeTypeId Id{Module, std::move(Spelling)};
+        if (Open != std::string::npos && Id.Name.substr(0, Open) != "Array") return Id;
+        NativeValueType Type(Open == std::string::npos ? Dynamic : Array);
+        Type.Class = std::move(Id);
+        return Type;
+    }
     bool operator==(const NativeValueType&) const = default;
     FEATHER_API bool Accepts(const Value& Input) const;
     FEATHER_API std::string Name() const;
@@ -157,7 +167,7 @@ protected:
 };
 
 template<class T> class NativeClass final : public NativeClassBase {
-    class Instance final : public NativeClassInstance {
+    class Instance : public NativeClassInstance {
     public:
         template<class... Args> Instance(NativeObjectType& Type, Args&&... A)
             : NativeClassInstance(static_cast<NativeClassBase&>(Type)), Data(std::forward<Args>(A)...) {}
@@ -181,6 +191,23 @@ template<class T> class NativeClass final : public NativeClassBase {
         }
         T Data;
     };
+    class IndexedInstance final : public Instance, public std::enable_shared_from_this<IndexedInstance> {
+    public:
+        using Instance::Instance;
+        Value GetMember(const Value& Key) override {
+            auto& Type = static_cast<NativeClass&>(*this->GetNativeObjectType());
+            if (!Type.HasMethod("meta:index") || (Key.GetType() == ValueType::String && Type.FindProperty(Key.AsString())))
+                return Instance::GetMember(Key);
+            return Type.FindMethod("meta:index").AsNativeObject()->Call({Value::FromObject(this->shared_from_this()), Key});
+        }
+        Value SetMember(const Value& Key, const Value& Input) override {
+            auto& Type = static_cast<NativeClass&>(*this->GetNativeObjectType());
+            if (!Type.HasMethod("meta:index_set") || (Key.GetType() == ValueType::String && Type.FindProperty(Key.AsString())))
+                return Instance::SetMember(Key, Input);
+            auto Result = Type.FindMethod("meta:index_set").AsNativeObject()->Call({Value::FromObject(this->shared_from_this()), Key, Input});
+            return Result.IsError() ? Result : Input;
+        }
+    };
 public:
     using Getter = std::function<Value(T&)>;
     using Setter = std::function<Value(T&, const Value&)>;
@@ -194,6 +221,8 @@ public:
         : NativeClassBase(Machine, Id, std::move(Name)) { Parent = std::static_pointer_cast<NativeClassBase>(Base.shared_from_this()); }
     using NativeClassBase::Method;
     template<class... Args> Value New(Args&&... A) {
+        if (HasMethod("meta:index") || HasMethod("meta:index_set"))
+            return Value::FromObject(CreateObject<IndexedInstance>(std::forward<Args>(A)...));
         return Value::FromObject(CreateObject<Instance>(std::forward<Args>(A)...));
     }
     T& Get(const Value& V) const {

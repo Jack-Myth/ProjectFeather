@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <charconv>
 #include <cmath>
 #include <functional>
 #include <limits>
@@ -1343,6 +1344,11 @@ Value Vm::RunModule(std::string_view Id, std::uint32_t FunctionConstant,
     return Execute(Execution);
 }
 
+void Vm::SetScriptArgs(std::vector<std::string> Arguments) { ScriptArgs = std::move(Arguments); }
+const std::vector<std::string>& Vm::GetScriptArgs() const { return ScriptArgs; }
+void Vm::SetExitCode(int Code) { ExitCode = Code; }
+int Vm::GetExitCode() const { return ExitCode; }
+
 const std::vector<std::string>& Vm::GetModulePaths() const {
     return static_cast<VmModule*>(BuiltinVmModule.AsNativeObject())->Paths;
 }
@@ -2049,7 +2055,17 @@ FEATHER_NOINLINE void Vm::Dispatch::MemberSlow(const Instruction& I) {
         }
         ActiveRunGuard NativeGuard(Machine.ActiveNativeCalls);
         Value SavedKey = Machine.ExportValue(Key);
-        auto Result = Set ? Native->SetMember(SavedKey, Machine.ExportValue(Checked(R[I.A]))) : Native->GetMember(SavedKey);
+        auto* Class = Named ? nullptr : Native->GetInstanceClass();
+        const char* Hook = Set ? "meta:index_set" : "meta:index";
+        Value Result;
+        if (Class && Class->HasMethod(Hook)) {
+            std::vector<Value> Args{Machine.ExportValue(Receiver), SavedKey};
+            if (Set) Args.push_back(Machine.ExportValue(Checked(R[I.A])));
+            Result = Class->FindMethod(Hook).AsNativeObject()->Call(Args);
+            if (Set && !Result.IsError()) Result = Args.back();
+        } else {
+            Result = Set ? Native->SetMember(SavedKey, Machine.ExportValue(Checked(R[I.A]))) : Native->GetMember(SavedKey);
+        }
         R = Values.data() + Current->LocalsBase;
         FieldResult(Machine.ImportValue(Result));
         return;

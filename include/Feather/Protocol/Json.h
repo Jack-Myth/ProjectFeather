@@ -47,6 +47,7 @@ private:
 
 FEATHER_API Json ParseJson(std::string_view Input);
 FEATHER_API std::string EncodeJson(const Json& Input);
+FEATHER_API std::string EncodeJson(const Json& Input, unsigned Indent);
 FEATHER_API const Json* Find(const Json::Object& Object, std::string_view Name);
 FEATHER_API std::uint64_t Integer(const Json& Input, std::string_view Name);
 

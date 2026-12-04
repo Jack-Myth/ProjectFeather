@@ -6,6 +6,20 @@
 
 语言自带的全局操作使用小写和下划线，例如 `array()`。入口 `main` 和快捷行处理函数 `__quick_operator_*` 使用语言指定的拼写。模块名小写。库函数、脚本具名函数及公开方法使用 PascalCase，例如 `vm.GetArgumentCount()`、`items.RemoveAt(0)`。局部变量和参数使用 lowerCamelCase，公开属性沿用 PascalCase。普通标识符的命名是风格约定。
 
+## 固定长度字节缓冲区
+
+`ByteBuffer(n)` 分配 n 个初始化为零的字节。变量可以共享同一缓冲区，`Length` 为只读字节数。
+
+```feather
+var bytes = ByteBuffer(4);
+bytes.Fill(65);
+bytes.Set(1, byte(66));
+bytes.CopyFrom(bytes, 2, 0, 2);
+var text = bytes.Slice(1, 2).ToString(); // "BA"
+```
+
+`Get(index)` 返回 byte。写入值可以是 byte 或 0 到 255 的整数。偏移、长度均以字节计，非法范围产生 Error。`Fill`、`CopyFrom`、`Slice` 的长度默认值 -1 表示取至末尾，拷贝长度以源区间计算。
+
 ## 函数类型与类型别名
 
 `typedef 名称 = 类型;` 在模块顶层声明编译期别名。别名可以引用稍后声明的别名。编译器拒绝循环引用，导出的函数签名在字节码中保存展开后的类型。
@@ -22,6 +36,37 @@ var score = Apply(transform, 21);
 ```
 
 参数名可逐项省略，只用于说明。函数类型按顺序匹配参数类型、`byref` 和返回类型。通过函数类型调用时须提供签名中的全部参数。`() -> void` 表示无参且无返回值，`(byref number) -> void` 表示通过引用接收一个数值。别名只在声明模块的类型位置可见。
+
+## 擦除泛型
+
+类和接口可以声明有序、无约束的类型参数。类的字段、实例方法、静态方法和元方法共用类声明的类型参数。目前顶层函数和方法不能声明独立的类型参数。普通函数可以接收或返回实例化类型。
+
+```feather
+interface Reader<T> { def Read(): T; }
+class Box<T> : Reader<T> {
+    var Value: T;
+    def Read(): T { return this.Value; }
+    static def Create(x: T): Box<T> {
+        var b = Box<T>();
+        b.Value = x;
+        return b;
+    }
+}
+class IntBox : Box<number> {}
+var b = Box<number>.Create(7);
+var nested = Box<Box<number>>.Create(b);
+var xs: Array<number> = array();
+xs.Add(b.Read());
+var first: number = xs[0];
+```
+
+- 在类型位置可以嵌套类型实参，也可以限定模块名，如 `m.Map<string, Array<number>>`。连续的 `>` 分别结束各层实参。表达式中，名称或成员后的尖括号只有在组成完整类型列表且后接 `(` 或 `.` 时才作为实参解析。因此 `Box<number>()` 和 `m.Set<string>.Create()` 可以和 `f(a < b, c > d)` 共用同一语法。布尔表达式 `a < b && c > d` 从左向右短路求值。
+- 类型实参按位置替换。不变的可写容器要求实参一致。`Box<number>` 可以赋给其声明实现的 `Reader<number>`。继承可写作 `extend Base<T> implement I<T>`，也可在冒号后列出一个基类和若干接口。编译器在替换实参后检查接口实现及 `override`。
+- 省略类或接口的实参时，各类型参数取 `dynamic`。`Array` 保留既有渐进类型行为。显式的 `Array<T>` 在索引读取时产生 `T`，在索引写入、`Add` 和 `Remove` 时检查元素类型。`array()` 可在期望数组类型的位置创建相应的空数组。
+- 每个泛型类在运行时只有一个类布局和一套方法。泛型字段的默认值沿用擦除后字段的默认值，裸类型参数字段初始为 `null`。例如应先写入 `Box<number>.Value`，再将它读作 `number`。从擦除字段、方法或数组读取具体类型时，调用处执行相应的运行时类型契约检查。
+- `x is Box` 检查基础类。`x is Box<number>` 是编译错误。`x as Box<number>` 运行时检查 `Box`，并为结果赋予静态类型 `Box<number>`。该转换不会遍历容器，也不会验证已存储的全部元素。
+- 编译依赖模块时，泛型声明来自 `.fe` 或原生模块的 `.fdecl`。仅有 `.fbc` / `.fnc` 的模块提供擦除后的签名。编译后的调用方可直接运行字节码。
+- C++ 注册示例为 `auto map = registry.Class<MapStorage>("Map", {"K", "V"});`。注册方法、静态方法和属性时可以用 `map.Type("K")`、`map.Type("Array<K>")` 或 `map.Type("Map<K, V>")` 构造类型。使用 `map.Method("meta:index", ...)` 和 `map.Method("meta:index_set", ...)` 注册索引操作。`feather export-native` 会将类型参数和签名写入声明文件。
 
 ## 类、接口和类型标注
 

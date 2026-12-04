@@ -1,6 +1,7 @@
 #include <Feather/Config.h>
 #include "../FunctionType.hpp"
 #include "../Value/StringMembers.h"
+#include "../Value/BufferMembers.h"
 #include <cmath>
 #ifdef FEATHER_ENABLE_FFI
 #include "../ForeignAbi.hpp"
@@ -29,7 +30,7 @@ enum class TokenKind {
     Import, Try, Catch, Throw, Declare, ByRef, Continue, Null,
     True, False, Byte, Object, LeftParen, RightParen, LeftBrace, RightBrace,
     LeftBracket, RightBracket, Comma, Dot, Semicolon, Assign, Equal, NotEqual,
-    Arrow, Is, Enum, TypeAlias, Less, LessEqual, Greater, GreaterEqual, Plus, Minus, Star, Slash, QuickHash, QuickDollar,
+    And, Arrow, Is, Enum, TypeAlias, Less, LessEqual, Greater, GreaterEqual, Plus, Minus, Star, Slash, QuickHash, QuickDollar,
     QuickAmpersand, QuickRightAngle, At
 };
 struct Token {
@@ -163,6 +164,9 @@ public:
             } else {
                 Advance();
                 switch (C) {
+                case '&':
+                    if (Position == Input.size() || Input[Position] != '&') Fail(Start, "expected '&&'");
+                    Advance(); Start.Kind = TokenKind::And; break;
                 case ':': Start.Kind = TokenKind::Colon; break;
                 case '@': Start.Kind = TokenKind::At; break;
                 case '(': Start.Kind = TokenKind::LeftParen; break;
@@ -227,7 +231,7 @@ struct Node {
     std::unique_ptr<FunctionAst> Function;
     Value Literal;
     bool ByRef = false, CheckedRef = false;
-    std::string Type, CallbackType;
+    std::string Type, CallbackType, TypeArguments, ReadContract;
     std::uint32_t Index = 0, OwnerIndex = 0;
     TokenKind Operator = TokenKind::End;
     std::vector<std::unique_ptr<Node>> Children;
@@ -262,9 +266,10 @@ struct ClassAst {
     std::string DefinitionPath, DefinitionName;
     std::uint64_t Fingerprint = 0;
     std::vector<std::string> ImportedSupers;
+    std::vector<ClassField> ImportedFields;
     std::map<std::string, std::uint32_t> ImportedBodies;
     std::string Parent;
-    std::vector<std::string> Interfaces;
+    std::vector<std::string> Interfaces, TypeParameters, ColonBases;
     std::vector<FunctionAst> Methods;
     std::vector<NodePtr> Fields;
 };
@@ -419,7 +424,8 @@ private:
     std::unordered_map<std::string, std::string> ExpandedAliases;
     std::unordered_set<std::string> Expanding;
     std::unordered_map<std::string, std::string> CallbackTypes;
-    std::string TypeName() {
+    const std::vector<std::string>* ClassParameters = nullptr;
+    std::string TypeName(bool Cast = false) {
         DepthGuard Guard(Depth, Peek());
         if (Match(TokenKind::LeftParen)) {
             FunctionType F;
@@ -447,6 +453,8 @@ private:
         if (Match(TokenKind::Dot)) {
             Name.Text += "." + Expect(TokenKind::Name, "expected qualified type name").Text;
             QualifiedTypeReferences.push_back(Name);
+        } else if (ClassParameters && std::ranges::find(*ClassParameters, Name.Text) != ClassParameters->end()) {
+            return Name.Text;
         } else if (auto It = AliasPositions.find(Name.Text); It != AliasPositions.end()) {
             if (auto Cached = ExpandedAliases.find(Name.Text); Cached != ExpandedAliases.end()) {
                 return Cached->second;
@@ -465,12 +473,77 @@ private:
         if (auto It = CallbackTypes.find(Name.Text); It != CallbackTypes.end()) {
             return It->second;
         }
+        if ((!Cast || GenericEnd(Position)) && Match(TokenKind::Less)) Name.Text += Arguments();
         return Name.Text;
+    }
+    std::string Arguments() {
+        std::string Result = "<";
+        do {
+            if (Result.size() > 1) Result += ",";
+            Result += TypeName();
+            if (Result.size() > 65536) Fail(Peek(), "generic type too large");
+        } while (Match(TokenKind::Comma));
+        if (Check(TokenKind::GreaterEqual)) {
+            // In a type annotation the '=' starts the initializer.
+            Tokens[Position].Kind = TokenKind::Assign;
+            ++Tokens[Position].Offset;
+            ++Tokens[Position].Column;
+        } else Expect(TokenKind::Greater, "expected '>' after type arguments");
+        return Result + ">";
+    }
+    // Probe only the type-list grammar. A failed probe never touches parser state.
+    size_t GenericEnd(size_t Start) const {
+        if (Tokens[Start].Kind != TokenKind::Less) return 0;
+        size_t I = Start + 1;
+        auto Take = [&](TokenKind K) {
+            if (Tokens[I].Kind != K) return false;
+            ++I;
+            return true;
+        };
+        auto Type = [&](auto&& Self, unsigned Depth) -> bool {
+            if (Depth > 256) return false;
+            if (Take(TokenKind::LeftParen)) {
+                if (!Take(TokenKind::RightParen)) {
+                    do {
+                        Take(TokenKind::ByRef);
+                        if (Tokens[I].Kind == TokenKind::Name && Tokens[I+1].Kind == TokenKind::Colon) I += 2;
+                        if (!Self(Self, Depth + 1)) return false;
+                    } while (Take(TokenKind::Comma));
+                    if (!Take(TokenKind::RightParen)) return false;
+                }
+                return Take(TokenKind::Arrow) && Self(Self, Depth + 1);
+            }
+            if (!Take(TokenKind::Name))
+                return Take(TokenKind::Dynamic) || Take(TokenKind::Byte) || Take(TokenKind::Null);
+            if (Take(TokenKind::Dot) && !Take(TokenKind::Name)) return false;
+            if (!Take(TokenKind::Less)) return true;
+            do { if (!Self(Self, Depth + 1)) return false; } while (Take(TokenKind::Comma));
+            return Take(TokenKind::Greater);
+        };
+        do { if (!Type(Type, 1)) return 0; } while (Take(TokenKind::Comma));
+        return Take(TokenKind::Greater) ? I : 0;
+    }
+    bool GenericContinuation() const {
+        auto End = GenericEnd(Position);
+        return End && (Tokens[End].Kind == TokenKind::LeftParen || Tokens[End].Kind == TokenKind::Dot);
     }
     ClassAst ParseClass(bool Interface) {
         ClassAst Type;
         Type.Interface = Interface;
         Type.At = Expect(TokenKind::Name, "expected type name");
+        if (Match(TokenKind::Less)) {
+            do {
+                auto P = Expect(TokenKind::Name, "expected type parameter");
+                if (std::ranges::find(Type.TypeParameters, P.Text) != Type.TypeParameters.end())
+                    Fail(P, "duplicate type parameter " + P.Text);
+                Type.TypeParameters.push_back(P.Text);
+            } while (Match(TokenKind::Comma));
+            Expect(TokenKind::Greater, "expected '>' after type parameters");
+        }
+        ClassParameters = &Type.TypeParameters;
+        if (!Interface && Match(TokenKind::Colon)) {
+            do { Type.ColonBases.push_back(TypeName()); } while (Match(TokenKind::Comma));
+        }
         if (!Interface && Match(TokenKind::Extend)) Type.Parent = TypeName();
         if (!Interface && Match(TokenKind::Implement)) {
             do { Type.Interfaces.push_back(TypeName()); } while (Match(TokenKind::Comma));
@@ -517,6 +590,7 @@ private:
             else Method.Body = ParseBlock();
             Type.Methods.push_back(std::move(Method));
         }
+        ClassParameters = nullptr;
         return Type;
     }
     Value ParseLiteral() {
@@ -745,7 +819,7 @@ private:
     NodePtr ParseExpression() { DepthGuard Guard(Depth, Peek()); return ParseAssignment(); }
     NodePtr ParseAssignment() {
         DepthGuard Guard(Depth, Peek());
-        auto Left = ParseEquality();
+        auto Left = ParseBinary(&Parser::ParseEquality, {TokenKind::And});
         if (!Match(TokenKind::Assign)) return Left;
         auto At = Previous();
         if (Left->Kind != NodeKind::Name && Left->Kind != NodeKind::Member)
@@ -797,6 +871,10 @@ private:
     NodePtr ParsePostfix() {
         auto Left = ParsePrimary();
         while (true) {
+            if ((Left->Kind == NodeKind::Name || Left->Kind == NodeKind::Member) && Check(TokenKind::Less) && GenericContinuation()) {
+                ++Position;
+                Left->TypeArguments = Arguments();
+            }
             if (Match(TokenKind::LeftParen)) {
                 auto Result = Make(NodeKind::Call, Previous());
                 Result->Children.push_back(std::move(Left));
@@ -821,7 +899,7 @@ private:
                 Expect(TokenKind::RightBracket, "expected ']'"); Left = std::move(Result);
             } else if (Match(TokenKind::As) || Match(TokenKind::Is)) {
                 auto Cast = Make(NodeKind::Cast, Previous());
-                Cast->Type = TypeName();
+                Cast->Type = TypeName(true);
                 Cast->Children.push_back(std::move(Left));
                 Left = std::move(Cast);
             } else {
@@ -942,7 +1020,7 @@ public:
         }
         auto Mark = FreeReg;
         // A pending handler needs this frame. Keep the Return for calls the VM cannot reuse.
-        if (!TryDepth && Expression->Kind == NodeKind::Call && Expression->CallbackType.empty()) {
+        if (!TryDepth && Expression->Kind == NodeKind::Call && Expression->CallbackType.empty() && Expression->ReadContract.empty()) {
             auto Result = Reserve();
             EmitCall(*Expression, Result, false, true);
             ABC(Op::Return, Result);
@@ -1413,6 +1491,12 @@ private:
             ABx(Op::MakeCallback, Temp, StringConstant(N.CallbackType));
             ABC(Op::Move, Dst, Temp);
             Owning[Temp] = true;
+        } else if (!N.ReadContract.empty()) {
+            // A failed read must leave an assignment destination untouched.
+            auto Temp = Dst >= LocalCount ? Dst : Reserve();
+            Owns = EmitValue(N, Temp);
+            ABx(Op::CheckType, Temp, StringConstant(N.ReadContract));
+            if (Temp != Dst) ABC(Op::Move, Dst, Temp);
         } else Owns = EmitValue(N, Dst);
         Release(Mark, ClearTemps);
         if (Dst >= LocalCount) Owning[Dst] = Owns;
@@ -1420,7 +1504,7 @@ private:
     void EmitMemberStore(const Node& Target, const Node& Input, std::optional<unsigned> Dst) {
         const auto& Receiver = *Target.Children[0];
         const auto& Key = *Target.Children[1];
-        const bool Named = Key.Kind == NodeKind::Literal && Key.Literal.GetType() == ValueType::String;
+        const bool Named = Target.At.Kind != TokenKind::LeftBracket && Key.Kind == NodeKind::Literal && Key.Literal.GetType() == ValueType::String;
         auto B = Operand(Receiver, (Named || CanDefer(Receiver, Key)) && CanDefer(Receiver, Input));
         auto C = Named ? ConstantFor(Key.Literal, Key.At) : Operand(Key, CanDefer(Key, Input));
         if (!Dst) {
@@ -1491,6 +1575,15 @@ private:
         }
         case NodeKind::Call: case NodeKind::VirtualCall: EmitCall(N, Dst); break;
         case NodeKind::Binary: {
+            if (N.Operator == TokenKind::And) {
+                auto Temp = Reserve();
+                EmitExpr(*N.Children[0], Temp);
+                auto End = Jump(Op::JumpIfFalse, Temp);
+                EmitExpr(*N.Children[1], Temp);
+                Code.PatchJump(End, Code.Offset());
+                ABC(Op::Move, Dst, Temp);
+                return false;
+            }
             auto NumberLiteral = [](const Node& E) {
                 return E.Kind == NodeKind::Literal && E.CallbackType.empty() && E.Literal.GetType() == ValueType::Number;
             };
@@ -1561,7 +1654,7 @@ private:
             }
             if (Set) { EmitMemberStore(T, *N.Children[1], Dst); break; }
             const auto& Key = *T.Children[1];
-            bool Named = Key.Kind == NodeKind::Literal && Key.Literal.GetType() == ValueType::String;
+            bool Named = T.At.Kind != TokenKind::LeftBracket && Key.Kind == NodeKind::Literal && Key.Literal.GetType() == ValueType::String;
             const auto& Receiver = *T.Children[0];
             if (Key.Kind == NodeKind::Binary && Key.Children[1]->Kind == NodeKind::Literal &&
                 Key.Children[1]->Literal.GetType() == ValueType::Number &&
@@ -1651,7 +1744,8 @@ static CompiledProgram CompileUnit(std::string_view Source, const DeclarationRes
             if (Statement->Kind == NodeKind::Var && std::find(Result.Exports.begin(), Result.Exports.end(), Statement->Name) != Result.Exports.end())
                 Result.NativeValueTypes.emplace(Statement->Name, Statement->Type);
     }
-    Result.Program = std::make_shared<Module>();
+    Result.Program = std::shared_ptr<Module>(new Module, SourceDeclarations{});
+    auto& Declarations = *std::get_deleter<SourceDeclarations>(Result.Program);
     for (const auto& Function : Ast.Functions) {
         auto Prototype = std::make_shared<FunctionPrototype>();
         Result.Functions.emplace(Function.Name, Result.Program->AddFunction(std::move(Prototype)));
@@ -1659,10 +1753,14 @@ static CompiledProgram CompileUnit(std::string_view Source, const DeclarationRes
     auto Initializer = std::make_shared<FunctionPrototype>();
     Result.Initializer = Result.Program->AddFunction(Initializer);
     ConstantIndices Indices;
-    ClassAnalysis Analyzer(Ast, *Result.Program, Native.has_value());
+    ClassAnalysis Analyzer(Ast, *Result.Program, Declarations, Native.has_value());
     Analyzer.Import(Resolve);
     Analyzer.Run(Indices, HostGlobals);
-    for (const auto& Function : Ast.Functions) {
+    for (auto& Function : Ast.Functions) {
+        if (Function.ReturnType.find('<') != std::string::npos || Function.RestType.find('<') != std::string::npos ||
+            std::ranges::any_of(Function.ParameterTypes, [](const auto& P) { return P.find('<') != std::string::npos; }))
+            Declarations.FunctionSignatures[Function.Name] = {Function.ParameterTypes, Function.ReturnType, Function.RestType};
+        ClassAnalysis::EraseSignature(Function, {});
         auto Prototype = Result.Program->Constants[Result.Functions.at(Function.Name)].Function;
         Emitter::CompileFunction(*Result.Program, Indices, Function, *Prototype);
     }

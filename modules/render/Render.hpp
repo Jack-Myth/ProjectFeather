@@ -1,0 +1,241 @@
+#pragma once
+#include <Feather/NativeModule.h>
+#include <Feather/ByteBuffer.h>
+#include "../WindowSurface.hpp"
+#include <bgfx/bgfx.h>
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <list>
+#include <map>
+
+namespace Feather::Render {
+using T = NativeValueType;
+using Frame = NativeCallFrame;
+template <class S> using Ptr = std::shared_ptr<S>;
+inline constexpr NativeModuleGuid Guid{
+    {0x82, 0xfb, 0x32, 0xda, 0x6c, 0x8f, 0x48, 0x04, 0xbd, 0x41, 0x10, 0xe0, 0x9f, 0x54, 0x69, 0x2b}};
+inline void Check(bool Ok, const char* Message) {
+    if (!Ok)
+        throw std::invalid_argument(Message);
+}
+inline bool Null(const Value& V) {
+    return V.GetType() == ValueType::Null;
+}
+inline uint32_t UInt(const Value& V, uint32_t Min = 0, uint32_t Max = UINT32_MAX) {
+    double N = V.AsNumber();
+    Check(N >= Min && N <= Max && N == std::trunc(N), "integer out of range");
+    return static_cast<uint32_t>(N);
+}
+inline uint16_t Dimension(const Value& V) {
+    return static_cast<uint16_t>(UInt(V, 1, UINT16_MAX));
+}
+inline const std::string& Bytes(const Value& V) {
+    auto* B = ByteBufferData(V);
+    Check(B && B->size() <= UINT32_MAX, "expected ByteBuffer of at most 4 GiB");
+    return *B;
+}
+inline const bgfx::Memory* Copy(const std::string& B) {
+    Check(!B.empty(), "empty ByteBuffer");
+    return bgfx::copy(B.data(), static_cast<uint32_t>(B.size()));
+}
+inline ScriptObject& Array(const Value& V) {
+    Check(V.IsScriptObject() && V.AsScriptObject()->IsArray(), "expected array");
+    return *V.AsScriptObject();
+}
+inline std::optional<Value> Field(const Value& Obj, const char* Name) {
+    if (Null(Obj))
+        return {};
+    Check(Obj.IsScriptObject() && !Obj.AsScriptObject()->IsArray(), "expected config object");
+    return Obj.AsScriptObject()->GetRaw(Value::String(Name));
+}
+inline Value Required(const Value& Obj, const char* Name) {
+    auto V = Field(Obj, Name);
+    if (!V)
+        throw std::invalid_argument(std::string("missing ") + Name);
+    return *V;
+}
+inline bool Flag(const Value& Obj, const char* Name, bool Default = false) {
+    auto V = Field(Obj, Name);
+    return V ? V->AsBool() : Default;
+}
+template <class E> E Choice(const std::string& Name, std::initializer_list<std::pair<const char*, E>> Options) {
+    for (auto [Key, Result] : Options)
+        if (Name == Key)
+            return Result;
+    throw std::invalid_argument("unknown render option: " + Name);
+}
+inline std::string Option(const Value& Obj, const char* Name, const char* Default) {
+    auto V = Field(Obj, Name);
+    return V ? V->AsString() : Default;
+}
+template <class S> NativeRegistry::ClassKey<Ptr<S>> Key() {
+    return {{Guid, S::Name}};
+}
+template <class S> Ptr<S> Get(Frame& F, const Value& V) {
+    return Key<S>().In(F.Machine()).Get(V);
+}
+template <class S> Value Wrap(Frame& F, Ptr<S> P) {
+    return Key<S>().In(F.Machine()).New(std::move(P));
+}
+template <class S> using Class = NativeRegistry::ClassRegistration<Ptr<S>>;
+template <class S, class Fn> void Method(Class<S>& C, const char* Name, NativeSignature Sig, Fn Body) {
+    C.Method(Name, Sig, [Body](Frame& F) -> Value {
+        auto Self = Get<S>(F, F.Receiver());
+        if constexpr (std::is_void_v<decltype(Body(*Self, F))>) {
+            Body(*Self, F);
+            return {};
+        } else
+            return Body(*Self, F);
+    });
+}
+
+struct Device;
+struct Resource {
+    Device* Owner{};
+    uint16_t Id = bgfx::kInvalidHandle;
+    void (*Destroy)(uint16_t){};
+    std::list<Resource*>::iterator Position;
+    Resource() = default;
+    Resource(const Resource&) = delete;
+    virtual ~Resource() { Dispose(); }
+    void Dispose();
+    void Require() const { Check(Owner != nullptr, "render resource is disposed"); }
+    template <class H> void Adopt(Device& D, H Handle);
+};
+template <class S> void Lifetime(Class<S>& C) {
+    Method(C, "Dispose", {T::Void, {}}, [](S& R, Frame&) { R.Dispose(); });
+    Method(C, "IsDisposed", {T::Bool, {}}, [](S& R, Frame&) { return Value::Bool(!R.Owner); });
+}
+struct Layout {
+    static constexpr auto Name = "VertexLayout";
+    bgfx::VertexLayout Data;
+    unsigned Attributes{};
+};
+struct Buffer : Resource {
+    uint32_t Count{}, Length{}, Stride{};
+    bool Dynamic{};
+};
+struct VertexBuffer : Buffer {
+    static constexpr auto Name = "VertexBuffer";
+};
+struct IndexBuffer : Buffer {
+    static constexpr auto Name = "IndexBuffer";
+};
+struct Shader : Resource {
+    static constexpr auto Name = "Shader";
+    std::map<std::string, bgfx::UniformType::Enum> UniformTypes;
+};
+struct Pipeline {
+    static constexpr auto Name = "Pipeline";
+    Ptr<Shader> Program;
+    uint64_t State{};
+};
+struct Uniform : Resource {
+    static constexpr auto Name = "Uniform";
+    std::string Label, Type;
+    uint16_t Count{};
+    unsigned Components{};
+};
+struct TextureStorage : Resource {
+    std::string MipSource;
+};
+struct Texture {
+    static constexpr auto Name = "Texture";
+    uint16_t Width{}, Height{};
+    std::string Format;
+    unsigned PixelSize{};
+    Ptr<TextureStorage> Storage;
+    TextureStorage& Handle() const {
+        Check(Storage && Storage->Owner, "texture is disposed");
+        return *Storage;
+    }
+};
+struct Target : Resource {
+    static constexpr auto Name = "RenderTarget";
+    Ptr<Texture> Color, Depth;
+    uint16_t Width{}, Height{};
+    void Dispose() {
+        Resource::Dispose();
+        Color.reset();
+        Depth.reset();
+    }
+};
+struct Bindings {
+    Ptr<Pipeline> Pipe;
+    Ptr<VertexBuffer> Vertices;
+    Ptr<IndexBuffer> Indices;
+    uint32_t StartVertex{}, VertexCount{}, FirstIndex{}, IndexCount{};
+    struct UniformValue {
+        Ptr<Uniform> Parameter;
+        std::vector<float> Data;
+    };
+    std::map<uint16_t, UniformValue> Uniforms;
+    std::map<uint8_t, std::pair<Ptr<Uniform>, Ptr<Texture>>> Textures;
+    std::optional<std::array<uint16_t, 4>> Scissor;
+};
+struct TextRenderer;
+struct Device {
+    Ptr<TextRenderer> Text;
+    bool HasViewTransform{};
+    uint16_t ViewWidth{}, ViewHeight{};
+    static constexpr auto Name = "Device";
+    std::list<Resource*> Resources;
+    bool Open{}, FrameOpen{}, PassOpen{};
+    uint32_t NextView{}, ResetFlags{};
+    bgfx::ViewId View{};
+    bgfx::SwapChain Swap;
+    Value Window;
+    GetWindowSurfaceV1 Query{};
+    Ptr<Target> ActiveTarget;
+    Bindings Bound;
+    ~Device() { Close(); }
+    void Close();
+    void Require() const { Check(Open, "render device is closed"); }
+    void Pass() const {
+        Require();
+        Check(PassOpen, "expected active render pass");
+    }
+    void Own(const Resource& R) const {
+        Require();
+        Check(R.Owner == this, "disposed or foreign render resource");
+    }
+};
+template <class H> void Resource::Adopt(Device& D, H Handle) {
+    Check(bgfx::isValid(Handle), "bgfx resource creation failed");
+    try {
+        Position = D.Resources.insert(D.Resources.begin(), this);
+    } catch (...) {
+        bgfx::destroy(Handle);
+        throw;
+    }
+    Owner = &D;
+    Id = Handle.idx;
+    Destroy = [](uint16_t I) { bgfx::destroy(H{I}); };
+}
+inline void Resource::Dispose() {
+    if (!Owner)
+        return;
+    Destroy(Id);
+    Owner->Resources.erase(Position);
+    Owner = nullptr;
+    Id = bgfx::kInvalidHandle;
+}
+inline Ptr<Device> DeviceArg(Frame& F) {
+    auto D = Get<Device>(F, F.Argument(0));
+    D->Require();
+    return D;
+}
+void ExportDevice(NativeRegistry&);
+uint32_t ParseColor(const Value&);
+void ExportText(Class<Device>&);
+void PruneText(Device&);
+void ExportDraw(Class<Device>&);
+void ExportBuffers(NativeRegistry&);
+void ExportPipeline(NativeRegistry&);
+void ExportImage(NativeRegistry&);
+void ExportFont(NativeRegistry&);
+void ExportMesh(NativeRegistry&);
+Value MakeLayout(Frame&, const Value&);
+void ExportTextures(NativeRegistry&);
+} // namespace Feather::Render

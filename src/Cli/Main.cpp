@@ -40,7 +40,7 @@ int main(int ArgCount, char** Arguments) {
             return 1;
         }
     }
-    const bool RunCommand = (ArgCount == 3 || ArgCount == 4) && IsRun;
+    const bool RunCommand = (ArgCount >= 3) && IsRun;
 #ifdef FEATHER_CLI_DEBUGGER
     const bool DebugCommand = IsDebug && HasListen &&
         (ArgCount == 5 || (ArgCount == 6 && HasWaitDebugger));
@@ -48,7 +48,7 @@ int main(int ArgCount, char** Arguments) {
     constexpr bool DebugCommand = false;
 #endif
     if (!RunCommand && !DebugCommand) {
-        std::cerr << "usage: feather run [--jit=off|auto|eager] <" << Feather::Cli::SourceInputs << ">\n       feather export-native <module> <library> <output.fdecl>\n";
+        std::cerr << "usage: feather run [--jit=off|auto|eager] <" << Feather::Cli::SourceInputs << "> [--] [args...]\n       feather export-native <module> <library> <output.fdecl>\n";
 #ifdef FEATHER_CLI_DEBUGGER
         std::cerr << "       feather debug --listen <host:port> [--wait-debugger] <source.fe>\n";
 #endif
@@ -56,8 +56,8 @@ int main(int ArgCount, char** Arguments) {
     }
     auto ProgramPath = std::filesystem::path(Arguments[ArgCount - 1]);
     try {
-        std::optional<Feather::JitMode> Mode;
-        if (RunCommand && ArgCount == 4) Mode = Feather::Cli::ParseJitMode(Arguments[2]);
+        Feather::Cli::RunOptions Options;
+        if (RunCommand) ProgramPath = Feather::Cli::ParseRunArguments(ArgCount, Arguments, 2, Options);
         const auto Extension = ProgramPath.extension();
 #if FEATHER_ENABLE_AOT
         if (Extension == ".fnc") {
@@ -67,7 +67,8 @@ int main(int ArgCount, char** Arguments) {
                 return Feather::Cli::RunDebugProgram(EntryImage->Program, ProgramPath, Feather::Cli::ModuleFileKind::Native,
                     Feather::Cli::PathText(Arguments[3]), HasWaitDebugger);
 #endif
-            return Feather::Cli::RunProgram(EntryImage->Program, ProgramPath, Feather::Cli::ModuleFileKind::Native, {.Mode = Mode, .EntryImage = EntryImage});
+            Options.EntryImage = EntryImage;
+            return Feather::Cli::RunProgram(EntryImage->Program, ProgramPath, Feather::Cli::ModuleFileKind::Native, std::move(Options));
         }
 #endif
         if (DebugCommand && Extension != ".fe")
@@ -87,7 +88,7 @@ int main(int ArgCount, char** Arguments) {
                 Feather::Cli::PathText(std::filesystem::path(Arguments[3])),
                 HasWaitDebugger);
 #endif
-        return Feather::Cli::RunProgram(Program, ProgramPath, Kind, {.Mode = Mode});
+        return Feather::Cli::RunProgram(Program, ProgramPath, Kind, std::move(Options));
     } catch (const std::exception& Failure) {
         std::cerr << "feather: " << Feather::Cli::PathText(ProgramPath) << ": "
                   << Failure.what() << '\n';

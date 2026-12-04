@@ -65,6 +65,9 @@ public:
     template<class T> class ClassRegistration {
     public:
         ClassKey<T> Key;
+        NativeValueType Type(std::string Spelling) const {
+            return NativeValueType::Generic(Key.Id.Module, std::move(Spelling));
+        }
         void Method(std::string Name, NativeSignature Sig, NativeBinding::Callback Body) {
             if (!Body) throw std::invalid_argument("missing native implementation");
             AddMethod(Name, Sig);
@@ -119,13 +122,23 @@ public:
     };
 
     template<class T> ClassRegistration<T> Class(std::string Name) {
-        auto [It, Inserted] = Schema.Classes.try_emplace(Name);
-        if (!Inserted || Name.empty() || Schema.Values.contains(Name) || Schema.Functions.contains(Name)) throw std::invalid_argument("invalid native class: " + Name);
-        Installers.push_back([Name](Vm&, NativeModuleBuilder& Module) { Module.Class<T>(Name); });
-        return {{NativeTypeId{Schema.Id, Name}}, *this, It->second};
+        return RegisterClass<T>(Name, Name);
+    }
+    template<class T> ClassRegistration<T> Class(std::string Name, std::vector<std::string> TypeParameters) {
+        if (TypeParameters.empty()) return Class<T>(std::move(Name));
+        std::string Header = Name + "<";
+        std::unordered_set<std::string> Seen;
+        for (const auto& P : TypeParameters) {
+            if (P.empty() || P.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789") != P.npos ||
+                (P.front() >= '0' && P.front() <= '9') || !Seen.insert(P).second)
+                throw std::invalid_argument("invalid type parameter: " + P);
+            if (Seen.size() > 1) Header += ", ";
+            Header += P;
+        }
+        return RegisterClass<T>(Name, Header + ">");
     }
     template<class T> ClassRegistration<T> DerivedClass(std::string Name, ClassKey<T> Base) {
-        if (Base.Id.Module != Schema.Id || !Schema.Classes.contains(Base.Id.Name) || Name.empty() ||
+        if (Base.Id.Module != Schema.Id || !HasClass(Base.Id.Name) || HasClass(Name) || Name.empty() ||
             Schema.Values.contains(Name) || Schema.Functions.contains(Name))
             throw std::invalid_argument("invalid derived native class: " + Name);
         auto [It, Inserted] = Schema.Classes.try_emplace(Name);
@@ -138,7 +151,7 @@ public:
         return {{Id}, *this, It->second};
     }
     template<class T> NativeTypeId ResourceClass(std::string Name) {
-        if (Name.empty() || Schema.Functions.contains(Name) || Schema.Values.contains(Name) ||
+        if (Name.empty() || HasClass(Name) || Schema.Functions.contains(Name) || Schema.Values.contains(Name) ||
             !Schema.Classes.try_emplace(Name).second) throw std::invalid_argument("duplicate native type: " + Name);
         NativeTypeId Id{Schema.Id, Name};
         Installers.push_back([Id](Vm& Machine, NativeModuleBuilder& Module) {
@@ -148,14 +161,14 @@ public:
     }
     void Function(std::string Name, NativeSignature Sig, NativeBinding::Callback Body) {
         Sig.Validate();
-        if (!Body || Name.empty() || Schema.Values.contains(Name) || Schema.Classes.contains(Name) || !Schema.Functions.emplace(Name, Sig).second)
+        if (!Body || Name.empty() || Schema.Values.contains(Name) || HasClass(Name) || !Schema.Functions.emplace(Name, Sig).second)
             throw std::invalid_argument("invalid native function: " + Name);
         Installers.push_back([Name, Body = std::move(Body)](Vm&, NativeModuleBuilder& Module) {
             Module.BindFunction(Name, Body);
         });
     }
     void Constant(std::string Name, NativeValueType Type, Value Literal) {
-        if (Name.empty() || Schema.Functions.contains(Name) || Schema.Classes.contains(Name) ||
+        if (Name.empty() || Schema.Functions.contains(Name) || HasClass(Name) ||
             Literal.GetType() == ValueType::Object || !Type.Accepts(Literal) || !Schema.Values.emplace(Name, Type).second)
             throw std::invalid_argument("invalid native constant: " + Name);
         Installers.push_back([Name, Literal](Vm&, NativeModuleBuilder& Module) { Module.AddValue(Name, Literal); });
@@ -166,6 +179,22 @@ public:
         return Module.Build();
     }
 private:
+    // V2 modules allocate declaration map nodes in their own DLL. Keep their
+    // layout stable by storing the full declaration name in the existing key.
+    bool HasClass(const std::string& Name) const {
+        if (Schema.Classes.contains(Name)) return true;
+        auto Prefix = Name + "<";
+        auto It = Schema.Classes.lower_bound(Prefix);
+        return It != Schema.Classes.end() && It->first.starts_with(Prefix);
+    }
+    template<class T> ClassRegistration<T> RegisterClass(const std::string& Name, const std::string& Header) {
+        if (Name.empty() || HasClass(Name) || Schema.Values.contains(Name) || Schema.Functions.contains(Name))
+            throw std::invalid_argument("invalid native class: " + Name);
+        auto [It, Inserted] = Schema.Classes.try_emplace(Header);
+        if (!Inserted) throw std::invalid_argument("duplicate native declaration: " + Header);
+        Installers.push_back([Name](Vm&, NativeModuleBuilder& Module) { Module.Class<T>(Name); });
+        return {{NativeTypeId{Schema.Id, Name}}, *this, It->second};
+    }
     NativeModuleDeclaration Schema;
     std::vector<std::function<void(Vm&, NativeModuleBuilder&)>> Installers;
 };

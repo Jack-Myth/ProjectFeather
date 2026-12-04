@@ -1,0 +1,26 @@
+#pragma once
+#include <string_view>
+
+namespace Feather::BufferMembers {
+enum class Op { ToString, Get, Set, Fill, CopyFrom, Slice };
+struct Method {
+    Op Operation;
+    const char* Name;
+    const char* Result;
+    unsigned Required, Count;
+    const char* Parameters[4];
+};
+inline constexpr Method Methods[] = {
+    {Op::ToString, "ToString", "string", 0, 0, {}},
+    {Op::Get, "Get", "byte", 1, 1, {"number"}},
+    {Op::Set, "Set", "void", 2, 2, {"number", "number"}},
+    {Op::Fill, "Fill", "void", 1, 3, {"number", "number", "number"}},
+    {Op::CopyFrom, "CopyFrom", "void", 1, 4, {"ByteBuffer", "number", "number", "number"}},
+    {Op::Slice, "Slice", "ByteBuffer", 1, 2, {"number", "number"}},
+};
+inline const Method* Find(std::string_view Name) {
+    for (const auto& M : Methods)
+        if (Name == M.Name) return &M;
+    return nullptr;
+}
+}

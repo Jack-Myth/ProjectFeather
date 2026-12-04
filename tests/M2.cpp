@@ -138,6 +138,21 @@ void ShapeAndDictionaryFallback() {
           "dictionary fallback write");
     Check(Large->GetRaw(Value::String("f79"))->AsNumber() == 79, "dictionary mode retained all fields");
     Check(Large->GetRaw(Value::String("a"))->AsNumber() == 100, "dictionary mode updated field");
+    for (auto* Object : {First, Large}) {
+        Object->SetRaw(Value::Byte(7), Value::String("original"));
+        auto Entries = Object->GetOwnEntries();
+        Check(Entries.size() == (Object == First ? 3 : 82), "own entry count");
+        Object->SetRaw(Value::Number(7), Value::String("updated"));
+        bool SawNumber = false;
+        for (const auto& [Key, Field] : Entries) {
+            if (Key.GetType() == ValueType::Number) {
+                SawNumber = Key.AsNumber() == 7 && Field.AsString() == "original";
+            } else {
+                Check(Object->GetRaw(Key)->Equals(Field), "snapshot string key/value mismatch");
+            }
+        }
+        Check(SawNumber, "numeric key or snapshot value lost");
+    }
     (void)KeyB;
 }
 } // namespace

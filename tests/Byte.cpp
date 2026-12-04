@@ -1,4 +1,5 @@
 #include <Feather/Compiler.h>
+#include <Feather/ByteBuffer.h>
 #include "../modules/stdio/StdIo.h"
 
 #include <cmath>
@@ -29,6 +30,56 @@ Value Call(Value Object, const char* Name, std::vector<Value> Arguments = {}) {
 }
 Value Member(Value Object, const char* Name) {
     return dynamic_cast<NativeObject*>(Object.AsObject())->GetMember(Value::String(Name));
+}
+void TestWritableBuffer() {
+    auto Source = Compile(R"(
+        def main(): string {
+            var b = ByteBuffer(5);
+            b.Fill(byte(65));
+            b.Set(1, 66);
+            b.Set(2, byte(67));
+            b.CopyFrom(b, 1, 0, 4);
+            var slice = b.Slice(1);
+            b.CopyFrom(b, 0, 1, 4);
+            b.Fill(0, 2, -1);
+            return slice.ToString();
+        }
+    )");
+    auto Bytecode = DeserializeProgram(SerializeProgram(Source));
+    for (auto* Entry : {&Source, &Bytecode}) {
+        Vm M(Entry->Program);
+        Entry->Initialize(M);
+        Check(M.Run(Entry->Functions.at("main")).AsString() == "ABCA", "overlap and independent slice");
+    }
+    Vm M(Source.Program);
+    auto Buffer = ByteBufferLibrary(M).Create(std::string(24, 0));
+    auto* View = dynamic_cast<ByteBufferView*>(Buffer.AsObject());
+    View->PointerFields = std::make_unique<ByteBufferView::RetainedFields>();
+    View->PointerFields->emplace(0, Value::String("first owner"));
+    View->PointerFields->emplace(12, Value::String("second owner"));
+    auto N = Value::Number;
+    Check(Call(Buffer, "Set", {N(1), N(256)}).IsError(), "byte overflow");
+    Check(Call(Buffer, "Fill", {N(1), N(0), N(-2)}).IsError(), "negative length");
+    Check(Call(Buffer, "Set", {N(1), N(0.5)}).IsError(), "fractional byte");
+    Check(Call(Buffer, "Set", {N(24), N(0)}).IsError(), "past end");
+    Check(Call(Buffer, "Fill", {Value::Bool(true)}).IsError(), "invalid fill type");
+    Check(Call(Buffer, "Slice", {N(0.5)}).IsError(), "fractional offset");
+    Check(Call(Buffer, "Slice", {N(23), N(2)}).IsError(), "slice overflow");
+    Check(Call(Buffer, "CopyFrom", {Buffer, N(1)}).IsError(), "destination overflow");
+    Check(Call(Buffer, "CopyFrom", {Buffer, N(0), N(25)}).IsError(), "source overflow");
+    Check(Call(Buffer, "CopyFrom", {N(1)}).IsError(), "invalid source");
+    Check(!Call(Buffer, "Fill", {N(255), N(1), N(0)}).IsError(), "empty fill");
+    Check(View->PointerFields->size() == 2, "failed or empty writes released pointer fields");
+    Check(!Call(Buffer, "Set", {N(1), N(254)}).IsError(), "valid byte");
+    Check(View->PointerFields->size() == 1 && View->PointerFields->contains(12), "partial pointer overwrite");
+    Check(Call(Buffer, "Get", {N(1)}).AsByte() == 254, "unsigned read after write");
+    Check(!Call(Buffer, "CopyFrom", {Buffer, N(12), N(1), N(1)}).IsError(), "copy into pointer");
+    Check(!View->PointerFields, "copied byte left stale pointer owner");
+    auto Empty = Call(Buffer, "Slice", {N(24), N(-1)});
+    Check(ByteBufferData(Empty) && ByteBufferData(Empty)->empty(), "empty end slice");
+    Check(Member(Buffer, "ReadInt16").IsError(), "unexpected typed read");
+    Reject([] { Compile("def f() { ByteBuffer(2).WriteInt16(0, 1); }"); }, "unexpected typed write");
+    Reject([] { Compile("def f() { ByteBuffer(1).Set(0, true); }"); }, "invalid static byte type");
 }
 void TestOrderedComparisons() {
     struct Operator { std::string Token; bool Less, Equal, Greater; };
@@ -93,6 +144,7 @@ void TestOrderedComparisons() {
 int main(int Argc, char** Argv) {
     try {
         TestOrderedComparisons();
+        TestWritableBuffer();
         static_assert(sizeof(std::uint8_t) == 1);
         for (unsigned I = 0; I < 256; ++I) {
             auto Original = Value::Byte(I);

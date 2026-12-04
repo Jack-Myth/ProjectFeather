@@ -8,6 +8,8 @@ public:
     explicit ByteBufferView(NativeObjectType& Type) : NativeObject(Type) {}
     virtual const std::string& Data() const = 0;
     virtual std::span<char> WritableBytes() = 0;
+    // Validate a fixed-size write and release any overwritten FFI pointer owners.
+    std::span<char> WriteRange(std::size_t Offset, std::size_t Length);
     // Foreign pointer fields retain their owners until the bytes are overwritten.
     using RetainedFields = std::unordered_map<std::size_t, Value>;
     std::unique_ptr<RetainedFields> PointerFields;

@@ -174,6 +174,25 @@ void CheckReflectedModules() {
             try { amount.Invoke(child, args); return 80; } catch (err) {}
             try { m.Invoke(obj, array()); return 81; } catch (err) {}
             try { amount.Invoke(obj, array()); return 82; } catch (err) {}
+            if (type.Number.Parse("+1.25e2") != 125) { return 101; }
+            if (type.Number.ParseInt("-0b101", 0) != -5) { return 102; }
+            if (type.Number.ParseInt("010") != 10) { return 103; }
+            if (type.Number.ParseInt("z", 36) != 35) { return 104; }
+            if (type.Bool.Parse("true") != true) { return 105; }
+            if (type.Bool.Parse("false") != false) { return 105; }
+            if (type.Of(type.Byte.Parse("ff", 16)) != type.Byte) { return 106; }
+            if (type.Byte.Parse("255") != byte(255)) { return 106; }
+            try { type.Number.Parse(""); return 107; } catch (err) {}
+            try { type.Number.Parse(" 1"); return 108; } catch (err) {}
+            try { type.Number.Parse("1x"); return 109; } catch (err) {}
+            try { type.Number.Parse("inf"); return 110; } catch (err) {}
+            try { type.Number.Parse("1e999"); return 111; } catch (err) {}
+            try { type.Number.ParseInt("9007199254740993"); return 112; } catch (err) {}
+            try { type.Number.ParseInt("1", 1); return 113; } catch (err) {}
+            try { type.Number.ParseInt("1", 10, 1); return 114; } catch (err) {}
+            try { type.Bool.Parse("True"); return 115; } catch (err) {}
+            try { type.Byte.Parse("256"); return 116; } catch (err) {}
+            try { type.Byte.Parse("-1"); return 117; } catch (err) {}
             CheckBuiltin(null, type.Null);
             CheckBuiltin(false, type.Bool);
             CheckBuiltin(byte(0), type.Byte);

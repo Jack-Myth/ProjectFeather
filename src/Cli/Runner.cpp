@@ -37,6 +37,7 @@ int RunProgram(const CompiledProgram& Program, const std::filesystem::path& Entr
     // constexpr std::size_t MaxCliInstructions = 10'000'000;
     NativeModules Native(std::cin, std::cout);
     Vm Machine(Program.Program, MaxCliScriptObjects);
+    Machine.SetScriptArgs(std::move(Options.Arguments));
     if (Options.Mode) Machine.SetJitMode(*Options.Mode);
 #if FEATHER_ENABLE_DEBUGGER
     Machine.SetDebugController(std::move(Options.Debugger));
@@ -62,7 +63,7 @@ int RunProgram(const CompiledProgram& Program, const std::filesystem::path& Entr
             throw std::runtime_error(FormatSource(*Source) + Failure.what());
         throw;
     }
-    return 0;
+    return Machine.GetExitCode();
 }
 
 } // namespace Feather::Cli

@@ -1,0 +1,337 @@
+import render;
+import math;
+import window;
+import stdio;
+import os;
+
+class ScriptMatrix {
+    def ToArray() { return math.Mat4.Ortho(0, 1280, 720, 0, 0, 1).ToArray(); }
+}
+
+def Check(ok, message: string) {
+    if (ok == false) { throw Error(message); }
+}
+
+def Reject(which, d: render.Device, r) {
+    try {
+        if (which == 0) { d.EndFrame(); }
+        if (which == 1) { d.Draw(); }
+        if (which == 2) { render.VertexBuffer.Create(d, r.Layout as render.VertexLayout, ByteBuffer(1)); }
+        if (which == 3) { r.Static.Update(0, ByteBuffer(12)); }
+        if (which == 4) { r.Dynamic.Update(3, ByteBuffer(12)); }
+        if (which == 5) { r.Image.Update(1, 1, 4, 4, ByteBuffer(64)); }
+        if (which == 6) { render.IndexBuffer.Create(d, ByteBuffer(3)); }
+        if (which == 7) { render.Device.Create(); }
+        if (which == 8) { d.SetUniform(r.Vec as render.Uniform, ByteBuffer(16)); }
+        if (which == 9) { d.SetUniform(r.Vec as render.Uniform, array()); }
+        if (which == 10) { d.SetUniform(r.Sampler as render.Uniform, ByteBuffer(4)); }
+        if (which == 11) { d.SetTexture(0, r.Vec as render.Uniform, r.Image as render.Texture); }
+        if (which == 12) { d.DrawInstanced(1, 15, ByteBuffer(15)); }
+        if (which == 13) { d.DrawInstanced(3, 16, ByteBuffer(16)); }
+        if (which == 14) { d.SetVertexBuffer(r.Static as render.VertexBuffer, 2, 2); }
+        if (which == 15) { d.EndFrame(); }
+        if (which == 16) { d.Draw(); }
+        if (which == 17) { r.Target.GetColorTexture(); }
+        if (which == 18) { r.Image.Update(0, 0, 1, 1, ByteBuffer(4)); }
+        if (which == 19) { d.BeginFrame(); }
+        if (which == 21) { r.Dynamic.Update(0, ByteBuffer(36), 1, 12); }
+        if (which == 22) { r.Dynamic.Update(2, ByteBuffer(36), 12, 24); }
+        if (which == 23) { r.Index.Update(0, ByteBuffer(12), 8, 8); }
+        if (which == 24) { r.Index.Update(0, ByteBuffer(12), 0, -2); }
+        if (which == 25) { r.Index.Update(0, ByteBuffer(12), -1); }
+        if (which == 26) { r.Index.Update(0, ByteBuffer(12), 0, 1.5); }
+        if (which == 27) { d.SetViewTransform(null, ByteBuffer(60)); }
+        if (which == 28) { d.SetViewTransform(array()); }
+        if (which == 29) { d.DrawText(r.Font as render.Font, "x", 0, 0, 24, array()); }
+        if (which == 20) { render.Texture.Create(d, 1, 1); }
+    } catch (err) { return; }
+    throw Error("invalid render operation succeeded");
+}
+
+def CheckGltf(m: render.Mesh) {
+    Check(m.VertexCount == 6, "two primitives");
+    Check(m.VertexStride == 48, "mesh stride");
+    var packed = m.GetVertices();
+    Check(packed.Get(34) == 128, "red component float32");
+    Check(packed.Get(35) == 63, "red component equals one");
+    Check(packed.Get(38) == 0, "normalized green component mantissa");
+    Check(packed.Get(39) == 63, "normalized green exponent");
+    Check(m.GetIndices().Length == 12, "packed indices");
+    Check(m.GetIndices().Get(6) == 3, "rebased second primitive");
+    var parts = m.GetSubMeshes();
+    Check(parts[1].FirstIndex == 3, "submesh range");
+    Check(parts[0].MaterialIndex == 0, "material binding");
+    var material = m.GetMaterials()[0];
+    Check(material.BaseColor[1] == 0.5, "base color");
+    Check(material.BaseColorTexture == 0, "texture index");
+    Check(material.Metallic == 0.25, "metallic");
+    Check(material.Roughness == 0.75, "roughness");
+    Check(m.GetBounds().Max[1] == 1, "bounds");
+}
+
+def CheckAssets(d: render.Device, fontPath: string, dir: string) {
+    var src = render.Image.Create(3, 3, 1);
+    src.Clear(8);
+    src.SetPixel(1, 0, 129);
+    src.SetPixel(1, 1, 250);
+    var snapshot = src.Clone();
+    src.Blit(src, 1, 1, 0, 0, 2, 2);
+    Check(src.GetPixel(2, 1)[0] == 129, "diagonal overlap");
+    Check(src.GetPixel(2, 2)[0] == 250, "bottom row preserved");
+    Check(snapshot.GetPixel(1, 1)[0] == 250, "independent clone");
+    var tile = src.Crop(1, 1, 2, 2);
+    tile.FlipY();
+    Check(tile.GetPixel(1, 0)[0] == 250, "crop and flip");
+    var rgba = render.Image.Create(2, 2);
+    rgba.Clear(5, 6, 7, 8);
+    Check(rgba.GetPixel(1, 1)[3] == 8, "clear all channels");
+    rgba.Blit(tile, 0, 0);
+    var px = rgba.GetPixel(1, 0);
+    Check(px[0] == 250, "R8 red");
+    Check(px[1] + px[2] == 0, "R8 green and blue");
+    Check(px[3] == 255, "R8 alpha");
+    Check(render.Texture.CreateFromImage(d, rgba).Width == 2, "edited texture upload");
+    rgba.SetPixel(0, 0, 1, 2, 3, 4);
+    var rg = render.Image.Create(2, 2, 2);
+    rg.Blit(rgba, 0, 0);
+    Check(rg.GetPixel(0, 0).Length == 2, "actual channel count");
+    Check(rg.GetPixel(0, 0)[1] == 2, "narrow blit");
+    var png = render.Image.Decode(stdio.IO.ReadAllBytes(dir + "/pixel.png"));
+    var bmp = render.Image.Decode(stdio.IO.ReadAllBytes(dir + "/pixel.bmp"), 0);
+    Check(png.Format == "RGBA8", "PNG default");
+    Check(bmp.Format == "RGB8", "original BMP channels");
+    Check(bmp.GetPixels().Get(2) == 29, "BMP color order");
+    Check(render.Image.Load(dir + "/pixel.png", 2).Format == "RG8", "image file");
+    var pixels = png.GetPixels();
+    var copy = render.Image.Create(1, 1, 4, pixels);
+    Check(copy.GetPixels().Get(0) == 9, "pixel ownership");
+    Check(png.GetPixels().Get(0) == 9, "GetPixels ownership");
+    Check(render.Texture.CreateFromImage(d, copy).Format == "RGBA8", "image upload");
+    var font = render.Font.Load(fontPath);
+    var decoded = render.Font.Decode(stdio.IO.ReadAllBytes(fontPath));
+    var pair = font.MeasureText("AV", 24).Width;
+    Check(pair == font.MeasureText("A", 24).Width + font.MeasureText("V", 24).Width + font.GetKerning(65, 86, 24), "pair kerning");
+    var metrics = font.GetMetrics(24);
+    var measure = decoded.MeasureText("Aé\nA", 24);
+    Check(metrics.Ascent == measure.Baseline, "font baseline");
+    Check(measure.Height == 2 * metrics.LineHeight, "font line count");
+    Check(measure.Width > decoded.MeasureText("A", 24).Width, "UTF-8 measure");
+    var glyph = decoded.RasterizeGlyph(233, 24);
+    Check(glyph.Width > 0, "visible glyph");
+    Check(glyph.Image.GetPixels().Length == glyph.Width * glyph.Height, "glyph coverage size");
+    var space = decoded.RasterizeGlyph(32, 24);
+    Check(space.Image.GetPixels().Length == 0, "space bitmap");
+    Check(space.Advance > 0, "space advance");
+    var atlas = font.BakeAtlas("é Aé", 24);
+    Check(atlas.Glyphs.Length == 3, "unique codepoints");
+    Check(atlas.Glyphs[0].Codepoint == 233, "UTF-8 codepoint");
+    Check(atlas.Glyphs[0].Width == glyph.Width, "atlas glyph width");
+    Check(atlas.Glyphs[0].U1 == (atlas.Glyphs[0].X + glyph.Width) / atlas.Width, "atlas UV");
+    var glyphPixels = glyph.Image.GetPixels();
+    var atlasPixels = atlas.Image.GetPixels();
+    var rgbaAtlas = font.BakeAtlas("é Aé", 24, 512, 512, 1, "RGBA8");
+    Check(rgbaAtlas.Image.Format == "RGBA8", "RGBA atlas format");
+    var rgbaPixels = rgbaAtlas.Image.GetPixels();
+    Check(rgbaPixels.Get(0) == 255, "white gutter");
+    Check(rgbaPixels.Get(3) == 0, "transparent white gutter");
+    var ink = false;
+    var y = 0;
+    while (y < glyph.Height) {
+        var x = 0;
+        while (x < glyph.Width) {
+            var coverage = glyphPixels.Get(y * glyph.Width + x);
+            if (coverage != byte(0)) { ink = true; }
+            var pixelIndex = (atlas.Glyphs[0].Y + y) * atlas.Width + atlas.Glyphs[0].X + x;
+            var base = 4 * pixelIndex;
+            Check(rgbaPixels.Get(base) == 255, "white red");
+            Check(rgbaPixels.Get(base + 1) == 255, "white green");
+            Check(rgbaPixels.Get(base + 2) == 255, "white blue");
+            Check(rgbaPixels.Get(base + 3) == coverage, "RGBA glyph alpha");
+            Check(coverage == atlasPixels.Get(pixelIndex), "glyph atlas coverage");
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    Check(ink, "non-empty rasterization");
+    Check(render.Texture.CreateFromImage(d, atlas.Image as render.Image).Format == "R8", "atlas upload");
+    var points = array();
+    points.Add(233); points.Add(65); points.Add(233);
+    Check(font.BakeAtlas(points, 24, 64, 64, 2).Glyphs.Length == 2, "codepoint atlas");
+    var caught = false;
+    try { font.BakeAtlas("ABC", 24, 2, 2); } catch (err) { caught = true; }
+    Check(caught, "atlas overflow");
+    caught = false;
+    try { font.BakeAtlas("A", 12, 64, 64, 1, "RGB8"); } catch (err) { caught = true; }
+    Check(caught, "unsupported font atlas format");
+    caught = false;
+    try { render.Font.Load(fontPath, 1); } catch (err) { caught = true; }
+    Check(caught, "single face TTF index");
+    caught = false;
+    try { font.GetKerning(55296, 65, 24); } catch (err) { caught = true; }
+    Check(caught, "invalid Unicode scalar");
+    caught = false;
+    try { d.DrawText(font, "AV", 0, 0, 12); } catch (err) { caught = true; }
+    Check(caught, "draw text outside pass");
+    var quad = render.Mesh.ParseObj("v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nf -4 -3 -2 -1");
+    Check(quad.IndexCount == 6, "OBJ negative quad");
+    Check(quad.VertexCount == 4, "OBJ shared face corners");
+    Check(quad.GetVertices().Get(23) == 63, "OBJ generated normal");
+    CheckGltf(render.Mesh.ParseGltf(stdio.IO.ReadAllText(dir + "/triangle.gltf"), dir));
+    CheckGltf(render.Mesh.Load(dir + "/triangle.gltf"));
+    var mesh = render.Mesh.ParseGltf(stdio.IO.ReadAllBytes(dir + "/triangle.glb"));
+    CheckGltf(mesh);
+    Check(render.VertexLayout.Create(mesh.GetLayoutAttributes()).Stride == mesh.VertexStride, "attribute compatibility");
+    return mesh;
+}
+
+def main() {
+    var config = object();
+    config.Backend = "noop";
+    config.Width = 64;
+    config.Height = 32;
+    var d = render.Device.Create(null, config);
+    Check(d.IsOpen(), "device open");
+    Check(d.GetBackend() == "noop", "backend");
+    Check(d.GetSize().Width == 64, "initial width");
+    d.Resize(80, 40);
+    Check(d.GetSize().Height == 40, "resize");
+    var a = object();
+    a.Semantic = "Position";
+    a.Type = "Float";
+    a.Count = 3;
+    var attrs = array();
+    attrs.Add(a);
+    var r = object();
+    var layout = render.VertexLayout.Create(attrs);
+    r.Layout = layout;
+    Check(layout.Stride == 12, "stride");
+    Check(layout.AttributeCount == 1, "attribute count");
+    var vb = render.VertexBuffer.Create(d, layout, ByteBuffer(36));
+    var dyn = render.VertexBuffer.Create(d, layout, 36, true);
+    r.Static = vb;
+    r.Dynamic = dyn;
+    Check(vb.Count == 3, "vertex count");
+    Check(dyn.IsDynamic, "dynamic vertex buffer");
+    Check(vb.IsDynamic == false, "static vertex buffer");
+    dyn.Update(1, ByteBuffer(24));
+    var ib = render.IndexBuffer.Create(d, ByteBuffer(6));
+    var idx = render.IndexBuffer.Create(d, ByteBuffer(12), true, true);
+    idx.Update(1, ByteBuffer(8));
+    dyn.Update(2, ByteBuffer(48), 12, 12);
+    idx.Update(1, ByteBuffer(16), 8);
+    idx.Update(3, ByteBuffer(4), 4, 0);
+    r.Index = idx;
+    Check(idx.ByteLength == 12, "32-bit index length");
+    Check(ib.Count == 3, "index count");
+    var args = os.Args();
+    var mesh = CheckAssets(d, args[2] as string, args[3] as string) as render.Mesh;
+    var meshVB = render.VertexBuffer.Create(d, mesh.CreateVertexLayout(), mesh.GetVertices());
+    var meshIB = render.IndexBuffer.Create(d, mesh.GetIndices(), mesh.Is32BitIndex);
+    var shader = render.Shader.Create(d, stdio.IO.ReadAllBytes(args[0] as string), stdio.IO.ReadAllBytes(args[1] as string));
+    var state = object();
+    state.Shader = shader;
+    state.Blend = "premultiplied";
+    state.Topology = "triangles";
+    var pipe = render.Pipeline.Create(d, state);
+    var vec = render.Uniform.Create(d, "u_tint", "Vec4", 2);
+    var sampler = render.Uniform.Create(d, "s_image", "Sampler");
+    var mat3 = render.Uniform.Create(d, "u_rotate", "Mat3");
+    var mat4 = render.Uniform.Create(d, "u_transform", "Mat4");
+    Check(vec.Name == "u_tint", "uniform name");
+    Check(vec.Count == 2, "uniform count");
+    Check(mat3.Type == "Mat3", "uniform type");
+    r.Sampler = sampler;
+    r.Vec = vec;
+    var flags = object();
+    flags.Mipmaps = true;
+    flags.MinFilter = "point";
+    flags.WrapU = "mirror";
+    var image = render.Texture.Create(d, 4, 4, "RGBA8", ByteBuffer(64), flags);
+    image.Update(1, 2, 2, 2, ByteBuffer(16));
+    Check(image.Format == "RGBA8", "texture format");
+    r.Image = image;
+    var target = render.RenderTarget.Create(d, 8, 8);
+    r.Target = target;
+    Check(target.GetDepthTexture().Format == "D24S8", "depth attachment");
+    var flat = render.RenderTarget.Create(d, 5, 3, "R8", false);
+    Check(flat.GetDepthTexture() == null, "optional depth");
+    Check(flat.GetColorTexture().Width == 5, "attachment width");
+    var i = 0;
+    while (i < 8) { Reject(i, d, r); i = i + 1; }
+    var color = array();
+    color.Add(0); color.Add(0.25); color.Add(0.5); color.Add(1);
+    var clear = object();
+    clear.Color = color;
+    clear.Depth = 1;
+    clear.Stencil = 0;
+    d.BeginFrame();
+    d.BeginPass(target, clear);
+    d.SetViewport(0, 0, 8, 8);
+    d.SetScissor(1, 1, 4, 4);
+    d.SetPipeline(pipe);
+    d.SetVertexBuffer(vb);
+    d.SetIndexBuffer(ib);
+    var face = render.Font.Load(args[2] as string, 0);
+    r.Font = face;
+    d.DrawText(face, "AV中文\n🙂", 0, 0, 12, color);
+    d.SetViewTransform();
+    d.SetViewTransform(null, ScriptMatrix());
+    d.SetViewTransform(null, ByteBuffer(64));
+    d.SetViewTransform(null, math.Mat4.Ortho(0, 1280, 720, 0, 0, 1).ToArray());
+    d.DrawText(face, "中文 AV", 4, 4, 23.5);
+    i = 21;
+    while (i < 30) { Reject(i, d, r); i = i + 1; }
+    d.SetTexture(0, sampler, image);
+    d.SetUniform(vec, ByteBuffer(32));
+    d.SetUniform(mat4, ByteBuffer(64));
+    d.SetUniform(mat4, math.Mat4.Translate(math.Vec3.One()).ToArray());
+    var matrix = array();
+    i = 0;
+    while (i < 9) { matrix.Add(i); i = i + 1; }
+    d.SetUniform(mat3, matrix);
+    i = 8;
+    while (i < 16) { Reject(i, d, r); i = i + 1; }
+    d.Draw();
+    d.SetVertexBuffer(meshVB);
+    d.SetIndexBuffer(meshIB);
+    d.Draw();
+    d.SetScissor(null);
+    d.DrawInstanced(2, 16, ByteBuffer(32));
+    d.EndPass();
+    d.BeginPass();
+    d.SetPipeline(pipe);
+    d.SetVertexBuffer(dyn, 0, 3);
+    d.SetIndexBuffer(idx, 0, 3);
+    d.SetTexture(0, sampler, target.GetColorTexture());
+    d.Draw();
+    idx.Dispose();
+    Reject(16, d, r);
+    d.EndPass();
+    d.EndFrame();
+    d.BeginFrame();
+    d.BeginPass();
+    d.EndPass();
+    d.EndFrame();
+    target.Dispose();
+    Reject(17, d, r);
+    image.Dispose();
+    image.Dispose();
+    Reject(18, d, r);
+    Check(image.IsDisposed(), "texture disposal");
+    d.Close(); d.Close();
+    Check(shader.IsDisposed(), "shader invalidation");
+    Check(vec.IsDisposed(), "uniform invalidation");
+    Check(vb.IsDisposed(), "buffer invalidation");
+    Reject(19, d, r);
+    Reject(20, d, r);
+
+    var w = window.Create();
+    var windowConfig = object();
+    windowConfig.Backend = "noop";
+    var attached = render.Device.Create(w, windowConfig);
+    Check(attached.GetSize().Width == w.GetMetrics().PixelWidth, "window surface dimensions");
+    attached.BeginFrame(); attached.BeginPass(); attached.EndPass(); attached.EndFrame();
+    attached.Close();
+    Check(w.IsOpen(), "window is borrowed");
+    w.Close();
+}

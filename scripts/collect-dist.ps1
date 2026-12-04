@@ -109,7 +109,7 @@ function Collect-Build([string]$Build, [string]$Output, [bool]$UseVariantDirecto
     foreach ($Option in (ReadJson (Join-Path $InfoDirectory 'intro-buildoptions.json'))) {
         $Options[$Option.name] = $Option.value
     }
-    foreach ($Name in @('build_cli', 'compiler', 'debugger', 'network', 'render2d', 'audio')) {
+    foreach ($Name in @('build_cli', 'compiler', 'debugger', 'build_modules')) {
         if (-not $Options.ContainsKey($Name)) { throw "Missing Meson option: $Name" }
     }
 
@@ -128,13 +128,10 @@ function Collect-Build([string]$Build, [string]$Output, [bool]$UseVariantDirecto
     $Executables = @('feathervm')
     if ($Options['compiler']) { $Executables += 'feather', 'featherc' }
     if ($Options['debugger']) { $Executables += 'featherdbg' }
-    $Modules = @('stdio.felib', 'time.felib', 'text.felib', 'threads.felib')
-    if ($Options['network']) { $Modules += 'network.felib' }
-    if ($Options['audio']) { $Modules += 'audio.felib' }
-    if ($Options['render2d'] -eq 'enabled' -or
-        ($Options['render2d'] -eq 'auto' -and
-            @($Targets | Where-Object { $_.name -eq 'render2d.felib' }).Count -gt 0)) {
-        $Modules += 'render2d.felib'
+    $Modules = @()
+    if ($Options['build_modules']) {
+        $Modules = @($Targets | Where-Object { $_.type -eq 'shared module' -and $_.installed -and
+            -not $_.subproject -and $_.name -like '*.felib' } | ForEach-Object { $_.name })
     }
 
     $Files = @()
@@ -193,7 +190,7 @@ function Collect-Build([string]$Build, [string]$Output, [bool]$UseVariantDirecto
         }
     }
 
-    if ($Options['compiler']) {
+    if ($Options['build_modules'] -and $Options['compiler']) {
         foreach ($Module in $Modules) {
             $Relative = 'modules/' + [IO.Path]::GetFileNameWithoutExtension($Module) + '.fdecl'
             $Source = Join-Path $Build $Relative
@@ -205,8 +202,11 @@ function Collect-Build([string]$Build, [string]$Output, [bool]$UseVariantDirecto
             RejectLinks $Source
             $Files += [pscustomobject]@{ Source = $Source; Path = $Relative; Sha256 = (Sha256 $Source) }
         }
+    }
+    if ($Options['build_modules']) {
+        $Extensions = if ($Options['compiler']) { '.fe', '.fbc' } else { '.fe' }
         foreach ($Script in (Get-ChildItem -LiteralPath (Join-Path $Project 'script_modules') -Filter '*.fe' -File)) {
-            foreach ($Extension in @('.fe', '.fbc')) {
+            foreach ($Extension in $Extensions) {
                 $Relative = 'modules/' + $Script.BaseName + $Extension
                 $Source = Join-Path $Build $Relative
                 RejectLinks $Source
@@ -217,17 +217,12 @@ function Collect-Build([string]$Build, [string]$Output, [bool]$UseVariantDirecto
             }
         }
     }
-    if ($Options['audio']) {
-        $Source = Join-Path $Project 'modules/audio/THIRD-PARTY.txt'
-        RejectLinks $Source
-        $Files += [pscustomobject]@{ Source = $Source; Path = 'modules/audio-licenses.txt'; Sha256 = (Sha256 $Source) }
+    $Source = Join-Path $Build 'license.txt'
+    RejectLinks $Source
+    if (-not (Test-Path -LiteralPath $Source -PathType Leaf)) {
+        throw "Missing built license.txt in $Build. Reconfigure the build before collecting."
     }
-
-    if ($Machines.host.cpu_family -eq 'x86_64' -and ($Options['ffi'] -eq 'enabled' -or ($Options['ffi'] -eq 'auto' -and $Options['auto_features'] -ne 'disabled'))) {
-        $Source = Join-Path $Project 'modules/ffi/THIRD-PARTY.txt'
-        RejectLinks $Source
-        $Files += [pscustomobject]@{ Source = $Source; Path = 'modules/ffi-licenses.txt'; Sha256 = (Sha256 $Source) }
-    }
+    $Files += [pscustomobject]@{ Source = $Source; Path = 'license.txt'; Sha256 = (Sha256 $Source) }
 
     [void](Test-OwnedOutput $Output)
 
@@ -235,7 +230,8 @@ function Collect-Build([string]$Build, [string]$Output, [bool]$UseVariantDirecto
     $Leaf = [IO.Path]::GetFileName($Output)
     $Stage = Join-Path $Parent ('.' + $Leaf + '-stage-' + [guid]::NewGuid().ToString('N'))
     try {
-        New-Item -ItemType Directory -Path (Join-Path $Stage 'modules') -Force | Out-Null
+        New-Item -ItemType Directory -Path $Stage -Force | Out-Null
+        if ($Modules.Count) { New-Item -ItemType Directory -Path (Join-Path $Stage 'modules') | Out-Null }
         foreach ($File in $Files) {
             $Destination = Join-Path $Stage $File.Path
             Copy-Item -LiteralPath $File.Source -Destination $Destination

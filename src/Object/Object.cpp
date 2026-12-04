@@ -228,6 +228,12 @@ bool ScriptObject::RemoveArrayAt(std::size_t Index) {
     return true;
 }
 
+void ScriptObject::SwapArrayElements(std::size_t First, std::size_t Second) {
+    if (!Elements) throw std::logic_error("SwapArrayElements requires an array");
+    // Both edges already belong to this owner, including any remembered young edges.
+    std::swap(Elements->at(First), Elements->at(Second));
+}
+
 std::size_t ScriptObject::GetArrayLength() const {
     if (!Elements) throw std::logic_error("GetArrayLength requires an array");
     return Elements->size();
@@ -242,6 +248,22 @@ std::vector<Value> ScriptObject::ExportArrayElements() const {
     Result.reserve(GetArrayLength());
     for (auto Element : *Elements) Result.push_back(Vm::ExportValue(Element));
     return Result;
+}
+
+std::vector<std::pair<Value, Value>> ScriptObject::GetOwnEntries() const {
+    if (IsArray()) throw std::logic_error("GetOwnEntries requires a non-array object");
+    std::vector<std::pair<Value, Value>> Entries;
+    Entries.reserve(Shape ? Slots.Count : Members->size());
+    auto Append = [&](const Key& Name, VmValue Field) {
+        Entries.emplace_back(Name.Type == ValueType::String ? Value::String(Name.Text) : Value::Number(Name.Number),
+                             Vm::ExportValue(Field));
+    };
+    if (Shape) {
+        for (const auto& [Name, Slot] : Shape->FieldSlots) Append(Name, Slots.Data[Slot]);
+    } else {
+        for (const auto& [Name, Field] : *Members) Append(Name, Field);
+    }
+    return Entries;
 }
 
 Value ErrorObject::GetMember(const Value& Key) {

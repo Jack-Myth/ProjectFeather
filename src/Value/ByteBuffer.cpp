@@ -1,10 +1,26 @@
 #include <Feather/ByteBuffer.h>
 
+#include "BufferMembers.h"
+#include <algorithm>
+#include <cstring>
 #include <cmath>
 #include <utility>
 
 namespace Feather {
+std::span<char> ByteBufferView::WriteRange(size_t Offset, size_t Length) {
+    auto Bytes = WritableBytes();
+    if (Offset > Bytes.size() || Length > Bytes.size() - Offset)
+        throw std::out_of_range("ByteBuffer write out of bounds");
+    if (Length && PointerFields) {
+        std::erase_if(*PointerFields, [&](const auto& Field) {
+            return Field.first < Offset + Length && Offset < Field.first + sizeof(void*);
+        });
+        if (PointerFields->empty()) PointerFields.reset();
+    }
+    return Bytes.subspan(Offset, Length);
+}
 namespace BufferDetail {
+using BufferMembers::Op;
 // Existing VM message archives contain this GUID and the name "ByteBuffer".
 constexpr NativeModuleGuid Guid{{
     0x2d, 0x33, 0xd7, 0x69, 0x4a, 0x83, 0x46, 0xc0,
@@ -22,55 +38,89 @@ bool Integer(const Value& Input, std::uint64_t& Result, std::uint64_t Limit) {
 
 class BufferMethodType;
 
-class ByteBuffer final : public ByteBufferView {
+class ByteBuffer final : public ByteBufferView, public std::enable_shared_from_this<ByteBuffer> {
 public:
     ByteBuffer(NativeObjectType& Type, std::string Input,
                BufferMethodType* InputMethodType)
-        : ByteBufferView(Type), Bytes(std::make_shared<std::string>(std::move(Input))),
+        : ByteBufferView(Type), Bytes(std::move(Input)),
           MethodType(InputMethodType) {}
     ObjectType GetObjectType() const override { return ObjectType::Host; }
-    const std::string& Data() const { return *Bytes; }
-    std::span<char> WritableBytes() override { return {Bytes->data(), Bytes->size()}; }
+    const std::string& Data() const { return Bytes; }
+    std::span<char> WritableBytes() override { return {Bytes.data(), Bytes.size()}; }
     Value GetMember(const Value& Key) override;
 private:
-    std::shared_ptr<std::string> Bytes;
+    std::string Bytes;
     BufferMethodType* MethodType = nullptr;
 };
 
-enum class BufferOperation : std::uint8_t { ToString, Get };
-
 class BufferMethod final : public NativeObject {
 public:
-    BufferMethod(NativeObjectType& Type, std::shared_ptr<std::string> Bytes,
-                 BufferOperation Operation)
-        : NativeObject(Type), Bytes(std::move(Bytes)), Operation(Operation) {}
+    BufferMethod(NativeObjectType& Type, std::shared_ptr<ByteBuffer> Owner, const BufferMembers::Method& Member)
+        : NativeObject(Type), Owner(std::move(Owner)), Member(Member) {}
     ObjectType GetObjectType() const override { return ObjectType::Host; }
     bool IsCallable() const override { return true; }
     Value Call(const std::vector<Value>& A) override {
-        if (Operation == BufferOperation::ToString) {
-            if (!A.empty()) return Value::Error("ByteBuffer.ToString expects no arguments");
-            try { return Value::String(*Bytes); }
-            catch (const std::invalid_argument&) { return Value::Error("buffer is not valid UTF-8"); }
-        }
-        std::uint64_t Index = 0;
-        if (A.size() != 1 || !Integer(A[0], Index, Bytes->size()) || Index == Bytes->size())
-            return Value::Error("ByteBuffer.Get expects an in-range byte index");
-        return Value::Byte(static_cast<unsigned char>((*Bytes)[static_cast<std::size_t>(Index)]));
+        if (A.size() < Member.Required || A.size() > Member.Count)
+            return Value::Error("wrong ByteBuffer argument count");
+        const auto& Bytes = Owner->Data();
+        auto Index = [&](size_t Arg, size_t Limit) -> size_t {
+            if (Arg >= A.size()) return 0;
+            uint64_t Result;
+            if (!Integer(A[Arg], Result, Limit)) throw std::invalid_argument("ByteBuffer integer out of range");
+            return static_cast<size_t>(Result);
+        };
+        auto Length = [&](size_t Arg, size_t Available) {
+            if (Arg >= A.size() || (A[Arg].IsNumeric() && A[Arg].AsNumber() == -1))
+                return Available;
+            return Index(Arg, Available);
+        };
+        try {
+            size_t Offset = 0;
+            switch (Member.Operation) {
+            case Op::ToString: return Value::String(Bytes);
+            case Op::Get: case Op::Set: {
+                Offset = Index(0, Bytes.size());
+                if (Offset == Bytes.size()) return Value::Error("ByteBuffer index out of bounds");
+                if (Member.Operation == Op::Get) return Value::Byte(static_cast<unsigned char>(Bytes[Offset]));
+                auto Byte = static_cast<char>(Index(1, 255));
+                Owner->WriteRange(Offset, 1)[0] = Byte;
+                return {};
+            }
+            case Op::Slice:
+                Offset = Index(0, Bytes.size());
+                return ByteBufferLibrary(GetNativeObjectType()->GetVm()).Create(Bytes.substr(Offset, Length(1, Bytes.size() - Offset)));
+            case Op::Fill: {
+                auto Byte = static_cast<char>(Index(0, 255));
+                Offset = Index(1, Bytes.size());
+                std::ranges::fill(Owner->WriteRange(Offset, Length(2, Bytes.size() - Offset)), Byte);
+                return {};
+            }
+            case Op::CopyFrom: {
+                auto Source = ByteBufferData(A[0]);
+                if (!Source) return Value::Error("CopyFrom expects a ByteBuffer");
+                Offset = Index(1, Bytes.size());
+                size_t Start = Index(2, Source->size());
+                auto Count = Length(3, Source->size() - Start);
+                auto Dest = Owner->WriteRange(Offset, Count);
+                if (Count) std::memmove(Dest.data(), Source->data() + Start, Count);
+                return {};
+            }
+            }
+            return Value::Error("unknown ByteBuffer operation");
+        } catch (const std::exception& E) { return Value::Error(E.what()); }
     }
-    const std::string& Data() const { return *Bytes; }
-    BufferOperation GetOperation() const { return Operation; }
 private:
-    std::shared_ptr<std::string> Bytes;
-    BufferOperation Operation;
+    std::shared_ptr<ByteBuffer> Owner;
+    const BufferMembers::Method& Member;
 };
 
 class BufferMethodType final : public NativeObjectType {
 public:
     explicit BufferMethodType(Vm& Machine)
         : NativeObjectType(Machine, Guid, MethodName) {}
-    std::shared_ptr<BufferMethod> Create(std::shared_ptr<std::string> Bytes,
-                                         BufferOperation Operation) {
-        return CreateObject<BufferMethod>(std::move(Bytes), Operation);
+    std::shared_ptr<BufferMethod> Create(std::shared_ptr<ByteBuffer> Owner,
+                                         const BufferMembers::Method& Member) {
+        return CreateObject<BufferMethod>(std::move(Owner), Member);
     }
 
 };
@@ -89,11 +139,9 @@ private:
 
 Value ByteBuffer::GetMember(const Value& Key) {
     if (Key.GetType() != ValueType::String) return Value::Error("member name must be a string");
-    if (Key.AsString() == "Length") return Value::Number(static_cast<double>(Bytes->size()));
-    if (Key.AsString() == "ToString")
-        return Value::FromObject(MethodType->Create(Bytes, BufferOperation::ToString));
-    if (Key.AsString() == "Get")
-        return Value::FromObject(MethodType->Create(Bytes, BufferOperation::Get));
+    if (Key.AsString() == "Length") return Value::Number(static_cast<double>(Bytes.size()));
+    if (auto* Member = BufferMembers::Find(Key.AsString()))
+        return Value::FromObject(MethodType->Create(shared_from_this(), *Member));
     return Value::Error("unknown ByteBuffer member");
 }
 

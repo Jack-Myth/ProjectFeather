@@ -1,0 +1,43 @@
+import render;
+import math;
+import window;
+import os;
+
+def main() {
+    var config = object();
+    config.Width = 320;
+    config.Height = 128;
+    config.Title = "Feather DrawText smoke";
+    var w = window.Create(config);
+    config.Backend = "d3d11";
+    var d = render.Device.Create(w, config);
+    if (d.GetBackend() != "d3d11") { throw Error("expected D3D11"); }
+    var args = os.Args();
+    var faceIndex = 0;
+    if (args[1] == "1") { faceIndex = 1; }
+    var font = render.Font.Load(args[0] as string, faceIndex);
+    var red = object();
+    red.R = 1; red.G = 0; red.B = 0; red.A = 1;
+    var clear = object();
+    var black = object();
+    black.R = 0; black.G = 0; black.B = 0; black.A = 1;
+    clear.Color = black;
+    var frame = 0;
+    while (frame < 4) {
+        d.BeginFrame();
+        d.BeginPass(null, clear);
+        d.SetViewport(0, 0, 320, 128);
+        d.SetScissor(0, 0, 120, 128);
+        d.DrawText(font, "AV 中文字偶距\n原生文本", 4, 4, 26, red);
+        d.DrawText(font, "甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未申酉戌亥甲", 330, 0, 256);
+        d.EndPass();
+        d.BeginPass();
+        d.SetViewTransform(null, math.Mat4.Ortho(0, 640, 256, 0, -1, 1));
+        d.DrawText(font, "逻辑坐标 AV", 324, 20, 40);
+        d.EndPass();
+        d.EndFrame();
+        frame = frame + 1;
+    }
+    d.Close();
+    w.Close();
+}

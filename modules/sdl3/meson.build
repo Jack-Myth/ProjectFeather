@@ -39,9 +39,5 @@ SdlOptions.add_cmake_defines(PlatformCMakeDefines + {
   'SDL_EXAMPLES': false,
   'SDL_INSTALL': false,
 })
-SdlProject = CMake.subproject('sdl3',
-  required : Render2DOption.enabled() or AudioEnabled, options : SdlOptions)
-
-if SdlProject.found()
-  Sdl3Dependency = SdlProject.dependency(UseSharedSdl ? 'SDL3-shared' : 'SDL3-static')
-endif
+SdlProject = CMake.subproject('sdl3', options : SdlOptions)
+Sdl3Dependency = SdlProject.dependency(UseSharedSdl ? 'SDL3-shared' : 'SDL3-static')

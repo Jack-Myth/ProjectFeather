@@ -17,5 +17,3 @@ meson.override_dependency('opus', Opus.dependency('opus'))
 OpusFile = subproject('opusfile').get_variable('opusfile_dep')
 
 AudioSource = files('Audio.cpp')
-install_data('THIRD-PARTY.txt', rename : 'audio-licenses.txt',
-  install_dir : get_option('bindir') / 'modules')

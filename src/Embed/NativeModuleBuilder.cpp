@@ -142,7 +142,7 @@ Value NativeModuleBuilder::Build() const {
             Module->Functions != Declaration->Functions || Module->Classes.size() != Declaration->Classes.size())
             throw std::logic_error("exports do not match declarations for " + Declaration->Name);
         for (const auto& [Name, Schema] : Declaration->Classes) {
-            auto It = Module->Classes.find(Name);
+            auto It = Module->Classes.find(Name.substr(0, Name.find('<')));
             if (It == Module->Classes.end() || It->second->GetFields() != Schema.Fields || It->second->GetStaticMethods().size() != Schema.StaticMethods.size() ||
                 It->second->GetMethods().size() != Schema.Methods.size())
                 throw std::logic_error("members do not match declarations for " + Name);

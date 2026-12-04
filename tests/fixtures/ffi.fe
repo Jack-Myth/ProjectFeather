@@ -65,6 +65,11 @@ def CheckMemory() {
         try { S.SetPointer(buf, 0, ffi.Ptr(carrier)); } catch (err) { caught = true; }
         if (caught == false) { throw Error("indirectCycle"); }
     }
+    // A one-byte write releases the old owner even if the byte value is unchanged.
+    carrier.Set(0, carrier.Get(0));
+    S.SetPointer(buf, 0, ffi.Ptr(carrier));
+    buf.Fill(0, 0, 8);
+    if (S.GetPointer(buf, 0) != null) { throw Error("bufferFillDidNotClearPointer"); }
     S.SetPointer(carrier, 0, ffi.Ptr(text.EncodeZ("雪😀", text.UTF16LE)));
     var length = ffi.Bind(lib, "Utf16Len", ffi.Int32ByVal, ffi.PointerByVal);
     var suffix = ffi.Ptr(text.EncodeZ("abcd", text.UTF16LE), 4);

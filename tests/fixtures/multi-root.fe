@@ -7,7 +7,35 @@ import stdio;
 import time;
 import text;
 
+def CheckFormatError(which, parts) {
+    try {
+        if (which == 0) { text.Format("{0}"); }
+        if (which == 1) { text.Format("}"); }
+        if (which == 2) { text.FormatInt(1.5); }
+        if (which == 3) { text.Join(parts, ","); }
+    } catch (err) { return; }
+    throw Error("expected text formatting error");
+}
+
 def main() {
+    if (text.Format("{{{1}}} {} {} {0}", null, true) != "{true} null true null") { throw Error("format indexes"); }
+    if (text.Format("{}:{}:{}", byte(255), -1.5, "雪") != "255:-1.5:雪") { throw Error("format primitives"); }
+    if (text.FormatInt(-255, 16) != "-ff") { throw Error("format integer"); }
+    if (text.FormatInt(6, 2) != "110") { throw Error("format integer"); }
+    if (text.FormatInt(20) != "20") { throw Error("format integer"); }
+    if (text.FormatNumber(1.5, 3) != "1.500") { throw Error("format number"); }
+    if (text.FormatNumber(1.5) != "1.5") { throw Error("format number"); }
+    var parts = array();
+    parts.Add("");
+    parts.Add("雪");
+    if (text.Join(parts, "/") != "/雪") { throw Error("join"); }
+    if (text.Join(array(), ",") != "") { throw Error("join"); }
+    parts.Add(1);
+    var i = 0;
+    while (i < 4) {
+        CheckFormatError(i, parts);
+        i = i + 1;
+    }
     if (text.Length("a雪") != 2) { return 1 + "native text length"; }
     if (text.Slice("a雪", 1, 1) != "雪") { return 1 + "native text slice"; }
     if (text.Before("a.b", ".") != "a") { return 1 + "native text before"; }

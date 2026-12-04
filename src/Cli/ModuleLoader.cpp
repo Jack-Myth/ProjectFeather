@@ -49,6 +49,7 @@ void ModuleLoader::RunWorker(std::vector<std::string> Paths, NativeModuleGuid Ow
     if (!EntryProgram) throw std::logic_error("host has no entry program for a worker VM");
     auto WorkerNative = Native.Fork();
     Vm WorkerVm(EntryProgram->Program, ObjectLimit);
+    WorkerVm.SetScriptArgs(Machine.GetScriptArgs());
     WorkerVm.SetJitMode(WorkerJitMode);
     auto Loader = std::make_shared<ModuleLoader>(WorkerVm, RootPath, Kind, WorkerNative,
                                                  EntryProgram, ObjectLimit);

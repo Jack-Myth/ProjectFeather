@@ -1,0 +1,35 @@
+interface Reader<T> { def Read(): T; }
+class Box<T> : Reader<T> {
+    var Value: T;
+    def Read(): T { return this.Value; }
+    static def Create(x: T): Box<T> {
+        var b = Box<T>();
+        b.Value = x;
+        return b;
+    }
+    def meta:index(key: number): T { return this.Value; }
+    def meta:index_set(key: number, value: T): void { this.Value = value; }
+}
+class IntBox : Box<number> {
+    override def Read(): number { return this.Value + 1; }
+}
+def Both(x: bool, y: bool): bool { return x && y; }
+def main() {
+    var nested = Box<Box<number>>.Create(Box<number>.Create(7));
+    var n = IntBox();
+    n[0] = nested.Value[0];
+    var r: Reader<number> = n;
+    var xs: Array<Array<string>> = array();
+    var words: Array<string> = array();
+    words.Add("first");
+    xs.Add(words);
+    xs[0][0] = "second";
+    if (xs[0][0] != "second") { return byte(-1); }
+    var erased: dynamic = nested;
+    if ((erased is Box) == false) { return byte(-1); }
+    var typed = erased as Box<Box<number>>;
+    if (typed.Value.Read() != 7) { return byte(-1); }
+    var a = 1; var b = 2; var c = 3; var d = 1;
+    if (Both(a < b, c > d) && a < b && c > d && r.Read() == 8) { return true; }
+    return byte(-1);
+}

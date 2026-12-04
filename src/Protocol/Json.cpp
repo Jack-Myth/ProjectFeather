@@ -176,7 +176,7 @@ private:
     std::size_t Position = 0;
 };
 
-void WriteJson(std::string& Output, const Json& Input);
+
 
 void WriteString(std::string& Output, std::string_view Input) {
     constexpr char Hex[] = "0123456789abcdef";
@@ -201,7 +201,13 @@ void WriteString(std::string& Output, std::string_view Input) {
     Output.push_back('"');
 }
 
-void WriteJson(std::string& Output, const Json& Input) {
+void WriteJson(std::string& Output, const Json& Input, unsigned Indent, std::size_t Depth) {
+    auto Line = [&](std::size_t Level) {
+        if (Indent) {
+            Output.push_back('\n');
+            Output.append(Level * Indent, ' ');
+        }
+    };
     const auto& Data = Input.Get();
     if (std::holds_alternative<std::nullptr_t>(Data)) { Output += "null"; return; }
     if (auto Value = std::get_if<bool>(&Data)) { Output += *Value ? "true" : "false"; return; }
@@ -220,8 +226,12 @@ void WriteJson(std::string& Output, const Json& Input) {
         for (const auto& [Name, Item] : *Value) {
             if (!First) Output.push_back(',');
             First = false;
-            WriteString(Output, Name); Output.push_back(':'); WriteJson(Output, Item);
+            Line(Depth + 1);
+            WriteString(Output, Name);
+            Output += Indent ? ": " : ":";
+            WriteJson(Output, Item, Indent, Depth + 1);
         }
+        if (!First) Line(Depth);
         Output.push_back('}');
         return;
     }
@@ -229,8 +239,10 @@ void WriteJson(std::string& Output, const Json& Input) {
     Output.push_back('[');
     for (std::size_t I = 0; I < Value.size(); ++I) {
         if (I) Output.push_back(',');
-        WriteJson(Output, Value[I]);
+        Line(Depth + 1);
+        WriteJson(Output, Value[I], Indent, Depth + 1);
     }
+    if (!Value.empty()) Line(Depth);
     Output.push_back(']');
 }
 
@@ -238,9 +250,11 @@ void WriteJson(std::string& Output, const Json& Input) {
 
 Json ParseJson(std::string_view Input) { return Parser(Input).Parse(); }
 
-std::string EncodeJson(const Json& Input) {
+std::string EncodeJson(const Json& Input) { return EncodeJson(Input, 0); }
+
+std::string EncodeJson(const Json& Input, unsigned Indent) {
     std::string Result;
-    WriteJson(Result, Input);
+    WriteJson(Result, Input, Indent, 0);
     return Result;
 }
 

@@ -15,16 +15,21 @@ bool NativeValueType::Accepts(const Value& V) const {
     case Byte: return V.GetType() == ValueType::Byte;
     case Bool: return V.GetType() == ValueType::Bool;
     case String: return V.GetType() == ValueType::String;
+    case Array: return V.IsScriptObject() && V.AsScriptObject()->IsArray();
     case Buffer: return V.GetType() == ValueType::Null || ByteBufferData(V);
     case Instance:
         if (V.GetType() == ValueType::Null) return true;
         if (V.GetType() != ValueType::Object || V.IsScriptObject()) return false;
-        if (auto* Type = V.AsNativeObject()->GetInstanceClass()) return Type->IsA(*Class);
+        if (auto* Type = V.AsNativeObject()->GetInstanceClass()) {
+            auto Open = Class->Name.find('<');
+            return Open == std::string::npos ? Type->IsA(*Class) : Type->IsA({Class->Module, Class->Name.substr(0, Open)});
+        }
     }
     return false;
 }
 std::string NativeValueType::Name() const {
     if (Class) return Class->Name;
+    if (Tag == Array) return "Array";
     constexpr const char* Names[] = {"void","bool","number","byte","string","dynamic","ByteBuffer"};
     return Tag == Unspecified ? "" : Names[Tag];
 }

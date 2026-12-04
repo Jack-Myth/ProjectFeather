@@ -16,9 +16,9 @@ if meson.get_compiler('cpp').get_id() == 'msvc'
   BgfxOptions.set_override_option('cpp_eh', 'none', target : 'bx')
 endif
 BgfxProject = CMake.subproject('bgfx-cmake',
-  required : Render2DOption.enabled(), options : BgfxOptions)
+  required : IsWindows, options : BgfxOptions)
 
-Render2DModuleAvailable = SdlProject.found() and BgfxProject.found()
+Render2DModuleAvailable = BgfxProject.found()
 if Render2DModuleAvailable
   BgfxDependency = BgfxProject.dependency('bgfx')
   Render2DModuleIncludes = include_directories(

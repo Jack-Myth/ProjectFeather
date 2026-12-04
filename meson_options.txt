@@ -1,4 +1,4 @@
-option('build_cli', type : 'boolean', value : true, description : 'Build the CLI distribution and its modules, tests and benchmarks')
+option('build_cli', type : 'boolean', value : true, description : 'Build the CLI tools')
 option('compiler', type : 'boolean', value : true, description : 'Build the source compiler and source tools')
 option('msvc_pgo', type : 'combo', choices : ['off', 'generate', 'use'], value : 'off',
   description : 'MSVC profile stage for the trained CLI and benchmark executables')
@@ -10,18 +10,7 @@ option(
   description : 'Bundle debug support and build the TCP console debugger',
 )
 
-option(
-  'render2d',
-  type : 'feature',
-  value : 'enabled',
-  description : 'Build the SDL3 + bgfx render2d Native module',
-)
-
-option('network', type : 'boolean', value : true,
-  description : 'Build the optional TCP/UDP network Native module')
-
-option('audio', type : 'boolean', value : true,
-  description : 'Build the WAV and Ogg Opus playback module')
+option('build_modules', type : 'boolean', value : true, description : 'Build native .felib and script modules')
 
 option('ffi', type : 'feature', value : 'auto',
   description : 'Enable foreign function declarations and FFI utilities on Windows x64')

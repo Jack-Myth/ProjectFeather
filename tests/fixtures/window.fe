@@ -1,0 +1,85 @@
+import window;
+
+def Check(ok, message: string) {
+    if (ok == false) { throw Error(message); }
+}
+
+def Exercise() {
+    var defaults = window.Create();
+    defaults.Close();
+    var c = object();
+    c.Title = "Example";
+    c.Width = 80;
+    c.Height = 60;
+    c.Fullscreen = true;
+    c.Resizable = false;
+    c.HighDpi = false;
+    var w = window.Create(c);
+    Check(w.IsOpen(), "created window");
+    w.SetTitle("Updated");
+    w.SetSize(120, 90);
+    w.SetFullscreen(false);
+    w.SetResizable(true);
+    w.CaptureMouse(true);
+    w.SetCursorVisible(false);
+    w.StartTextInput();
+    w.StopTextInput();
+    w.SetClipboardText("clipboard");
+    Check(w.GetClipboardText() == "clipboard", "clipboard");
+    var m = w.GetMetrics();
+    Check(m.WindowWidth == 120, "WindowWidth");
+    Check(m.WindowHeight == 90, "WindowHeight");
+    Check(m.PixelWidth == 240, "PixelWidth");
+    Check(m.PixelHeight == 180, "PixelHeight");
+    Check(m.PixelDensity == 2, "PixelDensity");
+    Check(m.DisplayScale == 1.5, "DisplayScale");
+    Check(m.Minimized == true, "Minimized");
+    Check(w.WaitEvent().Type == "Quit", "quit request");
+    Check(w.IsOpen(), "quit preserves window");
+    var resize = w.PollEvent();
+    Check(resize.Type == "Resize", "resize event");
+    Check(resize.Metrics.PixelWidth == 240, "resize metrics");
+    var e = w.PollEvent();
+    Check(e.Type == "KeyDown", "key down");
+    Check(e.Key == "Escape", "key down");
+    Check(e.Repeat, "key down");
+    e = w.PollEvent();
+    Check(e.Type == "KeyUp", "key up");
+    Check(e.Repeat == false, "key up");
+    e = w.PollEvent();
+    Check(e.Type == "TextInput", "text input");
+    Check(e.Text == "输入", "text input");
+    e = w.PollEvent();
+    Check(e.Type == "MouseMove", "motion");
+    Check(e.X == 12, "motion");
+    Check(e.Y == 14, "motion");
+    Check(e.DeltaX == -1, "motion");
+    Check(e.DeltaY == 2, "motion");
+    e = w.PollEvent();
+    Check(e.Type == "MouseDown", "button down");
+    Check(e.Button == 3, "button down");
+    Check(e.X == 12, "button down");
+    e = w.PollEvent();
+    Check(e.Type == "MouseUp", "button up");
+    Check(e.Button == 3, "button up");
+    Check(e.Y == 14, "button up");
+    e = w.PollEvent();
+    Check(e.Type == "MouseWheel", "wheel");
+    Check(e.DeltaX == -1, "wheel");
+    Check(e.DeltaY == 2, "wheel");
+    Check(w.PollEvent().Type == "FocusGained", "focus gained");
+    Check(w.PollEvent().Type == "FocusLost", "focus lost");
+    Check(w.WaitEvent(17) == null, "wait timeout");
+    Check(w.PollEvent() == null, "queue empty");
+    w.Close();
+    w.Close();
+    Check(w.IsOpen() == false, "closed");
+    var rejected = false;
+    try { w.PollEvent(); } catch (err) { rejected = true; }
+    Check(rejected, "closed event queue");
+    rejected = false;
+    c.Height = 0.5;
+    try { window.Create(c); } catch (err) { rejected = true; }
+    Check(rejected, "invalid dimension");
+    return true;
+}
