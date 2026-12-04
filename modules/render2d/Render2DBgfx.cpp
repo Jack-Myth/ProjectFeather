@@ -1,5 +1,5 @@
 #include "LineGeometry.hpp"
-#include "Render2D.hpp"
+#include "Render2D.h"
 
 #include <SDL3/SDL.h>
 #include <bgfx/bgfx.h>

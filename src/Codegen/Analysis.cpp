@@ -1,5 +1,5 @@
-#include "Analysis.hpp"
-#include "../Bytecode/Instruction.hpp"
+#include "Analysis.h"
+#include "../Bytecode/Instruction.h"
 #include "../Vm/VmValue.hpp"
 #include <algorithm>
 #include <bit>

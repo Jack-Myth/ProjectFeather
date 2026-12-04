@@ -1,13 +1,13 @@
-#include "../Backend.hpp"
-#include "../../Codegen/RuntimeAbi.hpp"
-#include "CallingConvention.hpp"
-#include "../../Codegen/Analysis.hpp"
-#include "../../Bytecode/Instruction.hpp"
+#include "../Backend.h"
+#include "../../Codegen/RuntimeAbi.h"
+#include "CallingConvention.h"
+#include "../../Codegen/Analysis.h"
+#include "../../Bytecode/Instruction.h"
 #include "../../Codegen/BoxedType.hpp"
 #include <asmjit/core/jit_runtime.h>
 #include <bit>
 
-#include "../../Codegen/ObjectLayout.hpp"
+#include "../../Codegen/ObjectLayout.h"
 
 namespace Feather::Jit {
 namespace {

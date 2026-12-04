@@ -1,5 +1,5 @@
-#include <Feather/Compiler.hpp>
-#include <Feather/Import.hpp>
+#include <Feather/Compiler.h>
+#include <Feather/Import.h>
 
 #include <iostream>
 #include <memory>

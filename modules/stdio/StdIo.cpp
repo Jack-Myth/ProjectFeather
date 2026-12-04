@@ -1,6 +1,6 @@
-#include "StdIo.hpp"
-#include <Feather/NativeModule.hpp>
-#include <Feather/ByteBuffer.hpp>
+#include "StdIo.h"
+#include <Feather/NativeModule.h>
+#include <Feather/ByteBuffer.h>
 
 #include <algorithm>
 #include <cmath>

@@ -1,5 +1,5 @@
-#include "Socket.hpp"
-#include "../Protocol/Json.hpp"
+#include "Socket.h"
+#include <Feather/Protocol/Json.h>
 
 #include <atomic>
 #include <charconv>
@@ -279,7 +279,7 @@ int Run(std::string_view EndpointText) {
 #ifdef _WIN32
 int wmain(int ArgCount, wchar_t** Arguments) {
     if (ArgCount != 3 || std::wstring_view(Arguments[1]) != L"--connect") {
-        std::cerr << "usage: feather-debugger --connect <host:port>\n";
+        std::cerr << "usage: featherdbg --connect <host:port>\n";
         return 2;
     }
     std::filesystem::path EndpointPath(Arguments[2]);
@@ -288,14 +288,14 @@ int wmain(int ArgCount, wchar_t** Arguments) {
 #else
 int main(int ArgCount, char** Arguments) {
     if (ArgCount != 3 || std::string_view(Arguments[1]) != "--connect") {
-        std::cerr << "usage: feather-debugger --connect <host:port>\n";
+        std::cerr << "usage: featherdbg --connect <host:port>\n";
         return 2;
     }
     std::string Endpoint(Arguments[2]);
 #endif
     try { return Run(Endpoint); }
     catch (const std::exception& Failure) {
-        std::cerr << "feather-debugger: " << Failure.what() << '\n';
+        std::cerr << "featherdbg: " << Failure.what() << '\n';
         return 1;
     }
 }

@@ -1,9 +1,9 @@
-#include "LlvmEmitter.hpp"
-#include "Format.hpp"
-#include "../Codegen/Analysis.hpp"
-#include "../Codegen/Sites.hpp"
+#include "LlvmEmitter.h"
+#include "Format.h"
+#include "../Codegen/Analysis.h"
+#include "../Codegen/Sites.h"
 #include "../Codegen/BoxedType.hpp"
-#include "Linker.hpp"
+#include "Linker.h"
 #include <bit>
 #include <map>
 #include <llvm/IR/Constants.h>
@@ -27,7 +27,7 @@ llvm::FunctionType* ReplaySignature(IR& B) {
 }
 
 struct NativeBody {
-    const Script& Unit;
+    const CompiledProgram& Unit;
     const FunctionPrototype& Body;
     llvm::Function* Entry;
     llvm::Function* Replay;
@@ -66,7 +66,7 @@ public:
         ValueTag = Tag(Cells);
         // Distinct names occupy distinct slots on a guarded shape. Equal names can alias across any two arguments.
         if (Guarded()) for (const auto& Field : F.Plan.Fields)
-            FieldTags.push_back(Tag(MD.createTBAAScalarTypeNode(F.Unit.Program.Program->Constants[Field.Name].Text, Cells)));
+            FieldTags.push_back(Tag(MD.createTBAAScalarTypeNode(F.Unit.Program->Constants[Field.Name].Text, Cells)));
         Layouts.resize(Info.Sites.size());
         auto Start = NewBlock();
         B.SetInsertPoint(Start);
@@ -102,7 +102,7 @@ public:
         for (const auto& Loop : Info.Loops) {
             if (Replay && !Loop.Calls.empty()) continue;
             if (!std::ranges::all_of(Loop.Calls, [&](unsigned At) {
-                return Functions.contains(Info.CallName(*F.Unit.Program.Program, At));
+                return Functions.contains(Info.CallName(*F.Unit.Program, At));
             })) continue;
             auto Preheader = Blocks[Loop.Header];
             if (Loop.BottomTest) {
@@ -359,7 +359,7 @@ private:
         else B.CreateStore(Bits, Address(Window(), N));
     }
     V* Constant(uint32_t N) {
-        const auto& K = F.Unit.Program.Program->Constants[N];
+        const auto& K = F.Unit.Program->Constants[N];
         if (K.Type == Feather::Constant::Kind::Number) return B.getInt64(VmValue::FromNumber(K.Numeric).Bits);
         if (K.Type == Feather::Constant::Kind::Byte) return B.getInt64(VmValue::FromByte(K.ByteValue).Bits);
         return B.CreateLoad(B.getInt64Ty(), Address(Entry->getArg(5), N));
@@ -376,7 +376,7 @@ private:
         return B.CreateBitCast(Bits, B.getDoubleTy());
     }
     V* NumericConstant(unsigned N) {
-        const auto& K = F.Unit.Program.Program->Constants[N];
+        const auto& K = F.Unit.Program->Constants[N];
         return llvm::ConstantFP::get(B.getDoubleTy(), K.Type == Feather::Constant::Kind::Byte ? K.ByteValue : K.Numeric);
     }
     V* Box(V* Number) {
@@ -630,12 +630,12 @@ private:
         for (auto At : Loop.Globals) { Pc = At; Values[At] = LoadCell(GlobalSlot()); }
         for (auto At : Loop.Methods) { Pc = At; Values[At] = MethodTarget(Read(F.Body.Code[At].BC.B)); }
         for (auto [At, Source] : Loop.CallSources) {
-            const auto& Name = Info.CallName(*F.Unit.Program.Program, At);
+            const auto& Name = Info.CallName(*F.Unit.Program, At);
             const auto& Candidates = Functions.at(Name);
             const auto& Call = F.Body.Code[At];
             if (Candidates.size() != 1) continue;
             auto* Local = Candidates.front();
-            if (&Local->Unit != &F.Unit || Local->Body.ParameterCount != Call.BC.C + unsigned(Call.Code == Op::CallMethod)) continue;
+            if (Local->Body.ParameterCount != Call.BC.C + unsigned(Call.Code == Op::CallMethod)) continue;
             auto Table = LoadAt(Sites(), offsetof(Codegen::SiteView, Functions), B.getPtrTy());
             auto Bound = LoadAt(Table, Local->BindingIndex * sizeof(void*), B.getPtrTy());
             Guard(B.CreateICmpEQ(Values.at(Source), LoadAt(Bound, offsetof(Codegen::SiteView, Self), B.getInt64Ty())));
@@ -758,7 +758,7 @@ private:
         Write(I.A, Target);
     }
     void CheckType(const Instruction& I) {
-        const auto& Name = F.Unit.Program.Program->Constants[I.Bx].Text;
+        const auto& Name = F.Unit.Program->Constants[I.Bx].Text;
         auto Input = Read(I.A);
         auto Range = Codegen::PrimitiveRange(Name);
         if (Range.Limit) {
@@ -829,7 +829,7 @@ private:
             B.CreateBr(Exit());
             return;
         }
-        const auto& Name = Info.CallName(*F.Unit.Program.Program, Pc);
+        const auto& Name = Info.CallName(*F.Unit.Program, Pc);
         std::vector<const NativeBody*> Candidates;
         auto Found = Functions.find(Name);
         if (Found != Functions.end()) for (auto* Body : Found->second) {
@@ -838,7 +838,7 @@ private:
             if (Count == I.BC.C || (Method && Count == I.BC.C + 1u)) Candidates.push_back(Body);
         }
         const bool Self = Replay && !Method && !Name.empty() && Name == F.Body.DebugName && F.Body.ParameterCount == I.BC.C;
-        const auto* Local = Candidates.size() == 1 && &Candidates.front()->Unit == &F.Unit ? Candidates.front() : nullptr;
+        const auto* Local = Candidates.size() == 1 ? Candidates.front() : nullptr;
         // Keep a monomorphic replay loop and its inlined callee independent
         // of the frame driver. Indirect and framed loops can inline the driver.
         if (Local && !Replay && Info.Sites[Pc].InLoop) Entry->addFnAttr(llvm::Attribute::NoInline);
@@ -1063,7 +1063,7 @@ C* Array(llvm::Module& M, llvm::Type* Element, const std::vector<C*>& Values) {
     return Data(M, llvm::ConstantArray::get(llvm::ArrayType::get(Element, Values.size()), Values));
 }
 
-void BuildModule(llvm::Module& M, std::span<const Script> Scripts, bool Standalone, uint32_t TargetId) {
+void BuildModule(llvm::Module& M, const CompiledProgram& Program, std::string_view ModuleName, uint32_t TargetId) {
     IR B(M.getContext());
     auto P = B.getPtrTy();
     auto U32 = B.getInt32Ty();
@@ -1074,33 +1074,29 @@ void BuildModule(llvm::Module& M, std::span<const Script> Scripts, bool Standalo
     auto Header = llvm::StructType::get(U32,U32,U32,U32,U32,U32,P);
     std::vector<NativeBody> Bodies;
     std::unordered_multimap<const FunctionPrototype*, std::string> Names;
-    std::vector<C*> Modules;
-    for (const auto& Script : Scripts) {
-        std::vector<C*> Table;
-        const auto& Pool = Script.Program.Program->Constants;
-        for (const auto& [Name, Id] : Script.Program.Functions) Names.emplace(Pool.at(Id).Function.get(), Name);
-        for (const auto& Class : Script.Program.Program->Classes)
-            for (const auto& [Name, Id] : Class.Methods) Names.emplace(Pool.at(Id).Function.get(), Name);
-        for (uint32_t N = 0; N < Pool.size(); ++N) {
-            if (Pool[N].Type != Feather::Constant::Kind::Function) continue;
-            const auto& Body = *Pool[N].Function;
-            auto F = llvm::Function::Create(Entry, Internal, Body.DebugName + ".native", M);
-            auto Plan = Codegen::ClassifyReplay(Body, *Script.Program.Program);
-            auto Replay = Plan.Kind == Codegen::ReplayKind::None ? nullptr :
-                llvm::Function::Create(ReplayType, Internal, Body.DebugName + ".replay", M);
-            Bodies.push_back({Script, Body, F, Replay, std::move(Plan), static_cast<uint32_t>(Table.size())});
-            Table.push_back(llvm::ConstantStruct::get(Binding, B.getInt32(N),
-                B.getInt32(static_cast<uint32_t>(Body.Code.size())), F, Replay ? static_cast<C*>(Replay) : llvm::ConstantPointerNull::get(P)));
-        }
-        auto Bytes = SerializeProgram(Script.Program);
-        auto Symbols = SerializeSymbols(Script.Program);
-        auto Blob = [&](const auto& S) { return Data(M, llvm::ConstantDataArray::get(M.getContext(), llvm::ArrayRef<uint8_t>(S))); };
-        auto Path = Data(M, llvm::ConstantDataArray::getString(M.getContext(), Script.Path));
-        auto ImportName = Data(M, llvm::ConstantDataArray::getString(M.getContext(), Script.ImportName));
-        Modules.push_back(llvm::ConstantStruct::get(Image, Path, ImportName, Blob(Bytes), Blob(Symbols), Array(M, Binding, Table),
-            B.getInt32(static_cast<uint32_t>(Bytes.size())), B.getInt32(static_cast<uint32_t>(Symbols.size())),
-            B.getInt32(static_cast<uint32_t>(Table.size()))));
+    std::vector<C*> Table;
+    const auto& Pool = Program.Program->Constants;
+    for (const auto& [Name, Id] : Program.Functions) Names.emplace(Pool.at(Id).Function.get(), Name);
+    for (const auto& Class : Program.Program->Classes)
+        for (const auto& [Name, Id] : Class.Methods) Names.emplace(Pool.at(Id).Function.get(), Name);
+    for (uint32_t N = 0; N < Pool.size(); ++N) {
+        if (Pool[N].Type != Feather::Constant::Kind::Function) continue;
+        const auto& Body = *Pool[N].Function;
+        auto F = llvm::Function::Create(Entry, Internal, Body.DebugName + ".native", M);
+        auto Plan = Codegen::ClassifyReplay(Body, *Program.Program);
+        auto Replay = Plan.Kind == Codegen::ReplayKind::None ? nullptr :
+            llvm::Function::Create(ReplayType, Internal, Body.DebugName + ".replay", M);
+        Bodies.push_back({Program, Body, F, Replay, std::move(Plan), static_cast<uint32_t>(Table.size())});
+        Table.push_back(llvm::ConstantStruct::get(Binding, B.getInt32(N),
+            B.getInt32(static_cast<uint32_t>(Body.Code.size())), F, Replay ? static_cast<C*>(Replay) : llvm::ConstantPointerNull::get(P)));
     }
+    auto Bytes = SerializeProgram(Program);
+    auto Symbols = SerializeSymbols(Program);
+    auto Blob = [&](const auto& S) { return Data(M, llvm::ConstantDataArray::get(M.getContext(), llvm::ArrayRef<uint8_t>(S))); };
+    auto Path = Data(M, llvm::ConstantDataArray::getString(M.getContext(), ModuleName));
+    auto Module = Data(M, llvm::ConstantStruct::get(Image, Path, llvm::ConstantPointerNull::get(P), Blob(Bytes), Blob(Symbols), Array(M, Binding, Table),
+        B.getInt32(static_cast<uint32_t>(Bytes.size())), B.getInt32(static_cast<uint32_t>(Symbols.size())),
+        B.getInt32(static_cast<uint32_t>(Table.size()))));
     ReplayFunctions Targets;
     for (const auto& Body : Bodies) if (Body.Replay) {
         auto [It, End] = Names.equal_range(&Body.Body);
@@ -1108,31 +1104,24 @@ void BuildModule(llvm::Module& M, std::span<const Script> Scripts, bool Standalo
     }
     for (auto& Body : Bodies) {
         // Promote up to 24 hot virtual registers to SSA. Cold exits publish the incoming dirty set.
-        Codegen::Analysis Info(Body.Body, *Body.Unit.Program.Program, Codegen::Analysis::PromotionLimit);
+        Codegen::Analysis Info(Body.Body, *Body.Unit.Program, Codegen::Analysis::PromotionLimit);
         FunctionEmitter(Body, Targets, Info, false).Emit();
         if (Body.Replay) FunctionEmitter(Body, Targets, Info, true).Emit();
     }
     auto Descriptor = Data(M, llvm::ConstantStruct::get(Header, B.getInt32(Magic), B.getInt32(FormatVersion),
         B.getInt32(TargetId), B.getInt32(FeatherRuntimeAbiVersion), B.getInt32(sizeof(FeatherRuntimeAbi)),
-        B.getInt32(static_cast<uint32_t>(Modules.size())), Array(M, Image, Modules)));
-    if (Standalone) {
-        auto Startup = M.getOrInsertFunction("FeatherAotMain", llvm::FunctionType::get(U32, {P}, false));
-        auto Main = llvm::Function::Create(llvm::FunctionType::get(U32, false), llvm::GlobalValue::ExternalLinkage, "main", M);
-        B.SetInsertPoint(Block::Create(M.getContext(), "entry", Main));
-        B.CreateRet(B.CreateCall(Startup, {Descriptor}));
-    } else {
-        auto Query = llvm::Function::Create(llvm::FunctionType::get(P, false), llvm::GlobalValue::ExternalLinkage, "FeatherAotQueryModule", M);
-        B.SetInsertPoint(Block::Create(M.getContext(), "entry", Query));
-        B.CreateRet(Descriptor);
-    }
+        B.getInt32(1), Module));
+    auto Query = llvm::Function::Create(llvm::FunctionType::get(P, false), llvm::GlobalValue::ExternalLinkage, "FeatherAotQueryModule", M);
+    B.SetInsertPoint(Block::Create(M.getContext(), "entry", Query));
+    B.CreateRet(Descriptor);
 }
 }
 
-void EmitObject(std::span<const Script> Scripts, const std::filesystem::path& Path, bool Standalone) {
+void EmitObject(const CompiledProgram& Program, std::string_view ModuleName, const std::filesystem::path& Path) {
     llvm::LLVMContext Context;
     llvm::Module M("feather", Context);
-    auto Target = ConfigureTarget(M, Standalone);
-    BuildModule(M, Scripts, Standalone, Target.Id);
+    auto Target = ConfigureTarget(M);
+    BuildModule(M, Program, ModuleName, Target.Id);
     if (llvm::verifyModule(M, &llvm::errs())) throw std::runtime_error("invalid generated LLVM IR");
     llvm::PassBuilder Passes(Target.Machine.get());
     llvm::LoopAnalysisManager Loops;

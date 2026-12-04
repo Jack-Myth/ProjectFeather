@@ -1,5 +1,5 @@
-#include "Time.hpp"
-#include <Feather/NativeModule.hpp>
+#include "Time.h"
+#include <Feather/NativeModule.h>
 
 #include <algorithm>
 #include <chrono>

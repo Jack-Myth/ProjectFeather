@@ -1,3 +1,35 @@
+M1Tests = executable('m1-tests', 'M1.cpp', dependencies : FeatherDependency)
+test('bytecode-vm', M1Tests)
+M2Tests = executable('m2-tests', 'M2.cpp', dependencies : FeatherDependency)
+test('object-dispatch', M2Tests)
+IdleTests = executable('idle-tests', 'Idle.cpp', dependencies : FeatherDependency)
+test('idle', IdleTests)
+
+if get_option('debugger')
+  DapTests = executable('dap-tests', 'Dap.cpp', dependencies : FeatherDependency)
+  test('dap-adapter', DapTests)
+  SocketTests = executable('socket-tests', 'Socket.cpp', '../src/Cli/Socket.cpp',
+    dependencies : [FeatherDependency] + SocketSystemDependencies)
+  test('debug-socket-transport', SocketTests)
+endif
+
+# Requires a desktop/GPU; run this suite in graphical validation environments.
+if get_option('render2d').enabled()
+  Render2DDeviceTests = executable('render2d-device-tests', 'Render2DDevice.cpp',
+    '../modules/render2d/Render2DBgfx.cpp',
+    include_directories : Render2DModuleIncludes,
+    cpp_args : Render2DModuleCppArgs,
+    dependencies : Render2DModuleDependencies)
+  test('render2d-device', Render2DDeviceTests,
+    args : [meson.project_source_root() / 'assets/feather-logo.png',
+            meson.project_source_root() / 'subprojects/bgfx-cmake/bgfx/examples/runtime/font/droidsans.ttf'],
+    suite : 'graphics', is_parallel : false, timeout : 60)
+endif
+
+if not CompilerEnabled
+  subdir_done()
+endif
+
 ExportOnlyFixture = shared_module('exportonly.felib', 'NativeExportOnly.cpp',
   name_prefix : '', name_suffix : NativeModuleSuffix, dependencies : FeatherDependency)
 test('native-export-only', FeatherCli, args : ['export-native', 'exportonly', ExportOnlyFixture,
@@ -5,10 +37,6 @@ test('native-export-only', FeatherCli, args : ['export-native', 'exportonly', Ex
 
 ClassTests = executable('class-tests', 'Classes.cpp', dependencies : FeatherDependency)
 test('class-dispatch', ClassTests)
-M1Tests = executable('m1-tests', 'M1.cpp', dependencies : FeatherDependency)
-test('bytecode-vm', M1Tests)
-M2Tests = executable('m2-tests', 'M2.cpp', dependencies : FeatherDependency)
-test('object-dispatch', M2Tests)
 M3Tests = executable('m3-tests', 'M3.cpp', dependencies : FeatherDependency)
 test('gc', M3Tests)
 EmbedTests = executable('embed-tests', 'Embed.cpp', dependencies : [FeatherDependency, ThreadDependency])
@@ -103,7 +131,6 @@ Render2DTests = executable('render2d-tests', 'Render2D.cpp',
 test('render2d-core', Render2DTests)
 TimeTests = executable('time-tests', 'Time.cpp',
   '../modules/time/Time.cpp',
-  include_directories : include_directories('../modules/time'),
   dependencies : FeatherDependency)
 test('time-core', TimeTests)
 if get_option('render2d').enabled()
@@ -117,8 +144,10 @@ ModuleLoaderTests = executable('module-loader-tests', 'ModuleLoader.cpp',
   dependencies : [FeatherDependency, NativeLoaderSystemDependency])
 test('module-loader-relative-id', ModuleLoaderTests,
   args : [meson.current_source_dir() / 'fixtures/multi-root.fe'])
-BudgetTests = executable('budget-tests', 'Budget.cpp', dependencies : FeatherDependency)
-test('budget', BudgetTests)
+if get_option('debugger')
+  BudgetTests = executable('budget-tests', 'Budget.cpp', dependencies : FeatherDependency)
+  test('budget', BudgetTests)
+endif
 
 DiagnosticsTests = executable('diagnostics-tests', 'Diagnostics.cpp', dependencies : FeatherDependency)
 test('runtime-diagnostics', DiagnosticsTests)
@@ -126,11 +155,6 @@ test('runtime-diagnostics', DiagnosticsTests)
 if get_option('debugger')
   DebugTests = executable('debug-tests', 'Debug.cpp', dependencies : FeatherDependency)
   test('debug-protocol', DebugTests)
-  DapTests = executable('dap-tests', 'Dap.cpp', dependencies : FeatherDependency)
-  test('dap-adapter', DapTests)
-  SocketTests = executable('socket-tests', 'Socket.cpp', '../src/Cli/Socket.cpp',
-    dependencies : [FeatherDependency] + SocketSystemDependencies)
-  test('debug-socket-transport', SocketTests)
 endif
 
 MultimoduleTests = executable('multimodule-tests', 'Multimodule.cpp', dependencies : FeatherDependency)
@@ -139,9 +163,6 @@ test('multimodule', MultimoduleTests)
 ByteTests = executable('byte-tests', 'Byte.cpp', '../modules/stdio/StdIo.cpp',
   dependencies : FeatherDependency)
 test('byte', ByteTests, args : [meson.current_build_dir() / 'byte-test.bin'])
-
-IdleTests = executable('idle-tests', 'Idle.cpp', dependencies : FeatherDependency)
-test('idle', IdleTests)
 
 if get_option('network')
   NetworkTests = executable('network-tests', 'Network.cpp', NetworkSources,
@@ -155,19 +176,6 @@ if get_option('network')
   test('cli-network-tcp', FeatherCli,
     args : ['run', meson.current_source_dir() / 'fixtures/network-tcp.fe'],
     depends : [NetworkNativeModule, TimeNativeModule])
-endif
-
-# Requires a desktop/GPU; run this suite in graphical validation environments.
-if get_option('render2d').enabled()
-  Render2DDeviceTests = executable('render2d-device-tests', 'Render2DDevice.cpp',
-    '../modules/render2d/Render2DBgfx.cpp',
-    include_directories : Render2DModuleIncludes,
-    cpp_args : Render2DModuleCppArgs,
-    dependencies : Render2DModuleDependencies)
-  test('render2d-device', Render2DDeviceTests,
-    args : [meson.project_source_root() / 'assets/feather-logo.png',
-            meson.project_source_root() / 'subprojects/bgfx-cmake/bgfx/examples/runtime/font/droidsans.ttf'],
-    suite : 'graphics', is_parallel : false, timeout : 60)
 endif
 
 GetTypeTests = executable('get-type-tests', 'GetType.cpp', dependencies : FeatherDependency)
@@ -230,8 +238,8 @@ if AotEnabled
   PowerShell = find_program('pwsh', 'powershell', required : false)
   if PowerShell.found()
     test('aot-artifacts', PowerShell, args : ['-NoProfile', '-ExecutionPolicy', 'Bypass',
-      '-File', files('AotCli.ps1'), FeatherCompilerCli, FeatherCli, FeatherVmCli, AotInvalid],
-      depends : [AotSdk, StdioNativeModule] + NativeDeclarationFiles, timeout : 90)
+      '-File', files('AotCli.ps1'), FeatherCompilerCli, FeatherCli, FeatherVmCli, AotInvalid] + (StaticConsumer ? [] : [FeatherLibrary]),
+      depends : [StdioNativeModule] + NativeDeclarationFiles, timeout : 90)
   endif
 endif
 

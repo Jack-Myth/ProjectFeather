@@ -1,4 +1,4 @@
-#include <Feather/ByteBuffer.hpp>
+#include <Feather/ByteBuffer.h>
 
 #include <cmath>
 #include <utility>

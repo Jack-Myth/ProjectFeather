@@ -1,4 +1,4 @@
-#include <Feather/NativeModule.hpp>
+#include <Feather/NativeModule.h>
 #include <SDL3/SDL.h>
 #include <opusfile.h>
 

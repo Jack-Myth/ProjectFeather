@@ -1,4 +1,4 @@
-#include <Feather/NativeModule.hpp>
+#include <Feather/NativeModule.h>
 
 namespace {
 using namespace Feather;

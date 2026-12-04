@@ -1,5 +1,5 @@
-#include <Feather/NativeModule.hpp>
-#include "StdIo.hpp"
+#include <Feather/NativeModule.h>
+#include "StdIo.h"
 
 namespace {
 Feather::Value Create(const Feather::NativeModuleContext& Context) {

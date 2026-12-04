@@ -1,4 +1,4 @@
-#include "StringMembers.hpp"
+#include "StringMembers.h"
 #include <algorithm>
 #include <cmath>
 

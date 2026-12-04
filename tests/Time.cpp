@@ -1,7 +1,7 @@
-#include "Time.hpp"
-#include <Feather/Compiler.hpp>
-#include <Feather/Import.hpp>
-#include <Feather/NativeModule.hpp>
+#include "../modules/time/Time.h"
+#include <Feather/Compiler.h>
+#include <Feather/Import.h>
+#include <Feather/NativeModule.h>
 
 #include <cmath>
 #include <iostream>

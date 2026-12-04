@@ -1,3 +1,5 @@
+option('build_cli', type : 'boolean', value : true, description : 'Build the CLI distribution and its modules, tests and benchmarks')
+option('compiler', type : 'boolean', value : true, description : 'Build the source compiler and source tools')
 option('msvc_pgo', type : 'combo', choices : ['off', 'generate', 'use'], value : 'off',
   description : 'MSVC profile stage for the trained CLI and benchmark executables')
 
@@ -27,6 +29,6 @@ option('ffi', type : 'feature', value : 'auto',
 option('type_contracts', type : 'feature', value : 'auto',
   description : 'Check script call contracts in the VM (auto enables checks in debug builds)')
 option('jit', type : 'feature', value : 'disabled', description : 'Enable the AsmJit native JIT backend')
-option('aot', type : 'feature', value : 'disabled', description : 'Enable the LLVM AOT compiler (.fnc and standalone executable)')
+option('aot', type : 'feature', value : 'disabled', description : 'Enable the .fnc loader and, with compiler enabled, LLVM backend')
 option('llvm_prefix', type : 'string', value : '', description : 'Install prefix of LLVM used by the AOT backend')
 option('build_tests', type : 'boolean', value : true, description : 'Build and register the Feather test suite and its fixtures')

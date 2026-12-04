@@ -1,7 +1,7 @@
-#include "RuntimeBridge.hpp"
-#include "../Vm/Internal.hpp"
+#include "RuntimeBridge.h"
+#include "../Vm/Internal.h"
 #if FEATHER_ENABLE_AOT
-#include "ObjectLayout.hpp"
+#include "ObjectLayout.h"
 #endif
 
 static_assert(offsetof(FeatherRuntimeAbi, Version) == 0 && offsetof(FeatherRuntimeAbi, StructSize) == 4);

@@ -1,7 +1,7 @@
-#include "DebugHost.hpp"
-#include "Socket.hpp"
+#include "DebugHost.h"
+#include "Socket.h"
 
-#include <Feather/Debug.hpp>
+#include <Feather/Debug.h>
 
 #include <iostream>
 #include <condition_variable>
@@ -110,7 +110,7 @@ int RunDebugProgram(const CompiledProgram& Program, const std::filesystem::path&
     }
 
     try {
-        auto Result = RunProgram(Program, EntryPath, Kind, Target);
+        auto Result = RunProgram(Program, EntryPath, Kind, {.Debugger = Target});
         Target->NotifyExecutionFinished(false);
         if (!WaitForDebugger) {
             Target->Close();

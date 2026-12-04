@@ -1,7 +1,7 @@
-#include <Feather/Import.hpp>
-#include <Feather/ByteBuffer.hpp>
-#include <Feather/Compiler.hpp>
-#include <Feather/NativeModule.hpp>
+#include <Feather/Import.h>
+#include <Feather/ByteBuffer.h>
+#include <Feather/Compiler.h>
+#include <Feather/NativeModule.h>
 
 #include <array>
 #include <future>

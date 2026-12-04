@@ -1,9 +1,9 @@
-#include <Feather/Compiler.hpp>
-#include "../src/Codegen/Analysis.hpp"
-#include "../src/Jit/Backend.hpp"
+#include <Feather/Compiler.h>
+#include "../src/Codegen/Analysis.h"
+#include "../src/Jit/Backend.h"
 #include "NativeGuards.hpp"
 #include <fstream>
-#include "../src/Codegen/RuntimeAbi.hpp"
+#include "../src/Codegen/RuntimeAbi.h"
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -20,13 +20,14 @@ void Require(bool Good, const char* Reason) {
     if (!Good) throw std::runtime_error(Reason);
 }
 
+#if FEATHER_ENABLE_DEBUGGER
 struct DebugTrace final : VmDebugController {
     std::vector<size_t> Sites;
     void OnSafePoint(const VmDebugContext& Context) override { Sites.push_back(Context.GetFrame(0, false).Pc); }
     void OnError(const VmDebugContext&, const Value&, DebugErrorOrigin) override {}
     void OnExecutionFinished(bool) override {}
 };
-
+#endif
 void CheckObjectPool(const CompiledProgram& Program) {
     std::weak_ptr<const Module> Owner;
     {
@@ -296,6 +297,7 @@ void CheckStorage(const CompiledProgram& Program) {
 
 void CheckDebugger(const CompiledProgram& Program) {
     const auto Id = Program.Functions.at("Loop");
+#if FEATHER_ENABLE_DEBUGGER
     Vm Machine(Program.Program);
     Machine.SetJitMode(JitMode::Eager);
     Require(Machine.Run(Id).AsNumber() == 499500, "warm before attach");
@@ -306,6 +308,8 @@ void CheckDebugger(const CompiledProgram& Program) {
     Machine.SetJitMode(JitMode::Off);
     Machine.Run(Id);
     Require(Observed.size() > 1000 && Trace->Sites == Observed, "debug tracing on warmed code");
+#endif
+
     Vm Budget(Program.Program, 1024, 12);
     Budget.SetJitMode(JitMode::Eager);
     try { Budget.Run(Id); }

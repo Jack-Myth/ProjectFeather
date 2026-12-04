@@ -1,4 +1,4 @@
-#include <Feather/Dap.hpp>
+#include <Feather/Dap.h>
 
 #include <iostream>
 #include <memory>
@@ -50,10 +50,10 @@ void Run() {
     Adapter.DispatchDapMessage(R"({"seq":1,"type":"request","command":"initialize"})");
     Check(Channel->DapContains(R"("supportsConfigurationDoneRequest":true)"),
           "initialize capabilities missing");
-    Check(Channel->DapContains(R"("supportsConditionalBreakpoints":true)") &&
-          Channel->DapContains(R"("supportsEvaluateForHovers":true)") &&
-          Channel->DapContains(R"("supportsSetVariable":true)"),
-          "inspection and mutation capabilities missing");
+    for (std::string Name : {"supportsConditionalBreakpoints", "supportsEvaluateForHovers", "supportsSetVariable"}) {
+        auto Expected = "\"" + Name + (FEATHER_ENABLE_COMPILER ? "\":true" : "\":false");
+        Check(Channel->DapContains(Expected), "incorrect expression capability");
+    }
 
     Adapter.DispatchDapMessage(R"({"seq":2,"type":"request","command":"attach"})");
     Check(Channel->TargetContains(R"("method":"Debugger.enable")"), "attach did not enable target");

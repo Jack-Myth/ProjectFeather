@@ -109,10 +109,11 @@ function Collect-Build([string]$Build, [string]$Output, [bool]$UseVariantDirecto
     foreach ($Option in (ReadJson (Join-Path $InfoDirectory 'intro-buildoptions.json'))) {
         $Options[$Option.name] = $Option.value
     }
-    foreach ($Name in @('debugger', 'network', 'render2d', 'audio')) {
+    foreach ($Name in @('build_cli', 'compiler', 'debugger', 'network', 'render2d', 'audio')) {
         if (-not $Options.ContainsKey($Name)) { throw "Missing Meson option: $Name" }
     }
 
+    if (-not $Options['build_cli']) { throw 'For a library-only SDK use meson install -C <build>.' }
     $Pgo = $Options['msvc_pgo']
     if ($Pgo -eq 'generate') { throw "Cannot collect a PGO training build: $Build" }
     $Variant = $Options['buildtype']
@@ -124,8 +125,9 @@ function Collect-Build([string]$Build, [string]$Output, [bool]$UseVariantDirecto
     }
     if ($UseVariantDirectory) { $Output = Join-Path $Output $Variant }
 
-    $Executables = @('feather', 'featherc', 'feathervm')
-    if ($Options['debugger']) { $Executables += 'feather-debugger' }
+    $Executables = @('feathervm')
+    if ($Options['compiler']) { $Executables += 'feather', 'featherc' }
+    if ($Options['debugger']) { $Executables += 'featherdbg' }
     $Modules = @('stdio.felib', 'time.felib', 'text.felib', 'threads.felib')
     if ($Options['network']) { $Modules += 'network.felib' }
     if ($Options['audio']) { $Modules += 'audio.felib' }
@@ -136,23 +138,19 @@ function Collect-Build([string]$Build, [string]$Output, [bool]$UseVariantDirecto
     }
 
     $Files = @()
-    $Sdk = @()
-    if ($Options['aot'] -eq 'enabled') {
-        $Sdk += 'feather-standalone'
-        # Older build directories embedded the backend in featherc.
-        if ($Targets.name -contains 'feather-aot') { $Sdk += 'feather-aot' }
-    }
-    foreach ($Name in ($Executables + $Modules + $Sdk)) {
+    $Libraries = @()
+    if ($Options['default_library'] -ne 'static') { $Libraries += 'libfeather' }
+    foreach ($Name in ($Executables + $Modules + $Libraries)) {
         $Candidates = @($Targets | Where-Object {
-            $_.name -eq $Name -and $_.installed -and -not $_.subproject
+            $_.name -eq $Name -and $_.type -ne 'static library' -and $_.installed -and -not $_.subproject
         })
         if ($Candidates.Count -ne 1) { throw "Missing or ambiguous installed product target: $Name" }
 
         $Target = $Candidates[0]
         $IsModule = $Modules -contains $Name
-        $IsDll = $IsModule -or $Name -eq 'feather-aot'
-        $ExpectedType = if ($IsDll) { 'shared module' } elseif ($Name -eq 'feather-standalone') { 'static library' } else { 'executable' }
-        $Extension = if ($IsDll) { '.dll' } elseif ($Name -eq 'feather-standalone') { '.a' } else { '.exe' }
+        $IsDll = $IsModule -or $Libraries -contains $Name
+        $ExpectedType = if ($Name -eq 'libfeather') { 'shared library' } elseif ($IsDll) { 'shared module' } else { 'executable' }
+        $Extension = if ($IsDll) { '.dll' } else { '.exe' }
         if ($Target.type -ne $ExpectedType -or @($Target.filename).Count -ne 1) {
             throw "Unexpected product target layout: $Name"
         }
@@ -172,18 +170,6 @@ function Collect-Build([string]$Build, [string]$Output, [bool]$UseVariantDirecto
             Path = $Relative
             Sha256 = (Sha256 $Source)
         }
-    }
-
-    foreach ($Module in $Modules) {
-        $Relative = 'modules/' + [IO.Path]::GetFileNameWithoutExtension($Module) + '.fdecl'
-        $Source = Join-Path $Build $Relative
-        $Target = @($Targets | Where-Object {
-            $_.type -eq 'custom' -and $_.installed -and @($_.filename).Count -eq 1 -and
-                (FullPath $_.filename[0]) -eq (FullPath $Source)
-        })
-        if ($Target.Count -ne 1) { throw "Missing or ambiguous declaration target: $Relative" }
-        RejectLinks $Source
-        $Files += [pscustomobject]@{ Source = $Source; Path = $Relative; Sha256 = (Sha256 $Source) }
     }
 
     if ($Modules -contains 'audio.felib' -or $Modules -contains 'render2d.felib') {
@@ -207,15 +193,28 @@ function Collect-Build([string]$Build, [string]$Output, [bool]$UseVariantDirecto
         }
     }
 
-    foreach ($Script in (Get-ChildItem -LiteralPath (Join-Path $Project 'script_modules') -Filter '*.fe' -File)) {
-        foreach ($Extension in @('.fe', '.fbc')) {
-            $Relative = 'modules/' + $Script.BaseName + $Extension
+    if ($Options['compiler']) {
+        foreach ($Module in $Modules) {
+            $Relative = 'modules/' + [IO.Path]::GetFileNameWithoutExtension($Module) + '.fdecl'
             $Source = Join-Path $Build $Relative
+            $Target = @($Targets | Where-Object {
+                $_.type -eq 'custom' -and $_.installed -and @($_.filename).Count -eq 1 -and
+                    (FullPath $_.filename[0]) -eq (FullPath $Source)
+            })
+            if ($Target.Count -ne 1) { throw "Missing or ambiguous declaration target: $Relative" }
             RejectLinks $Source
-            if (-not (Test-Path -LiteralPath $Source -PathType Leaf)) {
-                throw "Missing built script module: $Source. Build it before collecting."
-            }
             $Files += [pscustomobject]@{ Source = $Source; Path = $Relative; Sha256 = (Sha256 $Source) }
+        }
+        foreach ($Script in (Get-ChildItem -LiteralPath (Join-Path $Project 'script_modules') -Filter '*.fe' -File)) {
+            foreach ($Extension in @('.fe', '.fbc')) {
+                $Relative = 'modules/' + $Script.BaseName + $Extension
+                $Source = Join-Path $Build $Relative
+                RejectLinks $Source
+                if (-not (Test-Path -LiteralPath $Source -PathType Leaf)) {
+                    throw "Missing built script module: $Source. Build it before collecting."
+                }
+                $Files += [pscustomobject]@{ Source = $Source; Path = $Relative; Sha256 = (Sha256 $Source) }
+            }
         }
     }
     if ($Options['audio']) {

@@ -1,5 +1,5 @@
-#include <Feather/NativeModule.hpp>
-#include "Render2D.hpp"
+#include <Feather/NativeModule.h>
+#include "Render2D.h"
 
 namespace {
 Feather::Value Create(const Feather::NativeModuleContext& Context) {

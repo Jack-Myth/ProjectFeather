@@ -1,5 +1,5 @@
-#include <Feather/NativeModule.hpp>
-#include "Render2D.hpp"
+#include <Feather/NativeModule.h>
+#include "Render2D.h"
 #include <Feather/Utf8.hpp>
 
 #include <algorithm>

@@ -1,8 +1,8 @@
 #include <algorithm>
 #include <unordered_set>
-#include <Feather/BinaryArchive.hpp>
-#include <Feather/ByteBuffer.hpp>
-#include "Internal.hpp"
+#include <Feather/BinaryArchive.h>
+#include <Feather/ByteBuffer.h>
+#include "Internal.h"
 
 namespace Feather {
 namespace {

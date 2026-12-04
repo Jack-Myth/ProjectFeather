@@ -1,6 +1,6 @@
-#include "Support.hpp"
-#include "ModuleLoader.hpp"
-#include <Feather/Import.hpp>
+#include "Support.h"
+#include "ModuleLoader.h"
+#include <Feather/Import.h>
 
 #include <iostream>
 #include <limits>
@@ -30,23 +30,21 @@ void CheckResult(const Value& Result, const char* Stage, const Vm& Machine) {
 } // namespace
 
 int RunProgram(const CompiledProgram& Program, const std::filesystem::path& EntryPath,
-               ModuleFileKind Kind, std::shared_ptr<VmDebugController> DebugController, std::optional<JitMode> Mode
-#if FEATHER_ENABLE_AOT
-               , std::shared_ptr<const Aot::Bundle> Bundle
-#endif
-               ) {
+               ModuleFileKind Kind, RunOptions Options) {
     if (Program.UsesQuickOperators)
         throw std::runtime_error("quick operators require host-provided __quick_operator_ functions");
     constexpr std::size_t MaxCliScriptObjects = 100'000;
     // constexpr std::size_t MaxCliInstructions = 10'000'000;
     NativeModules Native(std::cin, std::cout);
     Vm Machine(Program.Program, MaxCliScriptObjects);
-    if (Mode) Machine.SetJitMode(*Mode);
-    Machine.SetDebugController(DebugController);
+    if (Options.Mode) Machine.SetJitMode(*Options.Mode);
+#if FEATHER_ENABLE_DEBUGGER
+    Machine.SetDebugController(std::move(Options.Debugger));
+#endif
     auto Loader = std::make_shared<ModuleLoader>(Machine, EntryPath, Kind, Native,
                                                  &Program, MaxCliScriptObjects);
 #if FEATHER_ENABLE_AOT
-    Loader->SetBundle(std::move(Bundle));
+    Loader->SetEntryImage(std::move(Options.EntryImage));
 #endif
     NativeExecutionGuard Guard{*Loader, Native};
     Loader->InstallImport();

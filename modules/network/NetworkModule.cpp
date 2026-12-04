@@ -1,5 +1,5 @@
-#include <Feather/NativeModule.hpp>
-#include "Network.hpp"
+#include <Feather/NativeModule.h>
+#include "Network.h"
 namespace {
 Feather::Value Create(const Feather::NativeModuleContext& Context) {
     Feather::InitNetwork(Context.Machine, {});

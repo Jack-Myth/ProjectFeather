@@ -1,4 +1,4 @@
-#include <Feather/Export.hpp>
+#include <Feather/Export.h>
 #include <cstdint>
 #include <cstring>
 #include <thread>

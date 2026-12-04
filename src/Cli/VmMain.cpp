@@ -1,4 +1,4 @@
-#include "Support.hpp"
+#include "Support.h"
 #include <filesystem>
 #include <iostream>
 
@@ -25,14 +25,14 @@ int main(int ArgCount, char** Arguments) {
         if (ArgCount == 3) Mode = Feather::Cli::ParseJitMode(Arguments[1]);
 #if FEATHER_ENABLE_AOT
         if (ArtifactPath.extension() == ".fnc") {
-            auto Bundle = Feather::Aot::Bundle::Load(ArtifactPath);
-            return Feather::Cli::RunProgram(Bundle->Entry().Program, ArtifactPath, Feather::Cli::ModuleFileKind::Native, {}, Mode, Bundle);
+            auto EntryImage = Feather::Aot::NativeImage::Load(ArtifactPath);
+            return Feather::Cli::RunProgram(EntryImage->Program, ArtifactPath, Feather::Cli::ModuleFileKind::Native, {.Mode = Mode, .EntryImage = EntryImage});
         }
 #endif
         auto Bytes = Feather::Cli::ReadFile(ArtifactPath);
         auto Program = Feather::DeserializeProgram(Bytes);
         return Feather::Cli::RunProgram(Program, ArtifactPath,
-                                        Feather::Cli::ModuleFileKind::Bytecode, {}, Mode);
+                                        Feather::Cli::ModuleFileKind::Bytecode, {.Mode = Mode});
     } catch (const std::exception& Failure) {
         std::cerr << "feathervm: " << Feather::Cli::PathText(ArtifactPath) << ": "
                   << Failure.what() << '\n';

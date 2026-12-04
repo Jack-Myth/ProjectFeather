@@ -1,4 +1,4 @@
-#include "JitEngine.hpp"
+#include "JitEngine.h"
 namespace Feather::Jit {
 const NativeFunction* Engine::Warm(const FunctionRuntime& Runtime, const bool* CollectionPending) {
     if (Runtime.Native || Runtime.CompileAttempted || Mode == JitMode::Off || !Runtime.Rooted)

@@ -1,12 +1,13 @@
+#include <Feather/Config.h>
 #include "../FunctionType.hpp"
-#include "../Value/StringMembers.hpp"
+#include "../Value/StringMembers.h"
 #include <cmath>
 #ifdef FEATHER_ENABLE_FFI
 #include "../ForeignAbi.hpp"
 #endif
-#include <Feather/Compiler.hpp>
+#include <Feather/Compiler.h>
 #include <Feather/Utf8.hpp>
-#include "../FileModulePath.hpp"
+#include <Feather/FileModulePath.hpp>
 
 #include <algorithm>
 #include <bit>

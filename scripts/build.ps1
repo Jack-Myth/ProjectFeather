@@ -36,12 +36,14 @@ build.ps1 [-Debug] [-NoPgo] [-BuildDirectory PATH] [-Jobs N] [-WithoutDebugger]
                    Options override defaults for this invocation.
   -Help            Show help before initializing any tools.
 
+  build_cli=true   Build the CLI distribution alongside libfeather.
+  compiler=true    Build the source compiler and its tools.
   debugger=true    Build the debugger CLI and bundle debugger support.
   network=true     Build the TCP/UDP module.
   audio=true       Build SDL3 WAV and Ogg Opus playback.
   build_tests=true Build the project's tests and fixtures.
   jit=enabled      Build the AsmJit x86-64 JIT.
-  aot=enabled      Build the LLVM compiler DLL and standalone SDK.
+  aot=enabled      Build the .fnc loader and LLVM backend in featherc.
   render2d=enabled Build the SDL3/bgfx renderer.
   ffi=auto         Enable foreign calls on Windows x64.
   type_contracts=auto  Check VM call contracts in Debug.
@@ -81,6 +83,8 @@ $Settings = [ordered]@{
     b_lto = $Release.ToString().ToLowerInvariant()
     b_ndebug = $Release.ToString().ToLowerInvariant()
     b_vscrt = 'md'
+    build_cli = 'true'
+    compiler = 'true'
     debugger = (-not $WithoutDebugger).ToString().ToLowerInvariant()
     ffi = if ($WithoutFfi) { 'disabled' } else { 'auto' }
     jit = 'enabled'
@@ -92,6 +96,7 @@ $Settings = [ordered]@{
     build_tests = (-not $ProjectOnly).ToString().ToLowerInvariant()
 }
 foreach ($Key in $Overrides.Keys) { $Settings[$Key] = $Overrides[$Key] }
+if ($Settings.compiler -eq 'false' -or $Settings.build_cli -eq 'false') { $UsePgo = $false } # The training workloads require source compilation.
 if ($ProjectOnly -and $Settings.build_tests -ne 'false') { throw '-ProjectOnly requires build_tests=false.' }
 if ($UsePgo -and $Settings.b_lto -ne 'true') { throw 'PGO requires b_lto=true. Use -NoPgo to disable it.' }
 $SourceDirectory = (Get-Item -LiteralPath $PSScriptRoot).Parent.FullName
@@ -188,7 +193,7 @@ function Build-WithPgo {
 }
 
 if ($UsePgo) { Build-WithPgo } else { Invoke-Checked meson $CompileArguments }
-if (-not $SkipTests -and $Settings.build_tests -eq 'true') {
+if (-not $SkipTests -and $Settings.build_cli -eq 'true' -and $Settings.build_tests -eq 'true') {
     Write-Host 'Testing build'
     $TestArguments = @('test', '-C', $Build, '--no-rebuild', '--print-errorlogs')
     if ($Jobs -gt 0) { $TestArguments += @('--num-processes', $Jobs.ToString()) }

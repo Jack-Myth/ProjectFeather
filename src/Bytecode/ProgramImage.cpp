@@ -1,5 +1,5 @@
-#include "Instruction.hpp"
-#include <Feather/Compiler.hpp>
+#include "Instruction.h"
+#include <Feather/Program.h>
 #include <Feather/Utf8.hpp>
 
 #include <algorithm>

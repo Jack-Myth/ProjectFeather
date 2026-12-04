@@ -1,7 +1,7 @@
 #pragma once
-#include "../src/Vm/Internal.hpp"
-#include <Feather/ByteBuffer.hpp>
-#include "../src/Codegen/Analysis.hpp"
+#include "../src/Vm/Internal.h"
+#include <Feather/ByteBuffer.h>
+#include "../src/Codegen/Analysis.h"
 #include <cmath>
 
 namespace Feather {
@@ -724,6 +724,7 @@ void TestNativeFrames(Vm& Machine, Vm& Reference, WithProbe Observe) {
 
     auto Error = Value::String("framed");
     Require(Run(Machine, "FrameCatch", {Error}).AsString() == "framed", "native caller catch");
+#if FEATHER_ENABLE_DEBUGGER
     struct ErrorTrace final : VmDebugController {
         FrameTrace Frames;
         void OnSafePoint(const VmDebugContext&) override {}
@@ -745,6 +746,8 @@ void TestNativeFrames(Vm& Machine, Vm& Reference, WithProbe Observe) {
                 Reference.GetErrorLocation(Expected).value().ByteOffset, "uncaught framed throw location");
     });
     Require(Trace->Frames.size() == 3 && Trace->Frames == NativeFrameProbe::Fault, "uncaught framed stack trace");
+#endif
+
     for (unsigned N = 0; N < 2; ++N) {
         Require(Run(Machine, "FrameField", {}).AsNumber() == 10, "callable field and discarded result");
         Require(Run(Machine, "FramePropertyCall", {Value::Number(7)}).AsNumber() == 15,

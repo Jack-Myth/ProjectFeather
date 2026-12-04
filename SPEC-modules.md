@@ -124,7 +124,7 @@ Native 根对象建议实现 `GetObjectType() == ObjectType::Host`、只读 `Get
 
 ### 动态库入口
 
-文件名只解决定位，还需要统一的入口。每个库导出固定符号 `FeatherNativeModuleV2`，其开发期接口见 `include/Feather/NativeModule.hpp`：
+文件名只解决定位，还需要统一的入口。每个库导出固定符号 `FeatherNativeModuleV2`，其开发期接口见 `include/Feather/NativeModule.h`：
 
 ```cpp
 struct NativeModuleContext {
@@ -143,11 +143,11 @@ extern "C" const NativeModuleDescriptor* FeatherNativeModuleV2();
 
 宿主打开文件后先查找该符号，核对非零 GUID、声明名与请求的裸名相同，再注册导出并执行可选的初始化；同一宿主已装入的另一个模块若使用相同 GUID，也会被拒绝。GUID 是模块作者维护的稳定身份，同一模块的各个 `NativeObjectType` 都使用它，类型身份由 GUID 与类型名共同组成；模块改名或文件换路径不应顺便更换 GUID。`stdio` 从上下文取得输入/输出流；缺失服务时返回明确错误。描述符通过校验后，宿主在调用 `Create` 前保留库句柄，因为创建过程可能已向 VM 注册类型或回调。只有成功返回的 Host 对象才会进入名称缓存。额外的宿主服务以后扩展上下文版本，模块不得自行假定所有宿主都允许文件 IO。
 
-Native 模块和宿主通过 Meson 的静态 runtime 构建，需使用同一工具链、C++ 运行时和 Feather 头文件。`extern "C"` 只固定导出符号名。入口样例见 [StdIoModule.cpp](modules/stdio/StdIoModule.cpp)，模块构建定义见 [modules/meson.build](modules/meson.build)。
+Native 模块和宿主链接同一配置的 libfeather，并使用匹配的工具链、C++ 运行时和安装头文件。动态链接时，两者共用同一个运行时库。`extern "C"` 只固定导出符号名。入口样例见 [StdIoModule.cpp](modules/stdio/StdIoModule.cpp)，模块构建定义见 [modules/meson.build](modules/meson.build)。
 
 Windows 构建与发行包把 SDL3 动态库放在 `modules/`，供同目录的 `audio.felib.dll` 和 `render2d.felib.dll` 共用。
 
-各 Native 模块的实现和私有头文件放在 `modules/<模块名>/`。宿主通过通用加载接口传入服务，`stdio` 的流实现位于 `modules/stdio/StdIo.hpp`。固定长度的缓冲区属于运行时，模块通过 `<Feather/ByteBuffer.hpp>` 使用它。网络收发、字节码和 VM 间消息都可以独立于 `stdio` 使用缓冲区。
+各 Native 模块的实现和私有头文件放在 `modules/<模块名>/`。宿主通过通用加载接口传入服务，`stdio` 的流实现位于 `modules/stdio/StdIo.h`。固定长度的缓冲区属于运行时，模块通过 `<Feather/ByteBuffer.h>` 使用它。网络收发、字节码和 VM 间消息都可以独立于 `stdio` 使用缓冲区。
 
 ### 原生类及其声明
 

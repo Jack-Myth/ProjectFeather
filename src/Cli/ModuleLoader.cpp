@@ -1,7 +1,7 @@
-#include "ModuleLoader.hpp"
-#include "../FileModulePath.hpp"
+#include "ModuleLoader.h"
+#include <Feather/FileModulePath.hpp>
 
-#include <Feather/Import.hpp>
+#include <Feather/Import.h>
 
 #include <algorithm>
 #include <stdexcept>
@@ -12,16 +12,8 @@ namespace {
 const char* ExtensionFor(ModuleFileKind Kind) {
 #if FEATHER_ENABLE_AOT
     if (Kind == ModuleFileKind::Native) return ".fnc";
-    if (Kind == ModuleFileKind::Bundled) return ".fe";
 #endif
     return Kind == ModuleFileKind::Source ? ".fe" : ".fbc";
-}
-
-std::filesystem::path ModulePath(const std::filesystem::path& Path, [[maybe_unused]] ModuleFileKind Kind) {
-#if FEATHER_ENABLE_AOT
-    if (Kind == ModuleFileKind::Bundled) return Path.lexically_normal();
-#endif
-    return std::filesystem::canonical(Path);
 }
 
 bool BareName(std::string_view Name) {
@@ -39,16 +31,16 @@ bool BareName(std::string_view Name) {
 ModuleLoader::ModuleLoader(Vm& Machine, const std::filesystem::path& EntryPath,
                            ModuleFileKind Kind, NativeModules& Native,
                            const CompiledProgram* EntryProgram, std::size_t ObjectLimit)
-    : Machine(Machine), RootPath(ModulePath(EntryPath, Kind)),
+    : Machine(Machine), RootPath(std::filesystem::canonical(EntryPath)),
       RootDirectory(RootPath.parent_path()), Kind(Kind), Native(Native),
       EntryProgram(EntryProgram), ObjectLimit(ObjectLimit), WorkerJitMode(Machine.GetJitMode()) {
     Machine.SetModulePaths({PathText(DefaultModulePath())});
 }
 
 #if FEATHER_ENABLE_AOT
-void ModuleLoader::SetBundle(std::shared_ptr<const Aot::Bundle> Input) {
-    Bundle = std::move(Input);
-    if (Bundle) Bundle->Entry().Bind(Machine);
+void ModuleLoader::SetEntryImage(std::shared_ptr<const Aot::NativeImage> Input) {
+    EntryImage = std::move(Input);
+    if (EntryImage) EntryImage->Bind(Machine);
 }
 #endif
 
@@ -61,7 +53,7 @@ void ModuleLoader::RunWorker(std::vector<std::string> Paths, NativeModuleGuid Ow
     auto Loader = std::make_shared<ModuleLoader>(WorkerVm, RootPath, Kind, WorkerNative,
                                                  EntryProgram, ObjectLimit);
 #if FEATHER_ENABLE_AOT
-    Loader->SetBundle(Bundle);
+    Loader->SetEntryImage(EntryImage);
 #endif
     NativeExecutionGuard Guard{*Loader, WorkerNative};
     Loader->WorkerOwner = Owner;
@@ -149,10 +141,9 @@ Value ModuleLoader::Resolve(std::string_view Caller, std::string_view Specifier)
     auto CallerKind = Kind;
 #if FEATHER_ENABLE_AOT
     // Mixed projects resolve extensionless imports relative to the calling image.
-    if (!Caller.empty() || Kind == ModuleFileKind::Bundled) {
-        auto Name = Caller.empty() ? std::string_view(Bundle->EntryPath) : Caller;
-        CallerKind = Name.ends_with(".fnc") ? ModuleFileKind::Native :
-                     Name.ends_with(".fbc") ? ModuleFileKind::Bytecode : ModuleFileKind::Source;
+    if (!Caller.empty()) {
+        CallerKind = Caller.ends_with(".fnc") ? ModuleFileKind::Native :
+                     Caller.ends_with(".fbc") ? ModuleFileKind::Bytecode : ModuleFileKind::Source;
     }
 #endif
     if (!Specifier.starts_with("./") && !Specifier.starts_with("../")) {
@@ -161,13 +152,6 @@ Value ModuleLoader::Resolve(std::string_view Caller, std::string_view Specifier)
         for (const auto& Directory : Machine.GetModulePaths()) Paths.push_back(FileModulePath::FromUtf8(Directory));
         if (auto Result = Native.Resolve(Machine, Specifier, Paths, this)) return *Result;
         auto Extension = ExtensionFor(CallerKind);
-#if FEATHER_ENABLE_AOT
-        if (Kind == ModuleFileKind::Bundled) {
-            auto Found = Bundle->NamedModules.find(std::string(Specifier));
-            if (Found != Bundle->NamedModules.end()) return LoadFile(FileModulePath::FromUtf8(Found->second));
-            return Value::Error("module not found: " + std::string(Specifier));
-        }
-#endif
         for (const auto& Directory : Paths) {
             auto Candidate = Directory / (std::string(Specifier) + Extension);
             if (std::filesystem::is_regular_file(Candidate)) return LoadFile(Candidate);
@@ -191,7 +175,7 @@ Value ModuleLoader::Resolve(std::string_view Caller, std::string_view Specifier)
 #endif
     else if (Relative.extension() != Extension
 #if FEATHER_ENABLE_AOT
-             && Relative.extension() != ".fnc" && !(Kind == ModuleFileKind::Bundled && Relative.extension() == ".fbc")
+             && Relative.extension() != ".fnc"
 #endif
     )
         throw std::invalid_argument("file import has the wrong extension for this runner");
@@ -205,7 +189,7 @@ Value ModuleLoader::Resolve(std::string_view Caller, std::string_view Specifier)
     }
     auto Candidate = CallerPath.parent_path() / Relative;
 #if FEATHER_ENABLE_AOT
-    if (Kind != ModuleFileKind::Bundled && !std::filesystem::is_regular_file(Candidate)) {
+    if (!std::filesystem::is_regular_file(Candidate)) {
         auto Alternative = Candidate;
         Alternative.replace_extension(CallerKind == ModuleFileKind::Native ? ".fbc" : ".fnc");
         if (std::filesystem::is_regular_file(Alternative)) Candidate = Alternative;
@@ -215,24 +199,10 @@ Value ModuleLoader::Resolve(std::string_view Caller, std::string_view Specifier)
 }
 
 Value ModuleLoader::LoadFile(const std::filesystem::path& Candidate, bool Initialize) {
-    auto Path = ModulePath(Candidate, Kind);
+    auto Path = std::filesystem::canonical(Candidate);
     auto Id = FileModulePath::Id(RootDirectory, Path);
 #if FEATHER_ENABLE_AOT
-    const Aot::NativeImage* Image = nullptr;
-    std::shared_ptr<Aot::Bundle> NativeFile;
-    if (Kind == ModuleFileKind::Bundled) {
-        if (!Bundle->Images.contains(Id)) {
-            Path.replace_extension(Path.extension() == ".fe" ? ".fbc" : ".fe");
-            Id = FileModulePath::Id(RootDirectory, Path);
-        }
-        if (!Bundle->Images.contains(Id)) {
-            Path.replace_extension(".fnc");
-            Id = FileModulePath::Id(RootDirectory, Path);
-        }
-        auto Found = Bundle->Images.find(Id);
-        if (Found == Bundle->Images.end()) throw std::runtime_error("script missing from executable: " + Id);
-        Image = &Found->second;
-    }
+    std::shared_ptr<const Aot::NativeImage> Image;
 #endif
     if (Path == RootPath)
         throw std::invalid_argument("entry file cannot import itself as a module");
@@ -245,12 +215,10 @@ Value ModuleLoader::LoadFile(const std::filesystem::path& Candidate, bool Initia
     CompiledProgram Program;
     try {
 #if FEATHER_ENABLE_AOT
-        if (!Image && Path.extension() == ".fnc") {
-            NativeFile = Aot::Bundle::Load(Path);
-            Image = &NativeFile->Entry();
-        }
-        if (Image) Program = Image->Program;
-        else
+        if (Path.extension() == ".fnc") {
+            Image = Aot::NativeImage::Load(Path);
+            Program = Image->Program;
+        } else
 #endif
 #ifdef FEATHER_CLI_SOURCE_LOADER
         Program = Path.extension() == ".fe" ? LoadSourceProgram(Path) :

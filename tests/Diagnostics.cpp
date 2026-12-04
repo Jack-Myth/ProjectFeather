@@ -1,4 +1,4 @@
-#include <Feather/Compiler.hpp>
+#include <Feather/Compiler.h>
 
 #include <iostream>
 #include <memory>
@@ -22,6 +22,7 @@ private:
     Value Result;
 };
 
+#if FEATHER_ENABLE_DEBUGGER
 class EditErrorLocal final : public VmDebugController {
 public:
     void OnSafePoint(const VmDebugContext&) override {}
@@ -32,7 +33,7 @@ public:
     }
     bool Edited = false;
 };
-
+#endif
 class ThrowCall final : public NativeObject {
 public:
     ObjectType GetObjectType() const override { return ObjectType::Host; }
@@ -79,11 +80,13 @@ int main() {
               Origin->Line == 2 && Origin->Column == 12,
               "cross-function Error lost its operator location");
 
+#if FEATHER_ENABLE_DEBUGGER
         auto Editor = std::make_shared<EditErrorLocal>();
         Machine.SetDebugController(Editor);
         Check(Machine.Run(Source.Functions.at("main")).IsError() && Editor->Edited,
               "editing the debugger local changed the pending exception");
         Machine.SetDebugController({});
+#endif
 
         auto Loaded = DeserializeProgram(SerializeProgram(Source));
         Vm LoadedMachine(Loaded.Program);

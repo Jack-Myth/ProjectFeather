@@ -1,7 +1,7 @@
-#include <Feather/Compiler.hpp>
-#include <Feather/Import.hpp>
+#include <Feather/Compiler.h>
+#include <Feather/Import.h>
 #if FEATHER_ENABLE_AOT
-#include "../src/Aot/FncLoader.hpp"
+#include <Feather/Aot.h>
 #endif
 
 #include <algorithm>
@@ -123,10 +123,10 @@ int main(int ArgCount, char** Arguments) {
             }
         )");
 #if FEATHER_ENABLE_AOT
-        std::shared_ptr<Aot::Bundle> Native;
+        std::shared_ptr<const Aot::NativeImage> Native;
         if (ArgCount == 3 && std::string_view(Arguments[1]) == "--aot") {
-            Native = Aot::Bundle::Load(Arguments[2]);
-            Program = Native->Entry().Program;
+            Native = Aot::NativeImage::Load(Arguments[2]);
+            Program = Native->Program;
         }
 #endif
         Vm Machine(Program.Program);
@@ -136,13 +136,13 @@ int main(int ArgCount, char** Arguments) {
 #if FEATHER_ENABLE_AOT
         else if (Native) {
             Machine.SetJitMode(JitMode::Off);
-            Native->Entry().Bind(Machine);
+            Native->Bind(Machine);
         }
 #endif
         else if (ArgCount != 1) throw std::invalid_argument("usage: runtime-bench [--jit=off|auto|eager]");
         Program.LoadInto(Machine, "child");
 #if FEATHER_ENABLE_AOT
-        if (Native) Native->Entry().Bind(Machine, "child");
+        if (Native) Native->Bind(Machine, "child");
 #endif
         RegisterModuleImport(Machine, [&](std::string_view, std::string_view) { return Machine.GetModuleNamespace("child"); });
         if (Program.InitializeModule(Machine, "child").IsError() || Program.Initialize(Machine).IsError())

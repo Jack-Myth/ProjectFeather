@@ -1,7 +1,7 @@
-#include <Feather/Dap.hpp>
+#include <Feather/Dap.h>
 
-#include "../Protocol/Json.hpp"
-#include "../FileModulePath.hpp"
+#include <Feather/Protocol/Json.h>
+#include <Feather/FileModulePath.hpp>
 
 #include <algorithm>
 #include <cctype>
@@ -206,9 +206,9 @@ struct DapAdapter::Impl final {
                 {"supportsConfigurationDoneRequest", Json(true)},
                 {"exceptionBreakpointFilters", Json(std::move(ExceptionFilters))},
                 {"supportsTerminateRequest", Json(false)},
-                {"supportsEvaluateForHovers", Json(true)},
-                {"supportsConditionalBreakpoints", Json(true)},
-                {"supportsSetVariable", Json(true)}}));
+                {"supportsEvaluateForHovers", Json(bool(FEATHER_ENABLE_COMPILER))},
+                {"supportsConditionalBreakpoints", Json(bool(FEATHER_ENABLE_COMPILER))},
+                {"supportsSetVariable", Json(bool(FEATHER_ENABLE_COMPILER))}}));
             return;
         }
         if (Command == "attach" || Command == "launch") {

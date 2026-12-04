@@ -1,5 +1,5 @@
-#include <Feather/Compiler.hpp>
-#include "../src/Vm/Internal.hpp"
+#include <Feather/Compiler.h>
+#include "../src/Vm/Internal.h"
 #include "../src/Vm/LocalReference.hpp"
 #include <algorithm>
 #include <cmath>

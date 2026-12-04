@@ -1,6 +1,6 @@
-#include <Feather/Compiler.hpp>
-#include <Feather/Import.hpp>
-#include "../modules/stdio/StdIo.hpp"
+#include <Feather/Compiler.h>
+#include <Feather/Import.h>
+#include "../modules/stdio/StdIo.h"
 
 #include <filesystem>
 #include <fstream>

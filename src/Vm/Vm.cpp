@@ -1,23 +1,24 @@
+#include <Feather/Config.h>
 #ifdef FEATHER_ENABLE_FFI
-#include "../ForeignRuntime.hpp"
+#include "../ForeignRuntime.h"
 #include "../ForeignAbi.hpp"
 #endif
-#include <Feather/NativeClass.hpp>
-#include <Feather/ByteBuffer.hpp>
-#include <Feather/Runtime.hpp>
+#include <Feather/NativeClass.h>
+#include <Feather/ByteBuffer.h>
+#include <Feather/Runtime.h>
 #include <Feather/Utf8.hpp>
-#include "Internal.hpp"
-#include "../Codegen/RuntimeAbi.hpp"
+#include "Internal.h"
+#include "../Codegen/RuntimeAbi.h"
 #if FEATHER_ENABLE_CODEGEN
-#include "../Codegen/RuntimeBridge.hpp"
-#include "../Codegen/Analysis.hpp"
+#include "../Codegen/RuntimeBridge.h"
+#include "../Codegen/Analysis.h"
 #endif
 #if FEATHER_ENABLE_JIT
-#include "../Jit/JitEngine.hpp"
+#include "../Jit/JitEngine.h"
 #endif
 #include "LocalReference.hpp"
-#include "../Bytecode/Instruction.hpp"
-#include "../Value/StringMembers.hpp"
+#include "../Bytecode/Instruction.h"
+#include "../Value/StringMembers.h"
 
 #include <algorithm>
 #include <bit>
@@ -832,6 +833,7 @@ size_t Vm::GetJitCompiledFunctionCount() const {
 #endif
 }
 
+#if FEATHER_ENABLE_DEBUGGER
 void Vm::SetDebugController(std::shared_ptr<VmDebugController> Input) {
     if (ActiveRuns != 0 || ActiveNativeCalls != 0)
         throw std::logic_error("debug controller can only be replaced while the VM is idle");
@@ -970,6 +972,7 @@ Value VmDebugContext::SetProperty(const Value& Target, const Value& Key, Value I
     }
     return Result;
 }
+#endif
 
 Vm::Vm(std::shared_ptr<Module> Input, std::size_t MaxScriptObjects,
        std::size_t MaxInstructionsPerInvocation)
@@ -1354,6 +1357,7 @@ void Vm::SetModulePaths(std::vector<std::string> Paths) {
     static_cast<VmModule*>(BuiltinVmModule.AsNativeObject())->Paths = std::move(Paths);
 }
 
+#if FEATHER_ENABLE_DEBUGGER
 Value Vm::EvaluateDebugExpression(ExecutionState& PausedExecution, std::size_t FrameId,
                                   const std::shared_ptr<Module>& EvaluationProgram,
                                   std::uint32_t FunctionConstant,
@@ -1395,6 +1399,7 @@ Value Vm::EvaluateDebugExpression(ExecutionState& PausedExecution, std::size_t F
     }
     return Result;
 }
+#endif
 
 Value Vm::InitializeModule(std::string_view Id, std::uint32_t Initializer) {
     auto Found = LoadedModules.find(std::string(Id));
@@ -1688,7 +1693,9 @@ FEATHER_NOINLINE void Vm::Dispatch::Raise(VmValue Error, DebugErrorOrigin Origin
             }
         }
     }
+#if FEATHER_ENABLE_DEBUGGER
     Machine.ReachDebugError(Execution, Machine.ExportValue(Error), Origin, SitePc());
+#endif
     throw ScriptFault{Error};
 }
 
@@ -2149,10 +2156,12 @@ FEATHER_NOINLINE void Vm::Dispatch::Observe(bool UnlimitedBudget) {
             throw std::runtime_error("VM instruction budget exceeded");
         --Machine.InstructionsRemaining;
     }
+#if FEATHER_ENABLE_DEBUGGER
     if (Machine.DebugController && Machine.DebugCallbackSuppression == 0) {
         Current->SavedIp = Fetched + 1;
         Machine.ReachDebugSafePoint(Execution);
     }
+#endif
 }
 
 FEATHER_NOINLINE void Vm::Dispatch::ReturnSlow(Frame& Finished, VmValue Result) {
@@ -2169,7 +2178,9 @@ FEATHER_NOINLINE Value Vm::Dispatch::FinishRun(Frame& Finished, VmValue Result, 
         Machine.FaultLocation.reset();
         Machine.FaultException = {};
         Machine.FaultObject = nullptr;
+#if FEATHER_ENABLE_DEBUGGER
         Machine.NotifyDebugExecutionFinished(false);
+#endif
     }
     return Machine.ExportValue(Result);
 }
@@ -2376,7 +2387,11 @@ Value Vm::Dispatch::Run(bool OuterRun, FeatherStepResult* Step) {
     bool ResumeCold = false;
 #endif
     const bool UnlimitedBudget = Machine.InstructionsRemaining == std::numeric_limits<std::size_t>::max();
+#if FEATHER_ENABLE_DEBUGGER
     const bool ObserveDispatch = !UnlimitedBudget || (Machine.DebugController && Machine.DebugCallbackSuppression == 0);
+#else
+    const bool ObserveDispatch = !UnlimitedBudget;
+#endif
     // A budget or debugger observes every instruction. Otherwise poll the VM's live collection flag directly.
     const bool& Poll = ObserveDispatch ? ObserveDispatch : Machine.CollectionPending;
 ResumeFrame:
@@ -2686,11 +2701,11 @@ Value Vm::Execute(ExecutionState& Execution) {
         for (;;) {
             try {
 #if FEATHER_ENABLE_AOT
-                if (Lifetime->HasAot && !DebugController && InstructionsRemaining == std::numeric_limits<size_t>::max())
+                if (Lifetime->HasAot && !HasDebugger() && InstructionsRemaining == std::numeric_limits<size_t>::max())
                     return D.Run<false, true>(OuterRun);
 #endif
 #if FEATHER_ENABLE_JIT
-                if (!DebugController && InstructionsRemaining == std::numeric_limits<size_t>::max() &&
+                if (!HasDebugger() && InstructionsRemaining == std::numeric_limits<size_t>::max() &&
                     Lifetime->Jit.Mode != JitMode::Off)
                     return D.Run<false, true>(OuterRun);
 #endif
@@ -2718,7 +2733,9 @@ Value Vm::Execute(ExecutionState& Execution) {
                     Frames.Pop();
                 }
                 if (!Handled) {
+#if FEATHER_ENABLE_DEBUGGER
                     if (OuterRun) NotifyDebugExecutionFinished(true);
+#endif
                     return ExportValue(Fault.Error);
                 }
             }
@@ -2731,7 +2748,9 @@ Value Vm::Execute(ExecutionState& Execution) {
         }
         FaultObject = &Fault;
         FaultException = std::move(Thrown);
+#if FEATHER_ENABLE_DEBUGGER
         if (ActiveRuns == 1) NotifyDebugExecutionFinished(true);
+#endif
         throw;
     } catch (...) {
         D.PublishFaultPc();
@@ -2741,11 +2760,14 @@ Value Vm::Execute(ExecutionState& Execution) {
         }
         FaultObject = nullptr;
         FaultException = std::move(Thrown);
+#if FEATHER_ENABLE_DEBUGGER
         if (ActiveRuns == 1) NotifyDebugExecutionFinished(true);
+#endif
         throw;
     }
 }
 
+#if FEATHER_ENABLE_DEBUGGER
 void Vm::ReachDebugSafePoint(ExecutionState& Execution) {
     auto Controller = DebugController;
     ActiveRunGuard Guard(DebugCallbackSuppression);
@@ -2781,4 +2803,6 @@ void Vm::NotifyDebugExecutionFinished(bool Faulted) {
         if (DebugController == Controller) DebugController.reset();
     }
 }
+#endif
+
 } // namespace Feather

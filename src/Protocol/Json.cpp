@@ -1,7 +1,7 @@
-#include "Json.hpp"
+#include <Feather/Protocol/Json.h>
 #include <Feather/Utf8.hpp>
 
-#include <Feather/Runtime.hpp>
+#include <Feather/Runtime.h>
 
 #include <charconv>
 #include <cmath>

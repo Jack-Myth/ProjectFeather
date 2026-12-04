@@ -154,7 +154,7 @@ C++ 宿主通过 `Value::FromObject(std::shared_ptr<NativeObject>)` 传入原生
 
 ### 3.1 指令和控制流
 
-公开操作码在 [Runtime.hpp](include/Feather/Runtime.hpp) 中顺序定义，各操作数的格式、用途与允许的标志见 [指令描述表](src/Bytecode/Instruction.hpp)。算术、比较和成员读取从源寄存器取值，成功后写入目的寄存器。成员赋值返回 setter 的实际结果。普通跳转使用 32 位有符号位移，融合比较分支使用 16 位有符号位移，均相对于下一条指令。远距离条件边使用反向条件跳过一条长跳转。
+公开操作码在 [Runtime.h](include/Feather/Runtime.h) 中顺序定义，各操作数的格式、用途与允许的标志见 [指令描述表](src/Bytecode/Instruction.h)。算术、比较和成员读取从源寄存器取值，成功后写入目的寄存器。成员赋值返回 setter 的实际结果。普通跳转使用 32 位有符号位移，融合比较分支使用 16 位有符号位移，均相对于下一条指令。远距离条件边使用反向条件跳过一条长跳转。
 
 编译器在函数内预先分配局部槽，按词法范围绑定名称，在局部槽之后分配临时寄存器。接收者、键和实参按源码顺序求值。点调用先执行 ResolveMethod，再计算显式实参。Clear 将指定的临时寄存器区间释放为 null。空返回使用无操作数的 ReturnNull，直接返回 null。
 
@@ -187,7 +187,7 @@ C++ 宿主通过 `Value::FromObject(std::shared_ptr<NativeObject>)` 传入原生
       编译期按词法作用域解析，内层可遮蔽。离开作用域后槽位不复用。
 - 顶层 `var` 和未解析为局部的名称使用当前函数所属模块的字符串键全局表；顶层声明函数
       在初始化函数中先绑定到该模块全局，再执行顶层语句。编译结果由模块、初始化函数、
-      函数名到常量索引的映射及显式导出名组成，见 `Compiler.hpp` 与 [SPEC-modules.md](SPEC-modules.md#文件模块)。
+      函数名到常量索引的映射及显式导出名组成，见 `Feather/Program.h` 与 [SPEC-modules.md](SPEC-modules.md#文件模块)。
 
 ---
 

@@ -1,8 +1,7 @@
-#include "Linker.hpp"
-#include "AotConfig.hpp"
-#include "Format.hpp"
-#include "../FileModulePath.hpp"
-#include "../Cli/Support.hpp"
+#include "Linker.h"
+#include "AotConfig.h"
+#include "Format.h"
+#include <Feather/FileModulePath.hpp>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/LegacyPassManager.h>
 #include <llvm/IR/Module.h>
@@ -14,7 +13,7 @@
 #include <llvm/Support/Program.h>
 
 namespace Feather::Aot {
-ObjectTarget ConfigureTarget(llvm::Module& M, bool Standalone) {
+ObjectTarget ConfigureTarget(llvm::Module& M) {
     llvm::InitializeNativeTarget();
     llvm::InitializeNativeTargetAsmPrinter();
     llvm::Triple Triple(llvm::sys::getDefaultTargetTriple());
@@ -26,7 +25,7 @@ ObjectTarget ConfigureTarget(llvm::Module& M, bool Standalone) {
     if (!Machine) throw std::runtime_error("cannot create LLVM target machine");
     M.setTargetTriple(Triple);
     M.setDataLayout(Machine->createDataLayout());
-    if (!Standalone && Triple.isOSWindows()) {
+    if (Triple.isOSWindows()) {
         // MSVC's COFF backend references this marker for floating-point operations.
         auto I32 = llvm::Type::getInt32Ty(M.getContext());
         new llvm::GlobalVariable(M, I32, true, llvm::GlobalValue::ExternalLinkage,
@@ -47,53 +46,29 @@ void WriteObject(llvm::Module& M, llvm::TargetMachine& Machine, const std::files
     if (Output.has_error()) throw std::system_error(Output.error());
 }
 
-void Link(const std::filesystem::path& Object, const std::filesystem::path& Output, bool Standalone) {
+void Link(const std::filesystem::path& Object, const std::filesystem::path& Output) {
     std::vector<std::string> Args;
 #ifdef _WIN32
     auto Linker = std::filesystem::path(FEATHER_LLD_PATH);
-    if (Standalone && FEATHER_MSVC_LTCG) {
-        auto Found = llvm::sys::findProgramByName("link.exe");
-        if (!Found) throw std::runtime_error("MSVC LTCG archives require link.exe");
-        Linker = *Found;
-    } else if (!std::filesystem::is_regular_file(Linker)) {
+    if (!std::filesystem::is_regular_file(Linker)) {
         auto Found = llvm::sys::findProgramByName("lld-link");
         if (!Found) Found = llvm::sys::findProgramByName("link.exe");
         if (!Found) throw std::runtime_error("cannot locate lld-link or MSVC link.exe");
         Linker = *Found;
     }
-    Args = {Cli::PathText(Linker), "/nologo", "/machine:x64", "/incremental:no",
-        "/opt:ref", "/out:" + Cli::PathText(Output), Cli::PathText(Object)};
-    if (Standalone) {
-        if (FEATHER_MSVC_LTCG) Args.push_back("/ltcg:nostatus");
-        const auto Sdk = Cli::DefaultModulePath().parent_path() / FEATHER_SDK_NAME;
-        Args.insert(Args.end(), {Cli::PathText(Sdk), "/subsystem:console", "kernel32.lib", "user32.lib",
-            "advapi32.lib", "shell32.lib", "ole32.lib", "uuid.lib", "ws2_32.lib"});
-    } else {
-        Args.insert(Args.end(), {"/dll", "/noentry", "/nodefaultlib", "/export:FeatherAotQueryModule"});
-    }
+    Args = {FileModulePath::ToUtf8(Linker), "/nologo", "/machine:x64", "/incremental:no",
+        "/opt:ref", "/out:" + FileModulePath::ToUtf8(Output), FileModulePath::ToUtf8(Object)};
+    Args.insert(Args.end(), {"/dll", "/noentry", "/nodefaultlib", "/export:FeatherAotQueryModule"});
 #else
-    if (Standalone) {
-        auto Found = llvm::sys::findProgramByName("c++");
-        if (!Found) Found = llvm::sys::findProgramByName("g++");
-        if (!Found) Found = llvm::sys::findProgramByName("clang++");
-        if (!Found) throw std::runtime_error("cannot locate C++ linker driver");
-        const auto Sdk = Cli::DefaultModulePath().parent_path() / FEATHER_SDK_NAME;
-        Args = {*Found, "-Wl,--gc-sections", "-o", Cli::PathText(Output), Cli::PathText(Object), Cli::PathText(Sdk)};
-#ifdef FEATHER_ENABLE_FFI
-        Args.push_back("-lffi");
-#endif
-        Args.insert(Args.end(), {"-ldl", "-lpthread"});
-    } else {
-        auto Linker = std::filesystem::path(FEATHER_LLD_PATH);
-        if (!std::filesystem::is_regular_file(Linker)) {
-            auto Found = llvm::sys::findProgramByName("ld.lld");
-            if (!Found) Found = llvm::sys::findProgramByName("ld");
-            if (!Found) throw std::runtime_error("cannot locate ld.lld or ld");
-            Linker = *Found;
-        }
-        Args = {Cli::PathText(Linker), "-shared", "--gc-sections", "--no-undefined",
-            "-o", Cli::PathText(Output), Cli::PathText(Object)};
+    auto Linker = std::filesystem::path(FEATHER_LLD_PATH);
+    if (!std::filesystem::is_regular_file(Linker)) {
+        auto Found = llvm::sys::findProgramByName("ld.lld");
+        if (!Found) Found = llvm::sys::findProgramByName("ld");
+        if (!Found) throw std::runtime_error("cannot locate ld.lld or ld");
+        Linker = *Found;
     }
+    Args = {FileModulePath::ToUtf8(Linker), "-shared", "--gc-sections", "--no-undefined",
+        "-o", FileModulePath::ToUtf8(Output), FileModulePath::ToUtf8(Object)};
 #endif
     std::vector<llvm::StringRef> Refs(Args.begin(), Args.end());
     std::string Error;

@@ -1,11 +1,9 @@
+#include <Feather/Config.h>
 #ifdef FEATHER_ENABLE_FFI
-#include "../ForeignRuntime.hpp"
+#include <Feather/Ffi.h>
 #endif
-#include "NativeModules.hpp"
-#include "Support.hpp"
-#ifdef FEATHER_STANDALONE_HOST
-#include "../../modules/stdio/StdIo.hpp"
-#endif
+#include "NativeModules.h"
+#include "Support.h"
 
 #include <stdexcept>
 
@@ -101,10 +99,6 @@ std::optional<Value> NativeModules::Resolve(
     Vm& Machine, std::string_view Name, const std::vector<std::filesystem::path>& Paths,
     NativeModuleHost* Host) {
     if (auto Found = ByName.find(std::string(Name)); Found != ByName.end()) return Found->second;
-#ifdef FEATHER_STANDALONE_HOST
-    if (Name == "stdio")
-        return ByName.emplace("stdio", StdIoLibrary(Machine, Input, Output).GetModule()).first->second;
-#endif
     if (Name == "ffi") {
 #ifdef FEATHER_ENABLE_FFI
         return ByName.emplace("ffi", Foreign::Utilities(Machine)).first->second;

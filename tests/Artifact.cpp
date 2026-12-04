@@ -1,4 +1,4 @@
-#include <Feather/Compiler.hpp>
+#include <Feather/Compiler.h>
 
 #include <cmath>
 #include <iostream>

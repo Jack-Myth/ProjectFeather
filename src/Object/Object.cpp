@@ -1,5 +1,5 @@
-#include <Feather/Runtime.hpp>
-#include "../Vm/Internal.hpp"
+#include <Feather/Runtime.h>
+#include "../Vm/Internal.h"
 #include <Feather/Utf8.hpp>
 
 #include <algorithm>

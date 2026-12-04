@@ -1,5 +1,5 @@
-#include <Feather/Compiler.hpp>
-#include "../modules/stdio/StdIo.hpp"
+#include <Feather/Compiler.h>
+#include "../modules/stdio/StdIo.h"
 
 #include <cmath>
 #include <filesystem>

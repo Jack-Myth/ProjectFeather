@@ -1,5 +1,5 @@
-#include <Feather/Compiler.hpp>
-#include <Feather/ByteBuffer.hpp>
+#include <Feather/Compiler.h>
+#include <Feather/ByteBuffer.h>
 #include "../src/Vm/VmValue.hpp"
 
 #include <chrono>

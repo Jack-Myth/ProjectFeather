@@ -1,16 +1,16 @@
 #include "../FunctionType.hpp"
-#include "../Vm/Internal.hpp"
+#include "../Vm/Internal.h"
 #ifdef FEATHER_ENABLE_FFI
 #include "../ForeignAbi.hpp"
 #endif
 #ifdef FEATHER_ENABLE_FFI
-#include "../ForeignRuntime.hpp"
+#include "../ForeignRuntime.h"
 #endif
-#include <Feather/NativeClass.hpp>
-#include <Feather/ByteBuffer.hpp>
-#include <Feather/Runtime.hpp>
+#include <Feather/NativeClass.h>
+#include <Feather/ByteBuffer.h>
+#include <Feather/Runtime.h>
 #include <Feather/Utf8.hpp>
-#include "Instruction.hpp"
+#include "Instruction.h"
 
 #include <algorithm>
 #include <unordered_set>

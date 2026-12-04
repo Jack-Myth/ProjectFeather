@@ -1,6 +1,6 @@
 // Run with node benchmarks/aot.mjs build/aot-release from the project root.
 import { spawn, execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, writeFileSync, mkdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -12,8 +12,6 @@ const cpp = readFileSync(new URL('./Runtime.cpp', import.meta.url), 'utf8');
 const source = cpp.match(/auto Program = Compile\(R"\(([\s\S]*?)\)"\);/)[1];
 const workloads = [...cpp.matchAll(/MeasureFunction\("([^"]+)", Machine, Program.Functions.at\("([^"]+)"\), (\d+)\);/g)];
 const directory = mkdtempSync(join(tmpdir(), 'feather-bench-'));
-const isolated = join(directory, 'single');
-mkdirSync(isolated);
 const rounds = 7, batch = 4;
 const runners = [];
 
@@ -36,12 +34,9 @@ try {
         execFileSync(compiler, [name + '.fe', '-o', name + '.fbc'], {cwd: directory});
         execFileSync(compiler, ['--aot', name + '.fe'], {cwd: directory});
     }
-    const exe = join(isolated, 'app.exe');
-    execFileSync(compiler, ['--aot', '--exe', 'main.fe', '-o', exe], {cwd: directory});
     await start('Interpreter', vm, ['--jit=off', 'main.fbc'], directory);
     await start('AsmJit', vm, ['--jit=auto', 'main.fbc'], directory);
     await start('FNC', vm, ['main.fnc'], directory);
-    await start('EXE', exe, [], isolated);
     console.log('workload,' + runners.map(r => r.label).join(','));
     for (const [, label, name] of workloads) {
         const samples = runners.map(() => []);

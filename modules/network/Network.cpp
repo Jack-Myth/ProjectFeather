@@ -1,7 +1,7 @@
-#include <Feather/NativeModule.hpp>
-#include "Network.hpp"
-#include "Platform.hpp"
-#include <Feather/ByteBuffer.hpp>
+#include <Feather/NativeModule.h>
+#include "Network.h"
+#include "Platform.h"
+#include <Feather/ByteBuffer.h>
 
 #include <algorithm>
 #include <cmath>

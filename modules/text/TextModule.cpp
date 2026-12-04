@@ -1,6 +1,6 @@
-#include <Feather/NativeModule.hpp>
+#include <Feather/NativeModule.h>
 #include <cmath>
-#include <Feather/ByteBuffer.hpp>
+#include <Feather/ByteBuffer.h>
 
 
 

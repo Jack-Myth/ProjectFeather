@@ -1,5 +1,5 @@
-#include <Feather/NativeClass.hpp>
-#include <Feather/ByteBuffer.hpp>
+#include <Feather/NativeClass.h>
+#include <Feather/ByteBuffer.h>
 
 namespace Feather {
 NativeClassBase* NativeObject::GetInstanceClass() const noexcept {

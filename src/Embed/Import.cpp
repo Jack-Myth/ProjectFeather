@@ -1,4 +1,4 @@
-#include <Feather/Import.hpp>
+#include <Feather/Import.h>
 
 #include <stdexcept>
 #include <utility>

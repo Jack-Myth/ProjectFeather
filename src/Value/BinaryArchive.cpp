@@ -1,4 +1,4 @@
-#include <Feather/BinaryArchive.hpp>
+#include <Feather/BinaryArchive.h>
 
 #include <bit>
 #include <limits>

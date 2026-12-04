@@ -1,7 +1,8 @@
-#include "Support.hpp"
-#include "NativeModules.hpp"
+#include <Feather/Compiler.h>
+#include "Support.h"
+#include "NativeModules.h"
 #ifdef FEATHER_CLI_DEBUGGER
-#include "DebugHost.hpp"
+#include "DebugHost.h"
 #endif
 
 #include <filesystem>
@@ -60,13 +61,13 @@ int main(int ArgCount, char** Arguments) {
         const auto Extension = ProgramPath.extension();
 #if FEATHER_ENABLE_AOT
         if (Extension == ".fnc") {
-            auto Bundle = Feather::Aot::Bundle::Load(ProgramPath);
+            auto EntryImage = Feather::Aot::NativeImage::Load(ProgramPath);
 #ifdef FEATHER_CLI_DEBUGGER
             if (DebugCommand)
-                return Feather::Cli::RunDebugProgram(Bundle->Entry().Program, ProgramPath, Feather::Cli::ModuleFileKind::Native,
+                return Feather::Cli::RunDebugProgram(EntryImage->Program, ProgramPath, Feather::Cli::ModuleFileKind::Native,
                     Feather::Cli::PathText(Arguments[3]), HasWaitDebugger);
 #endif
-            return Feather::Cli::RunProgram(Bundle->Entry().Program, ProgramPath, Feather::Cli::ModuleFileKind::Native, {}, Mode, Bundle);
+            return Feather::Cli::RunProgram(EntryImage->Program, ProgramPath, Feather::Cli::ModuleFileKind::Native, {.Mode = Mode, .EntryImage = EntryImage});
         }
 #endif
         if (DebugCommand && Extension != ".fe")
@@ -86,7 +87,7 @@ int main(int ArgCount, char** Arguments) {
                 Feather::Cli::PathText(std::filesystem::path(Arguments[3])),
                 HasWaitDebugger);
 #endif
-        return Feather::Cli::RunProgram(Program, ProgramPath, Kind, {}, Mode);
+        return Feather::Cli::RunProgram(Program, ProgramPath, Kind, {.Mode = Mode});
     } catch (const std::exception& Failure) {
         std::cerr << "feather: " << Feather::Cli::PathText(ProgramPath) << ": "
                   << Failure.what() << '\n';

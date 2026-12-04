@@ -1,5 +1,5 @@
-#include <Feather/Import.hpp>
-#include <Feather/Compiler.hpp>
+#include <Feather/Import.h>
+#include <Feather/Compiler.h>
 
 #include <iostream>
 #include <stdexcept>
@@ -40,6 +40,7 @@ void CheckStringMethodLifetime() {
     Check(Split.AsNativeObject()->Call({Value::String(",")}).IsError(), "bound Split used an expired VM");
 }
 
+#if FEATHER_ENABLE_DEBUGGER
 class EditParameter final : public VmDebugController {
 public:
     void OnSafePoint(const VmDebugContext& Context) override {
@@ -53,6 +54,7 @@ public:
 private:
     bool Edited = false;
 };
+#endif
 class DoubleNative final : public NativeObject {
 public:
     ObjectType GetObjectType() const override { return ObjectType::Host; }
@@ -210,10 +212,12 @@ int main() {
 
         Check(ArgsVm.Run(Arguments.Functions.at("mutate_parameter"), {Value::Number(5)}).AsNumber() == 5,
               "packed add overwrote original argument");
+#if FEATHER_ENABLE_DEBUGGER
         ArgsVm.SetDebugController(std::make_shared<EditParameter>());
         Check(ArgsVm.Run(Arguments.Functions.at("read_original"), {Value::Number(5)}).AsNumber() == 122,
               "debugger parameter edit changed original argument or counted a default");
         ArgsVm.SetDebugController({});
+#endif
 
         auto ArrayProgram = Compile(R"(
             var selected = array();

@@ -1,7 +1,7 @@
-#include "../src/Cli/ModuleLoader.hpp"
-#include "../src/FileModulePath.hpp"
+#include "../src/Cli/ModuleLoader.h"
+#include <Feather/FileModulePath.hpp>
 
-#include <Feather/Compiler.hpp>
+#include <Feather/Compiler.h>
 
 #include <iostream>
 #include <stdexcept>

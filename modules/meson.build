@@ -77,6 +77,27 @@ if AudioEnabled
     install : true, install_dir : get_option('bindir') / 'modules')
 endif
 
+if get_option('network')
+  subdir('network')
+  NetworkNativeModule = shared_module('network.felib', NetworkSources, NetworkEntrySource,
+    name_prefix : '', name_suffix : NativeModuleSuffix,
+    dependencies : NetworkDependencies,
+    install : true, install_dir : get_option('bindir') / 'modules')
+
+endif
+
+TextNativeModule = shared_module('text.felib', 'text/TextModule.cpp',
+  dependencies : FeatherDependency, name_prefix : '', name_suffix : NativeModuleSuffix,
+  install : true, install_dir : get_option('bindir') / 'modules')
+if FfiEnabled
+  install_data('ffi/THIRD-PARTY.txt', rename : 'ffi-licenses.txt',
+    install_dir : get_option('bindir') / 'modules')
+endif
+
+if not CompilerEnabled
+  subdir_done()
+endif
+
 foreach Name : ['delegate']
   Source = configure_file(input : '../script_modules/' + Name + '.fe',
     output : Name + '.fe', copy : true, install : true,
@@ -94,23 +115,6 @@ if get_option('build_tests')
     input : '../tests/fixtures/helper.fe', output : 'helper.fbc',
     command : [FeatherCompilerCli, '@INPUT@', '-o', '@OUTPUT@'],
     build_by_default : true)
-endif
-
-if get_option('network')
-  subdir('network')
-  NetworkNativeModule = shared_module('network.felib', NetworkSources, NetworkEntrySource,
-    name_prefix : '', name_suffix : NativeModuleSuffix,
-    dependencies : NetworkDependencies,
-    install : true, install_dir : get_option('bindir') / 'modules')
-
-endif
-
-TextNativeModule = shared_module('text.felib', 'text/TextModule.cpp',
-  dependencies : FeatherDependency, name_prefix : '', name_suffix : NativeModuleSuffix,
-  install : true, install_dir : get_option('bindir') / 'modules')
-if FfiEnabled
-  install_data('ffi/THIRD-PARTY.txt', rename : 'ffi-licenses.txt',
-    install_dir : get_option('bindir') / 'modules')
 endif
 
 DeclaredModules = [['time', TimeNativeModule], ['stdio', StdioNativeModule], ['threads', ThreadsNativeModule], ['text', TextNativeModule]]

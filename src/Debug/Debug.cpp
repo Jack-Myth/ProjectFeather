@@ -1,8 +1,11 @@
 #include "../Vm/LocalReference.hpp"
-#include <Feather/Debug.hpp>
-#include <Feather/Compiler.hpp>
+#include <Feather/Debug.h>
+#include <Feather/Program.h>
+#if FEATHER_ENABLE_COMPILER
+#include <Feather/Compiler.h>
+#endif
 
-#include "../Protocol/Json.hpp"
+#include <Feather/Protocol/Json.h>
 
 #include <algorithm>
 #include <charconv>
@@ -186,6 +189,7 @@ struct DebugTarget::Impl final {
 
     std::shared_ptr<ExpressionPlan> CompileExpressionPlan(
         const VmDebugContext& Context, std::size_t FrameId, std::string_view Expression) {
+#if FEATHER_ENABLE_COMPILER
         if (Expression.empty()) throw std::invalid_argument("expression must not be empty");
         auto Frame = Context.GetFrame(FrameId, false);
         auto Plan = std::make_shared<ExpressionPlan>();
@@ -221,6 +225,9 @@ struct DebugTarget::Impl final {
         }
         Plan->Compiled = Compile(Source, {}, Globals);
         return Plan;
+#else
+        throw std::runtime_error("debug expression evaluation requires compiler support");
+#endif
     }
 
     Value EvaluateExpression(const VmDebugContext& Context, std::size_t FrameId,
@@ -458,6 +465,8 @@ struct DebugTarget::Impl final {
                 if (Condition) {
                     if (!Condition->IsString() || Condition->String().empty())
                         throw std::invalid_argument("condition must be a nonempty string");
+                    if constexpr (!FEATHER_ENABLE_COMPILER)
+                        throw std::invalid_argument("conditional breakpoints require compiler support");
                     ConditionText = Condition->String();
                 }
                 std::uint64_t BreakpointId;

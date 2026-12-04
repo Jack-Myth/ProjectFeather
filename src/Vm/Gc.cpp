@@ -1,4 +1,4 @@
-#include "Internal.hpp"
+#include "Internal.h"
 
 #include <algorithm>
 #include <limits>
@@ -47,8 +47,10 @@ void Vm::RegisterNativeObject(const std::shared_ptr<NativeObject>& Input) {
 }
 
 void Vm::CollectGarbageIfSafe() {
-    if (ActiveRuns != 1 || ActiveNativeCalls != 0 || DebugCallbackSuppression != 0 || !ActiveExecution)
-        return;
+    if (ActiveRuns != 1 || ActiveNativeCalls != 0 || !ActiveExecution) return;
+#if FEATHER_ENABLE_DEBUGGER
+    if (DebugCallbackSuppression != 0) return;
+#endif
     const bool Major = OldScriptHeap.size() >= NextMajorCollectionCount || GetScriptObjectCount() >= ScriptObjectLimit ||
         StringHeap.size() + NativeHeap.size() >= NextWrapperSweep;
     (void)CollectGarbageImpl(Major ? Collection::Major : Collection::Minor);

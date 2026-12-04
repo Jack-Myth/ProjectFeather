@@ -1,5 +1,5 @@
-#include <Feather/NativeModule.hpp>
-#include "Time.hpp"
+#include <Feather/NativeModule.h>
+#include "Time.h"
 
 namespace {
 Feather::Value Create(const Feather::NativeModuleContext& Context) {

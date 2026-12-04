@@ -1,5 +1,5 @@
-#include <Feather/NativeModule.hpp>
-#include "../Protocol/Json.hpp"
+#include <Feather/NativeModule.h>
+#include <Feather/Protocol/Json.h>
 #include <sstream>
 
 namespace Feather {

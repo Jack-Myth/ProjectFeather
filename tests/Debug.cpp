@@ -1,5 +1,5 @@
-#include <Feather/Compiler.hpp>
-#include <Feather/Debug.hpp>
+#include <Feather/Compiler.h>
+#include <Feather/Debug.h>
 
 #include <chrono>
 #include <condition_variable>

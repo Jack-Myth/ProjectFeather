@@ -1,5 +1,5 @@
-#include <Feather/Import.hpp>
-#include <Feather/Compiler.hpp>
+#include <Feather/Import.h>
+#include <Feather/Compiler.h>
 #include <iostream>
 #include <stdexcept>
 using namespace Feather;

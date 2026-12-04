@@ -1,9 +1,9 @@
-#include <Feather/Import.hpp>
-#include "Network.hpp"
-#include "../modules/time/Time.hpp"
-#include <Feather/ByteBuffer.hpp>
-#include <Feather/Compiler.hpp>
-#include "../modules/stdio/StdIo.hpp"
+#include <Feather/Import.h>
+#include "Network.h"
+#include "../modules/time/Time.h"
+#include <Feather/ByteBuffer.h>
+#include <Feather/Compiler.h>
+#include "../modules/stdio/StdIo.h"
 #include <chrono>
 #include <iostream>
 #include <sstream>

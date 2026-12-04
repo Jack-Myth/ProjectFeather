@@ -1,8 +1,8 @@
-#include "Render2D.hpp"
+#include "Render2D.h"
 #include "LineGeometry.hpp"
-#include <Feather/Compiler.hpp>
-#include <Feather/Import.hpp>
-#include <Feather/NativeModule.hpp>
+#include <Feather/Compiler.h>
+#include <Feather/Import.h>
+#include <Feather/NativeModule.h>
 
 #include <iostream>
 #include <span>

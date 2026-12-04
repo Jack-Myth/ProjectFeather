@@ -1,5 +1,5 @@
-#include "Interop.hpp"
-#include <Feather/ByteBuffer.hpp>
+#include "Interop.h"
+#include <Feather/ByteBuffer.h>
 #include <unordered_set>
 
 namespace Feather::Foreign::Detail {

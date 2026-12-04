@@ -1,0 +1,2 @@
+#pragma once
+#mesondefine FEATHER_LLD_PATH

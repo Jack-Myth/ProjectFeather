@@ -1,4 +1,4 @@
-#include "../src/Aot/FncLoader.hpp"
+#include "../src/Aot/FncLoader.h"
 #include "NativeGuards.hpp"
 #include <bit>
 #include <cmath>
@@ -9,12 +9,14 @@ namespace {
 void Check(bool Ok, const char* Message) {
     if (!Ok) throw std::runtime_error(Message);
 }
+#if FEATHER_ENABLE_DEBUGGER
 struct Trace final : VmDebugController {
     std::vector<size_t> Sites;
     void OnSafePoint(const VmDebugContext& C) override { Sites.push_back(C.GetFrame(0, false).Pc); }
     void OnError(const VmDebugContext&, const Value&, DebugErrorOrigin) override {}
     void OnExecutionFinished(bool) override {}
 };
+#endif
 FeatherAotEntry Original;
 unsigned Entries;
 uint32_t Count(const FeatherRuntimeAbi* Abi, const Codegen::SiteView* Sites, void* R, const bool* Pending,
@@ -23,30 +25,32 @@ uint32_t Count(const FeatherRuntimeAbi* Abi, const Codegen::SiteView* Sites, voi
     return Original(Abi, Sites, R, Pending, Activation, Constants, Pc);
 }
 void Test(const std::filesystem::path& File) {
-    auto Bundle = Aot::Bundle::Load(File);
-    auto Image = Bundle->Entry();
+    auto Loaded = Aot::NativeImage::Load(File);
+    const auto& OriginalDescriptor = Aot::ImageLoader::Descriptor(*Loaded);
     auto Runtime = FeatherGetRuntimeAbi();
-    FeatherAotBundle Header{Aot::Magic, Aot::FormatVersion, Aot::CurrentTarget(), Runtime->Version,
-                           Runtime->StructSize, 1, Image.Descriptor};
-    for (auto Field : {&FeatherAotBundle::Magic, &FeatherAotBundle::Version, &FeatherAotBundle::Target,
-                       &FeatherAotBundle::AbiVersion, &FeatherAotBundle::AbiSize}) {
+    FeatherAotHeader Header{Aot::Magic, Aot::FormatVersion, Aot::CurrentTarget(), Runtime->Version,
+                           Runtime->StructSize, 1, &OriginalDescriptor};
+    for (auto Field : {&FeatherAotHeader::Magic, &FeatherAotHeader::Version, &FeatherAotHeader::Target,
+                       &FeatherAotHeader::AbiVersion, &FeatherAotHeader::AbiSize}) {
         auto Incompatible = Header;
         ++(Incompatible.*Field);
-        try { Aot::Bundle::Open(&Incompatible, Image.Library); }
+        try { Aot::ImageLoader::Open(&Incompatible, {}); }
         catch (const std::runtime_error&) { continue; }
         throw std::runtime_error("accepted incompatible native descriptor");
     }
-    const auto& Program = Image.Program;
-    auto Loop = Program.Functions.at("Loop");
-    auto Descriptor = *Image.Descriptor;
+    auto Loop = Loaded->Program.Functions.at("Loop");
+    auto Descriptor = OriginalDescriptor;
+    Descriptor.Reserved = ""; // A v8 module may carry a non-null pointer in this unused slot.
     std::vector<FeatherAotFunction> Table(Descriptor.Functions, Descriptor.Functions + Descriptor.FunctionCount);
     for (auto& F : Table) if (F.Constant == Loop) { Original = F.Entry; F.Entry = Count; }
     Descriptor.Functions = Table.data();
-    Image.Descriptor = &Descriptor;
+    Header.Modules = &Descriptor;
+    auto Image = Aot::ImageLoader::Open(&Header, {});
+    const auto& Program = Image->Program;
     Vm Reference(Program.Program, 48), Machine(Program.Program, 48);
     Reference.SetJitMode(JitMode::Off);
     Machine.SetJitMode(JitMode::Off);
-    Image.Bind(Machine);
+    Image->Bind(Machine);
     Check(!Program.Initialize(Reference).IsError() && !Program.Initialize(Machine).IsError(), "initializer");
     auto Compare = [&](const char* Name, std::vector<Value> Inputs = {}) {
         auto Index = Program.Functions.at(Name);
@@ -60,12 +64,12 @@ void Test(const std::filesystem::path& File) {
     Check(Twice != Table.end() && Twice->Replay, "missing Twice replay entry");
     auto SavedReplay = Twice->Replay;
     Twice->Replay = nullptr;
-    Image.Bind(Machine);
+    Image->Bind(Machine);
     auto& BoundTwice = FunctionObject::FromObject(Machine.GetGlobal("Twice").AsObject())->Runtime;
     Check(!BoundTwice.Sites.Replay && !BoundTwice.Sites.Pure, "stale entry after image rebind");
     Compare("Apply", {Value::Number(5)});
     Twice->Replay = SavedReplay;
-    Image.Bind(Machine);
+    Image->Bind(Machine);
     Compare("Recover", {Value::Number(2)});
     Compare("Recover", {Value::Number(NAN)});
     auto RunNative = [&](const FunctionRuntime& F, uint32_t Pc, VmValue* Slots, VmValue& Result, bool Pending = false) {
@@ -105,7 +109,7 @@ void Test(const std::filesystem::path& File) {
     {
         Vm Generational(Program.Program);
         Generational.SetJitMode(JitMode::Off);
-        Image.Bind(Generational);
+        Image->Bind(Generational);
         Check(!Program.Initialize(Generational).IsError(), "GC fixture initializer");
         TestGenerationalStores(Generational, Observe);
     }
@@ -136,14 +140,17 @@ void Test(const std::filesystem::path& File) {
     auto Source = Machine.GetErrorLocation(Error);
     auto ReferenceSite = Reference.GetErrorLocation(Reference.Run(Fail));
     Check(Error.IsError() && Source && ReferenceSite && Source->ByteOffset == ReferenceSite->ByteOffset, "throw site");
+    auto Before = Entries;
+#if FEATHER_ENABLE_DEBUGGER
     auto NativeTrace = std::make_shared<Trace>(), InterpreterTrace = std::make_shared<Trace>();
     Machine.SetDebugController(NativeTrace);
     Reference.SetDebugController(InterpreterTrace);
-    auto Before = Entries;
     Compare("Loop");
     Check(!NativeTrace->Sites.empty() && NativeTrace->Sites == InterpreterTrace->Sites && Entries == Before, "debug fallback");
+#endif
+
     Vm Limited(Program.Program, 48, 12);
-    Image.Bind(Limited);
+    Image->Bind(Limited);
     try { Limited.Run(Loop); }
     catch (const std::runtime_error& E) {
         Check(Entries == Before && std::string_view(E.what()) == "VM instruction budget exceeded", "budget fallback");
