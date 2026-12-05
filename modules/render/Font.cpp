@@ -104,12 +104,20 @@ void Glyph::Paint(Font& P, float Scale, Image& Out, int Left, int Top) const {
             &P.Info, reinterpret_cast<unsigned char*>(Out.Pixels.data()) + size_t(Top) * Out.Width + Left, W, H,
             Out.Width, Scale, Scale, Id);
 }
-Value Glyph::Fields(Frame& F) const {
-    return Record(
-        F,
-        {{"Width", N(W)}, {"Height", N(H)}, {"Advance", N(Advance)}, {"BearingX", N(X)}, {"BearingY", N(-Y)}});
+struct RasterizedGlyph { Glyph Shape; Value Image; };
+struct AtlasGlyph { Glyph Shape; int Codepoint, X, Y; double U0, V0, U1, V1; };
+struct GlyphAtlas { Value Image, Glyphs; int Width, Height; Metrics FontMetrics; };
+
+template<class Registration> void GlyphProperties(Registration& Type) {
+    Type.Property("Width", T::Number, [](const auto& G) { return N(G.Shape.W); });
+    Type.Property("Height", T::Number, [](const auto& G) { return N(G.Shape.H); });
+    Type.Property("Advance", T::Number, [](const auto& G) { return N(G.Shape.Advance); });
+    Type.Property("BearingX", T::Number, [](const auto& G) { return N(G.Shape.X); });
+    Type.Property("BearingY", T::Number, [](const auto& G) { return N(-G.Shape.Y); });
 }
-Value Atlas(Font& P, Frame& F) {
+
+Value Atlas(Font& P, Frame& F, NativeRegistry::ClassKey<AtlasGlyph> EntryKey,
+            NativeRegistry::ClassKey<GlyphAtlas> AtlasKey) {
     auto& Input = F.Argument(0);
     std::vector<int> Points;
     if (Input.GetType() == ValueType::String)
@@ -147,31 +155,51 @@ Value Atlas(Font& P, Frame& F) {
             X += G.W + Pad;
             Row = std::max(Row, G.H);
         }
-        auto Entry = G.Fields(F);
-        auto Set = [&](const char* Key, double V) { Entry.AsScriptObject()->SetRaw(Value::String(Key), N(V)); };
-        Set("Codepoint", C);
-        Set("X", Left);
-        Set("Y", Top);
-        Set("U0", double(Left) / W);
-        Set("V0", double(Top) / H);
-        Set("U1", double(Left + G.W) / W);
-        Set("V1", double(Top + G.H) / H);
-        Entries->AppendArray(Entry);
+        Entries->AppendArray(EntryKey.In(F.Machine()).New(AtlasGlyph{
+            G, C, Left, Top, double(Left) / W, double(Top) / H, double(Left + G.W) / W, double(Top + G.H) / H}));
     }
     if (Format == "RGBA8") {
         auto Rgba = BlankImage(W, H, 4);
         WriteWhiteCoverage(reinterpret_cast<uint8_t*>(Rgba->Pixels.data()), Img->Pixels);
         Img = std::move(Rgba);
     }
-    return Record(F, {{"Image", Wrap(F, Img)},
-                      {"Width", N(W)},
-                      {"Height", N(H)},
-                      {"Ascent", N(M.Ascent)},
-                      {"Descent", N(M.Descent)},
-                      {"LineHeight", N(M.Line)},
-                      {"Glyphs", Value::FromScript(Entries)}});
+    auto Glyphs = Value::FromScript(Entries);
+    auto Result = AtlasKey.In(F.Machine()).New(GlyphAtlas{Wrap(F, Img), Glyphs, W, H, M});
+    Result.AsNativeObject()->SetGcVisibleMember("Glyphs", Glyphs);
+    return Result;
 }
 void ExportFont(NativeRegistry& R) {
+    auto FontMetrics = R.Class<Metrics>("FontMetrics");
+    FontMetrics.Property("Ascent", T::Number, [](const auto& V) { return Value::Number(V.Ascent); });
+    FontMetrics.Property("Descent", T::Number, [](const auto& V) { return Value::Number(V.Descent); });
+    FontMetrics.Property("LineGap", T::Number, [](const auto& V) { return Value::Number(V.Gap); });
+    FontMetrics.Property("LineHeight", T::Number, [](const auto& V) { return Value::Number(V.Line); });
+    struct Measurement { double Width, Height, Baseline, LineHeight; };
+    auto TextMetrics = R.Class<Measurement>("TextMetrics");
+    TextMetrics.Property("Width", T::Number, [](const auto& V) { return Value::Number(V.Width); });
+    TextMetrics.Property("Height", T::Number, [](const auto& V) { return Value::Number(V.Height); });
+    TextMetrics.Property("Baseline", T::Number, [](const auto& V) { return Value::Number(V.Baseline); });
+    TextMetrics.Property("LineHeight", T::Number, [](const auto& V) { return Value::Number(V.LineHeight); });
+    auto Raster = R.Class<RasterizedGlyph>("RasterizedGlyph");
+    GlyphProperties(Raster);
+    Raster.Property("Image", Key<Image>().Id, [](const auto& G) { return G.Image; });
+    auto Entry = R.Class<AtlasGlyph>("AtlasGlyph");
+    GlyphProperties(Entry);
+    Entry.Property("Codepoint", T::Number, [](const auto& G) { return N(G.Codepoint); });
+    Entry.Property("X", T::Number, [](const auto& G) { return N(G.X); });
+    Entry.Property("Y", T::Number, [](const auto& G) { return N(G.Y); });
+    Entry.Property("U0", T::Number, [](const auto& G) { return N(G.U0); });
+    Entry.Property("V0", T::Number, [](const auto& G) { return N(G.V0); });
+    Entry.Property("U1", T::Number, [](const auto& G) { return N(G.U1); });
+    Entry.Property("V1", T::Number, [](const auto& G) { return N(G.V1); });
+    auto AtlasType = R.Class<GlyphAtlas>("GlyphAtlas");
+    AtlasType.Property("Image", Key<Image>().Id, [](const auto& A) { return A.Image; });
+    AtlasType.Property("Glyphs", AtlasType.Type("Array<AtlasGlyph>"), [](const auto& A) { return A.Glyphs; });
+    AtlasType.Property("Width", T::Number, [](const auto& A) { return N(A.Width); });
+    AtlasType.Property("Height", T::Number, [](const auto& A) { return N(A.Height); });
+    AtlasType.Property("Ascent", T::Number, [](const auto& A) { return N(A.FontMetrics.Ascent); });
+    AtlasType.Property("Descent", T::Number, [](const auto& A) { return N(A.FontMetrics.Descent); });
+    AtlasType.Property("LineHeight", T::Number, [](const auto& A) { return N(A.FontMetrics.Line); });
     auto C = R.Class<Ptr<Font>>(Font::Name);
     C.StaticMethod("Load", {C.Key.Id, {{"path", T::String}, {"faceIndex", T::Number, N(0)}}},
                    [](Frame& F) { return Decode(F, ReadAsset(AssetPath(F.Argument(0).AsString()))); });
@@ -184,15 +212,11 @@ void ExportFont(NativeRegistry& R) {
                return N(stbtt_GetCodepointKernAdvance(&P.Info, Point(F.Argument(0)), Point(F.Argument(1))) *
                         M.Scale);
            });
-    Method(C, "GetMetrics", {T::Unspecified, {{"size", T::Number}}}, [](Font& P, Frame& F) {
-        Metrics M(P, F.Argument(0));
-        return Record(F, {{"Ascent", N(M.Ascent)},
-                          {"Descent", N(M.Descent)},
-                          {"LineGap", N(M.Gap)},
-                          {"LineHeight", N(M.Line)}});
+    Method(C, "GetMetrics", {FontMetrics.Key.Id, {{"size", T::Number}}}, [Key = FontMetrics.Key](Font& P, Frame& F) {
+        return Key.In(F.Machine()).New(P, F.Argument(0));
     });
-    Method(C, "MeasureText", {T::Unspecified, {{"text", T::String}, {"size", T::Number}}},
-           [](Font& P, Frame& F) {
+    Method(C, "MeasureText", {TextMetrics.Key.Id, {{"text", T::String}, {"size", T::Number}}},
+           [Key = TextMetrics.Key](Font& P, Frame& F) {
                Metrics M(P, F.Argument(1));
                double Width = 0, Line = 0;
                int Lines = 1, Prev = -1;
@@ -211,29 +235,24 @@ void ExportFont(NativeRegistry& R) {
                    Line += Advance * M.Scale;
                    Prev = Id;
                }
-               return Record(F, {{"Width", N(std::max(Width, Line))},
-                                 {"Height", N(Lines * M.Line)},
-                                 {"Baseline", N(M.Ascent)},
-                                 {"LineHeight", N(M.Line)}});
+               return Key.In(F.Machine()).New(Measurement{std::max(Width, Line), Lines * M.Line, M.Ascent, M.Line});
            });
-    Method(C, "RasterizeGlyph", {T::Unspecified, {{"codepoint", T::Number}, {"size", T::Number}}},
-           [](Font& P, Frame& F) {
+    Method(C, "RasterizeGlyph", {Raster.Key.Id, {{"codepoint", T::Number}, {"size", T::Number}}},
+           [Key = Raster.Key](Font& P, Frame& F) {
                Metrics M(P, F.Argument(1));
                Glyph G(P, Point(F.Argument(0)), M.Scale);
                auto I = BlankImage(G.W, G.H, 1);
                G.Paint(P, M.Scale, *I, 0, 0);
-               auto Result = G.Fields(F);
-               Result.AsScriptObject()->SetRaw(Value::String("Image"), Wrap(F, I));
-               return Result;
+               return Key.In(F.Machine()).New(RasterizedGlyph{G, Wrap(F, I)});
            });
     Method(C, "BakeAtlas",
-           {T::Unspecified,
+           {AtlasType.Key.Id,
             {{"textOrCodepoints", T::Dynamic},
              {"size", T::Number},
              {"atlasWidth", T::Number, N(512)},
              {"atlasHeight", T::Number, N(512)},
              {"padding", T::Number, N(1)},
              {"format", T::String, Value::String("R8")}}},
-           Atlas);
+           [GlyphKey = Entry.Key, Key = AtlasType.Key](Font& P, Frame& F) { return Atlas(P, F, GlyphKey, Key); });
 }
 } // namespace Feather::Render

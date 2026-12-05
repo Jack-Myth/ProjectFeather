@@ -11,6 +11,7 @@
 #include <unordered_set>
 
 namespace Feather {
+bool AcceptsReflectionType(std::string_view Type, const Value& Input);
 namespace Codegen { struct ReplayPlan; }
 
 inline VmValue* ScriptObject::FindDictionarySlot(const VmString& Key) noexcept {
@@ -84,7 +85,7 @@ struct FunctionRuntime {
     static FEATHER_API std::unique_ptr<std::uint64_t[]> AnalyzeRegisters(const FunctionPrototype& Body);
     FunctionRuntime(const FunctionObject* Function, const FunctionPrototype& Body, bool Writes, bool Rooted)
         : Function(Function), Body(&Body), Code(Body.Code.data()), RegisterCount(Body.MaxRegisters),
-          SimpleArity(Rooted && !Writes ? Body.ParameterCount : SIZE_MAX),
+          SimpleArity(Rooted && !Writes && !Body.CaptureCount ? Body.ParameterCount : SIZE_MAX),
           WritesParameters(Writes), Rooted(Rooted), Initialized(AnalyzeRegisters(Body)) {}
     const FunctionObject* Function;
     const FunctionPrototype* Body;
@@ -143,6 +144,23 @@ private:
     std::shared_ptr<Module> Owner;
     std::shared_ptr<FunctionPrototype> Body;
 };
+
+class ClosureObject final : public NativeObject {
+public:
+    ClosureObject(std::shared_ptr<FunctionObject> Function, std::span<const VmValue> Values);
+    ObjectType GetObjectType() const override { return ObjectType::Function; }
+    bool IsCallable() const override { return true; }
+    static const ClosureObject* FromObject(const Object* Object) noexcept {
+        return Object->HasFlag(Object::Flag::Closure) ? static_cast<const ClosureObject*>(Object) : nullptr;
+    }
+    const std::shared_ptr<FunctionObject> Function;
+    const std::vector<VmValue> Captures;
+};
+
+inline FunctionObject* CallablePrototype(Object* Input) {
+    if (auto* Closure = ClosureObject::FromObject(Input)) return Closure->Function.get();
+    return FunctionObject::FromObject(Input);
+}
 
 struct ModuleInstance {
     enum class State { Loaded, Initializing, Initialized, Failed };
@@ -210,7 +228,7 @@ struct Frame {
     }
     std::span<const VmValue> OriginalArguments(std::span<const VmValue> Values) const {
         if (Flags & HasArguments) return Cold->Arguments;
-        return Values.subspan(LocalsBase, Runtime->Body->ParameterCount);
+        return Values.subspan(LocalsBase + Runtime->Body->CaptureCount, Runtime->Body->ParameterCount);
     }
     void SaveArguments(std::span<const VmValue> Args) {
         EnsureExtras().Arguments.assign(Args.begin(), Args.end());

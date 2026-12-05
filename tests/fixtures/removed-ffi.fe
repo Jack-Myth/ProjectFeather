@@ -1,0 +1,2 @@
+import ffi;
+def main() { return 0; }

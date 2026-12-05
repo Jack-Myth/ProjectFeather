@@ -1,4 +1,5 @@
 #include <Feather/Compiler.h>
+#include <Feather/NativeClass.h>
 #include <Feather/ByteBuffer.h>
 #include "../modules/stdio/StdIo.h"
 
@@ -25,6 +26,10 @@ Value Evaluate(const std::string& Expression) {
     return Machine.Run(Program.Functions.at("main"));
 }
 Value Call(Value Object, const char* Name, std::vector<Value> Arguments = {}) {
+    if (auto* Type = Object.AsNativeObject()->GetInstanceClass(); Type && Type->HasMethod(Name)) {
+        Arguments.insert(Arguments.begin(), Object);
+        return Type->FindMethod(Name).AsNativeObject()->Call(Arguments);
+    }
     auto Method = dynamic_cast<NativeObject*>(Object.AsObject())->GetMember(Value::String(Name));
     return dynamic_cast<NativeObject*>(Method.AsObject())->Call(Arguments);
 }
@@ -244,16 +249,16 @@ int main(int Argc, char** Argv) {
             auto File = Call(IO, "OpenFile", {Value::String(Path.string()), Value::String("w+")});
             Check(!File.IsError(), "open byte test file");
             for (unsigned I = 0; I < 256; ++I)
-                Check(Call(IO, "Write", {File, Value::Byte(I)}).AsNumber() == 1, "single byte write");
-            Check(Call(IO, "Tell", {File}).AsNumber() == 256, "bytes must occupy exactly 256 bytes");
-            Check(!Call(IO, "Seek", {File, Value::Byte(0), Value::String("start")}).IsError(), "byte offset");
-            auto Buffer = Call(IO, "Read", {File, Value::Number(256)});
+                Check(Call(File, "WriteByte", { Value::Byte(I)}).AsNumber() == 1, "single byte write");
+            Check(Call(File, "Tell").AsNumber() == 256, "bytes must occupy exactly 256 bytes");
+            Check(!Call(File, "Seek", {Value::Byte(0), Value::String("start")}).IsError(), "byte offset");
+            auto Buffer = Call(File, "Read", {Value::Number(256)});
             Check(Member(Buffer, "Length").AsNumber() == 256, "packed buffer length");
             for (unsigned I = 0; I < 256; ++I)
                 Check(Call(Buffer, "Get", {Value::Byte(I)}).AsByte() == I, "buffer unsigned byte");
             Check(Call(Buffer, "Get", {Value::Number(256)}).IsError(), "out-of-range buffer index");
             Check(Call(Buffer, "ToString").IsError(), "invalid UTF-8 bytes accepted as string");
-            Check(!Call(IO, "CloseFile", {File}).IsError(), "close byte test file");
+            Check(!Call(File, "Close").IsError(), "close byte test file");
             Check(!Call(Member(Library->GetModule(), "Console"), "PrintLine",
                         {Value::Byte(255)}).IsError(), "print byte");
         }

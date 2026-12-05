@@ -221,11 +221,11 @@ int main() {
 
         auto ArrayProgram = Compile(R"(
             var selected = array();
-            def switch_receiver() { selected = array(); return 23; }
+            def select_receiver() { selected = array(); return 23; }
             def choose(a) { return a + 1; }
             def exercise() {
                 var original = selected;
-                selected.Add(switch_receiver());
+                selected.Add(select_receiver());
                 if (original[0] != 23) { return false; }
                 if (selected.Length != 0) { return false; }
                 var other = object();
@@ -461,7 +461,28 @@ int main() {
         Reject("def a() { return \"bad\\q\"; }", "invalid escape accepted");
         Reject("def a() { return 1e9999; }", "number overflow accepted");
         Reject("def a() { return 1 }", "missing semicolon accepted");
-        Reject("def a() { return !true; }", "standalone bang accepted");
+        Reject("def a() { return !; }", "missing unary operand accepted");
+        Reject("def f() { for (var i=0; i<1; i+=1) {} return i; }", "for variable leaked");
+        Reject("switch (1) { default: }", "removed switch statement accepted");
+        Reject("select (1) { default: default: }", "duplicate default accepted");
+        Reject("select (1) { case 1: continue; }", "select treated as a loop");
+        Reject("select (1) { default: var f = @ { break; }; }", "break crossed function boundary");
+        Reject("select (true) { case 1: }", "wrong case type accepted");
+        Reject("enum A { X } enum B { X } select (A.X) { case B.X: }", "mixed enum labels accepted");
+        Reject("enum A { X } select (A.X) { case 0: }", "number label for enum accepted");
+        Reject("select (1) { case 1: var x = 3; case 2: x += 1; }", "case local leaked");
+        Reject("def f(x: byte) { x |= 1; }", "number silently narrowed to byte");
+        Reject("def f(s: string) { s.Length += 1; }", "read-only compound store accepted");
+        Reject("def f(s: string) { return s & 1; }", "string bitwise operand accepted");
+        Reject("def f(x: number): number { select(x) { default: out; return 2; } }",
+               "unreachable select return accepted");
+        try {
+            (void)Compile("/* a\nb */  /* unclosed");
+            throw std::logic_error("unterminated block comment accepted");
+        } catch (const std::runtime_error& E) {
+            Check(std::string(E.what()).find("source byte 11 (2:7): unterminated block comment") != std::string::npos,
+                  "wrong block comment diagnostic position");
+        }
         Reject("def a() { break; }", "break outside loop accepted");
         Reject("def a() { continue; }", "continue outside loop accepted");
         Reject("break;", "top-level break outside loop accepted");

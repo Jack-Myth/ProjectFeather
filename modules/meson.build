@@ -30,7 +30,7 @@ TimeNativeModule = shared_module('time.felib', TimeModuleSources,
   install_dir : get_option('bindir') / 'modules')
 
 subdir('sdl3')
-subdir('render2d')
+subdir('render')
 
 SdlRuntimeDependencies = []
 if IsWindows
@@ -44,26 +44,16 @@ if IsWindows
     build_by_default : true, install : true, install_dir : get_option('bindir') / 'modules')]
 endif
 
-if Render2DModuleAvailable
+if RenderModuleAvailable
   RenderNativeModule = shared_module('render.felib',
     'render/Module.cpp', 'render/Device.cpp', 'render/Draw.cpp', 'render/Buffers.cpp',
     'render/Pipeline.cpp', 'render/Textures.cpp', 'render/Image.cpp', 'render/Font.cpp', 'render/Text.cpp',
     'render/Mesh.cpp', 'render/Gltf.cpp',
-    include_directories : Render2DModuleIncludes,
-    cpp_args : Render2DModuleCppArgs,
+    include_directories : RenderModuleIncludes,
+    cpp_args : RenderModuleCppArgs,
     name_prefix : '', name_suffix : NativeModuleSuffix,
     dependencies : [FeatherDependency, BgfxDependency, NativeLoaderSystemDependency],
     install : true, install_dir : get_option('bindir') / 'modules')
-  Render2DNativeModule = shared_module('render2d.felib',
-    Render2DModuleSources,
-    name_prefix : '',
-    name_suffix : NativeModuleSuffix,
-    include_directories : Render2DModuleIncludes,
-    cpp_args : Render2DModuleCppArgs,
-    dependencies : Render2DModuleDependencies,
-    link_depends : SdlRuntimeDependencies,
-    install : true,
-    install_dir : get_option('bindir') / 'modules')
 endif
 
 WindowNativeModule = shared_module('window.felib',
@@ -124,8 +114,8 @@ endif
 DeclaredModules = SystemModules + [['time', TimeNativeModule], ['stdio', StdioNativeModule], ['threads', ThreadsNativeModule],
                    ['text', TextNativeModule], ['network', NetworkNativeModule], ['audio', AudioNativeModule],
                    ['window', WindowNativeModule]]
-if Render2DModuleAvailable
-  DeclaredModules += [['render2d', Render2DNativeModule], ['render', RenderNativeModule]]
+if RenderModuleAvailable
+  DeclaredModules += [['render', RenderNativeModule]]
 endif
 NativeDeclarationFiles = []
 foreach Entry : DeclaredModules

@@ -1,18 +1,18 @@
 #include "Assets.hpp"
 #include <bx/math.h>
 #include <cstring>
-#include "../render2d/generated/vs_quad_dx11.h"
-#include "../render2d/generated/fs_quad_dx11.h"
-#include "../render2d/generated/vs_quad_spirv.h"
-#include "../render2d/generated/fs_quad_spirv.h"
-#include "../render2d/generated/vs_quad_glsl.h"
-#include "../render2d/generated/fs_quad_glsl.h"
-#include "../render2d/generated/vs_quad_essl.h"
-#include "../render2d/generated/fs_quad_essl.h"
-#include "../render2d/generated/vs_quad_metal.h"
-#include "../render2d/generated/fs_quad_metal.h"
-#include "../render2d/generated/vs_quad_wgsl.h"
-#include "../render2d/generated/fs_quad_wgsl.h"
+#include "generated/vs_quad_dx11.h"
+#include "generated/fs_quad_dx11.h"
+#include "generated/vs_quad_spirv.h"
+#include "generated/fs_quad_spirv.h"
+#include "generated/vs_quad_glsl.h"
+#include "generated/fs_quad_glsl.h"
+#include "generated/vs_quad_essl.h"
+#include "generated/fs_quad_essl.h"
+#include "generated/vs_quad_metal.h"
+#include "generated/fs_quad_metal.h"
+#include "generated/vs_quad_wgsl.h"
+#include "generated/fs_quad_wgsl.h"
 
 namespace Feather::Render {
 namespace {

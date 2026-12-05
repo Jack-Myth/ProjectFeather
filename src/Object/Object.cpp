@@ -218,6 +218,13 @@ void ScriptObject::AppendArray(const Value& Input) {
     AppendArrayValue(Owner->ImportValue(Input));
 }
 
+void ScriptObject::ClearArray() {
+    Elements->clear();
+#if FEATHER_ENABLE_CODEGEN
+    ArrayView.Count = 0;
+#endif
+}
+
 bool ScriptObject::RemoveArrayAt(std::size_t Index) {
     if (!Elements) throw std::logic_error("RemoveArrayAt requires an array");
     if (Index >= Elements->size()) return false;

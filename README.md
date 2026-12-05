@@ -165,8 +165,10 @@ int main() try {
 ```
 
 - **字节码和本机模块**。用 `DeserializeProgram(bytes)` 读取根模块和依赖的 `.fbc`，后续步骤与示例相同。对可信的 `.fnc`，包含 `Feather/Aot.h`，调用 `auto image = Aot::NativeImage::Load(path)`。根模块用 `Vm vm(image->Program.Program); image->Bind(vm);`。依赖模块先 `image->Program.LoadInto(vm, id)`，再 `image->Bind(vm, id)`。绑定后 VM 持有映射直到对应函数释放。
-- **宿主绑定**。独立函数可用 `Vm::RegisterNativeFunction` 注册，通过 `Compile` 的第三个参数声明类型。模块用 `NativeModuleBuilder::AddFunction` 注册回调，用 `Class<T>` 注册宿主类，再从 import 回调返回 `Build()` 的结果。启用 FFI 后，宿主可包含 `Feather/Ffi.h`，为每个 VM 创建一次 `Foreign::Utilities(vm)`，从回调返回给 `import ffi`。跨 GC 保留脚本对象时使用 `Vm::AddToRoot`。运行时错误可通过 `Value::IsError`、`ErrorObject::GetMessage` 和 `Vm::GetErrorLocation` 读取。
+- **宿主绑定**。独立函数可用 `Vm::RegisterNativeFunction` 注册，通过 `Compile` 的第三个参数声明类型。模块用 `NativeModuleBuilder::AddFunction` 注册回调，用 `Class<T>` 注册宿主类，再从 import 回调返回 `Build()` 的结果。启用 FFI 后，脚本用 `declare def ... from "dll"` 声明外部函数。跨 GC 保留脚本对象时使用 `Vm::AddToRoot`。运行时错误可通过 `Value::IsError`、`ErrorObject::GetMessage` 和 `Vm::GetErrorLocation` 读取。
 - **调试**。启用 debugger 后，宿主实现 `DebugChannel`，用 `vm.SetDebugController(std::make_shared<DebugTarget>(channel))` 挂接会话，向目标的 `DispatchProtocolMessage` 转发协议消息。关闭 compiler 时仍可调试预编译的模块，表达式求值、变量赋值和条件断点需要编译器。字节码的配套符号可在创建 VM 前用 `AttachSymbols` 附加。
+
+文件用 `stdio.IO.FileHandle.Open(path, mode)` 打开。可用 `while (!f.IsEof())` 逐行读取，`f.ReadLine()` 与 `stdio.Console.InputLine()` 在 EOF 时抛出 Error。用 `stdio.IO.ByteBufferView(buffer)` 读写共享缓冲区中的定宽数值；启用 FFI 时，视图的 `Ptr(offset = 0)` 可直接传给外部函数。
 
 ## 数学、随机数与日历
 
@@ -208,7 +210,7 @@ int main() try {
 
 ## 窗口与输入
 
-`import window;` 后可用 `var w = window.Create();` 创建 SDL3 窗口。用 `w.GetMetrics()` 读取逻辑尺寸与物理像素尺寸，用 `w.PollEvent()` 或 `w.WaitEvent(timeoutMs)` 读取键盘、文本、鼠标和窗口事件。收到 `Quit` 后调用 `w.Close()` 释放窗口。配置、事件字段与渲染模块可用的原生表面接口见[窗口模块](SPEC-modules.md#window)。
+`import window;` 后可用 `var w = window.Create();` 创建 SDL3 窗口。用 `w.GetMetrics()` 取得只读 `window.WindowMetrics` 快照，用 `w.PollEvent()` 或 `w.WaitEvent(timeoutMs)` 读取键盘、文本、鼠标和窗口事件。事件的 `Type` 为 `window.WindowEvent.Kind.Quit` 时调用 `w.Close()` 释放窗口。配置、事件字段与渲染模块可用的原生表面接口见[窗口模块](SPEC-modules.md#window)。
 
 ## 底层渲染
 
@@ -267,7 +269,7 @@ Map 和 Set 共用键规则。null 仅匹配 null，bool 按布尔值，字符�
 | 文档 | 内容 |
 |---|---|
 | [源码语法](SPEC-syntax.md) | 文法、快捷行、数组、`@{ ... }` 匿名函数 |
-| [模块与标准库](SPEC-modules.md) | 文件与 Native 导入、VM 模块路径、stdio、json、os、process、math、time、text、network、window、render、render2d |
+| [模块与标准库](SPEC-modules.md) | 文件与 Native 导入、VM 模块路径、stdio、json、os、process、math、time、text、network、window + render 统一图形栈 |
 | [运行时](SPEC-runtime-design.md) | 值、对象、GC、指令、错误与嵌入 API |
 | [编译产物](SPEC-artifacts.md) | `.fbc`、`.fbs` 格式和校验 |
 | [调试](SPEC-debugging.md) | Feather 调试协议、控制台、TCP 和 DAP |

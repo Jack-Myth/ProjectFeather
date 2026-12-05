@@ -1,3 +1,4 @@
+#include "../Vm/NumericBinary.hpp"
 #include "RuntimeBridge.h"
 #include "../Vm/Internal.h"
 #if FEATHER_ENABLE_AOT
@@ -53,7 +54,7 @@ const FeatherRuntimeAbi* FeatherGetRuntimeAbi(void) {
 #if FEATHER_ENABLE_AOT
         &Offsets,
 #endif
-        Feather::RuntimeBridge::WriteBarrier
+        Feather::RuntimeBridge::WriteBarrier, Feather::NumericBinary
     };
     return &Abi;
 }

@@ -169,7 +169,7 @@ function Collect-Build([string]$Build, [string]$Output, [bool]$UseVariantDirecto
         }
     }
 
-    if ($Modules -contains 'audio.felib' -or $Modules -contains 'render2d.felib') {
+    if ($Modules -contains 'audio.felib' -or $Modules -contains 'window.felib') {
         $Candidates = @($Targets | Where-Object {
             $_.type -eq 'custom' -and $_.installed -and -not $_.subproject -and
             $_.name -match '^SDL3([-_]shared)?\.dll$'

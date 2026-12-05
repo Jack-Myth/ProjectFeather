@@ -17,7 +17,7 @@ typedef struct FeatherNativeContext FeatherNativeContext;
 typedef struct FeatherFrame FeatherFrame;
 #endif
 
-enum { FeatherRuntimeAbiVersion = 9 };
+enum { FeatherRuntimeAbiVersion = 10 };
 #define FEATHER_NATIVE_TRANSFER UINT32_MAX
 // Nested native calls consume DepthBudget. On transfer, the host resumes the active VM frame.
 typedef struct FeatherNativeActivation {
@@ -74,6 +74,8 @@ typedef struct FeatherRuntimeAbi {
 #endif
     // Called only for an unremembered old owner. Cannot allocate or collect.
     void (*WriteBarrier)(FeatherVm* Vm, FeatherScriptObject* Owner);
+    // Pure boxed numeric operation. UINT64_MAX delegates operand errors to the VM.
+    uint64_t (*NumericBinary)(uint64_t Left, uint64_t Right, uint32_t Opcode);
 } FeatherRuntimeAbi;
 
 FEATHER_API const FeatherRuntimeAbi* FeatherGetRuntimeAbi(void);

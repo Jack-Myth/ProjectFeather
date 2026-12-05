@@ -30,6 +30,24 @@ int main(int Count, char** Args) {
             class Item { var Index: number; }
             var m = collections.Map<Item, Item>.Create();
             var s = collections.Set<Item>.Create();
+            var arrayRoot: Array<Item> = [];
+            var snapshot: Array<Item> = [];
+            def InsertYoung() {
+                var first = Item(); first.Index = 31;
+                var second = Item(); second.Index = 42;
+                arrayRoot.Insert(0, first);
+                arrayRoot.Insert(0, second);
+                snapshot = arrayRoot.Slice(0);
+                arrayRoot.Clear();
+                arrayRoot.Insert(0, Item());
+                arrayRoot[0].Index = 53;
+            }
+            def VerifyArrays() {
+                if (arrayRoot.Pop().Index != 53 || snapshot.IndexOf(snapshot[1]) != 1 ||
+                    snapshot.Pop().Index != 31 || snapshot.Pop().Index != 42) {
+                    throw Error("array entries changed after collection");
+                }
+            }
             def Fill() {
                 var i = 0;
                 while (i < 4096) {
@@ -70,6 +88,9 @@ int main(int Count, char** Args) {
         };
         Check(Program.Initialize(Machine));
         Machine.CollectGarbage(); // Promote the backing arrays before inserting young objects.
+        Check(Machine.Run(Program.Functions.at("InsertYoung"), {}));
+        Machine.CollectGarbage();
+        Check(Machine.Run(Program.Functions.at("VerifyArrays"), {}));
         Check(Machine.Run(Program.Functions.at("Fill"), {}));
         Machine.CollectGarbage();
         Check(Machine.Run(Program.Functions.at("Verify"), {}));

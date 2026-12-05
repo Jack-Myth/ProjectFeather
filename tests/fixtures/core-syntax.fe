@@ -1,0 +1,337 @@
+import type;
+
+enum Mode { Off, On, Alias = 1 }
+class Box<T> {
+    var Value: T;
+    def MakeGetter(): () -> T { return @[this](): T { return this.Value; }; }
+    def meta:index(i: number): T { trace += "g"; return this.Value; }
+    def meta:index_set(i: number, v: T): void { trace += "s"; this.Value = v; }
+}
+var trace = "";
+var box = Box<number>();
+def Receiver(): Box<number> { trace += "r"; return box; }
+def Key(): number { trace += "k"; return 0; }
+def Rhs(): number { trace += "v"; return 3; }
+def Flag(): bool { trace += "f"; return true; }
+def Check(ok: bool, message: string) { if (!ok) { throw Error(message); } }
+def Update(byref n: number): number { return n += (n = 8); }
+def Label(value: number): string {
+    select (value) {
+    case 0: case 1: return "low";
+    case 2: return "two";
+    default: return "other";
+    }
+}
+def Word(i: number): string {
+    return select (i) {
+        case 0: "XXX";
+        case 1: var local = "YY"; out local + "Y";
+        default:
+            if (i == 2) { out "early"; }
+            out select (i) { case 3: "nested"; default: "ZZZ"; };
+    };
+}
+def EnumValue(m: Mode): number {
+    return select (m) { case Mode.Off: 0; case Mode.Alias: 1; };
+}
+def Transfers(i: number): number {
+    var sum = 0;
+    outer: for (var j = 0; j < 3; j += 1) {
+        while (true) {
+            var v = select (i) {
+                case 0: 2;
+                case 1: break;
+                case 2: continue outer;
+                case 3: break outer;
+                case 4: return 17;
+                default: throw Error("diverged");
+            };
+            var typed: number = v;
+            sum += typed;
+            break;
+        }
+        sum += 1;
+    }
+    outer: while (true) { break outer; }
+    return sum;
+}
+def MaskField(b: Box<number>): number {
+    b.Value = b.Value & 15;
+    return b.Value;
+}
+def Rem(left, right) { return left % right; }
+def Or(left, right) { return left | right; }
+def ArrayMask(a: Array<number>, mask): number {
+    a[0] = (a[0] & mask) as number;
+    return a[0];
+}
+def Width(options) { return options.Width; }
+def Containers() {
+    var array = 0;
+    var order = 0;
+    var ordered = [(order += 1), (order += 1)];
+    var fields = { left: (order += 1), right: (order += 1) };
+    Check(ordered[1] == 2 && fields.left == 3 && fields.right == 4, "literal evaluation order");
+    var empty: Array<number> = [];
+    var nested: Array<Array<number>> = [[], [1, 2,],];
+    Check(nested[0].Length == 0 && nested[1][1] == 2, "nested literals");
+    var obj = { A: 1, "Content-Type": "json", };
+    { var local = {}; local.key = 1; }
+    Check(obj.A == 1 && obj["Content-Type"] == "json" && Width({ Width: 1280 }) == 1280, "object literals");
+    var a = [1, 2, 3];
+    Check(a.Insert(0, 5) && a.Insert(a.Length, 2), "inclusive insert bounds");
+    Check(a.Contains(2) && !a.Contains(9) && a.IndexOf(2) == 2 && a.IndexOf(9) == -1, "array search");
+    var slice = a.Slice;
+    var tail: (number)->Array<number> = a.Slice;
+    Check(tail(4).Length == 1, "bound slice with contextual arity");
+    var insert = a.Insert;
+    var contains = a.Contains;
+    var indexOf = a.IndexOf;
+    var clear = a.Clear;
+    Check(insert(5, 4) && contains(4) && indexOf(4) == 5, "bound insert and search");
+    Check(slice(5)[0] == 4 && slice(6, 0).Length == 0, "bound slice");
+    var part = a.Slice(1, 2);
+    clear();
+    Check(a.Length == 0 && part.Pop() == 2 && part.Pop() == 1, "independent slice");
+    var d: dynamic = [1, 2];
+    var pop = d.Pop;
+    Check((pop() as number) == 2 && (d.Pop() as number) == 1, "bound and dynamic pop");
+    var mixed = [1, "two"];
+    Check(mixed.Slice(1)[0] == "two" && mixed.Slice(2).Length == 0, "mixed array and slice to end");
+    var errors = 0;
+    try { empty.Pop(); } catch (e) { errors += 1; }
+    try { empty.Insert(1, 1); } catch (e) { errors += 1; }
+    try { a.Insert(0.5, 1); } catch (e) { errors += 1; }
+    try { a.Slice(-1); } catch (e) { errors += 1; }
+    try { a.Slice(1); } catch (e) { errors += 1; }
+    try { a.Slice(0, 1); } catch (e) { errors += 1; }
+    try { a.Slice(0, 0 % 0); } catch (e) { errors += 1; }
+    var typed = [1];
+    var alias: dynamic = typed;
+    alias.Insert(1, "bad");
+    try { typed.Pop(); } catch (e) { errors += 1; }
+    alias.Insert(1, "bad");
+    var checkedPop = typed.Pop;
+    try { checkedPop(); } catch (e) { errors += 1; }
+    Check(errors == 9, "array errors and erased Pop checks");
+}
+def Saved(fail: bool): number {
+    var n = 7;
+    try {
+        try {
+            if (fail) { throw Error("first"); }
+            return n;
+        } catch (e: Error) { n += 1; return n; }
+        finally { n = 99; trace += "i"; }
+    } finally { trace += "o"; }
+}
+def ReplaceReturn() {
+    try { return 1; } finally { throw Error("replacement"); }
+}
+def CleanupTests() {
+    var completed = 0;
+    try { completed += 1; } catch (e) { completed = 99; } finally { completed += 2; }
+    try { throw Error("caught"); } catch (e) { completed += 4; } finally { completed += 8; }
+    Check(completed == 15, "normal try and catch completion");
+    var original = Error("original");
+    var same = false;
+    try { try { throw original; } finally {} } catch (e) { same = e == original; }
+    Check(same, "rethrow preserves error identity");
+    try { ReplaceReturn(); throw Error("missing"); }
+    catch (e) { Check(e.message == "replacement", "finally supersedes return"); }
+    trace = "";
+    Check(Saved(false) == 7 && Saved(true) == 8 && trace == "ioio", "nested return snapshot");
+    try {
+        try { throw Error("first"); } finally { trace += "r"; }
+    } catch (e) { Check(e.message == "first", "rethrow"); }
+    try {
+        try { throw Error("first"); } catch (e) { throw Error("second"); }
+        finally { trace += "c"; }
+    } catch (e) { Check(e.message == "second", "catch rethrow"); }
+    try { trace += "t"; } finally {
+        for (var i = 0; i < 2; i += 1) { if (i == 0) { continue; } break; }
+        select (1) { default: out; }
+        var f = @(): number { return 4; };
+        Check(f() == 4, "return inside nested function");
+        try { trace += "n"; } finally { trace += "f"; }
+    }
+    Check(trace == "ioiorctnf", "normal and exceptional cleanup order");
+    trace = "";
+    outer: for (var i = 0; i < 4; i += 1) {
+        while (true) {
+            try {
+                if (i == 0) { continue outer; }
+                if (i == 1) { break; }
+                break outer;
+            } finally { trace += "x"; }
+        }
+    }
+    for (var i = 0; i < 2; i += 1) { try { continue; } finally { trace += "y"; } }
+    var operands = [11, select (0) {
+        default: try { throw Error("caught"); } catch (e) { out 12; } finally {}
+    }];
+    Check(operands[0] == 11 && operands[1] == 12, "preserve enclosing expression at catch");
+    var caughtOut = select (0) {
+        default: try { throw Error("original"); } catch (e) { out e.message; }
+                 finally { try { throw Error("inner"); } catch (e) {} }
+    };
+    Check(caughtOut == "original", "saved out after exception inside cleanup");
+    var n = 3;
+    var answer = select (0) {
+        default: try { out n; } finally { n = 9; }
+    };
+    Check(trace == "xxxyy" && answer == 3 && n == 9, "finally on loop and select transfers");
+}
+class ClosureOwner {
+    private var Amount: number = 18;
+    var Callback: (number) -> number;
+    def ClosureOwner() { this.Callback = @[this](n: number) { return this.Amount + n; }; }
+    protected def Read(): number { return this.Amount; }
+    def Getter(): () -> number { return @[this]{ return this.Amount + this.Read(); }; }
+}
+def Apply(f: (number) -> number): number { return f(4); }
+def DefaultAdder(x: number) { return @[x](n: number = 3): number { return n + x; }; }
+def main() {
+    var a = 1; var b = 2;
+    var fn: (number) -> number = @[sum = a + b, a,](c: number): number { return sum + a + c; };
+    a = 100;
+    Check(Apply(fn) == 8 && fn is Function && fn is (number) -> number, "capture signature and snapshot");
+    Check((fn as (number) -> number)(0) == 4 && !(fn is (string) -> number), "closure cast");
+    Check(type.Of(fn).Name == "Function", "closure reflection");
+    var callbacks: Array<(number) -> number> = [fn];
+    Check(callbacks[0](1) == 5, "array of closures");
+    var outer = @[b]{ return @[b]{ return b; }; };
+    Check(outer()() == 2 && @[](){ return true; }() && @[]{ return true; }(), "nested and empty captures");
+    var multiply = @[b](byref n: number): void { n *= b; };
+    multiply(byref a);
+    var ordered = @[first = a, next = (a += 1), last = a]{ return next == first + 1 && last == next; };
+    Check(ordered(), "capture initializer order");
+    a -= 1;
+    var plus = @[b](n: number = 3): number { return n + b; };
+    var optional: () -> number = plus;
+    Check(a == 200 && optional() == 5 && plus(6) == 8 && DefaultAdder(2)() == 5, "closure byref and defaults");
+    var owner = ClosureOwner();
+    Check(owner.Callback(1) == 19, "constructor capture and function field");
+    var getter = owner.Getter();
+    Check(getter() == 36, "closure member access");
+    var boxed = Box<number>();
+    var mutate = @[boxed]{ boxed.Value += 1; };
+    boxed.Value = 40;
+    var read = boxed.MakeGetter();
+    mutate();
+    Check(read is () -> number && read() == 41, "captured generic receiver");
+    Containers();
+    CleanupTests();
+    trace = "";
+    Check(Word(0) == "XXX" && Word(1) == "YYY" && Word(2) == "early" && Word(3) == "nested" && Word(4) == "ZZZ", "select outputs");
+    Check(EnumValue(Mode.Off) == 0 && EnumValue(Mode.On) == 1, "enum aliases");
+    Check(Transfers(0) == 9 && Transfers(1) == 3 && Transfers(2) == 0 &&
+          Transfers(3) == 0 && Transfers(4) == 17, "select loop transfers");
+    try { Transfers(5); throw Error("missing transfer"); }
+    catch (err) { Check(err.message == "diverged", "select throw"); }
+    var arr: Array<number> = select (Mode.On) { case Mode.Off: array(); default: out array(); };
+    arr.Add(9);
+    Check(arr[0] == 9, "contextual array result");
+    var passes = 0;
+    again: while (passes < 4) {
+        passes += 1;
+        for (;;) {
+            select (passes) {
+                case 1: case 2: continue again;
+                default: break again;
+            }
+        }
+    }
+    Check(passes == 3, "labeled while transfers");
+    var stepped = 0;
+    var untouched = 10;
+    for (; untouched < 5; untouched += 1) { stepped += 1; }
+    Check(untouched == 10 && stepped == 0, "zero-trip fused latch");
+    for (var j = 10; j < 5; stepped += 1) { stepped += 1; }
+    Check(stepped == 0, "zero-trip shared test");
+    update: for (var j = 0; j < 4; j += 2) {
+        stepped += j + 1;
+        if (stepped > 5) { break update; }
+        while (true) { continue update; }
+    }
+    Check(stepped == 4, "labeled continue runs outer update");
+    var nestedOut = select (0) {
+        default:
+            select (1) { default: out; }
+            while (true) { out 6; }
+    };
+    Check(nestedOut == 6, "out binds inside loop");
+    var mixed = select (true) { case true: 3; default: "three"; };
+    Check((mixed as number) == 3, "mixed select cast");
+    var switch = 7;
+    Check(switch == 7, "former keyword identifier");
+    /* comment crossing a line
+       &not a quick line */ var n = 5;
+    Check(true || Flag() && false, "OR precedence");
+    Check(trace == "" && (false || Flag()), "OR short circuit");
+    Check(trace == "f" && !null && !byte(0) && !"" && !!object(), "truthiness");
+    Check(13 % 5 * 2 == 6 && -5.5 % byte(2) == -1.5, "remainder");
+    var nan = 1 % 0;
+    Check(nan != nan && (nan | 1) == 1, "NaN");
+    Check((1 | 2 ^ 3 & 1) == 3 && (1 << 2 + 1) == 8, "precedence");
+    Check(1 << 2 is number && 1 << 2 < 5, "shift and type precedence");
+    Check((4294967295 >> 36) == -1 && (1 << 31) == -2147483648, "signed shifts");
+    Check(~byte(0) == -1 && (4294967297.9 & 3) == 1, "32-bit conversion");
+    Check(Update(byref n) == 13 && n == 13, "byref snapshot");
+    n -= 1; n *= 3; n /= 4; n %= 7; n <<= 3; n >>= 2; n |= 1; n ^= 6; n &= 3;
+    Check(n == 3, "compound operators");
+    var obj = object();
+    obj["amount"] = 4;
+    Check((obj["amount"] *= 2) == 8 && obj.amount == 8, "object index");
+    try { Rem(false, 2); throw Error("missing operand error"); }
+    catch (err) { Check(err.message == "invalid operands", "numeric operand error"); }
+    try { Or(1, false); throw Error("missing operand error"); }
+    catch (err) { Check(err.message == "invalid operands", "bitwise operand error"); }
+    trace = "";
+    box.Value = 4;
+    var assigned = Receiver()[Key()] += Rhs();
+    Check(assigned == 7 && box.Value == 7 && trace == "rkgvs", "index hooks and order");
+    trace = "";
+    Receiver().Value *= Rhs();
+    Check(box.Value == 21 && trace == "rv", "field receiver");
+    for (var repeat = 0; repeat < 10; repeat += 1) {
+        box.Value = 4294967301.5;
+        Check(MaskField(box) == 5, "native field access across numeric helper");
+        Check(MaskField(box) == 5, "native field access across inline bitwise operation");
+    }
+    var xs: Array<number> = array(); xs.Add(4); var i = 0;
+    for (var trip = 0; trip < 16; trip += 1) {
+        Check(ArrayMask(xs, 7) == 4 && ArrayMask(xs, byte(7)) == 4, "array layout across bitwise paths");
+    }
+    Check((xs[i] += (i = 1)) == 5 && xs[0] == 5, "index snapshot");
+    var nested: Box<Box<number>>=Box<Box<number>>();
+    nested.Value = box;
+    Check(nested.Value.Value == 5, "nested generic closers");
+    var sum = 0;
+    for (var j = 0; j < 6; j += 1) {
+        select (j) {
+        case 0: case 1: continue;
+        default: sum += 100; out; sum = 999;
+        case 2: { var local = 2; sum += local; }
+        case 3: var local = 3; sum += local;
+        }
+        if (j == 4) { break; }
+    }
+    Check(sum == 105, "for/select transfers");
+    for (i = 0;;) { i += 1; if (i < 2) { continue; } break; }
+    for (;;) { break; }
+    if (i == 0) { sum = 0; } else if (i == 1) { sum = 1; }
+    else if (i == 2) { sum = 2; } else { sum = 3; }
+    Check(sum == 2, "else if");
+    Check(Label(0) == "low" && Label(2) == "two" && Label(4) == "other", "return from select");
+    trace = "";
+    select (Key()) { case Key(): out; case Rhs(): out; }
+    Check(trace == "kk", "select evaluation order");
+    select (Mode.On) { case Mode.Alias: sum += 1; default: sum = 0; }
+    select (byte(2)) { case 2: sum += 1; }
+    select (null) { case null: sum += 1; }
+    select (true) { case false: sum = 0; default: sum += 1; }
+    select ("ab") { default: sum = 0; case "a" + "b": sum += 1; }
+    while (sum < 9) { sum += 1; select (sum) { default: continue; } sum = 99; }
+    Check(sum == 9, "select literals and loop continue");
+}

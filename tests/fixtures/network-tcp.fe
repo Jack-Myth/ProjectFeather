@@ -19,17 +19,22 @@ def main() {
     network.Bind(listener, "127.0.0.1", 0);
     network.Listen(listener);
     var client = network.CreateTcp();
-    if (network.Connect(client, "127.0.0.1", network.LocalAddress(listener).Port as number) == false) {
+    var endpoint: network.Endpoint = network.LocalAddress(listener);
+    if (network.Connect(client, "127.0.0.1", endpoint.Port) == false) {
         network.Poll(client, false, true, 1000);
         if (network.FinishConnect(client) != true) {
             network.Close(client); network.Close(listener); throw Error("connectFailed");
         }
     }
-    network.Poll(listener, true, false, 1000);
+    var ready: network.PollResult = network.Poll(listener, true, false, 1000);
+    if (!ready.Readable) { throw Error("listener not ready"); }
     var server = network.Accept(listener);
+    var empty: ByteBuffer = network.Receive(server);
+    if (empty != null) { throw Error("expected would-block"); }
     network.OnReceive(server, Echo);
     network.OnReceive(client, Received);
-    network.Send(client, byte(255));
+    var sent: number = network.Send(client, byte(255));
+    if (sent != 1) { throw Error("send failed"); }
     var attempts = 0;
     while (done == false) {
         time.Sleep(0.01); // Receive callbacks run here, on this same VM thread.

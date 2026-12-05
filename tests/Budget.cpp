@@ -408,17 +408,17 @@ void CheckFrameLifetimes() {
 
 void CheckRegisterLoops() {
     auto Source = Compile(R"(
-        def merge(v,s,a,b,middle,out,stop) {
-            var start = out;
-            while (out < stop) {
+        def merge(v,s,a,b,middle,writeIndex,stop) {
+            var start = writeIndex;
+            while (writeIndex < stop) {
                 var take = false;
                 if (b == stop) { take = true; }
                 else { if (a < middle) { take = v[a] < v[b]; } }
-                if (take) { s[out] = v[a]; a = a + 1; }
-                else { s[out] = v[b]; b = b + 1; }
-                out = out + 1;
+                if (take) { s[writeIndex] = v[a]; a = a + 1; }
+                else { s[writeIndex] = v[b]; b = b + 1; }
+                writeIndex = writeIndex + 1;
             }
-            return out;
+            return writeIndex;
         }
         def row(a,b,p,c,i,j,end) {
             var start = j;

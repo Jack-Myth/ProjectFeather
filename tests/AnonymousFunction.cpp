@@ -114,6 +114,46 @@ int main() {
         argsGc.Initialize(argsGcVm);
         Check(argsGcVm.Run(argsGc.Functions.at("main")).AsNumber() == 42,
               "original arguments lost during GC or nested call");
+        auto captures = Compile(R"(
+            import vm;
+            def make() {
+                var objects = [{answer: 40}];
+                var read = @[objects]{ return objects[0].answer; };
+                return @[read](n: number = 2) {
+                    if (vm.GetArgumentCount() == 0) { return read() + n; }
+                    return read() + vm.GetArgument(0);
+                };
+            }
+            def invoke(fn) { return vm.Invoke(fn, [2]); }
+            def fromRef(byref src: number): () -> number { return @[src]{ return src; }; }
+            def snapshotRef() { var n = 42; var read = fromRef(byref n); n = 0; return read(); }
+            def empty() { return @[]{}; }
+        )");
+        for (auto image : {captures, DeserializeProgram(SerializeProgram(captures))}) {
+            Vm vm(image.Program);
+            RegisterModuleImport(vm, [&](std::string_view, std::string_view) { return vm.GetVmModule(); });
+            image.Initialize(vm);
+            Check(vm.Run(image.Functions.at("snapshotRef")).AsNumber() == 42, "captured a reference instead of its value");
+            auto fn = vm.Run(image.Functions.at("make"));
+            vm.CollectGarbage();
+            Check(vm.Call(fn).AsNumber() == 42, "host-held closure lost captures or default");
+            Check(vm.Run(image.Functions.at("invoke"), {fn}).AsNumber() == 42, "Invoke exposed hidden captures");
+            auto empty = image.Functions.at("empty");
+            Check(vm.Run(empty).AsObject() == vm.Run(empty).AsObject(), "empty capture allocated a closure");
+        }
+        auto malformed = Compile("def f(x){ return @[x]{ return x; }; }");
+        auto& maker = *malformed.Program->Constants[malformed.Functions.at("f")].Function;
+        for (auto& instruction : maker.Code) {
+            if (instruction.Code != Op::MakeClosure) continue;
+            auto base = instruction.BC.C;
+            instruction.BC.C = static_cast<uint16_t>(maker.MaxRegisters);
+            Reject([&]{ malformed.Program->Validate(); });
+            instruction.BC.C = base;
+            auto& body = *malformed.Program->Constants[instruction.BC.B].Function;
+            body.CaptureCount = UINT32_MAX;
+            Reject([&]{ malformed.Program->Validate(); });
+            break;
+        }
         auto budget = Compile("def main(){ return @{ while(true) {} }(); }");
         Vm budgetVm(budget.Program,100,1000);
         budget.Initialize(budgetVm);

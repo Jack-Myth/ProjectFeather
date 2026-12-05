@@ -69,6 +69,77 @@ private:
 
 int main() {
     try {
+        const std::pair<std::string_view, std::string_view> InvalidControlFlow[] = {
+            {"def f(x){ return @[byref x]{}; }", "byref capture is not supported"},
+            {"def f(x){ return @[x,x=1]{}; }", "duplicate capture"},
+            {"def f(x){ return @[x](x){}; }", "collides with parameter"},
+            {"var x=1; def f(){ return @[x]{}; }", "enclosing local"},
+            {"def f(){ return @[missing]{}; }", "enclosing local"},
+            {"def f(){ return @[this]{}; }", "requires an instance method"},
+            {"class A { static def F(){ return @[this]{}; } }", "requires an instance method"},
+            {"def f(x){ return @[x]{ x=2; }; }", "read-only"},
+            {"def f(x:number){ return @[x]{ x+=1; }; }", "read-only"},
+            {"def g(byref n:number){} def f(x:number){ return @[x]{ g(byref x); }; }", "read-only"},
+            {"class A {def A(){return null;}}", "constructor cannot return a value"},
+            {"class A {def A(x:number){}} class B:A {}", "must begin with super"},
+            {"class A {def F(){}} class B:A {def G(){var f=@(){super.F();};}}", "super requires"},
+            {"class A {private def F(){}} class B:A {def G(){super.F();}}", "private member access"},
+            {"class A {protected class I{}} var x:A.I;", "protected member access"},
+            {"try {}", "expected catch or finally"},
+            {"def f() { try {} finally { return; } }", "cannot leave finally"},
+            {"while (true) { try {} finally { break; } }", "cannot leave finally"},
+            {"while (true) { try {} finally { continue; } }", "cannot leave finally"},
+            {"outer: for (;;) { try {} finally { while (true) { break outer; } } }", "outside finally"},
+            {"select (0) { default: try {} finally { out; } }", "cannot leave finally"},
+            {"var finally = 1;", "expected variable name"},
+            {"var a = { A: 1, \"A\": 2 };", "duplicate object key"},
+            {"var a: Array<number> = [1, false];", "expected number"},
+            {"var a = [[1], [2]]; a[0].Insert(0, false);", "expected number"},
+            {"var a = [1]; a.Contains(false);", "expected number"},
+            {"var a = [1]; a.IndexOf(false);", "expected number"},
+            {"var a = [1]; a.Pop(1);", "wrong argument count"},
+            {"var a = [1]; a.Clear(1);", "wrong argument count"},
+            {"var a = [1]; a.Slice();", "wrong argument count"},
+            {"out 1;", "out outside select"},
+            {"var a = select (0) { default: out; };", "requires out with a value"},
+            {"select (0) { default: out 1; }", "requires bare out"},
+            {"var a = select (true) { case true: 1; };", "requires default"},
+            {"enum E { A, B } var a = select (E.A) { case E.A: 1; };", "exhaustive enum"},
+            {"enum E { A, B } var b = E.B; var a = select (E.A) { case E.A: case b: 1; };", "exhaustive enum"},
+            {"var a = select (0) { default: if (aFlag()) { out 1; } }; def aFlag(): bool { return true; }", "branch may end"},
+            {"var a = select (0) { default: var x = 1; };", "branch may end"},
+            {"var a = select (0) { default: { 1; } };", "branch may end"},
+            {"var a = select (0) { default: select (1) { default: out; } };", "branch may end"},
+            {"var a = select (0) { default: while (true) { break; } };", "branch may end"},
+            {"select (0) { default: break; }", "break outside loop"},
+            {"for (;;) { break missing; }", "unknown loop label"},
+            {"outer: while (true) {} continue outer;", "unknown loop label"},
+            {"outer: while (true) { outer: for (;;) {} }", "duplicate active loop label"},
+            {"outer: if (true) {}", "label requires for or while"},
+            {"outer: while (true) { var f = @ { continue outer; }; }", "unknown loop label"},
+            {"outer: while (true) {} def f() { break outer; }", "unknown loop label"},
+            {"while (true) { var f = @ { break; }; }", "break outside loop"},
+            {"select (0) { default: var f = @ { out; }; }", "out outside select"},
+            {"while (true) { break 2; }", "expected ';'"},
+            {"var a: number = select (0) { default: \"bad\"; };", "expected number"},
+        };
+        for (const auto& [Source, Expected] : InvalidControlFlow) {
+            try { (void)Compile(Source); }
+            catch (const std::runtime_error& E) {
+                if (std::string_view(E.what()).find(Expected) != std::string_view::npos) continue;
+                throw;
+            }
+            throw std::runtime_error("unexpectedly compiled: " + std::string(Source));
+        }
+
+        constexpr std::string_view Commented = "def f(x) { /* first\r\nsecond */\r  return x % 3; }";
+        auto WithComment = Compile(Commented);
+        Vm CommentVm(WithComment.Program);
+        auto BadOperand = CommentVm.Run(WithComment.Functions.at("f"), {Value::Bool(true)});
+        auto Position = CommentVm.GetErrorLocation(BadOperand);
+        Check(BadOperand.IsError() && Position && Position->ByteOffset == Commented.find('%') &&
+              Position->Line == 3 && Position->Column == 12, "operator location after multiline comment");
+
         constexpr std::string_view Text = "def helper(x) {\n  return 1 + \"x\";\n}\ndef main() { return helper(); }\n";
         auto Source = Compile(Text);
         Vm Machine(Source.Program);

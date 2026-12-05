@@ -1,0 +1,34 @@
+import m from "./nested-library";
+import type;
+typedef Depth = m.Outer.Inner.Depth;
+typedef Factory = (number)->m.Outer.Inner;
+
+class Derived : m.Outer.Inner {
+    def Derived(n:number) { super(n); }
+    public override def Adjust(byref n:number, step:number=2):number {
+        return super.Adjust(byref n, step) + super.Read();
+    }
+}
+def main() {
+    var count = 1;
+    if (Derived(4).Adjust(byref count) != 11 || count != 3 || m.Outer.Inner(7).Read() != 7) {
+        throw Error("imported constructor or base dispatch");
+    }
+    var x: m.Outer.Inner = m.Outer.Inner.Create(5);
+    var r: m.Outer.Reader = x;
+    var create: Factory = m.Outer.Inner.Create;
+    var box = m.Outer.Box<m.Outer.Box<number>>.Create();
+    box.Item = m.Outer.Box<number>();
+    box.Item.Item = 9;
+    var entry = m.Outer.Box.Entry<number>();
+    entry.Value = 4;
+    var depth: Depth = 7 as m.Outer.Inner.Depth;
+    if (!(r is m.Outer.Inner) || (r as m.Outer.Inner).Read() != 5 ||
+        create(3).Value != 3 || m.Outer.Inner().Value != 1 || box.Item.Item != 9 ||
+        entry.Value != 4 || !(7 is Depth) || depth != m.Outer.Inner.Depth.Deep) { throw Error("nested type resolution"); }
+    var outer = m.Outer();
+    if (outer.Make().Value != 2 || m.Label(outer.DefaultKind) != 2 ||
+        m.Label(m.Outer.Kind.A) != 1) { throw Error("nested enum dispatch"); }
+    if (type.From(m.Outer.Inner) != type.Of(x) || type.Of(x).Name != "Outer.Inner" ||
+        type.From(m.Outer.Inner.Depth).Name != "Outer.Inner.Depth") { throw Error("nested type reflection"); }
+}

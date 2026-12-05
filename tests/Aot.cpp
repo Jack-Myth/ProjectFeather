@@ -85,6 +85,31 @@ void Test(const std::filesystem::path& File) {
     TestNativeGuards(Machine, RunNative);
     TestLayoutGuards(Machine, RunNative);
     TestLoopGuards(Machine, RunNative);
+    {
+        auto Probed = *Runtime;
+        static unsigned HelperCalls;
+        Probed.NumericBinary = [](uint64_t L, uint64_t R, uint32_t Op) {
+            ++HelperCalls;
+            return FeatherGetRuntimeAbi()->NumericBinary(L, R, Op);
+        };
+        const auto& F = FunctionObject::FromObject(Machine.GetGlobal("BitOrLeaf").AsObject())->Runtime;
+        auto Entry = reinterpret_cast<FeatherAotReplay>(F.Sites.Replay);
+        Check(F.Sites.Pure && Entry, "missing bitwise pure entry");
+        auto Probe = [&](VmValue L, VmValue R, uint64_t Expected, unsigned Calls) {
+            std::array<VmValue, Codegen::LeafRegisterLimit> Slots{L, R};
+            bool Pending = false;
+            HelperCalls = 0;
+            Check(Entry(&Probed, &F.Sites, Slots.data(), &Pending, 1) == Expected && HelperCalls == Calls,
+                  "bitwise inline or helper path");
+        };
+        auto Zero = VmValue::FromNumber(0);
+        for (double N : {-7., 0., 2147483647.})
+            Probe(VmValue::FromNumber(N), Zero, VmValue::FromNumber(N).Bits, 0);
+        for (auto R : {VmValue::FromNumber(-2147483648.), VmValue::FromNumber(4294967297.9),
+                       VmValue::FromNumber(1.75), VmValue::FromNumber(NAN), VmValue::FromNumber(INFINITY),
+                       VmValue::FromByte(3), VmValue::FromBool(false)})
+            Probe(Zero, R, Runtime->NumericBinary(Zero.Bits, R.Bits, static_cast<unsigned>(Op::BitOr)), 1);
+    }
     const auto& Wide = *Program.Program->Constants[Program.Functions.at("WideExit")].Function;
     Codegen::Analysis WidePlan(Wide, *Program.Program, Codegen::Analysis::PromotionLimit);
     Check(WidePlan.HotRegisters.size() >= 12, "wide fixture must exercise SSA publication");

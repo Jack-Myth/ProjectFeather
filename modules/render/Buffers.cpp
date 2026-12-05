@@ -110,7 +110,7 @@ template <class S, class H> void BufferMethods(Class<S>& C, const char* StartNam
 } // namespace
 void ExportBuffers(NativeRegistry& R) {
     auto L = R.Class<Ptr<Layout>>(Layout::Name);
-    L.StaticMethod("Create", {L.Key.Id, {{"attributes", T::Dynamic}}},
+    L.StaticMethod("Create", {L.Key.Id, {{"attributes", T::Array}}},
                    [](Frame& F) { return MakeLayout(F, F.Argument(0)); });
     L.Property("Stride", T::Number, [](auto& P) { return Value::Number(P->Data.getStride()); });
     L.Property("AttributeCount", T::Number, [](auto& P) { return Value::Number(P->Attributes); });

@@ -291,11 +291,76 @@ int main() {
             if (Machine.Run(Program.Functions.at("main")).AsNumber() != 14)
                 throw std::runtime_error("function type or alias mismatch");
         }
+        auto Access = Compile(R"(
+            class Base {
+                private var value:number = 3;
+                private def Read():number { return this.value; }
+                def Both():number { var f=Base.Read; return this.Read() + f.Invoke(this); }
+                protected static def Offset():number { return 2; }
+                private class Secret {}
+                class Inner {
+                    static def Inspect(b:Base):number { var s=Secret(); return b.value; }
+                }
+            }
+            class Derived:Base {
+                def Read():number { return 100; }
+                static def Sum(b:Base):number { return b.Both() + Base.Offset() + Base.Inner.Inspect(b); }
+            }
+            def main():number { return Derived.Sum(Derived()); }
+        )");
+        Vm AccessVm(Access.Program);
+        Access.Initialize(AccessVm);
+        if (!AccessVm.Run(Access.Functions.at("main")).Equals(Value::Number(11)))
+            throw std::runtime_error("private dispatch or lexical access mismatch");
         for (auto Bad : {
+            "class O { class C {} enum C { A } }",
+            "class O { class C {} var C:number; }",
+            "class O { static def C(){} interface C {} }",
+            "class O { def C(){} class C {} }",
+            "class O<T> { class C { var item:T; } }",
+            "class O { class C {} } var x:O.Missing;",
+            "class O { class C {} } var x=C();",
+            "class O { enum E { A } } var v=O.E.Missing;",
+            "class O { enum E { A,B } } def F(x:O.E){ return select(x){case O.E.A: 0;}; }",
             "def First(x:number):string { return Later(x); } def Later(x:number) { return x + x; }",
             "def Bad():string { return Later(); } def Later() { return 12; }",
             "def F(x=12) { return x; } def Bad(){F(true);}",
             "var unknown = null;",
+            "class X { def X() {} def X(a) {} }",
+            "class X { def X(): void {} }",
+            "class X { static def X() {} }",
+            "class X { override def X() {} }",
+            "interface X { def X(); }",
+            "class X { def X() { return 1; } }",
+            "class X { def X(a:number) {} } var x=X();",
+            "class X<T> { def X(a:T) {} } var x=X<number>(false);",
+            "class A { def A(n:number) {} } class B:A {}",
+            "class A { def A(n:number) {} } class B:A {def B(){}}",
+            "class A {} class B:A {def B(){ var x=1; super(); }}",
+            "class A {} class B:A {def B(){ super(); super(); }}",
+            "class A { def A(){ super(); } }",
+            "def F(){ super(); }",
+            "class A {} class B:A {static def F(){super.F();}}",
+            "class A {} class B:A {def F(){super();}}",
+            "class A {def F(){}} class B:A {def G(){var f=@(){super.F();};}}",
+            "class A {private def A(){}} class B:A {def B(){super();}}",
+            "class A {private def A(){}} var x=A();",
+            "class A {protected def A(){}} var x=A();",
+            "class A {private def F(){}} class B:A {def G(){super.F();}}",
+            "class A {private def F(){}} class B:A {override def F(){}}",
+            "class A {def F(){}} class B:A {protected override def F(){}}",
+            "class A {protected def F(){}} class B:A {private override def F(){}}",
+            "interface I {protected def F();}",
+            "interface I {private def F();}",
+            "interface I {def F();} class A:I {protected def F(){}}",
+            "class A {private var x:number;} var n=A().x;",
+            "class A {protected var x:number;} def F(a:A){a.x=1;}",
+            "class A {protected static def F(){}} var n=A.F();",
+            "class A {private class X{}} var n=A.X();",
+            "class A {protected interface I{}} var n:A.I;",
+            "class A {private enum E{X}} var n=A.E.X;",
+            "class A { private def meta:call():number{return 1;} } var a=A(); var x=a();",
+            "class A { protected def meta:index(k:string):number{return 1;} } var x=A().foo;",
             "class Unknown { var field; }",
             "typedef F=(number)->string; var cb:F=@(x){return x;};",
             "typedef F=number; def main(){return F;}",

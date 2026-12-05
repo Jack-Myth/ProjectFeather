@@ -34,8 +34,8 @@ def MergeSort() {
             var stop = middle + width;
             var a = left;
             var b = middle;
-            var out = left;
-            while (out < stop) {
+            var writeIndex = left;
+            while (writeIndex < stop) {
                 var take_left = false;
                 if (b == stop) {
                     take_left = true;
@@ -45,13 +45,13 @@ def MergeSort() {
                     }
                 }
                 if (take_left) {
-                    scratch[out] = values[a];
+                    scratch[writeIndex] = values[a];
                     a = a + 1;
                 } else {
-                    scratch[out] = values[b];
+                    scratch[writeIndex] = values[b];
                     b = b + 1;
                 }
-                out = out + 1;
+                writeIndex = writeIndex + 1;
             }
             left = stop;
         }

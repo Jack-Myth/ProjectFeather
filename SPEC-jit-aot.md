@@ -59,7 +59,9 @@ A normal return validates the value, completes the frame's result or discard con
 
 Allocation, error creation, throws and pending collection can use the published real frames inside a native call. Other cold exits transfer the active frame and its exact unexecuted PC to the VM. The host completes member continuations and unwinds faults using the same saved call sites as interpreted execution. A pending collection that cannot be serviced keeps execution in the interpreter.
 
-## Runtime ABI version 9
+## Runtime ABI version 10
+
+`NumericBinary` takes two boxed operands and a numeric opcode. It returns the boxed result or `UINT64_MAX` to resume in the VM at the same instruction for operand errors. The helper neither allocates nor changes the frame.
 
 Script objects retain stable slab addresses across collections. Generic native field and array stores test the script tag and the receiver's age byte. Only an unremembered old receiver calls `WriteBarrier(vm, owner)`. The owner identifies its VM even in a private native entry. Promotion reserves remembered-set capacity, so this helper cannot allocate, move the frame window or trigger GC. Proven numeric stores omit the barrier. The host supplies the age and owner VM offsets in `FeatherObjectOffsets`.
 

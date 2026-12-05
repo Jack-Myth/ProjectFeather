@@ -385,6 +385,18 @@ int main(int Count, char** Args) {
         if (Count != 2) throw std::runtime_error("missing native guard fixture");
         std::ifstream Input(Args[1]);
         auto Guards = Compile(std::string(std::istreambuf_iterator<char>(Input), {}));
+        for (std::string_view Name : {"ForBits", "ForAssign", "ForBound", "WhileCompound"}) {
+            const auto& F = *Guards.Program->Constants[Guards.Functions.at(std::string(Name))].Function;
+            Codegen::Analysis Plan(F, *Guards.Program);
+            Require(Plan.Loops.size() == 1 && Plan.Loops[0].Counter && !Plan.Loops[0].Arrays.empty(),
+                    "missing indexed natural loop or induction variable");
+            const auto& Loop = Plan.Loops[0];
+            if (Name == "ForBound")
+                Require(Loop.BottomTest && F.Code[Loop.Latch].Code == Op::BranchLess, "missing shared bottom test");
+            else
+                Require(Loop.Counter->Bounded && Loop.Counter->Update == Loop.Latch &&
+                        F.Code[Loop.Latch].Code == Op::IncrementBranchLessConst, "missing fused counted latch");
+        }
         CheckObjectPool(Guards);
 #if defined(_MSC_VER) && defined(_DEBUG)
         _CrtMemState Before{}, After{}, Difference{};

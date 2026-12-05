@@ -10,23 +10,6 @@
 namespace Feather::Protocol {
 namespace {
 
-void AppendUtf8(std::string& Output, std::uint32_t Point) {
-    if (Point <= 0x7f) Output.push_back(static_cast<char>(Point));
-    else if (Point <= 0x7ff) {
-        Output.push_back(static_cast<char>(0xc0 | (Point >> 6)));
-        Output.push_back(static_cast<char>(0x80 | (Point & 0x3f)));
-    } else if (Point <= 0xffff) {
-        Output.push_back(static_cast<char>(0xe0 | (Point >> 12)));
-        Output.push_back(static_cast<char>(0x80 | ((Point >> 6) & 0x3f)));
-        Output.push_back(static_cast<char>(0x80 | (Point & 0x3f)));
-    } else {
-        Output.push_back(static_cast<char>(0xf0 | (Point >> 18)));
-        Output.push_back(static_cast<char>(0x80 | ((Point >> 12) & 0x3f)));
-        Output.push_back(static_cast<char>(0x80 | ((Point >> 6) & 0x3f)));
-        Output.push_back(static_cast<char>(0x80 | (Point & 0x3f)));
-    }
-}
-
 class Parser final {
 public:
     explicit Parser(std::string_view Input) : Input(Input) {}

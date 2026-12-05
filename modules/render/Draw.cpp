@@ -125,9 +125,9 @@ void ExportDraw(Class<Device>& C) {
     Method(C, "SetScissor",
            {T::Void,
             {{"x", T::Dynamic},
-             {"y", T::Dynamic, Value{}},
-             {"width", T::Dynamic, Value{}},
-             {"height", T::Dynamic, Value{}}}},
+             {"y", T::Number, Value{}},
+             {"width", T::Number, Value{}},
+             {"height", T::Number, Value{}}}},
            [](Device& D, Frame& F) {
                D.Pass();
                if (Null(F.Argument(0))) {

@@ -11,7 +11,7 @@ const ScriptObject& Fields(const Value& Input) {
     return *Input.AsScriptObject();
 }
 
-Value Run(NativeCallFrame& Frame) {
+Value Run(NativeCallFrame& Frame, NativeRegistry::ClassKey<Process::Result> Key) {
     Process::Command Command;
     Command.Arguments.push_back(SystemStrings::Checked(Frame.Argument(0).AsString()));
     if (Command.Arguments.front().empty()) return Value::Error("empty executable");
@@ -32,17 +32,16 @@ Value Run(NativeCallFrame& Frame) {
             } else return Value::Error("unknown process.Run option");
         }
     }
-    auto Result = Process::Execute(Command);
-    auto* Object = Frame.Machine().CreateScriptObject();
-    Object->SetRaw(Value::String("ExitCode"), Value::Number(Result.ExitCode));
-    Object->SetRaw(Value::String("Stdout"), Value::String(std::move(Result.Stdout)));
-    Object->SetRaw(Value::String("Stderr"), Value::String(std::move(Result.Stderr)));
-    return Value::FromScript(Object);
+    return Key.In(Frame.Machine()).New(Process::Execute(Command));
 }
 
 void Export(NativeRegistry& Module) {
-    Module.Function("Run", {T::Unspecified, {{"executable", T::String}, {"args", T::Dynamic, Value{}},
-        {"options", T::Dynamic, Value{}}}}, Run);
+    auto Result = Module.Class<Process::Result>("ProcessResult");
+    Result.Property("ExitCode", T::Number, [](const auto& R) { return Value::Number(R.ExitCode); });
+    Result.Property("Stdout", T::String, [](const auto& R) { return Value::String(R.Stdout); });
+    Result.Property("Stderr", T::String, [](const auto& R) { return Value::String(R.Stderr); });
+    Module.Function("Run", {Result.Key.Id, {{"executable", T::String}, {"args", Result.Type("Array<string>"), Value{}},
+        {"options", T::Dynamic, Value{}}}}, [Key = Result.Key](NativeCallFrame& Frame) { return Run(Frame, Key); });
 }
 } // namespace
 

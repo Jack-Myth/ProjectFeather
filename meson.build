@@ -100,7 +100,7 @@ if JitEnabled
 endif
 
 if FfiEnabled
-  FeatherSources += files('modules/ffi/Ffi.cpp', 'modules/ffi/Utilities.cpp')
+  FeatherSources += files('modules/ffi/Ffi.cpp', 'modules/ffi/BufferPointer.cpp')
 endif
 
 LicenseTexts = []

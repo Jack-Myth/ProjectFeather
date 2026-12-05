@@ -1,4 +1,4 @@
-#include "../modules/WindowSurface.hpp"
+#include "../modules/window/Window.hpp"
 #include "../src/Cli/NativeModules.h"
 #include <Feather/Compiler.h>
 #include <SDL3/SDL.h>
@@ -56,8 +56,8 @@ int main(int Count, char** Args) {
         for (auto* Target : {&W, &Second}) {
             for (;;) {
                 auto E = Method(M, *Target, "WaitEvent", {Value::Number(100)});
-                Check(E.IsScriptObject(), "missing broadcast quit");
-                if (E.AsScriptObject()->GetRaw(Value::String("Type"))->AsString() == "Quit") break;
+                Check(E.GetType() == ValueType::Object && !E.IsScriptObject(), "missing broadcast quit");
+                if (E.AsNativeObject()->GetMember(Value::String("Type")).AsNumber() == static_cast<int>(WindowEventKind::Quit)) break;
             }
         }
 #endif

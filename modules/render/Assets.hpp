@@ -62,6 +62,5 @@ struct Glyph {
     double Advance;
     Glyph(Font& P, int C, float Scale);
     void Paint(Font& P, float Scale, Image& Out, int Left, int Top) const;
-    Value Fields(Frame& F) const;
 };
 } // namespace Feather::Render

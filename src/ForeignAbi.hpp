@@ -3,7 +3,7 @@
 #include <stdexcept>
 
 namespace Feather::Foreign {
-enum class Kind { Void, I8, U8, I16, U16, I32, U32, F32, F64, Word, Ptr, Utf8, Utf16, Buffer };
+enum class Kind { Void, I8, U8, I16, U16, I32, U32, F32, F64, Word, Ptr, Utf8, Utf16 };
 struct AbiType { std::string_view Name, Script; Kind Base; };
 inline constexpr AbiType Types[] = {
     {"void", "void", Kind::Void}, {"int8", "number", Kind::I8}, {"uint8", "number", Kind::U8},

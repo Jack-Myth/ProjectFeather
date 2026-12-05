@@ -50,60 +50,10 @@ struct Window {
     bool IsOpen() const { return Backend != nullptr; }
 };
 
-Value Metrics(Vm& Machine, const WindowSurfaceV1& S) {
-    auto* M = Machine.CreateScriptObject();
-    M->SetRaw(Value::String("WindowWidth"), Value::Number(S.WindowWidth));
-    M->SetRaw(Value::String("WindowHeight"), Value::Number(S.WindowHeight));
-    M->SetRaw(Value::String("PixelWidth"), Value::Number(S.PixelWidth));
-    M->SetRaw(Value::String("PixelHeight"), Value::Number(S.PixelHeight));
-    M->SetRaw(Value::String("PixelDensity"), Value::Number(S.PixelDensity));
-    M->SetRaw(Value::String("DisplayScale"), Value::Number(S.DisplayScale));
-    M->SetRaw(Value::String("Minimized"), Value::Bool(S.Minimized));
-    return Value::FromScript(M);
-}
-
-Value Event(Vm& Machine, const std::optional<WindowEvent>& Input) {
-    if (!Input) return {};
-    const auto& E = *Input;
-    auto* O = Machine.CreateScriptObject();
-    auto Set = [&](const char* Key, Value V) { O->SetRaw(Value::String(Key), std::move(V)); };
-    using K = WindowEventKind;
-    const char* Name;
-    switch (E.Kind) {
-    case K::Quit: Name = "Quit"; break;
-    case K::FocusGained: Name = "FocusGained"; break;
-    case K::FocusLost: Name = "FocusLost"; break;
-    case K::Resize:
-        Name = "Resize";
-        Set("Metrics", Metrics(Machine, E.Metrics));
-        break;
-    case K::KeyDown: case K::KeyUp:
-        Name = E.Kind == K::KeyDown ? "KeyDown" : "KeyUp";
-        Set("Key", Value::String(E.Text));
-        Set("Repeat", Value::Bool(E.Repeat));
-        break;
-    case K::TextInput:
-        Name = "TextInput";
-        Set("Text", Value::String(E.Text));
-        break;
-    case K::MouseMove: case K::MouseWheel:
-        Name = E.Kind == K::MouseMove ? "MouseMove" : "MouseWheel";
-        Set("X", Value::Number(E.X));
-        Set("Y", Value::Number(E.Y));
-        Set("DeltaX", Value::Number(E.DeltaX));
-        Set("DeltaY", Value::Number(E.DeltaY));
-        break;
-    case K::MouseDown: case K::MouseUp:
-        Name = E.Kind == K::MouseDown ? "MouseDown" : "MouseUp";
-        Set("X", Value::Number(E.X));
-        Set("Y", Value::Number(E.Y));
-        Set("Button", Value::Number(E.Button));
-        break;
-    default: throw std::logic_error("invalid window event");
-    }
-    Set("Type", Value::String(Name));
-    return Value::FromScript(O);
-}
+struct EventSnapshot {
+    WindowEvent Event;
+    Value Metrics;
+};
 }
 
 extern "C" FEATHER_NATIVE_EXPORT std::uint32_t FeatherGetWindowSurfaceV1(
@@ -121,26 +71,84 @@ extern "C" FEATHER_NATIVE_EXPORT std::uint32_t FeatherGetWindowSurfaceV1(
 }
 
 void ExportWindow(NativeRegistry& Registry, std::shared_ptr<WindowHost> Host) {
+    auto Metrics = Registry.Class<WindowSurfaceV1>("WindowMetrics");
+    Metrics.Property("WindowWidth", T::Number, [](const WindowSurfaceV1& S) { return Value::Number(S.WindowWidth); });
+    Metrics.Property("WindowHeight", T::Number, [](const WindowSurfaceV1& S) { return Value::Number(S.WindowHeight); });
+    Metrics.Property("PixelWidth", T::Number, [](const WindowSurfaceV1& S) { return Value::Number(S.PixelWidth); });
+    Metrics.Property("PixelHeight", T::Number, [](const WindowSurfaceV1& S) { return Value::Number(S.PixelHeight); });
+    Metrics.Property("PixelDensity", T::Number, [](const WindowSurfaceV1& S) { return Value::Number(S.PixelDensity); });
+    Metrics.Property("DisplayScale", T::Number, [](const WindowSurfaceV1& S) { return Value::Number(S.DisplayScale); });
+    Metrics.Property("Minimized", T::Bool, [](const WindowSurfaceV1& S) { return Value::Bool(S.Minimized); });
+
+    using K = WindowEventKind;
+    auto Base = Registry.Class<EventSnapshot>("WindowEvent");
+    auto Kind = Base.Enum("Kind", {
+        {"Quit", static_cast<int>(K::Quit)},
+        {"Resize", static_cast<int>(K::Resize)},
+        {"KeyDown", static_cast<int>(K::KeyDown)},
+        {"KeyUp", static_cast<int>(K::KeyUp)},
+        {"TextInput", static_cast<int>(K::TextInput)},
+        {"MouseMove", static_cast<int>(K::MouseMove)},
+        {"MouseDown", static_cast<int>(K::MouseDown)},
+        {"MouseUp", static_cast<int>(K::MouseUp)},
+        {"MouseWheel", static_cast<int>(K::MouseWheel)},
+        {"FocusGained", static_cast<int>(K::FocusGained)},
+        {"FocusLost", static_cast<int>(K::FocusLost)},
+    });
+    Base.Property("Type", Kind, [](const EventSnapshot& S) { return Value::Number(static_cast<int>(S.Event.Kind)); });
+    auto Resize = Registry.DerivedClass("ResizeEvent", Base.Key);
+    Resize.Property("Metrics", Metrics.Key.Id, [](const EventSnapshot& S) { return S.Metrics; });
+    auto Key = Registry.DerivedClass("KeyEvent", Base.Key);
+    Key.Property("Key", T::String, [](const EventSnapshot& S) { return Value::String(S.Event.Text); });
+    Key.Property("Repeat", T::Bool, [](const EventSnapshot& S) { return Value::Bool(S.Event.Repeat); });
+    auto TextInput = Registry.DerivedClass("TextInputEvent", Base.Key);
+    TextInput.Property("Text", T::String, [](const EventSnapshot& S) { return Value::String(S.Event.Text); });
+    auto Mouse = Registry.DerivedClass("MouseEvent", Base.Key);
+    Mouse.Property("X", T::Number, [](const EventSnapshot& S) { return Value::Number(S.Event.X); });
+    Mouse.Property("Y", T::Number, [](const EventSnapshot& S) { return Value::Number(S.Event.Y); });
+    Mouse.Property("DeltaX", T::Number, [](const EventSnapshot& S) { return Value::Number(S.Event.DeltaX); });
+    Mouse.Property("DeltaY", T::Number, [](const EventSnapshot& S) { return Value::Number(S.Event.DeltaY); });
+    Mouse.Property("Button", T::Number, [](const EventSnapshot& S) { return Value::Number(S.Event.Button); });
+
+    auto EventValue = [Base = Base.Key, Resize = Resize.Key, Key = Key.Key, Text = TextInput.Key,
+                       Mouse = Mouse.Key, Metrics = Metrics.Key](Vm& M, std::optional<WindowEvent> E) -> Value {
+        if (!E) return {};
+        EventSnapshot S{std::move(*E), {}};
+        switch (S.Event.Kind) {
+        case K::Quit: case K::FocusGained: case K::FocusLost:
+            return Base.In(M).New(std::move(S));
+        case K::Resize:
+            S.Metrics = Metrics.In(M).New(S.Event.Metrics);
+            return Resize.In(M).New(std::move(S));
+        case K::KeyDown: case K::KeyUp:
+            return Key.In(M).New(std::move(S));
+        case K::TextInput:
+            return Text.In(M).New(std::move(S));
+        case K::MouseMove: case K::MouseWheel: case K::MouseDown: case K::MouseUp:
+            return Mouse.In(M).New(std::move(S));
+        }
+        throw std::logic_error("invalid window event");
+    };
     auto W = Registry.Class<Window>("Window");
-    auto Key = W.Key;
-    Registry.Function("Create", {Key.Id, {{"config", T::Dynamic, Value{}}}}, [Key, Host](NativeCallFrame& F) {
-        return Key.In(F.Machine()).New(Host->Create(ParseConfig(F.ArgumentOrDefault(0))));
+    auto WindowKey = W.Key;
+    Registry.Function("Create", {WindowKey.Id, {{"config", T::Dynamic, Value{}}}}, [WindowKey, Host](NativeCallFrame& F) {
+        return WindowKey.In(F.Machine()).New(Host->Create(ParseConfig(F.ArgumentOrDefault(0))));
     });
     W.Method<&Window::IsOpen>("IsOpen");
     W.Method<&Window::Close>("Close");
-    auto Method = [&](const char* Name, NativeSignature Signature, Value (*Body)(Window&, NativeCallFrame&)) {
-        W.Method(Name, Signature, [Key, Body](NativeCallFrame& F) {
-            return Body(Key.In(F.Machine()).Get(F.Receiver()), F);
+    auto Method = [&](const char* Name, NativeSignature Signature, auto Body) {
+        W.Method(Name, Signature, [WindowKey, Body](NativeCallFrame& F) {
+            return Body(WindowKey.In(F.Machine()).Get(F.Receiver()), F);
         });
     };
-    Method("GetMetrics", {T::Unspecified, {}}, [](Window& W, NativeCallFrame& F) {
-        return Metrics(F.Machine(), W.Snapshot());
+    Method("GetMetrics", {Metrics.Key.Id, {}}, [Key = Metrics.Key](Window& W, NativeCallFrame& F) {
+        return Key.In(F.Machine()).New(W.Snapshot());
     });
-    Method("PollEvent", {T::Unspecified, {}}, [](Window& W, NativeCallFrame& F) {
-        return Event(F.Machine(), W.Require().NextEvent(0));
+    Method("PollEvent", {Base.Key.Id, {}}, [EventValue](Window& W, NativeCallFrame& F) {
+        return EventValue(F.Machine(), W.Require().NextEvent(0));
     });
-    Method("WaitEvent", {T::Unspecified, {{"timeoutMs", T::Number, Value::Number(-1)}}}, [](Window& W, NativeCallFrame& F) {
-        return Event(F.Machine(), W.Require().NextEvent(Integer(F.ArgumentOrDefault(0), -1)));
+    Method("WaitEvent", {Base.Key.Id, {{"timeoutMs", T::Number, Value::Number(-1)}}}, [EventValue](Window& W, NativeCallFrame& F) {
+        return EventValue(F.Machine(), W.Require().NextEvent(Integer(F.ArgumentOrDefault(0), -1)));
     });
     Method("SetSize", {T::Void, {{"width", T::Number}, {"height", T::Number}}}, [](Window& W, NativeCallFrame& F) {
         W.Require().SetSize(Integer(F.Argument(0), 1), Integer(F.Argument(1), 1));

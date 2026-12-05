@@ -5,8 +5,8 @@
 #include <fstream>
 #include <cstring>
 #include <array>
-#include "../modules/render2d/generated/vs_quad_glsl.h"
-#include "../modules/render2d/generated/fs_quad_glsl.h"
+#include "../modules/render/generated/vs_quad_glsl.h"
+#include "../modules/render/generated/fs_quad_glsl.h"
 
 using namespace Feather;
 namespace {
@@ -49,7 +49,10 @@ void CheckFontCollection(const Value& R, Vm& M, ByteBufferLibrary& Buffers, cons
     Collection += Face;
     auto Bytes = Buffers.Create(Collection);
     auto Font = Checked(StaticCall(R, "Font", "Decode", {Bytes, Value::Number(1)}));
-    Method(M, Font, "MeasureText", {Value::String("AV"), Value::Number(18)});
+    auto Metrics = Method(M, Font, "MeasureText", {Value::String("AV"), Value::Number(18)});
+    Check(Metrics.AsNativeObject()->GetInstanceClass()->GetId().Name == "TextMetrics", "font measurement type");
+    Check(Metrics.AsNativeObject()->SetMember(Value::String("Width"), Value::Number(0)).IsError(),
+          "text metrics must be read-only");
     Check(StaticCall(R, "Font", "Decode", {Bytes, Value::Number(2)}).IsError(), "invalid TTC index");
     Collection[19] = char(255);
     Check(StaticCall(R, "Font", "Decode", {Buffers.Create(Collection), Value::Number(1)}).IsError(),
@@ -142,6 +145,12 @@ int main(int Count, char** Args) {
     try {
         Check(Count == 3, "expected module directory");
         Cli::NativeModules Modules(std::cin, std::cout), OtherModules(std::cin, std::cout);
+        auto Declarations = CompileNativeDeclarations(*Modules.Export("render", Modules.LibraryPath(Args[1], "render")));
+        auto Resolve = [&](std::string_view) -> std::optional<CompiledProgram> { return Declarations; };
+        bool Rejected = false;
+        try { Compile("import render; def f(m: render.Mesh): string { return m.GetSubMeshes()[0].IndexCount; }", Resolve); }
+        catch (const std::exception& E) { Rejected = std::string_view(E.what()).find("expected string") != std::string_view::npos; }
+        Check(Rejected, "submesh index count lost its static type");
         auto Program = Compile("");
         Vm M(Program.Program), Other(Program.Program);
         auto R = Modules.Resolve(M, "render", {Args[1]}).value();

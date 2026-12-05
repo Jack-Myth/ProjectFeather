@@ -4,6 +4,22 @@ def Check(ok, message: string) {
     if (ok == false) { throw Error(message); }
 }
 
+def KindName(ev: window.WindowEvent): string {
+    return select (ev.Type) {
+        case window.WindowEvent.Kind.Quit: "Quit";
+        case window.WindowEvent.Kind.Resize: "Resize";
+        case window.WindowEvent.Kind.KeyDown: "KeyDown";
+        case window.WindowEvent.Kind.KeyUp: "KeyUp";
+        case window.WindowEvent.Kind.TextInput: "TextInput";
+        case window.WindowEvent.Kind.MouseMove: "MouseMove";
+        case window.WindowEvent.Kind.MouseDown: "MouseDown";
+        case window.WindowEvent.Kind.MouseUp: "MouseUp";
+        case window.WindowEvent.Kind.MouseWheel: "MouseWheel";
+        case window.WindowEvent.Kind.FocusGained: "FocusGained";
+        case window.WindowEvent.Kind.FocusLost: "FocusLost";
+    };
+}
+
 def Exercise() {
     var defaults = window.Create();
     defaults.Close();
@@ -26,7 +42,7 @@ def Exercise() {
     w.StopTextInput();
     w.SetClipboardText("clipboard");
     Check(w.GetClipboardText() == "clipboard", "clipboard");
-    var m = w.GetMetrics();
+    var m: window.WindowMetrics = w.GetMetrics();
     Check(m.WindowWidth == 120, "WindowWidth");
     Check(m.WindowHeight == 90, "WindowHeight");
     Check(m.PixelWidth == 240, "PixelWidth");
@@ -34,47 +50,54 @@ def Exercise() {
     Check(m.PixelDensity == 2, "PixelDensity");
     Check(m.DisplayScale == 1.5, "DisplayScale");
     Check(m.Minimized == true, "Minimized");
-    Check(w.WaitEvent().Type == "Quit", "quit request");
+    var rejected = false;
+    try { m.WindowWidth = 1; } catch (err) { rejected = true; }
+    Check(rejected && m.WindowWidth == 120, "read-only metrics");
+    Check(KindName(w.WaitEvent()) == "Quit", "quit request");
     Check(w.IsOpen(), "quit preserves window");
     var resize = w.PollEvent();
-    Check(resize.Type == "Resize", "resize event");
-    Check(resize.Metrics.PixelWidth == 240, "resize metrics");
+    Check(KindName(resize) == "Resize", "resize event");
+    Check((resize as window.ResizeEvent).Metrics.PixelWidth == 240, "resize metrics");
     var e = w.PollEvent();
-    Check(e.Type == "KeyDown", "key down");
-    Check(e.Key == "Escape", "key down");
-    Check(e.Repeat, "key down");
+    Check(KindName(e) == "KeyDown", "key down");
+    Check(e is window.KeyEvent && !(e is window.MouseEvent), "key subtype");
+    rejected = false;
+    try { e.Type = window.WindowEvent.Kind.Quit; } catch (err) { rejected = true; }
+    Check(rejected && e.Type == window.WindowEvent.Kind.KeyDown, "read-only event type");
+    Check((e as window.KeyEvent).Key == "Escape", "key down");
+    Check((e as window.KeyEvent).Repeat, "key down");
     e = w.PollEvent();
-    Check(e.Type == "KeyUp", "key up");
-    Check(e.Repeat == false, "key up");
+    Check(KindName(e) == "KeyUp", "key up");
+    Check((e as window.KeyEvent).Repeat == false, "key up");
     e = w.PollEvent();
-    Check(e.Type == "TextInput", "text input");
-    Check(e.Text == "输入", "text input");
+    Check(KindName(e) == "TextInput", "text input");
+    Check((e as window.TextInputEvent).Text == "输入", "text input");
     e = w.PollEvent();
-    Check(e.Type == "MouseMove", "motion");
-    Check(e.X == 12, "motion");
-    Check(e.Y == 14, "motion");
-    Check(e.DeltaX == -1, "motion");
-    Check(e.DeltaY == 2, "motion");
+    Check(KindName(e) == "MouseMove", "motion");
+    Check((e as window.MouseEvent).X == 12, "motion");
+    Check((e as window.MouseEvent).Y == 14, "motion");
+    Check((e as window.MouseEvent).DeltaX == -1, "motion");
+    Check((e as window.MouseEvent).DeltaY == 2, "motion");
     e = w.PollEvent();
-    Check(e.Type == "MouseDown", "button down");
-    Check(e.Button == 3, "button down");
-    Check(e.X == 12, "button down");
+    Check(KindName(e) == "MouseDown", "button down");
+    Check((e as window.MouseEvent).Button == 3, "button down");
+    Check((e as window.MouseEvent).X == 12, "button down");
     e = w.PollEvent();
-    Check(e.Type == "MouseUp", "button up");
-    Check(e.Button == 3, "button up");
-    Check(e.Y == 14, "button up");
+    Check(KindName(e) == "MouseUp", "button up");
+    Check((e as window.MouseEvent).Button == 3, "button up");
+    Check((e as window.MouseEvent).Y == 14, "button up");
     e = w.PollEvent();
-    Check(e.Type == "MouseWheel", "wheel");
-    Check(e.DeltaX == -1, "wheel");
-    Check(e.DeltaY == 2, "wheel");
-    Check(w.PollEvent().Type == "FocusGained", "focus gained");
-    Check(w.PollEvent().Type == "FocusLost", "focus lost");
+    Check(KindName(e) == "MouseWheel", "wheel");
+    Check((e as window.MouseEvent).DeltaX == -1, "wheel");
+    Check((e as window.MouseEvent).DeltaY == 2, "wheel");
+    Check(KindName(w.PollEvent()) == "FocusGained", "focus gained");
+    Check(KindName(w.PollEvent()) == "FocusLost", "focus lost");
     Check(w.WaitEvent(17) == null, "wait timeout");
     Check(w.PollEvent() == null, "queue empty");
     w.Close();
     w.Close();
     Check(w.IsOpen() == false, "closed");
-    var rejected = false;
+    rejected = false;
     try { w.PollEvent(); } catch (err) { rejected = true; }
     Check(rejected, "closed event queue");
     rejected = false;

@@ -301,6 +301,6 @@ C++ 宿主通过 `Value::FromObject(std::shared_ptr<NativeObject>)` 传入原生
 
 脚本转换见 [byte 转换](SPEC-syntax.md#byte-转换)。C++ `Value::Byte(double)` 越界或收到非整数时抛 `invalid_argument`。`AsByte()` 仅接受 byte，`AsNumber()` 可无损读取 byte，`IsNumeric()` 接受两类数值。
 
-ByteBuffer 的每个元素占 1 字节。存储固定长度且可写，写入保持底层地址稳定。`Set`、`Fill` 和 `CopyFrom` 在写前验证完整区间，清除与目标字节重叠的 FFI 指针字段记录。零长度写入保留记录。`CopyFrom` 和 `Slice` 仅复制字节，复制指针的位模式不会延长其所有者的生命周期。需要保留指针所有者时使用 `ffi.Struct.SetPointer`。数组的连续 Value 槽、栈槽和对象字段仍有 Value 的 tag 与对齐开销。
+ByteBuffer 的每个元素占 1 字节。存储固定长度且可写，写入保持底层地址稳定。`Set`、`Fill` 和 `CopyFrom` 在写前验证完整区间，清除与目标字节重叠的 FFI 指针字段记录。零长度写入保留记录。`CopyFrom` 和 `Slice` 仅复制字节，复制指针的位模式不会延长其所有者的生命周期。需要保留指针所有者时使用 `stdio.IO.ByteBufferView(buf).SetPointer`。数组的连续 Value 槽、栈槽和对象字段仍有 Value 的 tag 与对齐开销。
 
 脚本调用的参数和返回类型由编译器检查，C++ 宿主负责遵守签名。Meson 的 `type_contracts` 选项控制 VM 对脚本函数入口和返回值的调试检查，默认仅在 debug 构建启用。显式 `as` 在 Release 仍会检查实际值。

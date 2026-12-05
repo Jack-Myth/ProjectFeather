@@ -7,12 +7,14 @@ import stdio;
 import time;
 import text;
 
-def CheckFormatError(which, parts) {
+def CheckFormatError(which) {
     try {
         if (which == 0) { text.Format("{0}"); }
         if (which == 1) { text.Format("}"); }
         if (which == 2) { text.FormatInt(1.5); }
-        if (which == 3) { text.Join(parts, ","); }
+        if (which == 3) { type.Number.ParseInt("0xzz", 0); }
+        if (which == 4) { type.Bool.Parse("True"); }
+        if (which == 5) { type.Number.Parse(" 3"); }
     } catch (err) { return; }
     throw Error("expected text formatting error");
 }
@@ -25,15 +27,18 @@ def main() {
     if (text.FormatInt(20) != "20") { throw Error("format integer"); }
     if (text.FormatNumber(1.5, 3) != "1.500") { throw Error("format number"); }
     if (text.FormatNumber(1.5) != "1.5") { throw Error("format number"); }
-    var parts = array();
+    var parsed: number = type.Number.Parse("+1.5e2");
+    var integer: number = type.Number.ParseInt("-0x2a", 0);
+    var truth: bool = type.Bool.Parse("false");
+    if (parsed != 150 || integer != -42 || type.Number.ParseInt("Z", 36) != 35 || truth) { throw Error("parse"); }
+    var parts: Array<string> = array();
     parts.Add("");
     parts.Add("雪");
-    if (text.Join(parts, "/") != "/雪") { throw Error("join"); }
-    if (text.Join(array(), ",") != "") { throw Error("join"); }
-    parts.Add(1);
+    if (type.String.Join(parts, "/") != "/雪") { throw Error("join"); }
+    if (type.String.Join(array(), ",") != "") { throw Error("join"); }
     var i = 0;
-    while (i < 4) {
-        CheckFormatError(i, parts);
+    while (i < 6) {
+        CheckFormatError(i);
         i = i + 1;
     }
     if (text.Length("a雪") != 2) { return 1 + "native text length"; }

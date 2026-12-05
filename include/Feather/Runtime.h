@@ -123,7 +123,7 @@ using ModuleImportCallback = std::function<Value(std::string_view CallerModuleId
 
 class FEATHER_API Object {
 public:
-    enum class Flag : std::uint8_t { ScriptFunction = 1u << 0 };
+    enum class Flag : std::uint8_t { ScriptFunction = 1u << 0, Closure = 1u << 1 };
 
     Object() = default;
     // Flags describe the concrete object and must not transfer through base copies.
@@ -136,6 +136,7 @@ public:
     }
 private:
     friend class FunctionObject;
+    friend class ClosureObject;
     std::uint8_t Flags = 0;
 };
 
@@ -151,6 +152,10 @@ public:
     void SetGcVisibleMember(std::string Name, Value Input);
     void RemoveGcVisibleMember(const std::string& Name);
 protected:
+    const Value* FindGcVisibleMember(const std::string& Name) const {
+        auto It = GcVisibleMembers.find(Name);
+        return It == GcVisibleMembers.end() ? nullptr : &It->second;
+    }
     NativeObject() = default;
     explicit NativeObject(NativeObjectType& InputType) : Type(&InputType) {}
 private:
@@ -264,6 +269,7 @@ private:
     VmValue* FindDictionarySlot(const VmString& Key) noexcept;
     bool NeedsWriteBarrier(VmValue Input) const noexcept;
     void WriteBarrier(VmValue Input) noexcept;
+    void ClearArray();
     void AppendArrayValue(VmValue Input);
     std::optional<std::size_t> GetArrayIndex(double Key) const;
     std::optional<Value> GetArrayMethod(std::string_view Name) const;
@@ -428,7 +434,8 @@ enum class Op : std::uint8_t {
     JumpIfFalse, JumpIfTrue, BranchLess, BranchLessConst, BranchEqual, BranchNotEqual,
     NewObject, NewInstance, GetField, SetField, GetIndex, SetIndex, ResolveMethod, Call,
     CallMethod, MethodRef, ClassValue, Return, LocalRef, ReadRef, WriteRef, CheckType,
-    MakeCallback, ForeignFunction, FfiBind, Throw, MakeError, IncrementBranchLessConst, GetIndexOffset, MinAssign, ReturnNull, IsType, EnumValue, LessEqual, CallGlobal
+    MakeCallback, ForeignFunction, FfiBind, Throw, MakeError, IncrementBranchLessConst, GetIndexOffset, MinAssign, ReturnNull, IsType, EnumValue, LessEqual, CallGlobal,
+    Mod, BitAnd, BitOr, BitXor, ShiftLeft, ShiftRight, MakeClosure
 };
 
 struct Instruction {
@@ -446,6 +453,7 @@ static_assert(std::is_trivially_copyable_v<Instruction>);
 struct HandlerRegion {
     std::uint32_t Start, End, CatchPc;
     std::uint16_t CatchLocal;
+    std::uint16_t LiveTemporaries = 0;
 };
 
 struct FunctionPrototype {
@@ -459,6 +467,7 @@ struct FunctionPrototype {
     std::vector<std::string> ParameterTypes;
     std::string ReturnType;
     std::string RestType;
+    std::uint32_t CaptureCount = 0;
     std::uint32_t ParameterCount = 0;
     std::uint32_t LocalCount = 0;
     std::vector<std::optional<Value>> Defaults;
@@ -491,6 +500,20 @@ struct EnumLayout {
     std::string ImportAlias, ImportName, DefinitionPath, DefinitionName;
     std::uint64_t ImportFingerprint = 0;
 };
+enum class Visibility : std::uint8_t { Public, Protected, Private };
+struct MemberAccess {
+    Visibility Level;
+    std::string Owner;
+};
+struct ClassSignature {
+    struct Method {
+        std::vector<std::string> Parameters;
+        std::string Result, Rest;
+    };
+    std::vector<std::string> Parameters, Supertypes;
+    std::map<std::string, std::string> Fields;
+    std::map<std::string, Method> Methods;
+};
 struct ClassLayout {
     std::string Name;
     bool Interface = false;
@@ -502,6 +525,9 @@ struct ClassLayout {
     std::vector<ClassField> Fields;
     std::map<std::string, std::uint32_t> Methods;
     std::map<std::string, std::uint32_t> StaticMethods, MethodReferences;
+    std::optional<std::uint32_t> Constructor;
+    std::optional<ClassSignature> Signature;
+    std::map<std::string, MemberAccess> Access;
 };
 
 class FEATHER_API Module final {
@@ -599,6 +625,7 @@ public:
     Value RunModule(std::string_view Id, std::uint32_t FunctionConstant,
                     const std::vector<Value>& Arguments = {});
     Value InitializeModule(std::string_view Id, std::uint32_t Initializer);
+    Value CreateEnumNamespace(std::shared_ptr<Module> Owner, std::uint32_t Index);
     Value GetModuleGlobal(std::string_view Id, const std::string& Name) const;
     void SetModuleGlobal(std::string_view Id, std::string Name, Value Input);
     Value GetModuleNamespace(std::string_view Id) const;

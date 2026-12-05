@@ -6,10 +6,10 @@
 namespace Feather {
 
 struct NativeValueType {
-    enum Kind { Void, Bool, Number, Byte, String, Dynamic, Buffer, Instance, Unspecified, Array } Tag;
+    enum Kind { Void, Bool, Number, Byte, String, Dynamic, Buffer, Instance, Unspecified, Array, Enumeration, Pointer } Tag;
     std::optional<NativeTypeId> Class;
     NativeValueType(Kind Tag) : Tag(Tag) {
-        if (Tag == Instance) throw std::invalid_argument("native class ID required");
+        if (Tag == Instance || Tag == Enumeration) throw std::invalid_argument("native class ID required");
     }
     NativeValueType(NativeTypeId Id) : Tag(Instance), Class(std::move(Id)) {}
     // The existing optional name carries the declaration spelling. The tag selects
@@ -24,6 +24,7 @@ struct NativeValueType {
     }
     bool operator==(const NativeValueType&) const = default;
     FEATHER_API bool Accepts(const Value& Input) const;
+    FEATHER_API bool Accepts(const Value& Input, const Vm& Machine) const;
     FEATHER_API std::string Name() const;
 };
 
@@ -178,7 +179,7 @@ template<class T> class NativeClass final : public NativeClassBase {
             auto* Property = Class.FindProperty(Key.AsString());
             if (!Property) return Value::Error("unknown native property");
             auto V = Property->Read(Data);
-            if (!V.IsError() && !Property->Type.Accepts(V)) return Value::Error("invalid native property value");
+            if (!V.IsError() && !Property->Type.Accepts(V, Class.GetVm())) return Value::Error("invalid native property value");
             return V;
         }
         Value SetMember(const Value& Key, const Value& V) override {
@@ -186,7 +187,7 @@ template<class T> class NativeClass final : public NativeClassBase {
             if (Key.GetType() != ValueType::String) return Value::Error("expected property name");
             auto* Property = Class.FindProperty(Key.AsString());
             if (!Property || !Property->Write) return Value::Error("property is not writable");
-            if (!Property->Type.Accepts(V)) return Value::Error("invalid native property type");
+            if (!Property->Type.Accepts(V, Class.GetVm())) return Value::Error("invalid native property type");
             return Property->Write(Data, V);
         }
         T Data;

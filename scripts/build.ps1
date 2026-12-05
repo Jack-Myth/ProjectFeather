@@ -39,7 +39,7 @@ build.ps1 [-Debug] [-NoPgo] [-BuildDirectory PATH] [-Jobs N] [-WithoutDebugger]
   -WithoutModules  Skip native and script modules.
   -InstallPrefix   Install the configured SDK into PATH after building.
   -WithoutDebugger Disable debugger support and the TCP debugger executable.
-  -WithoutFfi      Disable foreign calls and FFI utilities.
+  -WithoutFfi      Disable foreign calls and buffer pointer interop.
   -SkipTests       Build test targets but skip execution.
   -ProjectOnly     Omit project tests and fixtures from the build graph and skip execution.
                    PGO still builds and runs runtime-bench for profile training.

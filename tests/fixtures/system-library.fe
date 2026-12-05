@@ -21,7 +21,7 @@ def Reject(which, executable: string) {
         if (which == 5) { json.Parse("[1,]"); }
         if (which == 6) { json.Stringify(o, -1); }
         if (which == 7) { stdio.Paths.RealPath("missing/absent.json"); }
-        if (which == 8) { a.Add(true); process.Run(executable, a); }
+        if (which == 8) { var invalid: dynamic = a; a.Add(true); process.Run(executable, invalid as Array<string>); }
         if (which == 9) { process.Run("feather-missing-executable-7a93c7"); }
         if (which == 11) { o.Cwd = 3; process.Run(executable, null, o); }
         if (which == 12) { o.Env = o; o.bad = 7; process.Run(executable, null, o); }
@@ -37,7 +37,7 @@ def Payload() {
     return "雪" + block;
 }
 
-def Child(args) {
+def Child(args: Array<string>) {
     Check(args.Length == 6, "child argument count");
     Check(args[1] == "含 空格\"尾\\", "quoted argument");
     Check(args[2] == "", "empty argument");
@@ -46,7 +46,7 @@ def Child(args) {
     Check(os.GetEnv("FEATHER_P0_NEW") == "追加", "new child environment variable");
     Check(os.GetEnv("FEATHER_P0_KEEP") == "保留", "inherited environment variable");
     Check(stdio.Paths.RealPath(os.Cwd()) == args[4], "child cwd");
-    var manifest = json.Parse(stdio.IO.ReadAllText(args[5] as string));
+    var manifest = json.Parse(stdio.IO.ReadAllText(args[5]));
     Check(manifest.Files[0] == "雪42.txt", "child manifest");
     var block = Payload();
     stdio.Console.PrintError(block);
@@ -56,7 +56,7 @@ def Child(args) {
 }
 
 def main() {
-    var args = os.Args();
+    var args: Array<string> = os.Args();
     if (args[0] == "child") { Child(args); return; }
     Check(args.Length == 3, "parent argument count");
     Check(os.Arch().Length > 0, "architecture");
@@ -74,7 +74,7 @@ def main() {
         Check(stdio.Paths.Normalize("C:/资源\\a/../b") == "C:\\资源\\b", "mixed separators");
     }
     var i = 0;
-    var executable = stdio.Paths.RealPath(args[1] as string);
+    var executable = stdio.Paths.RealPath(args[1]);
     while (i < 14) { Reject(i, executable); i = i + 1; }
     var usage = process.Run(executable);
     Check(usage.ExitCode == 2, "default child arguments");
@@ -105,7 +105,9 @@ def main() {
     Check(stdio.Paths.Extension(".profile") == "", "dotfile");
     Check(stdio.Paths.Relative(path, dir) == name, "relative");
     stdio.IO.WriteAllText(path, "雪");
-    var files = stdio.IO.ListDir(dir);
+    var stat: stdio.IO.FileStat = stdio.IO.Stat(path);
+    Check(stat.IsFile && stat.Size > 0, "file metadata");
+    var files: Array<string> = stdio.IO.ListDir(dir);
     Check(files.Length == 1, "resource enumeration");
     var manifest = object();
     manifest.Files = files;
@@ -118,7 +120,7 @@ def main() {
     Check(json.Parse(stdio.IO.ReadAllText(finalPath)).Files[0] == name, "readback");
 
     os.SetEnv("FEATHER_P0_ENV", "");
-    Check(os.GetEnv("FEATHER_P0_ENV") == "", "empty environment value");
+    Check(os.GetEnv("FEATHER_P0_ENV") == "" && os.HasEnv("FEATHER_P0_ENV"), "empty environment value");
     os.SetEnv("FEATHER_P0_ENV", "父");
     os.SetEnv("FEATHER_P0_KEEP", "保留");
     var env = object();
@@ -127,9 +129,9 @@ def main() {
     var options = object();
     options.Env = env;
     options.Cwd = dir;
-    var launch = array();
+    var launch: Array<string> = array();
     if (args[0] != "vm") { launch.Add("run"); }
-    launch.Add(stdio.Paths.RealPath(args[2] as string));
+    launch.Add(stdio.Paths.RealPath(args[2]));
     launch.Add("--");
     launch.Add("child");
     launch.Add("含 空格\"尾\\");
@@ -137,14 +139,14 @@ def main() {
     launch.Add("--wait-debugger");
     launch.Add(stdio.Paths.RealPath(dir));
     launch.Add(finalPath);
-    var result = process.Run(executable, launch, options);
-    if (result.ExitCode != 37) { throw Error(result.Stderr as string); }
+    var result: process.ProcessResult = process.Run(executable, launch, options);
+    if (result.ExitCode != 37) { throw Error(result.Stderr); }
     Check(result.Stderr == Payload(), "large stderr");
     Check(result.Stdout == Payload(), "large stdout");
     Check(os.GetEnv("FEATHER_P0_ENV") == "父", "parent environment");
     os.UnsetEnv("FEATHER_P0_ENV");
     os.UnsetEnv("FEATHER_P0_KEEP");
-    Check(os.GetEnv("FEATHER_P0_ENV") == null, "missing environment variable");
+    Check(os.GetEnv("FEATHER_P0_ENV") == "" && !os.HasEnv("FEATHER_P0_ENV"), "missing environment variable");
     stdio.IO.RemoveFile(path);
     stdio.IO.RemoveFile(finalPath);
     stdio.IO.RemoveDirectory(dir);

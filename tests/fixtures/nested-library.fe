@@ -1,0 +1,28 @@
+export class Outer {
+    def Make(): Inner { return Inner.Create(2); }
+    var DefaultKind: Kind = Kind.B;
+    interface Reader { def Read(): number; }
+    class Inner implement Reader {
+        enum Depth { Deep = 7 }
+        var Value = 1;
+        def Inner(v:number=1) { this.Value = v; }
+        protected def Adjust(byref n:number, step:number=2):number {
+            n += step;
+            return this.Value + n;
+        }
+        def Read(): number { return this.Value; }
+        static def Create(v: number): Inner {
+            return Inner(v);
+        }
+    }
+    class Box<T> {
+        var Item: T;
+        class Entry<V> { var Value: V; }
+        static def Create(): Box<T> { return Box<T>(); }
+    }
+    enum Kind { A, B }
+}
+export def Label(k: Outer.Kind): number {
+    return select (k) { case Outer.Kind.A: 1; case Outer.Kind.B: 2; };
+}
+class Hidden { class Secret {} }

@@ -13,7 +13,7 @@ namespace Feather {
 namespace {
 
 constexpr std::uint8_t Magic[8] = {'F', 'T', 'H', 'R', 'R', 'G', 0, 0};
-constexpr std::uint16_t FormatVersion = 14;
+constexpr std::uint16_t FormatVersion = 18;
 constexpr std::size_t HeaderSize = 16;
 constexpr std::uint32_t MaxEntries = 65'536;
 
@@ -138,7 +138,8 @@ void ValidateProgram(const CompiledProgram& Input) {
     Input.Program->Validate();
     auto FunctionAt = [&](std::uint32_t Index) {
         return Index < Input.Program->Constants.size() &&
-               Input.Program->Constants[Index].Type == Constant::Kind::Function;
+               Input.Program->Constants[Index].Type == Constant::Kind::Function &&
+               !Input.Program->Constants[Index].Function->CaptureCount;
     };
     if (!FunctionAt(Input.Initializer) ||
         Input.Program->Constants[Input.Initializer].Function->ParameterCount != 0)
@@ -177,6 +178,7 @@ std::vector<std::uint8_t> SerializeProgram(const CompiledProgram& Input, std::si
         case Constant::Kind::Function:
             Output.U8(2);
             Output.U32(Item.Function->ParameterCount);
+            Output.U32(Item.Function->CaptureCount);
             Output.U32(Item.Function->LocalCount);
             Output.U32(Item.Function->MaxRegisters);
             Output.U32(static_cast<std::uint32_t>(Item.Function->Defaults.size()));
@@ -195,6 +197,7 @@ std::vector<std::uint8_t> SerializeProgram(const CompiledProgram& Input, std::si
             Output.U32(static_cast<std::uint32_t>(Item.Function->Handlers.size()));
             for (const auto& H : Item.Function->Handlers) {
                 Output.U32(H.Start); Output.U32(H.End); Output.U32(H.CatchPc); Output.U16(H.CatchLocal);
+                Output.U16(H.LiveTemporaries);
             }
             Output.U32(static_cast<std::uint32_t>(Item.Function->ParameterTypes.size()));
             for (const auto& T : Item.Function->ParameterTypes) Output.String(T);
@@ -231,6 +234,26 @@ std::vector<std::uint8_t> SerializeProgram(const CompiledProgram& Input, std::si
         for (const auto* Table : {&Type.Methods, &Type.StaticMethods, &Type.MethodReferences}) {
             Output.U32(static_cast<std::uint32_t>(Table->size()));
             for (const auto& [Name, Function] : *Table) { Output.String(Name); Output.U32(Function); }
+        }
+        Output.U32(Type.Constructor.value_or(UINT32_MAX));
+        Output.U32(static_cast<std::uint32_t>(Type.Access.size()));
+        for (const auto& [Name, A] : Type.Access) {
+            Output.String(Name); Output.U8(static_cast<std::uint8_t>(A.Level)); Output.String(A.Owner);
+        }
+        Output.U8(Type.Signature.has_value());
+        if (Type.Signature) {
+            const auto& S = *Type.Signature;
+            auto Strings = [&](const auto& V) {
+                Output.U32(static_cast<std::uint32_t>(V.size()));
+                for (const auto& Item : V) Output.String(Item);
+            };
+            Strings(S.Parameters); Strings(S.Supertypes);
+            Output.U32(static_cast<std::uint32_t>(S.Fields.size()));
+            for (const auto& [Name, T] : S.Fields) { Output.String(Name); Output.String(T); }
+            Output.U32(static_cast<std::uint32_t>(S.Methods.size()));
+            for (const auto& [Name, M] : S.Methods) {
+                Output.String(Name); Strings(M.Parameters); Output.String(M.Result); Output.String(M.Rest);
+            }
         }
     }
     Output.U32(static_cast<std::uint32_t>(Input.Program->Enums.size()));
@@ -279,6 +302,7 @@ CompiledProgram DeserializeProgram(std::span<const std::uint8_t> Bytes, std::siz
         case 2: {
             auto Function = std::make_shared<FunctionPrototype>();
             Function->ParameterCount = Input.U32();
+            Function->CaptureCount = Input.U32();
             Function->LocalCount = Input.U32();
             Function->MaxRegisters = Input.U32();
             auto DefaultCount = Input.U32();
@@ -304,8 +328,11 @@ CompiledProgram DeserializeProgram(std::span<const std::uint8_t> Bytes, std::siz
             }
             Count = Input.U32();
             if (Count > 2 * Function->Code.size()) Invalid("invalid handler count");
-            Reader Regions(Input.Raw(std::size_t(Count) * 14));
-            while (Count--) Function->Handlers.push_back({Regions.U32(), Regions.U32(), Regions.U32(), Regions.U16()});
+            Reader Regions(Input.Raw(std::size_t(Count) * 16));
+            while (Count--) {
+                HandlerRegion H{Regions.U32(), Regions.U32(), Regions.U32(), Regions.U16(), Regions.U16()};
+                Function->Handlers.push_back(H);
+            }
             auto N = Input.U32();
             if (N != 0 && N != Function->ParameterCount) Invalid("invalid parameter type count");
             while (N--) Function->ParameterTypes.push_back(Input.String());
@@ -359,6 +386,30 @@ CompiledProgram DeserializeProgram(std::span<const std::uint8_t> Bytes, std::siz
             for (auto N = CountEntries(); N; --N) {
                 auto Name = Input.String();
                 if (!Table->emplace(std::move(Name), Input.U32()).second) Invalid("duplicate method");
+            }
+        }
+        auto Id = Input.U32();
+        if (Id != UINT32_MAX) Type.Constructor = Id;
+        for (auto N = CountEntries(); N; --N) {
+            auto Name = Input.String();
+            auto Level = Input.U8();
+            if (Level < 1 || Level > 2 || !Type.Access.emplace(Name, MemberAccess{
+                static_cast<Visibility>(Level), Input.String()}).second) Invalid("invalid visibility");
+        }
+        auto HasSignature = Input.U8();
+        if (HasSignature > 1) Invalid("invalid class signature");
+        if (HasSignature) {
+            auto& S = Type.Signature.emplace();
+            auto Strings = [&](auto& V) {
+                for (auto N = CountEntries(); N; --N) V.push_back(Input.String());
+            };
+            Strings(S.Parameters); Strings(S.Supertypes);
+            for (auto N = CountEntries(); N; --N) {
+                auto Name = Input.String(); S.Fields.emplace(Name, Input.String());
+            }
+            for (auto N = CountEntries(); N; --N) {
+                auto& M = S.Methods[Input.String()];
+                Strings(M.Parameters); M.Result = Input.String(); M.Rest = Input.String();
             }
         }
     }

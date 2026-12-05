@@ -107,22 +107,6 @@ Calendar BreakDown(Stamp Time, bool Local) {
             int((Date - sys_days{Parts.year()/January/1}).count()) + 1, int(Delta.count())};
 }
 
-Value AsObject(Vm& Machine, Calendar C) {
-    auto* Object = Machine.CreateScriptObject();
-    auto Set = [&](const char* Key, int N) { Object->SetRaw(Value::String(Key), Value::Number(N)); };
-    Set("Year", C.Year);
-    Set("Month", C.Month);
-    Set("Day", C.Day);
-    Set("Hour", C.Hour);
-    Set("Minute", C.Minute);
-    Set("Second", C.Second);
-    Set("Millisecond", C.Millisecond);
-    Set("DayOfWeek", C.DayOfWeek);
-    Set("DayOfYear", C.DayOfYear);
-    Set("OffsetSeconds", C.OffsetSeconds);
-    return Value::FromScript(Object);
-}
-
 std::string Format(Calendar C, bool Utc) {
     char Buffer[64];
     std::snprintf(Buffer, sizeof Buffer, "%04d-%02d-%02dT%02d:%02d:%02d",
@@ -208,10 +192,21 @@ double Parse(std::string_view Text) {
 }
 
 void ExportCalendar(NativeRegistry& Module) {
+    auto DateTime = Module.Class<Calendar>("DateTime");
+    DateTime.Property("Year", T::Number, [](const Calendar& C) { return Value::Number(C.Year); });
+    DateTime.Property("Month", T::Number, [](const Calendar& C) { return Value::Number(C.Month); });
+    DateTime.Property("Day", T::Number, [](const Calendar& C) { return Value::Number(C.Day); });
+    DateTime.Property("Hour", T::Number, [](const Calendar& C) { return Value::Number(C.Hour); });
+    DateTime.Property("Minute", T::Number, [](const Calendar& C) { return Value::Number(C.Minute); });
+    DateTime.Property("Second", T::Number, [](const Calendar& C) { return Value::Number(C.Second); });
+    DateTime.Property("Millisecond", T::Number, [](const Calendar& C) { return Value::Number(C.Millisecond); });
+    DateTime.Property("DayOfWeek", T::Number, [](const Calendar& C) { return Value::Number(C.DayOfWeek); });
+    DateTime.Property("DayOfYear", T::Number, [](const Calendar& C) { return Value::Number(C.DayOfYear); });
+    DateTime.Property("OffsetSeconds", T::Number, [](const Calendar& C) { return Value::Number(C.OffsetSeconds); });
     NativeParameter TimestampArg{"unixSeconds", T::Number};
     for (bool Local : {false, true}) {
-        Module.Function(Local ? "ToLocal" : "ToUtc", {T::Unspecified, {TimestampArg}}, [Local](NativeCallFrame& F) {
-            return AsObject(F.Machine(), BreakDown(Timestamp(F.Argument(0).AsNumber()), Local));
+        Module.Function(Local ? "ToLocal" : "ToUtc", {DateTime.Key.Id, {TimestampArg}}, [Local, Key = DateTime.Key](NativeCallFrame& F) {
+            return Key.In(F.Machine()).New(BreakDown(Timestamp(F.Argument(0).AsNumber()), Local));
         });
         Module.Function(Local ? "FromLocal" : "FromUtc", {T::Number, {{"year", T::Number}, {"month", T::Number},
             {"day", T::Number}, {"hour", T::Number, Value::Number(0)}, {"minute", T::Number, Value::Number(0)},
@@ -225,7 +220,7 @@ void ExportCalendar(NativeRegistry& Module) {
                 return Value::Number(Unix(Time));
             });
     }
-    Module.Function("LocalOffsetSeconds", {T::Number, {{"unixSeconds", T::Dynamic, Value{}}}}, [](NativeCallFrame& F) {
+    Module.Function("LocalOffsetSeconds", {T::Number, {{"unixSeconds", T::Number, Value{}}}}, [](NativeCallFrame& F) {
         auto& Input = F.ArgumentOrDefault(0);
         double N;
         if (Input.GetType() == ValueType::Null)

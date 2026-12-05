@@ -1,5 +1,9 @@
 #include "../modules/window/Window.hpp"
 #include <Feather/Compiler.h>
+#include <Feather/Config.h>
+#if FEATHER_ENABLE_AOT
+#include <Feather/Aot.h>
+#endif
 #include <Feather/Import.h>
 
 #include <fstream>
@@ -66,15 +70,28 @@ public:
 
 int main(int Count, char** Args) {
     try {
-        Check(Count == 2, "expected Feather fixture");
-        std::ifstream File(Args[1]);
-        std::string Script{std::istreambuf_iterator<char>(File), {}};
+        Check(Count == 2 || Count == 3, "expected compiled window fixture");
+        std::string_view Mode = Count == 3 ? Args[2] : "";
+        CompiledProgram P;
+#if FEATHER_ENABLE_AOT
+        auto Native = Mode == "--aot" ? Aot::NativeImage::Load(Args[1]) : nullptr;
+        if (Native) P = Native->Program;
+        else
+#endif
+        {
+            std::ifstream File(Args[1], std::ios::binary);
+            Check(File.good(), "cannot open window fixture");
+            std::vector<std::uint8_t> Bytes{std::istreambuf_iterator<char>(File), {}};
+            P = DeserializeProgram(Bytes);
+        }
         auto Host = std::make_shared<MockHost>();
         NativeRegistry R(WindowModuleGuid, "window");
         ExportWindow(R, Host);
-        auto Decl = CompileNativeDeclarations(R.Declaration().Describe());
-        auto P = Compile(Script, [&](std::string_view) { return Decl; });
         Vm M(P.Program);
+        M.SetJitMode(Mode == "--jit" ? JitMode::Eager : JitMode::Off);
+#if FEATHER_ENABLE_AOT
+        if (Native) Native->Bind(M);
+#endif
         auto Module = R.Install(M);
         RegisterModuleImport(M, [Module](auto, auto) { return Module; });
         auto Init = P.Initialize(M);

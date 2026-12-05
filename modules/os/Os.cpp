@@ -13,7 +13,7 @@ using namespace Feather;
 using T = NativeValueType;
 using namespace SystemStrings;
 
-Value GetEnv(NativeCallFrame& Frame) {
+Value ReadEnv(NativeCallFrame& Frame, bool PresenceOnly) {
     const auto& Name = EnvName(Frame.Argument(0).AsString());
 #ifdef _WIN32
     auto Key = Wide(Name);
@@ -23,9 +23,10 @@ Value GetEnv(NativeCallFrame& Frame) {
         DWORD Count = GetEnvironmentVariableW(Key.c_str(), Buffer.data(), static_cast<DWORD>(Buffer.size()));
         if (!Count) {
             auto Error = GetLastError();
-            if (Error == ERROR_ENVVAR_NOT_FOUND) return {};
+            if (Error == ERROR_ENVVAR_NOT_FOUND) return PresenceOnly ? Value::Bool(false) : Value::String("");
             if (Error != ERROR_SUCCESS) return Value::Error("cannot read environment variable");
         }
+        if (PresenceOnly) return Value::Bool(true);
         if (Count < Buffer.size()) {
             Buffer.resize(Count);
             return Value::String(Utf8(Buffer));
@@ -34,7 +35,8 @@ Value GetEnv(NativeCallFrame& Frame) {
     }
 #else
     auto* Text = std::getenv(Name.c_str());
-    return Text ? Value::String(Text) : Value{};
+    if (PresenceOnly) return Value::Bool(Text != nullptr);
+    return Value::String(Text ? Text : "");
 #endif
 }
 
@@ -52,12 +54,17 @@ Value ChangeEnv(NativeCallFrame& Frame) {
 }
 
 void Export(NativeRegistry& Module) {
-    Module.Function("Args", {T::Unspecified, {}}, [](NativeCallFrame& Frame) {
+    Module.Function("Args", {T::Generic(Module.Declaration().Id, "Array<string>"), {}}, [](NativeCallFrame& Frame) {
         auto* Args = Frame.Machine().CreateArray();
         for (const auto& Text : Frame.Machine().GetScriptArgs()) Args->AppendArray(Value::String(Text));
         return Value::FromScript(Args);
     });
-    Module.Function("GetEnv", {T::Unspecified, {{"name", T::String}}}, GetEnv);
+    Module.Function("GetEnv", {T::String, {{"name", T::String}}}, [](NativeCallFrame& Frame) {
+        return ReadEnv(Frame, false);
+    });
+    Module.Function("HasEnv", {T::Bool, {{"name", T::String}}}, [](NativeCallFrame& Frame) {
+        return ReadEnv(Frame, true);
+    });
     Module.Function("SetEnv", {T::Bool, {{"name", T::String}, {"value", T::String}}}, ChangeEnv);
     Module.Function("UnsetEnv", {T::Bool, {{"name", T::String}}}, ChangeEnv);
     Module.Function("Cwd", {T::String, {}}, [](NativeCallFrame&) {

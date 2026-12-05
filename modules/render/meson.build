@@ -18,14 +18,12 @@ endif
 BgfxProject = CMake.subproject('bgfx-cmake',
   required : IsWindows, options : BgfxOptions)
 
-Render2DModuleAvailable = BgfxProject.found()
-if Render2DModuleAvailable
+RenderModuleAvailable = BgfxProject.found()
+if RenderModuleAvailable
   BgfxDependency = BgfxProject.dependency('bgfx')
-  Render2DModuleIncludes = include_directories(
+  RenderModuleIncludes = include_directories(
     '.',
     '../../subprojects/bgfx-cmake/bgfx/3rdparty',
     '../../subprojects/bgfx-cmake/bimg/3rdparty')
-  Render2DModuleCppArgs = host_machine.system() == 'windows' ? ['/Zc:preprocessor'] : []
-  Render2DModuleSources = files('Render2D.cpp', 'Render2DBgfx.cpp', 'Render2DModule.cpp')
-  Render2DModuleDependencies = [FeatherDependency, Sdl3Dependency, BgfxDependency]
+  RenderModuleCppArgs = host_machine.system() == 'windows' ? ['/Zc:preprocessor'] : []
 endif

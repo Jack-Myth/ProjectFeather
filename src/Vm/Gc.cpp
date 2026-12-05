@@ -204,7 +204,7 @@ std::size_t Vm::CollectGarbageImpl(Collection Kind) {
     if (!Major) {
         // An old script can be the sole owner of a native box. Its mutable public members still root young scripts.
         for (const auto& [_, Box] : NativeHeap)
-            if ((!Box.Object->GcVisibleMembers.empty() || (Box.Script && !Box.Script->MethodCache.empty())) &&
+            if ((Box.Object->HasFlag(Object::Flag::Closure) || !Box.Object->GcVisibleMembers.empty() || (Box.Script && !Box.Script->MethodCache.empty())) &&
                 SeenNative.insert(Box.Object.get()).second)
                 NativeWork.push_back(Box.Object);
         for (auto* Object : RememberedSet) TraceChildren(Object);
@@ -223,6 +223,8 @@ std::size_t Vm::CollectGarbageImpl(Collection Kind) {
                     for (const auto& Entry : Site.Entries)
                         if (Entry.Receiver) MarkValue(Entry.Target);
             }
+            if (auto* Closure = ClosureObject::FromObject(Native.get()))
+                for (auto Capture : Closure->Captures) MarkValue(Capture);
             for (const auto& [_, Entry] : Native->GcVisibleMembers) MarkPublic(Entry);
         }
     }

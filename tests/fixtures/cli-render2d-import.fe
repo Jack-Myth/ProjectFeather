@@ -1,6 +1,0 @@
-import type;
-import render2d;
-
-def main() {
-    if (type.Of(render2d.IsOpen).Name != "NativeObject") { return byte(-1); }
-}

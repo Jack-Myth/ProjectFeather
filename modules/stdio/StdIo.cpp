@@ -3,6 +3,13 @@
 #include <Feather/ByteBuffer.h>
 
 #include <algorithm>
+#include <array>
+#include <bit>
+#include <cstring>
+#include <Feather/Config.h>
+#ifdef FEATHER_ENABLE_FFI
+#include <Feather/Ffi.h>
+#endif
 #include <cmath>
 #include <chrono>
 #include <memory>
@@ -17,14 +24,13 @@
 #endif
 #include <cstdio>
 #include <filesystem>
-#include <functional>
 #include <iomanip>
 #include <iostream>
 #include <iterator>
 #include <limits>
 #include <locale>
 #include <sstream>
-#include <unordered_map>
+#include <type_traits>
 #include <utility>
 
 namespace Feather {
@@ -48,39 +54,6 @@ bool Offset(const Value& Input, std::int64_t& Result) {
         std::trunc(Number) != Number) return false;
     Result = static_cast<std::int64_t>(Number);
     return true;
-}
-
-class FileHandle final : public NativeClassInstance {
-public:
-    FileHandle(NativeObjectType& Type, std::FILE* File, std::shared_ptr<void> Owner,
-               std::string Path, std::string Mode, bool Readable, bool Writable)
-        : NativeClassInstance(static_cast<NativeClassBase&>(Type)), File(File), Owner(std::move(Owner)), Path(std::move(Path)),
-          Mode(std::move(Mode)), Readable(Readable), Writable(Writable) {}
-    ~FileHandle() override { if (File) std::fclose(File); }
-    ObjectType GetObjectType() const override { return ObjectType::Host; }
-    bool OwnedBy(const std::shared_ptr<void>& Input) const { return Owner == Input; }
-    std::FILE* Get() const { return File; }
-    const std::string& GetPath() const { return Path; }
-    const std::string& GetMode() const { return Mode; }
-    bool CanRead() const { return Readable; }
-    bool CanWrite() const { return Writable; }
-    int Close() {
-        auto* Closing = std::exchange(File, nullptr);
-        return Closing ? std::fclose(Closing) : EOF;
-    }
-private:
-    std::FILE* File;
-    std::shared_ptr<void> Owner;
-    std::string Path;
-    std::string Mode;
-    bool Readable;
-    bool Writable;
-};
-
-FileHandle* Handle(std::span<const Value> A, const std::shared_ptr<void>& Owner) {
-    if (A.empty() || A[0].GetType() != ValueType::Object || A[0].IsScriptObject()) return nullptr;
-    auto* File = dynamic_cast<FileHandle*>(A[0].AsObject());
-    return File && File->OwnedBy(Owner) && File->Get() ? File : nullptr;
 }
 
 namespace fs = std::filesystem;
@@ -179,7 +152,13 @@ Value WriteAll(NativeCallFrame& Frame, bool Text) {
     return Value::Bool(true);
 }
 
-Value Stat(NativeCallFrame& Frame) {
+struct FileStat {
+    bool IsFile, IsDirectory, IsSymlink;
+    double Size;
+    Value ModifiedTime;
+};
+
+Value Stat(NativeCallFrame& Frame, NativeRegistry::ClassKey<FileStat> Key) {
     auto Path = FilePath(Frame.Argument(0).AsString());
     auto Link = fs::symlink_status(Path);
     if (!fs::exists(Link)) return Value::Error("path does not exist");
@@ -195,14 +174,8 @@ Value Stat(NativeCallFrame& Frame) {
 #endif
         Modified = Value::Number(std::chrono::duration<double>(Time.time_since_epoch()).count());
     }
-    auto* Result = Frame.Machine().CreateScriptObject();
-    Result->SetRaw(Value::String("Exists"), Value::Bool(true));
-    Result->SetRaw(Value::String("IsFile"), Value::Bool(fs::is_regular_file(Target)));
-    Result->SetRaw(Value::String("IsDirectory"), Value::Bool(fs::is_directory(Target)));
-    Result->SetRaw(Value::String("IsSymlink"), Value::Bool(fs::is_symlink(Link)));
-    Result->SetRaw(Value::String("Size"), Value::Number(static_cast<double>(Size)));
-    Result->SetRaw(Value::String("ModifiedTime"), Modified);
-    return Value::FromScript(Result);
+    return Key.In(Frame.Machine()).New(FileStat{fs::is_regular_file(Target), fs::is_directory(Target),
+        fs::is_symlink(Link), static_cast<double>(Size), Modified});
 }
 
 int SeekFile(std::FILE* File, std::int64_t Offset, int Origin) {
@@ -227,12 +200,112 @@ std::pair<bool, bool> ModeAccess(std::string_view Mode) {
     return {Readable, Writable};
 }
 
-class FileHandleType final : public NativeClassBase {
-public:
-    using NativeClassBase::NativeClassBase;
-    std::shared_ptr<FileHandle> Create(std::FILE* File, std::shared_ptr<void> Owner, std::string Path, std::string Mode,
-                                       bool Readable, bool Writable) {
-        return CreateObject<FileHandle>(File, std::move(Owner), std::move(Path), std::move(Mode), Readable, Writable);
+struct BinaryView {
+    Value Buffer;
+    bool LittleEndian = true;
+
+    ByteBufferView& Storage() const { return static_cast<ByteBufferView&>(*Buffer.AsNativeObject()); }
+    template<class T> size_t Index(double Offset) const {
+        auto Size = Storage().Data().size();
+        if (sizeof(T) > Size || !(Offset >= 0 && Offset <= Size - sizeof(T) && std::trunc(Offset) == Offset))
+            throw std::out_of_range("ByteBufferView offset out of bounds");
+        return static_cast<size_t>(Offset);
+    }
+    template<class T> void Order(std::array<char, sizeof(T)>& Bytes) const {
+        if (LittleEndian != (std::endian::native == std::endian::little)) std::ranges::reverse(Bytes);
+    }
+    template<class T> double Read(double Offset) const {
+        std::array<char, sizeof(T)> Bytes;
+        std::memcpy(Bytes.data(), Storage().Data().data() + Index<T>(Offset), sizeof(T));
+        Order<T>(Bytes);
+        auto N = std::bit_cast<T>(Bytes);
+        if constexpr (std::is_integral_v<T> && sizeof(T) > 4)
+            if (N < -9007199254740991LL || N > 9007199254740991LL) throw std::out_of_range("IntPtr outside safe integer range");
+        return static_cast<double>(N);
+    }
+    template<class T> void Write(double Offset, double N) {
+        auto Start = Index<T>(Offset);
+        if constexpr (std::is_integral_v<T>) {
+            if (!(std::trunc(N) == N && std::abs(N) <= 9007199254740991.0 &&
+                  N >= std::numeric_limits<T>::lowest() && N <= std::numeric_limits<T>::max()))
+                throw std::out_of_range("integer outside field range");
+        } else if (std::isfinite(N) && std::abs(N) > std::numeric_limits<T>::max())
+            throw std::out_of_range("floating point value outside field range");
+        auto Bytes = std::bit_cast<std::array<char, sizeof(T)>>(static_cast<T>(N));
+        Order<T>(Bytes);
+        std::memcpy(Storage().WriteRange(Start, sizeof(T)).data(), Bytes.data(), sizeof(T));
+    }
+};
+
+struct FileHandle {
+    std::unique_ptr<std::FILE, decltype(&std::fclose)> File;
+    bool Readable, Writable;
+
+    std::FILE* OpenStream() const {
+        if (!File) throw std::invalid_argument("closed file handle");
+        return File.get();
+    }
+    std::FILE* Reader() const {
+        if (!Readable) throw std::invalid_argument("expected readable file handle");
+        return OpenStream();
+    }
+    double Write(std::string_view Bytes) {
+        if (!Writable) throw std::invalid_argument("expected writable file handle");
+        auto Count = std::fwrite(Bytes.data(), 1, Bytes.size(), OpenStream());
+        if (Count != Bytes.size()) throw std::runtime_error("file write failed");
+        return static_cast<double>(Count);
+    }
+    bool IsOpen() const { return bool(File); }
+    bool Close() {
+        OpenStream();
+        if (std::fclose(File.release()) != 0) throw std::runtime_error("file close failed");
+        return true;
+    }
+    bool Flush() {
+        if (!Writable || std::fflush(OpenStream()) != 0) throw std::runtime_error("file flush failed");
+        return true;
+    }
+    bool IsEof() const {
+        auto* Stream = Reader();
+        int C = std::fgetc(Stream);
+        if (C == EOF) {
+            if (std::ferror(Stream)) throw std::runtime_error("file read failed");
+            return true;
+        }
+        if (std::ungetc(C, Stream) == EOF) throw std::runtime_error("file peek failed");
+        return false;
+    }
+    std::string ReadLine() const {
+        auto* Stream = Reader();
+        std::string Line;
+        for (int C; (C = std::fgetc(Stream)) != EOF;) {
+            if (C == '\n') {
+                if (Line.ends_with('\r')) Line.pop_back();
+                return Line;
+            }
+            Line.push_back(static_cast<char>(C));
+        }
+        if (std::ferror(Stream)) throw std::runtime_error("file read failed");
+        if (Line.empty()) throw std::runtime_error("end of file");
+        return Line;
+    }
+    double Tell() const {
+        auto Position = TellFile(OpenStream());
+        if (Position < 0 || Position > 9007199254740991LL) throw std::runtime_error("file position unavailable");
+        return static_cast<double>(Position);
+    }
+    double Seek(double Distance, const std::string& Origin) {
+        std::int64_t Position;
+        if (!Offset(Value::Number(Distance), Position)) throw std::invalid_argument("invalid seek offset");
+        int Base = Origin == "start" ? SEEK_SET : Origin == "current" ? SEEK_CUR : Origin == "end" ? SEEK_END : -1;
+        if (Base < 0) throw std::invalid_argument("invalid seek origin");
+        if (SeekFile(OpenStream(), Position, Base) != 0) throw std::runtime_error("file seek failed");
+        return Tell();
+    }
+    double WriteText(const std::string& Text) { return Write(Text); }
+    double WriteByte(uint8_t Byte) {
+        char C = static_cast<char>(Byte);
+        return Write({&C, 1});
     }
 };
 
@@ -270,7 +343,14 @@ void ExportStdIo(NativeRegistry& Registry) {
     struct IO {};
     auto ConsoleType = Registry.Class<Console>("Console");
     auto IOType = Registry.Class<IO>("IO");
-    auto File = Registry.ResourceClass<FileHandleType>("FileHandle");
+    auto Info = IOType.Class<FileStat>("FileStat");
+    Info.Property("Exists", T::Bool, [](const FileStat&) { return Value::Bool(true); });
+    Info.Property("IsFile", T::Bool, [](const FileStat& S) { return Value::Bool(S.IsFile); });
+    Info.Property("IsDirectory", T::Bool, [](const FileStat& S) { return Value::Bool(S.IsDirectory); });
+    Info.Property("IsSymlink", T::Bool, [](const FileStat& S) { return Value::Bool(S.IsSymlink); });
+    Info.Property("Size", T::Number, [](const FileStat& S) { return Value::Number(S.Size); });
+    Info.Property("ModifiedTime", T::Dynamic, [](const FileStat& S) { return S.ModifiedTime; });
+    auto File = IOType.Class<FileHandle>("FileHandle");
     ConsoleType.StaticMethod("Print", {T::Void, {{"value", T::Dynamic}}}, [](NativeCallFrame& Frame) {
         auto A = Frame.Arguments();
         auto State = std::any_cast<std::shared_ptr<Streams>>(Frame.Machine().ModuleState(StdIoModuleGuid));
@@ -295,31 +375,66 @@ void ExportStdIo(NativeRegistry& Registry) {
             return std::cerr ? Value{} : Value::Error("console error output failed");
         });
     }
-    ConsoleType.StaticMethod("InputLine", {T::Unspecified, {}}, [](NativeCallFrame& Frame) {
+    ConsoleType.StaticMethod("InputLine", {T::String, {}}, [](NativeCallFrame& Frame) {
         auto A = Frame.Arguments();
         auto State = std::any_cast<std::shared_ptr<Streams>>(Frame.Machine().ModuleState(StdIoModuleGuid));
         if (!A.empty()) return Value::Error("Console.InputLine expects no arguments");
         std::string Line;
         if (!std::getline(*State->Input, Line))
-            return State->Input->eof() ? Value{} : Value::Error("console input failed");
+            return State->Input->eof() && !State->Input->bad() ? Value::Error("end of input") : Value::Error("console input failed");
         try { return Value::String(std::move(Line)); }
         catch (const std::invalid_argument&) { return Value::Error("console input is not valid UTF-8"); }
     });
-    IOType.StaticMethod("OpenFile", {File, {{"path", T::String}, {"mode", T::String}}}, [](NativeCallFrame& Frame) {
-        auto A = Frame.Arguments();
-        auto Owner = std::any_cast<std::shared_ptr<Streams>>(Frame.Machine().ModuleState(StdIoModuleGuid));
-        auto* Files = static_cast<FileHandleType*>(Frame.Machine().FindNativeObjectType({StdIoModuleGuid, "FileHandle"}));
-        if (A.size() != 2 || A[0].GetType() != ValueType::String || A[1].GetType() != ValueType::String)
-            return Value::Error("IO.OpenFile expects path and mode strings");
-        const auto& Mode = A[1].AsString();
+    auto View = IOType.Class<BinaryView>("ByteBufferView");
+    View.Constructor({{"buffer", T::Buffer}}, [Key = View.Key](NativeCallFrame& Frame) {
+        const auto& Buffer = Frame.Argument(0);
+        if (!ByteBufferData(Buffer)) return Value::Error("expected ByteBuffer");
+        return Key.In(Frame.Machine()).New(BinaryView{Buffer});
+    });
+    View.Property("Buffer", T::Buffer, [](BinaryView& V) { return V.Buffer; });
+    View.Property("Length", T::Number, [](BinaryView& V) { return Value::Number(static_cast<double>(V.Storage().Data().size())); });
+    View.Property("LittleEndian", T::Bool, [](BinaryView& V) { return Value::Bool(V.LittleEndian); },
+        [](BinaryView& V, const Value& B) { V.LittleEndian = B.AsBool(); return B; });
+    auto Scalar = [&]<class Field>(std::string Name) {
+        View.Method<&BinaryView::Read<Field>>("Get" + Name, {"offset"});
+        View.Method<&BinaryView::Write<Field>>("Set" + Name, {"offset", "value"});
+    };
+    Scalar.operator()<int8_t>("Int8");
+    Scalar.operator()<uint8_t>("UInt8");
+    Scalar.operator()<int16_t>("Int16");
+    Scalar.operator()<uint16_t>("UInt16");
+    Scalar.operator()<int32_t>("Int32");
+    Scalar.operator()<uint32_t>("UInt32");
+    Scalar.operator()<float>("Float32");
+    Scalar.operator()<double>("Float64");
+    Scalar.operator()<intptr_t>("IntPtr");
+#ifdef FEATHER_ENABLE_FFI
+    View.Method("Ptr", {T::Pointer, {{"offset", T::Number, Value::Number(0)}}}, [Key = View.Key](NativeCallFrame& F) {
+        return Foreign::BufferPointer(F.Machine(), Key.In(F.Machine()).Get(F.Receiver()).Buffer, F.ArgumentOrDefault(0).AsNumber());
+    });
+    View.StaticMethod("SamePtr", {T::Bool, {{"left", T::Pointer}, {"right", T::Pointer}}}, [](NativeCallFrame& F) {
+        return Value::Bool(Foreign::SamePointer(F.Argument(0), F.Argument(1)));
+    });
+    View.Method("GetPointer", {T::Pointer, {{"offset", T::Number}}}, [Key = View.Key](NativeCallFrame& F) {
+        return Foreign::ReadPointer(F.Machine(), Key.In(F.Machine()).Get(F.Receiver()).Buffer, F.Argument(0).AsNumber());
+    });
+    View.Method("SetPointer", {T::Void, {{"offset", T::Number}, {"value", T::Pointer}}}, [Key = View.Key](NativeCallFrame& F) {
+        Foreign::WritePointer(Key.In(F.Machine()).Get(F.Receiver()).Buffer, F.Argument(0).AsNumber(), F.Argument(1));
+        return Value{};
+    });
+#endif
+    auto OpenHandle = [Key = File.Key](NativeCallFrame& Frame) {
+        const auto& Mode = Frame.Argument(1).AsString();
         auto [Readable, Writable] = ModeAccess(Mode);
         if (!Readable && !Writable) return Value::Error("invalid file mode");
-        auto Path = fs::absolute(FilePath(A[0].AsString())).lexically_normal();
-        std::FILE* File = Open(Path, Mode + "b");
-        if (!File) return Value::Error("cannot open file");
-        return Value::FromObject(Files->Create(
-            File, Owner, PathText(Path), Mode, Readable, Writable));
-    });
+        auto Path = FilePath(Frame.Argument(0).AsString());
+        std::unique_ptr<std::FILE, decltype(&std::fclose)> Stream(Open(Path, Mode + "b"), std::fclose);
+        if (!Stream) return Value::Error("cannot open file");
+        return Key.In(Frame.Machine()).New(FileHandle{std::move(Stream), Readable, Writable});
+    };
+    NativeSignature OpenSignature{File.Key.Id, {{"path", T::String}, {"mode", T::String}}};
+    File.StaticMethod("Open", OpenSignature, OpenHandle);
+    IOType.StaticMethod("OpenFile", OpenSignature, OpenHandle);
     const NativeParameter Path{"path", T::String}, Source{"source", T::String}, Destination{"destination", T::String};
     struct Paths {};
     auto PathsType = Registry.Class<Paths>("Paths");
@@ -363,8 +478,8 @@ void ExportStdIo(NativeRegistry& Registry) {
     IOType.StaticMethod("Exists", {T::Bool, {Path}}, [](NativeCallFrame& Frame) {
         return Value::Bool(fs::exists(fs::symlink_status(FilePath(Frame.Argument(0).AsString()))));
     });
-    IOType.StaticMethod("Stat", {T::Unspecified, {Path}}, Stat);
-    IOType.StaticMethod("ListDir", {T::Unspecified, {Path}}, [](NativeCallFrame& Frame) {
+    IOType.StaticMethod("Stat", {Info.Key.Id, {Path}}, [Key = Info.Key](NativeCallFrame& F) { return Stat(F, Key); });
+    IOType.StaticMethod("ListDir", {IOType.Type("Array<string>"), {Path}}, [](NativeCallFrame& Frame) {
         auto* Names = Frame.Machine().CreateArray();
         for (const auto& Entry : fs::directory_iterator(FilePath(Frame.Argument(0).AsString())))
             Names->AppendArray(Value::String(PathText(Entry.path().filename())));
@@ -399,98 +514,29 @@ void ExportStdIo(NativeRegistry& Registry) {
     IOType.StaticMethod("RemoveAll", {T::Bool, {Path}}, [](NativeCallFrame& Frame) {
         return Value::Bool(fs::remove_all(FilePath(Frame.Argument(0).AsString())) != 0);
     });
-    IOType.StaticMethod("Flush", {T::Bool, {{"handle", File}}}, [](NativeCallFrame& Frame) {
-        auto Owner = std::any_cast<std::shared_ptr<Streams>>(Frame.Machine().ModuleState(StdIoModuleGuid));
-        auto* File = Handle(Frame.Arguments(), Owner);
-        if (!File || !File->CanWrite()) return Value::Error("expected writable file handle");
-        return std::fflush(File->Get()) == 0 ? Value::Bool(true) : Value::Error("file flush failed");
+    File.Method<&FileHandle::IsOpen>("IsOpen");
+    File.Method<&FileHandle::IsEof>("IsEof");
+    File.Method<&FileHandle::ReadLine>("ReadLine");
+    File.Method<&FileHandle::WriteText>("WriteText", {"text"});
+    File.Method<&FileHandle::WriteByte>("WriteByte", {"value"});
+    File.Method<&FileHandle::Seek>("Seek", {"offset", "origin"});
+    File.Method<&FileHandle::Tell>("Tell");
+    File.Method<&FileHandle::Close>("Close");
+    File.Method<&FileHandle::Flush>("Flush");
+    File.Method("Read", {T::Buffer, {{"count", T::Number}}}, [Key = File.Key](NativeCallFrame& Frame) {
+        uint64_t Count;
+        if (!Integer(Frame.Argument(0), Count, 16 * 1024 * 1024))
+            return Value::Error("Read expects a byte count of at most 16 MiB");
+        auto* Stream = Key.In(Frame.Machine()).Get(Frame.Receiver()).Reader();
+        std::string Bytes(static_cast<size_t>(Count), '\0');
+        Bytes.resize(std::fread(Bytes.data(), 1, Bytes.size(), Stream));
+        if (std::ferror(Stream)) return Value::Error("file read failed");
+        return ByteBufferLibrary(Frame.Machine()).Create(std::move(Bytes));
     });
-    IOType.StaticMethod("ReadLine", {T::Unspecified, {{"handle", File}}}, [](NativeCallFrame& Frame) {
-        auto Owner = std::any_cast<std::shared_ptr<Streams>>(Frame.Machine().ModuleState(StdIoModuleGuid));
-        auto* File = Handle(Frame.Arguments(), Owner);
-        if (!File || !File->CanRead()) return Value::Error("expected readable file handle");
-        std::string Line;
-        for (int C; (C = std::fgetc(File->Get())) != EOF;) {
-            if (C == '\n') {
-                if (Line.ends_with('\r')) Line.pop_back();
-                return Value::String(std::move(Line));
-            }
-            Line.push_back(static_cast<char>(C));
-        }
-        if (std::ferror(File->Get())) return Value::Error("file read failed");
-        return Line.empty() ? Value{} : Value::String(std::move(Line));
-    });
-    IOType.StaticMethod("CloseFile", {T::Bool, {{"handle", File}}}, [](NativeCallFrame& Frame) {
-        auto A = Frame.Arguments();
-        auto Owner = std::any_cast<std::shared_ptr<Streams>>(Frame.Machine().ModuleState(StdIoModuleGuid));
-        if (A.size() != 1) return Value::Error("IO.CloseFile expects one handle");
-        auto* File = Handle(A, Owner);
-        if (!File) return Value::Error("invalid or closed file handle");
-        return File->Close() == 0 ? Value::Bool(true) : Value::Error("file close failed");
-    });
-    IOType.StaticMethod("Tell", {T::Number, {{"handle", File}}}, [](NativeCallFrame& Frame) {
-        auto A = Frame.Arguments();
-        auto Owner = std::any_cast<std::shared_ptr<Streams>>(Frame.Machine().ModuleState(StdIoModuleGuid));
-        if (A.size() != 1) return Value::Error("IO.Tell expects one handle");
-        auto* File = Handle(A, Owner);
-        if (!File) return Value::Error("invalid or closed file handle");
-        auto Position = TellFile(File->Get());
-        return Position < 0 || Position > 9007199254740991LL ? Value::Error("file position unavailable")
-            : Value::Number(static_cast<double>(Position));
-    });
-    IOType.StaticMethod("Seek", {T::Number, {{"handle", File}, {"offset", T::Number}, {"origin", T::String}}}, [](NativeCallFrame& Frame) {
-        auto A = Frame.Arguments();
-        auto Owner = std::any_cast<std::shared_ptr<Streams>>(Frame.Machine().ModuleState(StdIoModuleGuid));
-        std::int64_t Distance = 0;
-        if (A.size() != 3 || !Offset(A[1], Distance) || A[2].GetType() != ValueType::String)
-            return Value::Error("IO.Seek expects handle, integer offset, and origin");
-        auto* File = Handle(A, Owner);
-        if (!File) return Value::Error("invalid or closed file handle");
-        const auto& Origin = A[2].AsString();
-        int Base = Origin == "start" ? SEEK_SET : Origin == "current" ? SEEK_CUR :
-                   Origin == "end" ? SEEK_END : -1;
-        if (Base < 0) return Value::Error("invalid seek origin");
-        if (SeekFile(File->Get(), Distance, Base) != 0) return Value::Error("file seek failed");
-        auto Position = TellFile(File->Get());
-        return Position < 0 || Position > 9007199254740991LL ? Value::Error("file position unavailable")
-            : Value::Number(static_cast<double>(Position));
-    });
-    IOType.StaticMethod("Read", {T::Buffer, {{"handle", File}, {"count", T::Number}}}, [](NativeCallFrame& Frame) {
-        auto A = Frame.Arguments();
-        auto Owner = std::any_cast<std::shared_ptr<Streams>>(Frame.Machine().ModuleState(StdIoModuleGuid));
-        ByteBufferLibrary Buffers(Frame.Machine());
-        constexpr std::uint64_t MaxRead = 16 * 1024 * 1024;
-        std::uint64_t Count = 0;
-        if (A.size() != 2 || !Integer(A[1], Count, MaxRead))
-            return Value::Error("IO.Read expects handle and byte count (at most 16 MiB)");
-        auto* File = Handle(A, Owner);
-        if (!File || !File->CanRead()) return Value::Error("invalid, closed, or unreadable file handle");
-        std::string Bytes(static_cast<std::size_t>(Count), '\0');
-        auto ReadCount = std::fread(Bytes.data(), 1, Bytes.size(), File->Get());
-        if (std::ferror(File->Get())) return Value::Error("file read failed");
-        Bytes.resize(ReadCount);
-        return Buffers.Create(std::move(Bytes));
-    });
-    IOType.StaticMethod("Write", {T::Number, {{"handle", File}, {"data", T::Dynamic}}}, [](NativeCallFrame& Frame) {
-        auto A = Frame.Arguments();
-        auto Owner = std::any_cast<std::shared_ptr<Streams>>(Frame.Machine().ModuleState(StdIoModuleGuid));
-        if (A.size() != 2) return Value::Error("IO.Write expects handle and byte, string or ByteBuffer");
-        auto* File = Handle(A, Owner);
-        if (!File || !File->CanWrite()) return Value::Error("invalid, closed, or unwritable file handle");
-        std::string SingleByte;
-        const std::string* Bytes = nullptr;
-        if (A[1].GetType() == ValueType::Byte) {
-            SingleByte.assign(1, static_cast<char>(A[1].AsByte()));
-            Bytes = &SingleByte;
-        }
-        if (A[1].GetType() == ValueType::String) Bytes = &A[1].AsString();
-        else if (A[1].GetType() == ValueType::Object && !A[1].IsScriptObject()) {
-            Bytes = ByteBufferData(A[1]);
-        }
-        if (!Bytes) return Value::Error("IO.Write expects a byte, string or ByteBuffer");
-        auto Written = std::fwrite(Bytes->data(), 1, Bytes->size(), File->Get());
-        if (Written != Bytes->size()) return Value::Error("file write failed");
-        return Value::Number(static_cast<double>(Written));
+    File.Method("WriteBytes", {T::Number, {{"buffer", T::Buffer}}}, [Key = File.Key](NativeCallFrame& Frame) {
+        auto* Bytes = ByteBufferData(Frame.Argument(0));
+        if (!Bytes) return Value::Error("expected ByteBuffer");
+        return Value::Number(Key.In(Frame.Machine()).Get(Frame.Receiver()).Write(*Bytes));
     });
 }
 

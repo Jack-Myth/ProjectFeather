@@ -170,6 +170,22 @@ template <size_t K> Value Numbers(Frame& F, const std::array<float, K>& V) {
 }
 } // namespace
 void ExportMesh(NativeRegistry& R) {
+    auto Part = R.Class<SubMesh>("SubMesh");
+    Part.Property("Name", T::String, [](const auto& V) { return Value::String(V.Name); });
+    Part.Property("FirstIndex", T::Number, [](const auto& V) { return Value::Number(V.First); });
+    Part.Property("IndexCount", T::Number, [](const auto& V) { return Value::Number(V.Count); });
+    Part.Property("MaterialIndex", T::Number, [](const auto& V) { return Value::Number(V.Material); });
+    struct MaterialInfo { Material Source; Value BaseColor; };
+    auto Info = R.Class<MaterialInfo>("MaterialInfo");
+    Info.Property("Name", T::String, [](const auto& V) { return Value::String(V.Source.Name); });
+    Info.Property("BaseColor", Info.Type("Array<number>"), [](const auto& V) { return V.BaseColor; });
+    Info.Property("Metallic", T::Number, [](const auto& V) { return Value::Number(V.Source.Metallic); });
+    Info.Property("Roughness", T::Number, [](const auto& V) { return Value::Number(V.Source.Roughness); });
+    Info.Property("BaseColorTexture", T::Number, [](const auto& V) { return Value::Number(V.Source.Texture); });
+    struct Bounds { Value Min, Max; };
+    auto Box = R.Class<Bounds>("Bounds");
+    Box.Property("Min", Box.Type("Array<number>"), [](const Bounds& B) { return B.Min; });
+    Box.Property("Max", Box.Type("Array<number>"), [](const Bounds& B) { return B.Max; });
     auto C = R.Class<Ptr<Mesh>>(Mesh::Name);
     C.StaticMethod("ParseObj", {C.Key.Id, {{"text", T::String}}},
                    [](Frame& F) { return Wrap(F, ParseObj(F.Argument(0).AsString())); });
@@ -195,7 +211,7 @@ void ExportMesh(NativeRegistry& R) {
     C.Property("IndexCount", T::Number, [](auto& P) { return N(P->Indices.size()); });
     C.Property("VertexStride", T::Number, [](auto&) { return N(sizeof(Vertex)); });
     C.Property("Is32BitIndex", T::Bool, [](auto& P) { return Value::Bool(P->Vertices.size() > 65536); });
-    Method(C, "GetLayoutAttributes", {T::Unspecified, {}}, [](Mesh&, Frame& F) { return Attributes(F); });
+    Method(C, "GetLayoutAttributes", {T::Array, {}}, [](Mesh&, Frame& F) { return Attributes(F); });
     Method(C, "CreateVertexLayout", {Key<Layout>().Id, {}},
            [](Mesh&, Frame& F) { return MakeLayout(F, Attributes(F)); });
     Method(C, "GetVertices", {T::Buffer, {}}, [](Mesh& P, Frame& F) {
@@ -216,33 +232,34 @@ void ExportMesh(NativeRegistry& R) {
         }
         return ByteBufferLibrary(F.Machine()).Create(std::move(Data));
     });
-    Method(C, "GetSubMeshes", {T::Unspecified, {}}, [](Mesh& P, Frame& F) {
+    Method(C, "GetSubMeshes", {C.Type("Array<SubMesh>"), {}}, [Key = Part.Key](Mesh& P, Frame& F) {
         auto A = F.Machine().CreateArray();
         for (auto& S : P.Parts)
-            A->AppendArray(Record(F, {{"Name", Value::String(S.Name)},
-                                      {"FirstIndex", N(S.First)},
-                                      {"IndexCount", N(S.Count)},
-                                      {"MaterialIndex", N(S.Material)}}));
+            A->AppendArray(Key.In(F.Machine()).New(S));
         return Value::FromScript(A);
     });
-    Method(C, "GetMaterials", {T::Unspecified, {}}, [](Mesh& P, Frame& F) {
+    Method(C, "GetMaterials", {C.Type("Array<MaterialInfo>"), {}}, [Key = Info.Key](Mesh& P, Frame& F) {
         auto A = F.Machine().CreateArray();
-        for (auto& M : P.Materials)
-            A->AppendArray(Record(F, {{"Name", Value::String(M.Name)},
-                                      {"BaseColor", Numbers(F, M.Color)},
-                                      {"Metallic", N(M.Metallic)},
-                                      {"Roughness", N(M.Roughness)},
-                                      {"BaseColorTexture", N(M.Texture)}}));
+        for (auto& M : P.Materials) {
+            auto Color = Numbers(F, M.Color);
+            auto Item = Key.In(F.Machine()).New(MaterialInfo{M, Color});
+            Item.AsNativeObject()->SetGcVisibleMember("BaseColor", Color);
+            A->AppendArray(Item);
+        }
         return Value::FromScript(A);
     });
-    Method(C, "GetBounds", {T::Unspecified, {}}, [](Mesh& P, Frame& F) {
+    Method(C, "GetBounds", {Box.Key.Id, {}}, [Key = Box.Key](Mesh& P, Frame& F) {
         auto Min = P.Vertices.front().Position, Max = Min;
         for (auto& V : P.Vertices)
             for (int I = 0; I < 3; ++I) {
                 Min[I] = std::min(Min[I], V.Position[I]);
                 Max[I] = std::max(Max[I], V.Position[I]);
             }
-        return Record(F, {{"Min", Numbers(F, Min)}, {"Max", Numbers(F, Max)}});
+        Bounds B{Numbers(F, Min), Numbers(F, Max)};
+        auto Result = Key.In(F.Machine()).New(B);
+        Result.AsNativeObject()->SetGcVisibleMember("Min", B.Min);
+        Result.AsNativeObject()->SetGcVisibleMember("Max", B.Max);
+        return Result;
     });
 }
 } // namespace Feather::Render

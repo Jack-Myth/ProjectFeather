@@ -1,13 +1,11 @@
 #include "Interop.h"
 #include <Feather/NativeModule.h>
-#include <Feather/Ffi.h>
 #include <ffi.h>
 #include "../../src/ForeignAbi.hpp"
 #include "../../src/Vm/LocalReference.hpp"
 #include "../../src/Vm/Internal.h"
 #include "../../src/ForeignRuntime.h"
 #include <Feather/FileModulePath.hpp>
-#include <Feather/ByteBuffer.h>
 #include <Feather/Utf8.hpp>
 #include <array>
 #include <atomic>
@@ -34,7 +32,6 @@ using Foreign::Kind;
 struct Spec {
     Kind Base;
     bool ByRef = false;
-    size_t Size = 0;
     std::string CallbackType;
     ffi_type* Abi() const {
         if (ByRef) return &ffi_type_pointer;
@@ -53,42 +50,6 @@ struct Spec {
         }
     }
 };
-struct Descriptor final : Host {
-    Descriptor(NativeObjectType& Type, Spec S) : Host(Type), Signature(S) {}
-    Spec Signature;
-};
-struct Strings final : Host {
-    Strings(NativeObjectType& Type, Factory& F) : Host(Type),
-        Utf8(F.Make<Descriptor>(Spec{Kind::Utf8})), Utf16(F.Make<Descriptor>(Spec{Kind::Utf16})) {}
-    Value GetMember(const Value& Key) override {
-        if (Key.GetType() == ValueType::String) {
-            if (Key.AsString() == "UTF8") return Utf8;
-            if (Key.AsString() == "UTF16") return Utf16;
-        }
-        return Value::Error("unknown ffi.str member");
-    }
-    Value Utf8, Utf16;
-};
-struct Ref final : Host {
-    Ref(NativeObjectType& Type, Value Input) : Host(Type), Val(std::move(Input)) {}
-    void Assign(const Value& V) {
-        Require(V.IsNumeric() || V.GetType() == ValueType::Null || As<Pointer>(V),
-                "ffi.Ref expects a number, pointer or null");
-        Val = V;
-    }
-    Value GetMember(const Value& Key) override {
-        if (Key.GetType() == ValueType::String && Key.AsString() == "Val") return Val;
-        return NativeObject::GetMember(Key);
-    }
-    Value SetMember(const Value& Key, const Value& Input) override {
-        if (Key.GetType() != ValueType::String || Key.AsString() != "Val")
-            return NativeObject::SetMember(Key, Input);
-        try { Assign(Input); return Val; }
-        catch (const std::invalid_argument& E) { return Value::Error(E.what()); }
-    }
-    Value Val;
-};
-
 std::u16string Utf16(const std::string& Text) {
     ValidateUtf8(Text);
     std::u16string Result;
@@ -118,7 +79,6 @@ const std::string& TextOf(const Value& V) {
 // Libffi invokes this entry synchronously. Exceptions must never cross the native ABI.
 class Callback final : public Pointer {
 public:
-    bool IsCallback() const override { return true; }
     const std::string Signature;
     Callback(NativeObjectType& T, Factory& F, Value Function, const std::string& Abi)
         : Pointer(T, nullptr, {}), Signature(Abi), Objects(F), Thread(std::this_thread::get_id()), Target(std::move(Function)) {
@@ -211,31 +171,18 @@ private:
 struct Slot {
     Scalar Argument, Pointee;
     std::u16string WideText;
-    std::vector<uint8_t> Bytes;
 };
 class Bound final : public Host {
 public:
-    Bound(NativeObjectType& Type, Factory& F, const std::vector<Value>& Args)
-        : Host(Type), Objects(F) {
-        Require(Args.size() >= 3, "ffi.Bind expects library, symbol and return type");
-        const auto Path = FileModulePath::FromUtf8(TextOf(Args[0]));
-        Name = TextOf(Args[1]);
+    Bound(NativeObjectType& Type, Factory& F, std::string LibraryName, std::string Symbol, Spec Return, std::vector<Spec> Parameters)
+        : Host(Type), Objects(F), Name(std::move(Symbol)), Result(std::move(Return)), Params(std::move(Parameters)) {
+        auto Path = FileModulePath::FromUtf8(LibraryName);
         Require(!Path.empty() && !Name.empty(), "empty FFI library or symbol name");
-        for (size_t I = 2; I < Args.size(); ++I) {
-            auto* D = As<Descriptor>(Args[I]);
-            Require(D, "ffi.Bind expected an FFI type descriptor");
-            auto S = D->Signature;
-            if (I == 2) {
-                Require(!S.ByRef && S.Base != Kind::Utf8 && S.Base != Kind::Utf16 &&
-                        S.Base != Kind::Buffer, "unsupported FFI return type");
-                Result = S;
-            } else {
-                Require(S.Base != Kind::Void, "void parameter in FFI signature");
-                Params.push_back(S);
-                Types.push_back(S.Abi());
-                NeedsAuxiliary |= !S.CallbackType.empty() || S.ByRef || S.Base == Kind::Buffer ||
-                                  S.Base == Kind::Utf8 || S.Base == Kind::Utf16;
-            }
+        Require(!Result.ByRef && Result.Base != Kind::Utf8 && Result.Base != Kind::Utf16, "unsupported FFI return type");
+        for (const auto& S : Params) {
+            Require(S.Base != Kind::Void, "void parameter in FFI signature");
+            Types.push_back(S.Abi());
+            NeedsAuxiliary |= !S.CallbackType.empty() || S.ByRef || S.Base == Kind::Utf8 || S.Base == Kind::Utf16;
         }
         Require(ffi_prep_cif(&Cif, FFI_DEFAULT_ABI, static_cast<unsigned>(Types.size()),
                              Result.Abi(), Types.data()) == FFI_OK, "invalid FFI signature");
@@ -244,17 +191,17 @@ public:
         DWORD Flags = LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
         if (File.is_absolute()) Flags |= LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR;
         HMODULE H = LoadLibraryExW(File.c_str(), nullptr, Flags);
-        if (!H) throw std::runtime_error("cannot load " + Args[0].AsString() +
+        if (!H) throw std::runtime_error("cannot load " + LibraryName +
                                          " (Windows error " + std::to_string(GetLastError()) + ")");
         Library = {H, [](void* P) { FreeLibrary(static_cast<HMODULE>(P)); }};
         Entry = reinterpret_cast<void*>(GetProcAddress(H, Name.c_str()));
 #else
         void* H = dlopen(File.c_str(), RTLD_NOW | RTLD_LOCAL);
-        if (!H) throw std::runtime_error("cannot load " + Args[0].AsString() + ": " + dlerror());
+        if (!H) throw std::runtime_error("cannot load " + LibraryName + ": " + dlerror());
         Library = {H, dlclose};
         Entry = dlsym(H, Name.c_str());
 #endif
-        if (!Entry) throw std::runtime_error("missing export " + Name + " in " + Args[0].AsString());
+        if (!Entry) throw std::runtime_error("missing export " + Name + " in " + LibraryName);
     }
     bool IsCallable() const override { return true; }
     Value Call(const std::vector<Value>& Args) override {
@@ -281,7 +228,6 @@ private:
         std::vector<Slot> Slots(Args.size());
         std::vector<void*> Addresses(Args.size());
         std::map<LocalReference::CellId, size_t> Refs;
-        std::unordered_map<ScriptObject*, size_t> Buffers;
         for (size_t I = 0; I < Args.size(); ++I) {
             auto& Slot = Slots[I];
             auto S = Params[I];
@@ -293,28 +239,13 @@ private:
                 if (Entry.IsError()) return Entry;
                 Slot.Argument.Put(As<Pointer>(Entry)->Address);
             } else if (S.ByRef) {
-                auto* R = As<Ref>(V);
                 auto* Local = LocalReference::Resolve(V);
-                Require(R || Local, "ByRef parameter requires a reference");
-                auto Cell = R ? LocalReference::CellId{reinterpret_cast<std::uintptr_t>(R), 0} : Local->Identity();
+                Require(Local, "ByRef parameter requires a reference");
+                auto Cell = Local->Identity();
                 auto [It, Fresh] = Refs.emplace(Cell, I);
                 Require(Params[It->second].Base == S.Base, "aliased Ref has conflicting types");
-                if (Fresh) WriteScalar(Slot.Pointee, S.Base, R ? R->Val : Local->Get());
+                if (Fresh) WriteScalar(Slot.Pointee, S.Base, Local->Get());
                 Slot.Argument.Put(&Slots[It->second].Pointee.Data[0]);
-            } else if (S.Base == Kind::Buffer) {
-                Require(V.IsScriptObject() && V.AsScriptObject()->IsArray(), "Param requires a byte array");
-                auto* Array = V.AsScriptObject();
-                Require(Array->GetArrayLength() == S.Size, "wrong Param byte count");
-                auto [It, Fresh] = Buffers.emplace(Array, I);
-                if (Fresh) {
-                    Slot.Bytes.reserve(S.Size);
-                    for (size_t J = 0; J < S.Size; ++J) {
-                        auto Element = Array->GetArrayElement(J);
-                        Require(Element.GetType() == ValueType::Byte, "Param array contains a non-byte");
-                        Slot.Bytes.push_back(Element.AsByte());
-                    }
-                }
-                Slot.Argument.Put(Slots[It->second].Bytes.data());
             } else if (S.Base == Kind::Utf8 || S.Base == Kind::Utf16) {
                 if (V.GetType() == ValueType::Null) Slot.Argument.Put(static_cast<void*>(nullptr));
                 else if (S.Base == Kind::Utf8) Slot.Argument.Put(TextOf(V).c_str());
@@ -327,20 +258,13 @@ private:
         Scalar Output;
         ffi_call(&Cif, FFI_FN(Entry), Output.Data, Addresses.data());
         for (auto [_, Index] : Refs) {
-            auto* R = As<Ref>(Args[Index]);
             auto* Local = LocalReference::Resolve(Args[Index]);
-            auto Previous = R ? R->Val : Local->Get();
+            auto Previous = Local->Get();
             const auto& Data = Slots[Index].Pointee;
             if (Params[Index].Base == Kind::Ptr && As<Pointer>(Previous) &&
                 As<Pointer>(Previous)->Address == Data.Get<void*>()) continue;
             auto Updated = ReadScalar(Data, Params[Index].Base, Objects, Library);
-            if (R) R->Assign(Updated);
-            else Local->Set(Updated);
-        }
-        for (auto [Array, Index] : Buffers) {
-            const auto& Bytes = Slots[Index].Bytes;
-            for (size_t J = 0; J < Bytes.size(); ++J)
-                Array->SetRaw(Value::Number(static_cast<double>(J)), Value::Byte(Bytes[J]));
+            Local->Set(Updated);
         }
         return ReadScalar(Output, Result.Base, Objects, Library);
     }
@@ -362,40 +286,9 @@ Factory& GetFactory(Vm& Machine) {
         return dynamic_cast<Factory&>(*Type);
     return Machine.CreateNativeObjectType<Factory>();
 }
-void AddDynamicBindings(NativeModuleBuilder& Module, Factory& F) {
-    for (auto [Name, K] : Scalars) {
-        Module.AddValue(std::string(Name) + "ByVal", F.Make<Descriptor>(Spec{K}));
-        Module.AddValue(std::string(Name) + "ByRef", F.Make<Descriptor>(Spec{K, true}));
-    }
-    Module.AddValue("Void", F.Make<Descriptor>(Spec{Kind::Void}));
-    Module.AddValue("Str", F.Make<Strings>(F));
-    Module.AddFunction("Bind", [&F](const auto& Args) {
-        for (const auto& Arg : Args) if (Arg.IsError()) return Arg;
-        return F.Make<Bound>(F, Args);
-    });
-    Module.AddFunction("Ref", [&F](const auto& Args) {
-        Require(Args.size() == 1, "ffi.Ref expects one initial value");
-        auto Result = F.Make<Ref>(Args[0]);
-        As<Ref>(Result)->Assign(Args[0]);
-        return Result;
-    });
-    Module.AddFunction("Param", [&F](const auto& Args) {
-        Require(Args.size() == 1 && Args[0].IsNumeric(), "ffi.Param expects a byte count");
-        auto Size = Integer<uint32_t>(Args[0].AsNumber());
-        Require(Size > 0, "ffi.Param requires a positive byte count");
-        return F.Make<Descriptor>(Spec{Kind::Buffer, false, Size});
-    });
-}
 }
 namespace Feather::Foreign {
 using namespace Detail;
-Value Utilities(Vm& Machine) {
-    NativeModuleBuilder Module(Machine, ModuleId, "ffi");
-    auto& F = GetFactory(Machine);
-    AddInteropUtilities(Module, F);
-    AddDynamicBindings(Module, F);
-    return Module.Build();
-}
 bool MatchesCallback(const Value& Input, std::string_view Signature) {
     auto* Entry = As<Callback>(Input);
     return Entry && Entry->Signature == Signature;
@@ -426,27 +319,31 @@ Value Bind(Vm& Machine, const std::string& Signature) {
     auto& Bindings = std::any_cast<Cache&>(State);
     if (auto It = Bindings.find(Signature); It != Bindings.end()) return It->second;
     try {
-        std::vector<Value> Args;
+        std::vector<std::string> Names;
+        std::vector<Spec> Types;
         size_t Start = 0;
         while (Start <= Signature.size()) {
             auto End = Signature.find('\0', Start);
             auto Part = std::string_view(Signature).substr(Start, End - Start);
-            if (Args.size() < 2) Args.push_back(Value::String(std::string(Part)));
+            if (Names.size() < 2) Names.emplace_back(Part);
             else if (IsCallback(Part)) {
-                Require(Args.size() > 2, "unsupported callback return type");
+                Require(!Types.empty(), "unsupported callback return type");
                 CallbackAbi(Part);
-                Args.push_back(F.Make<Descriptor>(Spec{Kind::Ptr, false, 0, std::string(Part)}));
+                Types.push_back({Kind::Ptr, false, std::string(Part)});
             } else {
                 bool ByRef = Part.starts_with("byref ");
                 if (ByRef) Part.remove_prefix(6);
                 auto* Type = Lookup(Part);
                 Require(Type && !(ByRef && Type->Script == "string"), "invalid foreign ABI type");
-                Args.push_back(F.Make<Descriptor>(Spec{Type->Base, ByRef}));
+                Types.push_back({Type->Base, ByRef});
             }
             if (End == std::string::npos) break;
             Start = End + 1;
         }
-        auto Function = F.Make<Bound>(F, Args);
+        Require(!Types.empty(), "missing FFI return type");
+        auto Return = Types.front();
+        Types.erase(Types.begin());
+        auto Function = F.Make<Bound>(F, Names[0], Names[1], Return, std::move(Types));
         Bindings.emplace(Signature, Function);
         return Function;
     } catch (const std::exception& E) { return Value::Error(E.what()); }

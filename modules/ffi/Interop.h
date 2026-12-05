@@ -35,7 +35,6 @@ template<class T> T* As(const Value& V) {
 struct Pointer : Host {
     Pointer(NativeObjectType& Type, void* Address, std::shared_ptr<void> Library)
         : Host(Type), Address(Address), Library(std::move(Library)) {}
-    virtual bool IsCallback() const { return false; }
     Value Owner;
     void* Address;
     std::shared_ptr<void> Library;
@@ -104,11 +103,5 @@ inline Value ReadScalar(const Scalar& S, Kind K, Factory& F, const std::shared_p
     }
 }
 
-inline constexpr std::pair<const char*, Kind> Scalars[] = {
-        {"Int8",Kind::I8}, {"UInt8",Kind::U8}, {"Int16",Kind::I16}, {"UInt16",Kind::U16},
-        {"Int32",Kind::I32}, {"UInt32",Kind::U32}, {"Float32",Kind::F32},
-        {"Float64",Kind::F64}, {"Pointer",Kind::Ptr}, {"IntPtr",Kind::Word}
-    };
 Factory& GetFactory(Vm& Machine);
-void AddInteropUtilities(NativeModuleBuilder& Module, Factory& F);
 }

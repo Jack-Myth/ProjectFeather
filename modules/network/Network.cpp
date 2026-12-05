@@ -129,9 +129,10 @@ Value Record(Vm& Machine, std::initializer_list<std::pair<const char*, Value>> F
     for (const auto& [Name, Input] : Fields) Object->SetRaw(Value::String(Name), Input);
     return Value::FromScript(Object);
 }
-Value Address(Vm& Machine, const Net::Address& A) {
-    return Record(Machine, {{"Address", Value::String(A.Host)}, {"Port", Value::Number(A.Port)}});
-}
+struct Datagram {
+    Value Data;
+    Net::Address From;
+};
 void ClearCallback(SocketObject& Socket) {
     Socket.Body->Receiving = false;
     Socket.Callback = {};
@@ -217,6 +218,17 @@ void InitNetwork(Vm& Machine, NetworkLimits Limits) {
 
 void ExportNetwork(NativeRegistry& Registry) {
     using T = NativeValueType;
+    auto PollResult = Registry.Class<Net::Ready>("PollResult");
+    PollResult.Property("Readable", T::Bool, [](const Net::Ready& R) { return Value::Bool(R.Readable); });
+    PollResult.Property("Writable", T::Bool, [](const Net::Ready& R) { return Value::Bool(R.Writable); });
+    PollResult.Property("TimedOut", T::Bool, [](const Net::Ready& R) { return Value::Bool(!R.Readable && !R.Writable); });
+    auto Endpoint = Registry.Class<Net::Address>("Endpoint");
+    Endpoint.Property("Address", T::String, [](const Net::Address& A) { return Value::String(A.Host); });
+    Endpoint.Property("Port", T::Number, [](const Net::Address& A) { return Value::Number(A.Port); });
+    auto PacketType = Registry.Class<Datagram>("Datagram");
+    PacketType.Property("Address", T::String, [](const Datagram& D) { return Value::String(D.From.Host); });
+    PacketType.Property("Port", T::Number, [](const Datagram& D) { return Value::Number(D.From.Port); });
+    PacketType.Property("Data", T::Buffer, [](const Datagram& D) { return D.Data; });
     auto Socket = Registry.ResourceClass<SocketType>("Socket");
     auto Create = [](NativeCallFrame& Frame, bool Tcp) {
         auto A = Frame.Arguments();
@@ -284,7 +296,7 @@ void ExportNetwork(NativeRegistry& Registry) {
         Body->Adopt(Accepted); Body->Status = Phase::Connected;
         return Sockets.Wrap(std::move(Body));
     });
-    Registry.Function("Poll", {T::Unspecified, {{"socket", Socket}, {"read", T::Bool}, {"write", T::Bool}, {"timeoutMs", T::Number, Value::Number(0)}}}, [](NativeCallFrame& Frame) {
+    Registry.Function("Poll", {PollResult.Key.Id, {{"socket", Socket}, {"read", T::Bool}, {"write", T::Bool}, {"timeoutMs", T::Number, Value::Number(0)}}}, [Key = PollResult.Key](NativeCallFrame& Frame) {
         auto A = Frame.Arguments();
         auto& Machine = Frame.Machine();
         auto& Sockets = static_cast<SocketType&>(*Frame.Machine().FindNativeObjectType({NetworkModuleGuid, "Socket"}));
@@ -294,33 +306,31 @@ void ExportNetwork(NativeRegistry& Registry) {
             return Value::Error("network Poll requires read/write booleans, at least one true");
         auto Timeout = A.size() == 4 ? Integer(A[3], 60000, "timeout milliseconds") : 0;
         auto Ready = Net::Poll(C.Handle, A[1].AsBool(), A[2].AsBool(), static_cast<int>(Timeout));
-        return Record(Machine, {{"Readable", Value::Bool(Ready.Readable)},
-            {"Writable", Value::Bool(Ready.Writable)},
-            {"TimedOut", Value::Bool(!Ready.Readable && !Ready.Writable)}});
+        return Key.In(Machine).New(Ready);
     });
-    Registry.Function("Send", {T::Unspecified, {{"socket", Socket}, {"data", T::Dynamic}, {"offset", T::Number, Value::Number(0)}, {"count", T::Dynamic, Value{}}}}, [](NativeCallFrame& Frame) {
+    Registry.Function("Send", {T::Number, {{"socket", Socket}, {"data", T::Dynamic}, {"offset", T::Number, Value::Number(0)}, {"count", T::Number, Value{}}}}, [](NativeCallFrame& Frame) {
         auto A = Frame.Arguments();
         auto& Sockets = static_cast<SocketType&>(*Frame.Machine().FindNativeObjectType({NetworkModuleGuid, "Socket"}));
         Arity(A, 2, 4); auto& C = Sockets.Get(A[0]); TcpConnected(C);
         if (C.WriteClosed) return Value::Error("network write side is closed");
         char Single = 0; auto Bytes = Data(A[1], Single);
         auto Offset = A.size() > 2 ? Integer(A[2], Bytes.size(), "send offset") : 0;
-        auto Count = A.size() > 3 ? Integer(A[3], Bytes.size() - Offset, "send count") : Bytes.size() - Offset;
+        auto Count = A.size() > 3 && A[3].GetType() != ValueType::Null ? Integer(A[3], Bytes.size() - Offset, "send count") : Bytes.size() - Offset;
         if (Count > C.Owner->Limits.MaxTransferBytes) return Value::Error("network transfer limit exceeded");
         if (Count == 0) return Value::Number(0);
         try {
             auto Written = Net::Send(C.Handle, Bytes.substr(Offset, Count));
-            if (Written < 0) return Value{};
+            if (Written < 0) return Value::Number(-1);
             return Value::Number(static_cast<double>(Written));
         } catch (const std::runtime_error&) { C.Close(); throw; }
     });
-    Registry.Function("Receive", {T::Unspecified, {{"socket", Socket}, {"maxBytes", T::Dynamic, Value{}}}}, [](NativeCallFrame& Frame) {
+    Registry.Function("Receive", {T::Buffer, {{"socket", Socket}, {"maxBytes", T::Number, Value::Number(65536)}}}, [](NativeCallFrame& Frame) {
         auto A = Frame.Arguments();
         auto& Sockets = static_cast<SocketType&>(*Frame.Machine().FindNativeObjectType({NetworkModuleGuid, "Socket"}));
         ByteBufferLibrary Buffers(Frame.Machine());
         Arity(A, 1, 2); auto& C = Sockets.Get(A[0]); TcpConnected(C);
         if (C.Receiving) return Value::Error("network receive callback owns this socket");
-        if (C.ReadClosed) return Value::Bool(false);
+        if (C.ReadClosed) return Buffers.Create("");
         auto Count = A.size() == 2 ? Integer(A[1], C.Owner->Limits.MaxTransferBytes, "receive count")
                                   : std::min<std::size_t>(65536, C.Owner->Limits.MaxTransferBytes);
         if (Count == 0) return Value::Error("network TCP receive count must be positive");
@@ -329,11 +339,11 @@ void ExportNetwork(NativeRegistry& Registry) {
         try { Read = Net::Receive(C.Handle, Bytes.data(), Bytes.size()); }
         catch (const std::runtime_error&) { C.Close(); throw; }
         if (Read < 0) return Value{};
-        if (Read == 0) { C.ReadClosed = true; return Value::Bool(false); }
+        if (Read == 0) { C.ReadClosed = true; return Buffers.Create(""); }
         Bytes.resize(static_cast<std::size_t>(Read));
         return Buffers.Create(std::move(Bytes));
     });
-    Registry.Function("SendTo", {T::Unspecified, {{"socket", Socket}, {"data", T::Dynamic}, {"address", T::String}, {"port", T::Number}}}, [](NativeCallFrame& Frame) {
+    Registry.Function("SendTo", {T::Number, {{"socket", Socket}, {"data", T::Dynamic}, {"address", T::String}, {"port", T::Number}}}, [](NativeCallFrame& Frame) {
         auto A = Frame.Arguments();
         auto& Sockets = static_cast<SocketType&>(*Frame.Machine().FindNativeObjectType({NetworkModuleGuid, "Socket"}));
         Arity(A, 4, 4); auto& C = Sockets.Get(A[0]); Udp(C);
@@ -341,11 +351,11 @@ void ExportNetwork(NativeRegistry& Registry) {
         if (Bytes.size() > std::min<std::size_t>(65507, C.Owner->Limits.MaxTransferBytes))
             return Value::Error("network UDP payload limit exceeded");
         auto Written = Net::SendTo(C.Handle, C.Version, Bytes, Text(A[2]), Port(A[3]));
-        if (Written < 0) return Value{};
+        if (Written < 0) return Value::Number(-1);
         if (static_cast<std::size_t>(Written) != Bytes.size()) return Value::Error("network incomplete datagram send");
         return Value::Number(static_cast<double>(Written));
     });
-    Registry.Function("ReceiveFrom", {T::Unspecified, {{"socket", Socket}, {"maxBytes", T::Dynamic, Value{}}}}, [](NativeCallFrame& Frame) {
+    Registry.Function("ReceiveFrom", {PacketType.Key.Id, {{"socket", Socket}, {"maxBytes", T::Number, Value::Number(65507)}}}, [Key = PacketType.Key](NativeCallFrame& Frame) {
         auto A = Frame.Arguments();
         auto& Machine = Frame.Machine();
         auto& Sockets = static_cast<SocketType&>(*Frame.Machine().FindNativeObjectType({NetworkModuleGuid, "Socket"}));
@@ -362,8 +372,7 @@ void ExportNetwork(NativeRegistry& Registry) {
         if (Packet.Truncated || static_cast<std::size_t>(Packet.Count) > Count)
             return Value::Error("network datagram exceeds receive limit; datagram discarded");
         Bytes.resize(static_cast<std::size_t>(Packet.Count));
-        return Record(Machine, {{"Data", Buffers.Create(std::move(Bytes))},
-            {"Address", Value::String(Packet.From.Host)}, {"Port", Value::Number(Packet.From.Port)}});
+        return Key.In(Machine).New(Datagram{Buffers.Create(std::move(Bytes)), std::move(Packet.From)});
     });
     Registry.Function("ShutdownWrite", {T::Void, {{"socket", Socket}}}, [](NativeCallFrame& Frame) {
         auto A = Frame.Arguments();
@@ -410,18 +419,18 @@ void ExportNetwork(NativeRegistry& Registry) {
         Arity(A, 1, 1); auto& Socket = Sockets.GetObject(A[0]);
         ClearCallback(Socket); Socket.Body->Close(); return Value{};
     });
-    Registry.Function("LocalAddress", {T::Unspecified, {{"socket", Socket}}}, [](NativeCallFrame& Frame) {
+    Registry.Function("LocalAddress", {Endpoint.Key.Id, {{"socket", Socket}}}, [Key = Endpoint.Key](NativeCallFrame& Frame) {
         auto A = Frame.Arguments();
         auto& Machine = Frame.Machine();
         auto& Sockets = static_cast<SocketType&>(*Frame.Machine().FindNativeObjectType({NetworkModuleGuid, "Socket"}));
-        Arity(A, 1, 1); return Address(Machine, Net::LocalAddress(Sockets.Get(A[0]).Handle));
+        Arity(A, 1, 1); return Key.In(Machine).New(Net::LocalAddress(Sockets.Get(A[0]).Handle));
     });
-    Registry.Function("PeerAddress", {T::Unspecified, {{"socket", Socket}}}, [](NativeCallFrame& Frame) {
+    Registry.Function("PeerAddress", {Endpoint.Key.Id, {{"socket", Socket}}}, [Key = Endpoint.Key](NativeCallFrame& Frame) {
         auto A = Frame.Arguments();
         auto& Machine = Frame.Machine();
         auto& Sockets = static_cast<SocketType&>(*Frame.Machine().FindNativeObjectType({NetworkModuleGuid, "Socket"}));
         Arity(A, 1, 1); auto& C = Sockets.Get(A[0]); TcpConnected(C);
-        return Address(Machine, Net::PeerAddress(C.Handle));
+        return Key.In(Machine).New(Net::PeerAddress(C.Handle));
     });
     Registry.Function("Resolve", {T::String, {{"host", T::String}, {"family", T::String, Value::String("ipv4")}}}, [](NativeCallFrame& Frame) {
         auto A = Frame.Arguments();

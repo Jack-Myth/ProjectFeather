@@ -68,6 +68,13 @@ inline constexpr Descriptor Instructions[] = {
     {Form::ABx, Role::Destination, Role::Enum, Role::Zero, 0, Flow::Next}, // EnumValue
     {Form::ABC, Role::Destination, Role::Register, Role::Register, 0, Flow::Next}, // LessEqual
     {Form::ABC, Role::Window, Role::String, Role::Immediate, Instruction::Discard | Instruction::Tail, Flow::Next}, // CallGlobal
+    {Form::ABC, Role::Destination, Role::Register, Role::Register, 0, Flow::Next}, // Mod
+    {Form::ABC, Role::Destination, Role::Register, Role::Register, 0, Flow::Next}, // BitAnd
+    {Form::ABC, Role::Destination, Role::Register, Role::Register, 0, Flow::Next}, // BitOr
+    {Form::ABC, Role::Destination, Role::Register, Role::Register, 0, Flow::Next}, // BitXor
+    {Form::ABC, Role::Destination, Role::Register, Role::Register, 0, Flow::Next}, // ShiftLeft
+    {Form::ABC, Role::Destination, Role::Register, Role::Register, 0, Flow::Next}, // ShiftRight
+    {Form::ABC, Role::Destination, Role::Function, Role::Temporary, 0, Flow::Next}, // MakeClosure
 };
 inline const Descriptor& Describe(Op Code) {
     const auto Index = static_cast<unsigned>(Code);

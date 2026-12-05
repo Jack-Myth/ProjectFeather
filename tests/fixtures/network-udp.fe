@@ -19,10 +19,18 @@ def main() {
     var client = network.CreateUdp();
     network.Bind(server, "127.0.0.1", 0);
     network.Bind(client, "127.0.0.1", 0);
+    var empty: network.Datagram = network.ReceiveFrom(server);
+    if (empty != null) { throw Error("expected would-block"); }
+    var address: network.Endpoint = network.LocalAddress(server);
+    var sent: number = network.SendTo(client, "", address.Address, address.Port);
+    var ready: network.PollResult = network.Poll(server, true, false, 1000);
+    if (sent != 0 || !ready.Readable) { throw Error("empty datagram send"); }
+    var packet: network.Datagram = network.ReceiveFrom(server);
+    if (packet.Data.Length != 0 || packet.Port != network.LocalAddress(client).Port) { throw Error("empty datagram"); }
     network.OnReceive(server, Echo);
     network.OnReceive(client, Received);
     network.SendTo(client, network.Buffer(byte(0), byte(255)),
-                   "127.0.0.1", network.LocalAddress(server).Port as number);
+                   "127.0.0.1", network.LocalAddress(server).Port);
     var attempts = 0;
     while (done == false) {
         time.Sleep(0.02); // VM idle dispatches both receive callbacks.

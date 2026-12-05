@@ -922,6 +922,48 @@ private:
         Write(Slot, B.CreateSelect(B.CreateICmpUGE(Bits, B.getInt64(VmValue::ScriptTag)),
                                    B.getInt64(VmValue::NullTag), Bits));
     }
+    void NumericBinary(const Instruction& I) {
+        auto Left = Read(I.BC.B), Right = Read(I.BC.C);
+        Block* Done = nullptr;
+        if (I.Code != Op::Mod) {
+            auto Convert = NewBlock(), Inline = NewBlock(), Slow = NewBlock();
+            Done = NewBlock();
+            auto X = B.CreateBitCast(Left, B.getDoubleTy()), Y = B.CreateBitCast(Right, B.getDoubleTy());
+            auto Fits = [&](V* N) {
+                // Ordered comparisons exclude NaN, including all boxed tags, before fptosi.
+                auto Min = llvm::ConstantFP::get(B.getDoubleTy(), INT32_MIN);
+                auto Max = llvm::ConstantFP::get(B.getDoubleTy(), INT32_MAX);
+                return B.CreateAnd(B.CreateFCmpOGT(N, Min), B.CreateFCmpOLE(N, Max));
+            };
+            B.CreateCondBr(B.CreateAnd(Fits(X), Fits(Y)), Convert, Slow);
+            B.SetInsertPoint(Convert);
+            auto L = B.CreateFPToSI(X, B.getInt32Ty()), R = B.CreateFPToSI(Y, B.getInt32Ty());
+            auto Exact = [&](V* N, V* Int) { return B.CreateFCmpOEQ(N, B.CreateSIToFP(Int, B.getDoubleTy())); };
+            B.CreateCondBr(B.CreateAnd(Exact(X, L), Exact(Y, R)), Inline, Slow);
+            B.SetInsertPoint(Inline);
+            V* Result;
+            switch (I.Code) {
+            case Op::BitAnd: Result = B.CreateAnd(L, R); break;
+            case Op::BitOr: Result = B.CreateOr(L, R); break;
+            case Op::BitXor: Result = B.CreateXor(L, R); break;
+            case Op::ShiftLeft: Result = B.CreateShl(L, B.CreateAnd(R, 31)); break;
+            default: Result = B.CreateAShr(L, B.CreateAnd(R, 31)); break;
+            }
+            Write(I.A, B.CreateBitCast(B.CreateSIToFP(Result, B.getDoubleTy()), B.getInt64Ty()));
+            B.CreateBr(Done);
+            B.SetInsertPoint(Slow);
+        }
+        auto U64 = B.getInt64Ty();
+        auto Helper = LoadAt(Abi(), offsetof(FeatherRuntimeAbi, NumericBinary), B.getPtrTy());
+        auto Type = llvm::FunctionType::get(U64, {U64, U64, B.getInt32Ty()}, false);
+        auto Result = B.CreateCall(Type, Helper, {Left, Right, B.getInt32(static_cast<unsigned>(I.Code))});
+        Guard(B.CreateICmpNE(Result, B.getInt64(UINT64_MAX)));
+        Write(I.A, Result);
+        if (Done) {
+            B.CreateBr(Done);
+            B.SetInsertPoint(Done);
+        }
+    }
     void EmitSite(const Instruction& I) {
         auto OpCode = I.Code;
         switch (OpCode) {
@@ -951,6 +993,9 @@ private:
             WriteNumber(I.A, Result);
             break;
         }
+        case Op::Mod: case Op::BitAnd: case Op::BitOr: case Op::BitXor: case Op::ShiftLeft: case Op::ShiftRight:
+            NumericBinary(I);
+            break;
         case Op::Negate: Write(I.A, Box(B.CreateFNeg(Number(I.BC.B)))); break;
         case Op::MinAssign: {
             auto L = Read(I.A), R = Read(I.BC.B);
@@ -1049,6 +1094,7 @@ private:
         case Op::CheckType: if (!Guarded()) CheckType(I); break;
         case Op::ResolveMethod: ResolveMethod(I); break;
         case Op::Call: case Op::CallMethod: case Op::CallGlobal: EmitCall(I); break;
+        case Op::MakeClosure: // Allocate and register the GC object at the VM safepoint.
         default: B.CreateBr(Exit()); break;
         }
     }

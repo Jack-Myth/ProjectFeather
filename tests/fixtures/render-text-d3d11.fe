@@ -15,7 +15,7 @@ def main() {
     var args = os.Args();
     var faceIndex = 0;
     if (args[1] == "1") { faceIndex = 1; }
-    var font = render.Font.Load(args[0] as string, faceIndex);
+    var font = render.Font.Load(args[0], faceIndex);
     var red = object();
     red.R = 1; red.G = 0; red.B = 0; red.A = 1;
     var clear = object();

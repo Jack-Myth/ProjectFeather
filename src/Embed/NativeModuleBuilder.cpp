@@ -1,6 +1,8 @@
 #include <Feather/NativeModule.h>
+#include "NativeEnum.hpp"
 #include <Feather/Protocol/Json.h>
 #include <sstream>
+#include <algorithm>
 
 namespace Feather {
 namespace {
@@ -40,6 +42,13 @@ public:
     std::unordered_map<std::string, Value> Members;
     std::map<std::string, NativeSignature> Functions;
     std::map<std::string, NativeClassBase*> Classes;
+    std::map<std::string, Value> ClassObjects;
+    void AddNested(const std::string& Path, Value Object) {
+        auto Dot = Path.rfind('.');
+        auto It = ClassObjects.find(Path.substr(0, Dot));
+        if (Dot == Path.npos || It == ClassObjects.end()) throw std::invalid_argument("missing enclosing class: " + Path);
+        It->second.AsNativeObject()->SetGcVisibleMember(Path.substr(Dot + 1), std::move(Object));
+    }
 private:
     std::string Name;
 };
@@ -76,11 +85,41 @@ void NativeModuleBuilder::AddFunction(std::string Name, NativeSignature Signatur
 void NativeModuleBuilder::AddClass(NativeClassBase& Type) {
     if (Type.GetId().Module != Id || &Type.GetVm() != &Machine)
         throw std::invalid_argument("native class belongs to another module or VM");
-    AddValue(Type.GetId().Name, Type.ClassValue());
-    Module->Classes.emplace(Type.GetId().Name, &Type);
+    const auto& Name = Type.GetId().Name;
+    if (Module->Classes.contains(Name)) throw std::invalid_argument("duplicate class: " + Name);
+    auto Object = Type.ClassValue();
+    if (Name.find('.') == Name.npos) AddValue(Name, Object);
+    else Module->AddNested(Name, Object);
+    Module->ClassObjects.emplace(Name, Object);
+    Module->Classes.emplace(Name, &Type);
 }
 
-std::string NativeModuleDeclaration::Describe() const {
+void NativeModuleBuilder::AddEnum(const std::string& Name, const NativeEnumEntries& Entries) {
+    auto Owner = std::make_shared<Feather::Module>();
+    auto& Layout = Owner->Enums.emplace_back();
+    Layout.Name = Name;
+    for (const auto& [Member, Value] : Entries) Layout.Entries.push_back({Member, Value});
+    Machine.CreateNativeObjectType<NativeEnumType>(Id, Name, Owner);
+    Module->AddNested(Name, Machine.CreateEnumNamespace(std::move(Owner), 0));
+}
+
+void NativeModuleBuilder::LinkEnums(const NativeObject& Object, Feather::Module& Consumer, const std::string& Alias) {
+    auto* Native = dynamic_cast<const Namespace*>(&Object);
+    if (!Native) return;
+    for (const auto& E : Consumer.Enums) {
+        if (E.ImportAlias != Alias) continue;
+        auto* ModuleType = Native->GetNativeObjectType();
+        auto* Type = dynamic_cast<NativeEnumType*>(ModuleType->GetVm().FindNativeObjectType({ModuleType->GetId().Module, E.ImportName}));
+        if (!Type || !std::ranges::equal(E.Entries, Type->Owner->Enums[0].Entries,
+                [](const auto& A, const auto& B) { return A.Name == B.Name && A.Value == B.Value; }))
+            throw std::runtime_error("native enum differs from declaration: " + E.ImportName);
+        Consumer.LinkedEnums[E.Name] = {Type->Owner, 0};
+    }
+}
+
+std::string NativeModuleDeclaration::Describe() const { return Describe({}); }
+
+std::string NativeModuleDeclaration::Describe(const NativeEnums& Enums) const {
     std::ostringstream Out;
     auto DefaultText = [](const Value& V) -> std::string {
         switch (V.GetType()) {
@@ -113,21 +152,38 @@ std::string NativeModuleDeclaration::Describe() const {
     for (auto Byte : Id.Bytes)
         Out << Hex[Byte >> 4] << Hex[Byte & 15];
     Out << "\n";
-    for (const auto& [Name, Type] : Classes) {
-        Out << "export class " << Name;
+    auto WriteClass = [&](auto&& Self, const std::string& Name, const NativeClassDeclaration& Type, std::string Indent) -> void {
+        auto Dot = Name.rfind('.');
+        Out << Indent << (Dot == Name.npos ? "export class " : "class ") << Name.substr(Dot == Name.npos ? 0 : Dot + 1);
         if (!Type.Parent.empty()) Out << " extend " << Type.Parent;
         Out << " {\n";
-        for (const auto& [Field, T] : Type.Fields) Out << "    var " << Field << ": " << T.Name() << ";\n";
+        for (const auto& [Field, T] : Type.Fields) Out << Indent << "    var " << Field << ": " << T.Name() << ";\n";
         for (const auto& [Method, Signature] : Type.Methods) {
-            Out << "    ";
+            Out << Indent << "    ";
             Function(Method, Signature);
         }
         for (const auto& [Method, Sig] : Type.StaticMethods) {
-            Out << "    static ";
+            Out << Indent << "    static ";
             Function(Method, Sig);
         }
-        Out << "}\n";
-    }
+        auto Prefix = Name.substr(0, Name.find('<')) + ".";
+        for (auto It = Classes.lower_bound(Prefix); It != Classes.end() && It->first.starts_with(Prefix); ++It)
+            if (It->first.find('.', Prefix.size()) == Name.npos) Self(Self, It->first, It->second, Indent + "    ");
+        for (auto It = Enums.lower_bound(Prefix); It != Enums.end() && It->first.starts_with(Prefix); ++It) {
+            if (It->first.find('.', Prefix.size()) != Name.npos) continue;
+            Out << Indent << "    enum " << It->first.substr(Prefix.size()) << " { ";
+            bool First = true;
+            for (const auto& [Member, Number] : It->second) {
+                if (!First) Out << ", ";
+                First = false;
+                Out << Member << " = " << Number;
+            }
+            Out << " }\n";
+        }
+        Out << Indent << "}\n";
+    };
+    for (const auto& [Name, Type] : Classes)
+        if (Name.find('.') == Name.npos) WriteClass(WriteClass, Name, Type, "");
     for (const auto& [Name, S] : Functions) {
         Out << "export ";
         Function(Name, S);
@@ -138,7 +194,9 @@ std::string NativeModuleDeclaration::Describe() const {
 
 Value NativeModuleBuilder::Build() const {
     if (Declaration) {
-        if (Module->Members.size() != Declaration->Classes.size() + Declaration->Functions.size() + Declaration->Values.size() ||
+        auto Roots = std::count_if(Declaration->Classes.begin(), Declaration->Classes.end(),
+            [](const auto& Entry) { return Entry.first.find('.') == std::string::npos; });
+        if (Module->Members.size() != Roots + Declaration->Functions.size() + Declaration->Values.size() ||
             Module->Functions != Declaration->Functions || Module->Classes.size() != Declaration->Classes.size())
             throw std::logic_error("exports do not match declarations for " + Declaration->Name);
         for (const auto& [Name, Schema] : Declaration->Classes) {

@@ -12,6 +12,9 @@ struct NativeClassDeclaration {
     std::map<std::string, NativeValueType> Fields;
 };
 
+using NativeEnumEntries = std::vector<std::pair<std::string, std::int32_t>>;
+using NativeEnums = std::map<std::string, NativeEnumEntries>;
+
 struct NativeModuleDeclaration {
     NativeModuleGuid Id;
     std::string Name;
@@ -19,6 +22,7 @@ struct NativeModuleDeclaration {
     std::map<std::string, NativeSignature> Functions;
     std::map<std::string, NativeValueType> Values;
     FEATHER_API std::string Describe() const;
+    FEATHER_API std::string Describe(const NativeEnums& Enums) const;
 };
 
 class FEATHER_API NativeModuleBuilder final {
@@ -37,6 +41,8 @@ public:
     }
     void AddValue(std::string Name, Value Member);
     void AddClass(NativeClassBase& Type);
+    void AddEnum(const std::string& Name, const NativeEnumEntries& Entries);
+    static void LinkEnums(const NativeObject& Object, Feather::Module& Consumer, const std::string& Alias);
     Value Build() const;
 private:
     class Namespace;
@@ -46,12 +52,21 @@ private:
     const NativeModuleDeclaration* Declaration = nullptr;
 };
 
+// Keep the V2 declaration and installer vector at their original offsets.
+struct RegisteredNativeModule : NativeModuleDeclaration {
+    std::string Describe() const { return NativeModuleDeclaration::Describe(Enums); }
+private:
+    friend class NativeRegistry;
+    std::vector<std::function<void(Vm&, NativeModuleBuilder&)>> Installers;
+    NativeEnums Enums;
+};
+
 // Registration records signatures and their C++ implementations without requiring a VM.
 class NativeRegistry final {
 public:
-    NativeRegistry(NativeModuleGuid Id, std::string Name) : Schema{Id, std::move(Name)} {}
+    NativeRegistry(NativeModuleGuid Id, std::string Name) { Schema.Id = Id; Schema.Name = std::move(Name); }
     NativeRegistry(const NativeRegistry&) = delete;
-    const NativeModuleDeclaration& Declaration() const { return Schema; }
+    const RegisteredNativeModule& Declaration() const { return Schema; }
 
     template<class T> struct ClassKey {
         NativeTypeId Id;
@@ -65,21 +80,39 @@ public:
     template<class T> class ClassRegistration {
     public:
         ClassKey<T> Key;
+        template<class U> ClassRegistration<U> Class(std::string Name, std::vector<std::string> Parameters = {}) {
+            return Registry.Class<U>(Key.Id.Name + "." + Name, std::move(Parameters));
+        }
+        template<class U> NativeTypeId ResourceClass(std::string Name) {
+            return Registry.ResourceClass<U>(Key.Id.Name + "." + Name);
+        }
+        NativeValueType Enum(std::string Name, NativeEnumEntries Entries) {
+            return Registry.Enum(Key.Id.Name + "." + Name, std::move(Entries));
+        }
+        void Constructor(std::vector<NativeParameter> Parameters, NativeBinding::Callback Body) {
+            if (Key.Id.Name.find('.') == std::string::npos)
+                throw std::invalid_argument("Constructor requires a nested native class");
+            auto Result = Key.Id;
+            auto Prefix = Result.Name + "<";
+            auto It = Registry.Schema.Classes.lower_bound(Prefix);
+            if (It != Registry.Schema.Classes.end() && It->first.starts_with(Prefix)) Result.Name = It->first;
+            StaticMethod("New", {Result, std::move(Parameters)}, std::move(Body));
+        }
         NativeValueType Type(std::string Spelling) const {
             return NativeValueType::Generic(Key.Id.Module, std::move(Spelling));
         }
         void Method(std::string Name, NativeSignature Sig, NativeBinding::Callback Body) {
             if (!Body) throw std::invalid_argument("missing native implementation");
             AddMethod(Name, Sig);
-            Registry.Installers.push_back([Key = Key, Name, Sig, Body = std::move(Body)](Vm& Vm, NativeModuleBuilder&) {
+            Registry.Schema.Installers.push_back([Key = Key, Name, Sig, Body = std::move(Body)](Vm& Vm, NativeModuleBuilder&) {
                 Key.In(Vm).Method(Name, Sig, Body);
             });
         }
         void StaticMethod(std::string Name, NativeSignature Sig, NativeBinding::Callback Body) {
             Sig.Validate();
-            if (!Body || Name.empty() || Schema.Methods.contains(Name) || Schema.Fields.contains(Name) ||
+            if (!Body || Name.empty() || Registry.HasNested(Key.Id.Name, Name) || Schema.Methods.contains(Name) || Schema.Fields.contains(Name) ||
                 !Schema.StaticMethods.emplace(Name, Sig).second) throw std::invalid_argument("invalid static method: " + Name);
-            Registry.Installers.push_back([Key = Key, Name, Sig, Body = std::move(Body)](Vm& Machine, NativeModuleBuilder&) {
+            Registry.Schema.Installers.push_back([Key = Key, Name, Sig, Body = std::move(Body)](Vm& Machine, NativeModuleBuilder&) {
                 Key.In(Machine).StaticMethod(Name, Sig, Body);
             });
         }
@@ -95,15 +128,15 @@ public:
         template<auto F> void Method(std::string Name, NativeSignature Sig) {
             NativeDetail::ValidateMember<F>(Sig);
             AddMethod(Name, Sig);
-            Registry.Installers.push_back([Key = Key, Name, Sig](Vm& Vm, NativeModuleBuilder&) {
+            Registry.Schema.Installers.push_back([Key = Key, Name, Sig](Vm& Vm, NativeModuleBuilder&) {
                 Key.In(Vm).template Method<F>(Name, Sig);
             });
         }
         void Property(std::string Name, NativeValueType Type, typename NativeClass<T>::Getter Read,
                       typename NativeClass<T>::Setter Write = {}) {
-            if (Name.empty() || !Read || Schema.StaticMethods.contains(Name) || Schema.Methods.contains(Name) || !Schema.Fields.emplace(Name, Type).second)
+            if (Name.empty() || !Read || Registry.HasNested(Key.Id.Name, Name) || Schema.StaticMethods.contains(Name) || Schema.Methods.contains(Name) || !Schema.Fields.emplace(Name, Type).second)
                 throw std::invalid_argument("invalid native property: " + Name);
-            Registry.Installers.push_back([Key = Key, Name, Type, Read = std::move(Read), Write = std::move(Write)]
+            Registry.Schema.Installers.push_back([Key = Key, Name, Type, Read = std::move(Read), Write = std::move(Write)]
                                           (Vm& Vm, NativeModuleBuilder&) {
                 Key.In(Vm).Property(Name, Type, Read, Write);
             });
@@ -114,7 +147,7 @@ public:
             : Key(std::move(Key)), Registry(Registry), Schema(Schema) {}
         void AddMethod(const std::string& Name, const NativeSignature& Sig) {
             Sig.Validate();
-            if (Name.empty() || Schema.StaticMethods.contains(Name) || Schema.Fields.contains(Name) || !Schema.Methods.emplace(Name, Sig).second)
+            if (Name.empty() || Registry.HasNested(Key.Id.Name, Name) || Schema.StaticMethods.contains(Name) || Schema.Fields.contains(Name) || !Schema.Methods.emplace(Name, Sig).second)
                 throw std::invalid_argument("invalid native method: " + Name);
         }
         NativeRegistry& Registry;
@@ -138,6 +171,7 @@ public:
         return RegisterClass<T>(Name, Header + ">");
     }
     template<class T> ClassRegistration<T> DerivedClass(std::string Name, ClassKey<T> Base) {
+        CheckNested(Name);
         if (Base.Id.Module != Schema.Id || !HasClass(Base.Id.Name) || HasClass(Name) || Name.empty() ||
             Schema.Values.contains(Name) || Schema.Functions.contains(Name))
             throw std::invalid_argument("invalid derived native class: " + Name);
@@ -145,25 +179,38 @@ public:
         if (!Inserted) throw std::invalid_argument("duplicate native class: " + Name);
         It->second.Parent = Base.Id.Name;
         NativeTypeId Id{Schema.Id, Name};
-        Installers.push_back([Id, Base](Vm& Machine, NativeModuleBuilder& Module) {
+        Schema.Installers.push_back([Id, Base](Vm& Machine, NativeModuleBuilder& Module) {
             Module.AddClass(Machine.CreateNativeObjectType<NativeClass<T>>(Id.Module, Id.Name, Base.In(Machine)));
         });
         return {{Id}, *this, It->second};
     }
     template<class T> NativeTypeId ResourceClass(std::string Name) {
+        CheckNested(Name);
         if (Name.empty() || HasClass(Name) || Schema.Functions.contains(Name) || Schema.Values.contains(Name) ||
             !Schema.Classes.try_emplace(Name).second) throw std::invalid_argument("duplicate native type: " + Name);
         NativeTypeId Id{Schema.Id, Name};
-        Installers.push_back([Id](Vm& Machine, NativeModuleBuilder& Module) {
+        Schema.Installers.push_back([Id](Vm& Machine, NativeModuleBuilder& Module) {
             Module.AddClass(Machine.CreateNativeObjectType<T>(Id.Module, Id.Name));
         });
         return Id;
+    }
+    NativeValueType Enum(std::string Name, NativeEnumEntries Entries) {
+        CheckNested(Name);
+        if (Name.find('.') == Name.npos || Entries.empty() || HasClass(Name) || Schema.Enums.contains(Name))
+            throw std::invalid_argument("invalid nested enum: " + Name);
+        std::unordered_set<std::string> Seen;
+        for (const auto& [Member, Number] : Entries)
+            if (Member.empty() || !Seen.insert(Member).second) throw std::invalid_argument("invalid enum member");
+        Schema.Enums.emplace(Name, std::move(Entries));
+        NativeValueType Type(NativeTypeId{Schema.Id, std::move(Name)});
+        Type.Tag = NativeValueType::Enumeration;
+        return Type;
     }
     void Function(std::string Name, NativeSignature Sig, NativeBinding::Callback Body) {
         Sig.Validate();
         if (!Body || Name.empty() || Schema.Values.contains(Name) || HasClass(Name) || !Schema.Functions.emplace(Name, Sig).second)
             throw std::invalid_argument("invalid native function: " + Name);
-        Installers.push_back([Name, Body = std::move(Body)](Vm&, NativeModuleBuilder& Module) {
+        Schema.Installers.push_back([Name, Body = std::move(Body)](Vm&, NativeModuleBuilder& Module) {
             Module.BindFunction(Name, Body);
         });
     }
@@ -171,16 +218,36 @@ public:
         if (Name.empty() || Schema.Functions.contains(Name) || HasClass(Name) ||
             Literal.GetType() == ValueType::Object || !Type.Accepts(Literal) || !Schema.Values.emplace(Name, Type).second)
             throw std::invalid_argument("invalid native constant: " + Name);
-        Installers.push_back([Name, Literal](Vm&, NativeModuleBuilder& Module) { Module.AddValue(Name, Literal); });
+        Schema.Installers.push_back([Name, Literal](Vm&, NativeModuleBuilder& Module) { Module.AddValue(Name, Literal); });
     }
     Value Install(Vm& Machine) const {
         NativeModuleBuilder Module(Machine, Schema);
-        for (const auto& Install : Installers) Install(Machine, Module);
+        for (const auto& Install : Schema.Installers) Install(Machine, Module);
+        for (const auto& [Name, Entries] : Schema.Enums) Module.AddEnum(Name, Entries);
         return Module.Build();
     }
 private:
     // V2 modules allocate declaration map nodes in their own DLL. Keep their
     // layout stable by storing the full declaration name in the existing key.
+    bool HasNested(const std::string& Owner, const std::string& Member) const {
+        auto Name = Owner + "." + Member;
+        return HasClass(Name) || Schema.Enums.contains(Name);
+    }
+    void CheckNested(const std::string& Name) const {
+        auto Dot = Name.rfind('.');
+        if (Dot == Name.npos) return;
+        auto Parent = Name.substr(0, Dot);
+        auto Owner = Schema.Classes.find(Parent);
+        if (Owner == Schema.Classes.end()) {
+            auto Prefix = Parent + "<";
+            Owner = Schema.Classes.lower_bound(Prefix);
+            if (Owner != Schema.Classes.end() && !Owner->first.starts_with(Prefix)) Owner = Schema.Classes.end();
+        }
+        auto Member = Name.substr(Dot + 1);
+        if (Member.empty() || Owner == Schema.Classes.end() || Owner->second.Methods.contains(Member) ||
+            Owner->second.StaticMethods.contains(Member) || Owner->second.Fields.contains(Member) || Schema.Enums.contains(Name))
+            throw std::invalid_argument("invalid nested type: " + Name);
+    }
     bool HasClass(const std::string& Name) const {
         if (Schema.Classes.contains(Name)) return true;
         auto Prefix = Name + "<";
@@ -188,15 +255,15 @@ private:
         return It != Schema.Classes.end() && It->first.starts_with(Prefix);
     }
     template<class T> ClassRegistration<T> RegisterClass(const std::string& Name, const std::string& Header) {
+        CheckNested(Name);
         if (Name.empty() || HasClass(Name) || Schema.Values.contains(Name) || Schema.Functions.contains(Name))
             throw std::invalid_argument("invalid native class: " + Name);
         auto [It, Inserted] = Schema.Classes.try_emplace(Header);
         if (!Inserted) throw std::invalid_argument("duplicate native declaration: " + Header);
-        Installers.push_back([Name](Vm&, NativeModuleBuilder& Module) { Module.Class<T>(Name); });
+        Schema.Installers.push_back([Name](Vm&, NativeModuleBuilder& Module) { Module.Class<T>(Name); });
         return {{NativeTypeId{Schema.Id, Name}}, *this, It->second};
     }
-    NativeModuleDeclaration Schema;
-    std::vector<std::function<void(Vm&, NativeModuleBuilder&)>> Installers;
+    RegisteredNativeModule Schema;
 };
 
 class NativeModuleHost {

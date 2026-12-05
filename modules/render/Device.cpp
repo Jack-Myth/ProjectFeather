@@ -138,6 +138,10 @@ void Device::Close() {
     InUse.clear();
 }
 void ExportDevice(NativeRegistry& R) {
+    struct Size { uint32_t Width, Height; };
+    auto Dimensions = R.Class<Size>("Size");
+    Dimensions.Property("Width", T::Number, [](const auto& V) { return Value::Number(V.Width); });
+    Dimensions.Property("Height", T::Number, [](const auto& V) { return Value::Number(V.Height); });
     auto C = R.Class<Ptr<Device>>(Device::Name);
     C.StaticMethod("Create", {C.Key.Id, {{"win", T::Dynamic, Value{}}, {"config", T::Dynamic, Value{}}}},
                    Create);
@@ -150,12 +154,9 @@ void ExportDevice(NativeRegistry& R) {
                 return Value::String(Name);
         return Value::String(bgfx::getRendererName(bgfx::getRendererType()));
     });
-    Method(C, "GetSize", {T::Unspecified, {}}, [](Device& D, Frame& F) {
+    Method(C, "GetSize", {Dimensions.Key.Id, {}}, [Key = Dimensions.Key](Device& D, Frame& F) {
         D.Require();
-        auto* O = F.Machine().CreateScriptObject();
-        O->SetRaw(Value::String("Width"), Value::Number(D.Swap.width));
-        O->SetRaw(Value::String("Height"), Value::Number(D.Swap.height));
-        return Value::FromScript(O);
+        return Key.In(F.Machine()).New(Size{D.Swap.width, D.Swap.height});
     });
     Method(C, "Resize", {T::Void, {{"width", T::Number}, {"height", T::Number}}}, [](Device& D, Frame& F) {
         D.Require();

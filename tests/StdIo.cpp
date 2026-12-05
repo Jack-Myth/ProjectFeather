@@ -1,5 +1,6 @@
 #include <Feather/Compiler.h>
 #include <Feather/Import.h>
+#include <Feather/NativeClass.h>
 #include "../modules/stdio/StdIo.h"
 
 #include <filesystem>
@@ -20,9 +21,17 @@ void Check(bool Good, const char* Message) {
     if (!Good) throw std::runtime_error(Message);
 }
 
+bool ErrorMessage(const Value& V, std::string_view Text) {
+    return V.IsError() && static_cast<ErrorObject*>(V.AsObject())->GetMessage() == Text;
+}
+
 Value Call(Value Object, const char* Name, std::vector<Value> Arguments = {}) {
     auto* Native = dynamic_cast<NativeObject*>(Object.AsObject());
     Check(Native != nullptr, "expected native standard library object");
+    if (auto* Type = Native->GetInstanceClass(); Type && Type->HasMethod(Name)) {
+        Arguments.insert(Arguments.begin(), Object);
+        return Type->FindMethod(Name).AsNativeObject()->Call(Arguments);
+    }
     auto Function = Native->GetMember(Value::String(Name));
     Check(!Function.IsError(), "standard library method is missing");
     return dynamic_cast<NativeObject*>(Function.AsObject())->Call(Arguments);
@@ -71,7 +80,9 @@ void CheckFiles(Value IO, const std::filesystem::path& Root, Value Buffer) {
     Check(Entries.AsScriptObject()->GetArrayLength() == 1 &&
           Entries.AsScriptObject()->GetArrayElement(0).Equals(PathValue(std::filesystem::path(u8"雪.txt"))), "directory names");
     auto Info = Call(IO, "Stat", {Path});
-    auto Field = [&](const char* Name) { return Info.AsScriptObject()->GetRaw(Value::String(Name)).value(); };
+    Check(Info.AsNativeObject()->GetInstanceClass()->GetId().Name == "IO.FileStat", "nested FileStat identity");
+    Check(Info.AsNativeObject()->SetMember(Value::String("Size"), Value::Number(0)).IsError(), "mutable file stat");
+    auto Field = [&](const char* Name) { return Member(Info, Name); };
     Check(Field("Exists").AsBool() && Field("IsFile").AsBool() && !Field("IsDirectory").AsBool() &&
           !Field("IsSymlink").AsBool() && Field("Size").AsNumber() == 2, "file metadata");
     double Now = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
@@ -84,12 +95,22 @@ void CheckFiles(Value IO, const std::filesystem::path& Root, Value Buffer) {
     Check(Call(IO, "Rename", {Path, Copy}).AsBool() && !Call(IO, "Exists", {Path}).AsBool(), "replace destination");
     Check(Call(IO, "ReadAllText", {Copy}).Equals(Content), "UTF-8 round trip");
     auto Handle = Call(IO, "OpenFile", {Copy, Value::String("r+")});
-    Check(Call(IO, "Flush", {Handle}).AsBool(), "flush");
-    Check(Call(IO, "ReadLine", {Handle}).AsString() == "雪", "CRLF line");
-    Check(Call(IO, "ReadLine", {Handle}).AsString().empty(), "blank line");
-    Check(Call(IO, "ReadLine", {Handle}).AsString() == "last", "unterminated last line");
-    Check(Call(IO, "ReadLine", {Handle}).GetType() == ValueType::Null, "line EOF");
-    Check(Call(IO, "CloseFile", {Handle}).AsBool() && Call(IO, "Flush", {Handle}).IsError(), "closed flush");
+    Check(Call(Handle, "IsOpen").AsBool() && !Call(Handle, "IsEof").AsBool(), "open and readable");
+    Check(Call(Handle, "Flush").AsBool(), "flush");
+    Check(Call(Handle, "ReadLine").AsString() == "雪", "CRLF line");
+    Check(Call(Handle, "ReadLine").AsString().empty(), "blank line");
+    Check(Call(Handle, "ReadLine").AsString() == "last", "unterminated last line");
+    Check(Call(Handle, "IsEof").AsBool() && ErrorMessage(Call(Handle, "ReadLine"), "end of file"), "line EOF");
+    Check(Call(Handle, "Close").AsBool() && Call(Handle, "Flush").IsError(), "closed flush");
+    Check(!Call(Handle, "IsOpen").AsBool(), "closed state");
+    Handle = Call(Member(IO, "FileHandle"), "Open", {Copy, Value::String("w+")});
+    Check(Call(Handle, "IsEof").AsBool(), "empty file");
+    Check(Call(Handle, "WriteBytes", {Buffer}).AsNumber() == 2, "write binary buffer");
+    Check(Call(Handle, "WriteByte", {Value::Byte(10)}).AsNumber() == 1, "write byte");
+    Check(Call(Handle, "Seek", {Value::Number(2), Value::String("start")}).AsNumber() == 2, "seek to newline");
+    Check(!Call(Handle, "IsEof").AsBool() && !Call(Handle, "IsEof").AsBool(), "peek consumed final newline");
+    Check(Call(Handle, "ReadLine").AsString().empty() && Call(Handle, "IsEof").AsBool(), "newline at EOF");
+    Check(Call(Handle, "Close").AsBool(), "close");
     Check(Call(IO, "RemoveDirectory", {Copy}).IsError(), "directory removal accepted file");
     Check(Call(IO, "RemoveFile", {Copy}).AsBool(), "remove file");
     Check(Call(IO, "RemoveFile", {Dir}).IsError(), "file removal accepted directory");
@@ -119,7 +140,7 @@ int main() {
         std::cerr.rdbuf(Original);
         Check(!Plain.IsError() && !Line.IsError() && Errors.str() == "error 42\n", "stderr output mismatch");
         Check(Call(Console, "InputLine").AsString() == "first line", "InputLine mismatch");
-        Check(Call(Console, "InputLine").GetType() == ValueType::Null, "EOF should return null");
+        Check(ErrorMessage(Call(Console, "InputLine"), "end of input"), "unexpected console EOF result");
         Check(Call(Console, "Print", {Member(Stdio, "IO")}).IsError(), "printing objects should fail");
         std::istringstream InvalidInput(std::string("\xff\n", 2));
         std::ostringstream IgnoredOutput;
@@ -130,12 +151,12 @@ int main() {
 
         auto Program = Compile(
             "def main() { stdio.Console.PrintLine(\"script\"); "
-            "var f = stdio.IO.OpenFile(testPath, \"w+\"); "
-            "stdio.IO.Write(f, \"A\\nB\"); "
-            "stdio.IO.Seek(f, 0, \"start\"); "
-            "var data = stdio.IO.Read(f, 3); "
-            "var position = stdio.IO.Tell(f); "
-            "stdio.IO.CloseFile(f); "
+            "var f = stdio.IO.FileHandle.Open(testPath, \"w+\"); "
+            "f.WriteText(\"A\\nB\"); "
+            "f.Seek(0, \"start\"); "
+            "var data = f.Read(3); "
+            "var position = f.Tell(); "
+            "f.Close(); "
             "return data.Get(2) + position; } "
             "import stdio;", {}, {{"testPath", "string"}});
         Vm Machine(Program.Program);
@@ -170,26 +191,24 @@ int main() {
         auto IO = Member(Stdio, "IO");
         auto Handle = Call(IO, "OpenFile", {PathValue(Path), Value::String("r")});
         Check(!Handle.IsError(), "binary file open failed");
-        auto Buffer = Call(IO, "Read", {Handle, Value::Number(2)});
+        auto Buffer = Call(Handle, "Read", {Value::Number(2)});
         Check(Call(Buffer, "Get", {Value::Number(1)}).AsNumber() == 255,
               "non-UTF-8 byte was changed");
-        auto Empty = Call(IO, "Read", {Handle, Value::Number(2)});
+        auto Empty = Call(Handle, "Read", {Value::Number(2)});
         auto* NativeEmpty = dynamic_cast<NativeObject*>(Empty.AsObject());
         Check(NativeEmpty->GetMember(Value::String("Length")).AsNumber() == 0,
               "EOF should return an empty ByteBuffer");
         Check(Call(Buffer, "ToString").IsError(), "invalid UTF-8 must not become a string");
-        Check(Call(IO, "Write", {Handle, Value::String("bad")}).IsError(),
+        Check(Call(Handle, "WriteText", {Value::String("bad")}).IsError(),
               "read-only file should reject writes");
-        Check(Call(Member(InvalidConsole.GetModule(), "IO"), "Tell", {Handle}).IsError(),
-              "another library must reject a foreign file handle");
-        Check(Call(IO, "CloseFile", {Handle}).AsBool(), "binary file close failed");
-        Check(Call(IO, "CloseFile", {Handle}).IsError(), "double close should fail");
+        Check(Call(Handle, "Close").AsBool(), "binary file close failed");
+        Check(Call(Handle, "Close").IsError(), "double close should fail");
         CheckFiles(IO, Tree.Root, Buffer);
 
         Check(Call(IO, "OpenFile", {Value::String("unused"), Value::String("invalid")}).IsError(),
               "invalid mode should fail");
-        Check(Call(IO, "Read", {Value{}, Value::Number(1)}).IsError(),
-              "invalid handle should fail");
+        for (auto Name : {"Read", "ReadLine", "Write", "Seek", "Tell", "Flush", "CloseFile"})
+            Check(Member(IO, Name).IsError(), "procedural file method still exported");
         Check(Library.GetModule().AsObject() == Stdio.AsObject(),
               "stdio import should preserve identity");
         Check(Member(Stdio, "unknown").IsError(), "unknown stdio member should fail");

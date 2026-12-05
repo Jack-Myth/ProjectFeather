@@ -17,6 +17,48 @@ void Check(bool Good, const char* Message) {
 
 int main() {
     try {
+        auto Library = DeserializeProgram(SerializeProgram(Compile(R"(
+            export class Outer {
+                private enum Secret { A }
+                class Box<T> {
+                    protected var item:T;
+                    public def Box(x:T) { this.item=x; }
+                    public def Read():T { return this.item; }
+                    private static def Hidden() {}
+                }
+            }
+        )")));
+        DeclarationResolver Contracts = [&](std::string_view) { return Library; };
+        auto Client = Compile(R"(
+            import m;
+            class Derived : m.Outer.Box<number> {
+                def Derived() { super(4); }
+                override def Read():number { return super.Read() + this.item; }
+            }
+            def main():number { return Derived().Read() + m.Outer.Box<number>(7).Read(); }
+        )", Contracts);
+        Vm Linked(Client.Program);
+        Library.LoadInto(Linked, "m");
+        RegisterModuleImport(Linked, [&](std::string_view, std::string_view) {
+            Library.InitializeModule(Linked, "m");
+            return Linked.GetModuleNamespace("m");
+        });
+        Check(!Client.Initialize(Linked).IsError(), "class import failed");
+        Check(Linked.Run(Client.Functions.at("main")).Equals(Value::Number(15)), "imported constructor or super dispatch failed");
+        for (const char* Source : {"var x=m.Outer.Box<number>(false);", "var x=m.Outer.Box<number>(1).item;",
+                                   "var x=m.Outer.Box.Hidden();", "var x:m.Outer.Secret;"}) {
+            try { Compile(std::string("import m; ") + Source, Contracts); }
+            catch (const std::runtime_error&) { continue; }
+            throw std::runtime_error(std::string("accepted invalid bytecode import: ") + Source);
+        }
+        auto Types = Compile("export class Outer { class Inner {} } class Hidden { enum Kind { A } }");
+        DeclarationResolver Resolve = [&](std::string_view) { return Types; };
+        for (const char* Bad : {"var x:m.Outer.Missing;", "var x=m.Outer.Missing();",
+                                "var x:m.Hidden.Kind;", "var x=m.Hidden.Kind.A;", "var x:m.Outer.Inner.Missing;"}) {
+            try { Compile(std::string("import m; ") + Bad, Resolve); }
+            catch (const std::runtime_error&) { continue; }
+            throw std::runtime_error(std::string("accepted invalid nested import: ") + Bad);
+        }
         auto Root = Compile("import math; def main() { return math.sum(7); } "
                             "def fault() { return math.bad(); }");
         auto Math = Compile(

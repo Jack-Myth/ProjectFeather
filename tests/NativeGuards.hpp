@@ -338,6 +338,26 @@ void TestPureCalls(Vm& Machine, Vm& Interpreter, Enter RunReplay) {
     auto Items = Machine.AddToRoot(Value::FromScript(Machine.CreateArray()));
     for (unsigned N = 0; N < 16; ++N) Items.Get().AsScriptObject()->AppendArray(Value::Number(N));
     auto Inputs = std::vector<Value>{Items.Get(), Value::Number(0)};
+    for (const auto* Name : {"BitAndLeaf", "BitOrLeaf", "BitXorLeaf", "ShiftLeftLeaf", "ShiftRightLeaf", "ModLeaf"}) {
+        for (const auto& L : {Value::Number(-7), Value::Number(1), Value::Number(-2147483648.0),
+                 Value::Number(4294967295.0), Value::Number(4294967297.9), Value::Number(-2.5),
+                 Value::Number(NAN), Value::Number(INFINITY), Value::Byte(253)}) {
+            for (int R : {-1, 0, 2, 31, 36}) {
+                std::vector<Value> Pair{L, Value::Number(R)};
+                auto Expected = Machine.ImportValue(Interpreter.Call(Interpreter.GetGlobal(Name), Pair)).Bits;
+                Require(Machine.ImportValue(Call(Name, Pair)).Bits == Expected, Name);
+                Require(Replay(Name, Pair, 1) == Expected, Name);
+            }
+        }
+        Require(Replay(Name, {Value::Number(1), Value::Bool(false)}, 1) == Codegen::ReplayMiss,
+                "invalid binary operands must miss replay");
+    }
+    // a[i] == i, so XOR clears the low bits and the byte mask forces the helper on each trip.
+    auto Masked = std::vector<Value>{Items.Get(), Value::Byte(7)};
+    Require(Call("ForBits", Masked).AsNumber() == 16, "counted bitwise loop");
+    Require(Replay("ForBits", Masked, 1) == VmValue::FromNumber(16).Bits, "private counted bitwise loop");
+    Masked[1] = Value::Bool(false);
+    Require(Replay("ForBits", Masked, 1) == Codegen::ReplayMiss, "invalid operand in cloned replay loop");
     Require(Call("LoopSum", Inputs).AsNumber() == 120, "warm read-only loop");
     Require(Replay("LoopSum", Inputs, 1) == VmValue::FromNumber(120).Bits, "private indexed loop");
     Require(Replay("LoopSum", Inputs, 1, true) == Codegen::ReplayMiss, "private loop collection miss");

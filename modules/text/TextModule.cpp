@@ -128,19 +128,6 @@ void ExportText(NativeRegistry& Module) {
         auto Result = std::to_chars(Buffer, Buffer + sizeof Buffer, static_cast<std::int64_t>(Number), static_cast<int>(Radix));
         return Value::String(std::string(Buffer, Result.ptr));
     });
-    Module.Function("Join", {T::String, {{"items", T::Dynamic}, {"separator", T::String}}}, [](NativeCallFrame& Frame) {
-        const auto& Items = Frame.Argument(0);
-        if (!Items.IsScriptObject() || !Items.AsScriptObject()->IsArray()) return Value::Error("Join expects an array");
-        const auto* Array = Items.AsScriptObject();
-        std::string Out;
-        for (size_t I = 0; I < Array->GetArrayLength(); ++I) {
-            auto Item = Array->GetArrayElement(I);
-            if (Item.GetType() != ValueType::String) return Value::Error("Join expects string elements");
-            if (I) Out += Frame.Argument(1).AsString();
-            Out += Item.AsString();
-        }
-        return Value::String(std::move(Out));
-    });
     Module.Constant("UTF8", T::String, Value::String("UTF-8"));
     Module.Constant("UTF16LE", T::String, Value::String("UTF-16LE"));
     for (bool Z : {false, true}) {

@@ -58,15 +58,16 @@ def CheckGltf(m: render.Mesh) {
     Check(packed.Get(39) == 63, "normalized green exponent");
     Check(m.GetIndices().Length == 12, "packed indices");
     Check(m.GetIndices().Get(6) == 3, "rebased second primitive");
-    var parts = m.GetSubMeshes();
+    var parts: Array<render.SubMesh> = m.GetSubMeshes();
     Check(parts[1].FirstIndex == 3, "submesh range");
     Check(parts[0].MaterialIndex == 0, "material binding");
-    var material = m.GetMaterials()[0];
+    var material: render.MaterialInfo = m.GetMaterials()[0];
     Check(material.BaseColor[1] == 0.5, "base color");
     Check(material.BaseColorTexture == 0, "texture index");
     Check(material.Metallic == 0.25, "metallic");
     Check(material.Roughness == 0.75, "roughness");
-    Check(m.GetBounds().Max[1] == 1, "bounds");
+    var bounds: render.Bounds = m.GetBounds();
+    Check(bounds.Max[1] == 1, "bounds");
 }
 
 def CheckAssets(d: render.Device, fontPath: string, dir: string) {
@@ -111,8 +112,8 @@ def CheckAssets(d: render.Device, fontPath: string, dir: string) {
     var decoded = render.Font.Decode(stdio.IO.ReadAllBytes(fontPath));
     var pair = font.MeasureText("AV", 24).Width;
     Check(pair == font.MeasureText("A", 24).Width + font.MeasureText("V", 24).Width + font.GetKerning(65, 86, 24), "pair kerning");
-    var metrics = font.GetMetrics(24);
-    var measure = decoded.MeasureText("Aé\nA", 24);
+    var metrics: render.FontMetrics = font.GetMetrics(24);
+    var measure: render.TextMetrics = decoded.MeasureText("Aé\nA", 24);
     Check(metrics.Ascent == measure.Baseline, "font baseline");
     Check(measure.Height == 2 * metrics.LineHeight, "font line count");
     Check(measure.Width > decoded.MeasureText("A", 24).Width, "UTF-8 measure");
@@ -153,7 +154,7 @@ def CheckAssets(d: render.Device, fontPath: string, dir: string) {
         y = y + 1;
     }
     Check(ink, "non-empty rasterization");
-    Check(render.Texture.CreateFromImage(d, atlas.Image as render.Image).Format == "R8", "atlas upload");
+    Check(render.Texture.CreateFromImage(d, atlas.Image).Format == "R8", "atlas upload");
     var points = array();
     points.Add(233); points.Add(65); points.Add(233);
     Check(font.BakeAtlas(points, 24, 64, 64, 2).Glyphs.Length == 2, "codepoint atlas");
@@ -224,10 +225,10 @@ def main() {
     Check(idx.ByteLength == 12, "32-bit index length");
     Check(ib.Count == 3, "index count");
     var args = os.Args();
-    var mesh = CheckAssets(d, args[2] as string, args[3] as string) as render.Mesh;
+    var mesh = CheckAssets(d, args[2], args[3]) as render.Mesh;
     var meshVB = render.VertexBuffer.Create(d, mesh.CreateVertexLayout(), mesh.GetVertices());
     var meshIB = render.IndexBuffer.Create(d, mesh.GetIndices(), mesh.Is32BitIndex);
-    var shader = render.Shader.Create(d, stdio.IO.ReadAllBytes(args[0] as string), stdio.IO.ReadAllBytes(args[1] as string));
+    var shader = render.Shader.Create(d, stdio.IO.ReadAllBytes(args[0]), stdio.IO.ReadAllBytes(args[1]));
     var state = object();
     state.Shader = shader;
     state.Blend = "premultiplied";
@@ -271,7 +272,7 @@ def main() {
     d.SetPipeline(pipe);
     d.SetVertexBuffer(vb);
     d.SetIndexBuffer(ib);
-    var face = render.Font.Load(args[2] as string, 0);
+    var face = render.Font.Load(args[2], 0);
     r.Font = face;
     d.DrawText(face, "AV中文\n🙂", 0, 0, 12, color);
     d.SetViewTransform();
@@ -329,7 +330,8 @@ def main() {
     var windowConfig = object();
     windowConfig.Backend = "noop";
     var attached = render.Device.Create(w, windowConfig);
-    Check(attached.GetSize().Width == w.GetMetrics().PixelWidth, "window surface dimensions");
+    var size: render.Size = attached.GetSize();
+    Check(size.Width == w.GetMetrics().PixelWidth, "window surface dimensions");
     attached.BeginFrame(); attached.BeginPass(); attached.EndPass(); attached.EndFrame();
     attached.Close();
     Check(w.IsOpen(), "window is borrowed");

@@ -48,6 +48,9 @@ int main() {
         };
         Check(Call(Time, "Monotonic").AsNumber() == 10, "monotonic time mismatch");
         Check(Call(Time, "UnixTime").AsNumber() == 1000, "Unix time mismatch");
+        auto Utc = Call(Time, "ToUtc", {Value::Number(0)});
+        Check(Utc.AsNativeObject()->GetInstanceClass()->GetId().Name == "DateTime", "UTC calendar type");
+        Check(Utc.AsNativeObject()->SetMember(Value::String("Year"), Value::Number(0)).IsError(), "mutable calendar");
         auto Offset = Call(Time, "LocalOffsetSeconds", {Value::Number(Fake->Wall)});
         Check(!Offset.IsError() && Offset.Equals(Call(Time, "LocalOffsetSeconds")) &&
               Offset.Equals(Call(Time, "LocalOffsetSeconds", {Value{}})), "current offset must use host clock");

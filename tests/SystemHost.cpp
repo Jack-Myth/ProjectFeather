@@ -24,6 +24,24 @@ int main(int Count, char** Args) {
         Cli::NativeModules Modules(std::cin, std::cout);
         Vm Machine(Compile("").Program);
         const std::vector<std::filesystem::path> Paths{Args[1]};
+        auto Resolve = [&](std::string_view Name) -> std::optional<CompiledProgram> {
+            auto Decl = Modules.Export(Name, Modules.LibraryPath(Paths.front(), Name));
+            if (!Decl) return {};
+            return CompileNativeDeclarations(*Decl);
+        };
+        for (auto Source : {
+            "import os; def f(): number { return os.Args()[0]; }",
+            "import stdio; def f(): string { return stdio.IO.Stat(\".\").Size; }",
+            "import process; def f(a: Array<number>) { process.Run(\"cli\", a); }",
+            "import time; def f(): bool { return time.ToUtc(0).Year; }",
+            "import network; def f(s: network.Socket): string { return network.LocalAddress(s).Port; }",
+            "import type; def f(a: Array<number>) { type.String.Join(a, \"\"); }",
+        }) {
+            bool Rejected = false;
+            try { Compile(Source, Resolve); }
+            catch (const std::exception& E) { Rejected = std::string_view(E.what()).find("expected ") != std::string_view::npos; }
+            Check(Rejected, Source);
+        }
         auto Os = Modules.Resolve(Machine, "os", Paths).value();
         auto Json = Modules.Resolve(Machine, "json", Paths).value();
 #ifdef _WIN32

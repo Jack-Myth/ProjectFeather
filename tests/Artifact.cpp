@@ -128,25 +128,36 @@ int main() {
         Check(Unused.StartPc == Unused.EndPc, "scope dropped at the next instruction must have an empty debug range");
         auto Source = Compile("var base = 2; def score(x = 3) { return base + x; }");
         auto Bytes = SerializeProgram(Source);
-        Check(Bytes.size() > 16 && Bytes[8] == 14 && Bytes[9] == 0,
+        Check(Bytes.size() > 16 && Bytes[8] == 18 && Bytes[9] == 0,
               "unexpected current bytecode version");
         Check(Bytes == SerializeProgram(Source), "artifact is not deterministic");
         // Independent little-endian fixture. Load true into register 256 and return it.
-        std::vector<std::uint8_t> Wire{'F','T','H','R','R','G',0,0,14,0,0,0,86,0,0,0,
+        std::vector<std::uint8_t> Wire{'F','T','H','R','R','G',0,0,18,0,0,0,90,0,0,0,
             255,255,255,255,255,255,255,255, 1,0,0,0, 2,
-            0,0,0,0, 0,0,0,0, 1,1,0,0, 0,0,0,0, 2,0,0,0,
+            0,0,0,0, 0,0,0,0, 0,0,0,0, 1,1,0,0, 0,0,0,0, 2,0,0,0,
             3,0,0,1,1,0,0,0, 37,0,0,1,0,0,0,0,
             0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0,
             0,0,0,0, 0,0,0,0, 0, 0,0,0,0, 0,0,0,0, 0,0,0,0};
         auto Fixed = DeserializeProgram(Wire);
         Vm FixedVm(Fixed.Program);
         Check(Fixed.Initialize(FixedVm).AsBool() && SerializeProgram(Fixed) == Wire, "little-endian instruction fixture");
+        auto Extended = SerializeProgram(Compile("def f() { return 7 % 3; }"));
+        Check(SerializeProgram(DeserializeProgram(Extended)) == Extended,
+              "extended arithmetic bytecode round trip");
+        auto Live = SerializeProgram(Compile(R"(
+            def f() {
+                return [1, select (0) { default: try { throw Error("x"); } catch (e) { out 2; } finally {} }];
+            }
+        )"));
+        Check(SerializeProgram(DeserializeProgram(Live)) == Live,
+              "handler live temporaries bytecode round trip");
         const auto Cached = SerializeProgram(Source, 4096, 42);
         auto BadRegions = Compile("def f(x) { try { return x + 1; } catch (e) { return e; } }");
         auto& F = *BadRegions.Program->Constants[BadRegions.Functions.at("f")].Function;
         auto Region = F.Handlers.at(0);
         for (auto Bad : {HandlerRegion{Region.Start, Region.End, Region.Start, Region.CatchLocal},
                          HandlerRegion{Region.Start, Region.Start, Region.CatchPc, Region.CatchLocal},
+                         HandlerRegion{Region.Start, Region.End, Region.CatchPc, Region.CatchLocal, UINT16_MAX},
                          HandlerRegion{Region.Start, Region.End, Region.CatchPc, static_cast<std::uint16_t>(F.LocalCount)}}) {
             F.Handlers = {Bad};
             Reject([&] { BadRegions.Program->Validate(); }, "invalid exception region accepted");
@@ -196,7 +207,7 @@ int main() {
         auto Corrupt = Bytes;
         Corrupt[0] ^= 1;
         Reject([&] { (void)DeserializeProgram(Corrupt); }, "bad magic accepted");
-        Corrupt = Bytes; Corrupt[8] = 8;
+        Corrupt = Bytes; --Corrupt[8];
         Reject([&] { (void)DeserializeProgram(Corrupt); }, "unsupported format accepted");
         Corrupt = Bytes; Corrupt[10] = 7;
         Reject([&] { (void)DeserializeProgram(Corrupt); }, "unsupported ISA accepted");
@@ -214,7 +225,7 @@ int main() {
         BrokenEntry.Initializer = 999'999;
         Reject([&] { (void)SerializeProgram(BrokenEntry); }, "invalid initializer encoded");
 
-        constexpr std::size_t FirstInstruction = FirstConstantTag + 1 + 5 * 4;
+        constexpr std::size_t FirstInstruction = FirstConstantTag + 1 + 6 * 4;
         Wire[FirstInstruction] = 255;
         Reject([&] { (void)DeserializeProgram(Wire); }, "invalid opcode accepted");
 

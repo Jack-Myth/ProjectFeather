@@ -48,6 +48,8 @@ EXPORT int32_t InvokeReference(int32_t (*Callback)(int32_t*, int32_t*)) {
     auto Result = Callback(&N, &N);
     return N == Result ? N : -1;
 }
+EXPORT void StoreAddress(void** Destination, void* Address) { *Destination = Address; }
+
 EXPORT int32_t Utf16Len(const char16_t* Text) {
     int32_t Length = 0;
     while (Text && Text[Length] != 0) ++Length;

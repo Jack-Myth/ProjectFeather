@@ -28,7 +28,7 @@ constexpr std::size_t MaxRegisters = 65'536;
 
 void VerifyFunction(const Module& Program, const FunctionPrototype& Function) {
     if (Function.Code.empty() || Function.Code.size() > MaxCode / sizeof(Instruction)) Invalid("invalid function code size");
-    if (Function.ParameterCount > Function.LocalCount || Function.LocalCount > Function.MaxRegisters ||
+    if (uint64_t(Function.ParameterCount) + Function.CaptureCount > Function.LocalCount || Function.LocalCount > Function.MaxRegisters ||
         Function.MaxRegisters > MaxRegisters || Function.Defaults.size() != Function.ParameterCount)
         Invalid("invalid function register counts or defaults");
     for (const auto& Type : Function.ParameterTypes) ValidateUtf8(Type);
@@ -68,7 +68,7 @@ void VerifyFunction(const Module& Program, const FunctionPrototype& Function) {
             case Role::Function: if (!Is(Constant::Kind::Function)) Invalid("expected function constant"); break;
             case Role::Class: case Role::ConcreteClass: case Role::ImportedClass:
                 if (Index >= Program.Classes.size() ||
-                    (Kind == Role::ConcreteClass && (Program.Classes[Index].Interface || !Program.Classes[Index].ImportAlias.empty())) ||
+                    (Kind == Role::ConcreteClass && (Program.Classes[Index].Interface || Program.Classes[Index].NativeModule)) ||
                     (Kind == Role::ImportedClass && Program.Classes[Index].ImportAlias.empty()))
                     Invalid("invalid class operand");
                 break;
@@ -93,6 +93,16 @@ void VerifyFunction(const Module& Program, const FunctionPrototype& Function) {
             (((I.Flags & Instruction::ReleaseA) && I.A < Function.LocalCount) ||
              ((I.Flags & Instruction::ReleaseB) && I.BC.B < Function.LocalCount)))
             Invalid("cannot release a local comparison operand");
+        if ((I.Code == Op::LoadConst || I.Code == Op::MethodRef) &&
+            Program.Constants[I.Bx].Type == Constant::Kind::Function &&
+            Program.Constants[I.Bx].Function && Program.Constants[I.Bx].Function->CaptureCount)
+            Invalid("capturing function requires MakeClosure");
+        if (I.Code == Op::MakeClosure) {
+            const auto& Target = Program.Constants[I.BC.B].Function;
+            if (!Target) Invalid("null closure prototype");
+            auto Count = Target->CaptureCount;
+            if (!Count || Count > Function.MaxRegisters - I.BC.C) Invalid("invalid closure capture window");
+        }
         if (I.Code == Op::Clear && I.A > I.BC.B) Invalid("reversed clear range");
         if (D.B == Role::Window &&
             (I.BC.B + 1u + (I.Code == Op::CallMethod) + I.BC.C > Function.MaxRegisters ||
@@ -113,7 +123,7 @@ void VerifyFunction(const Module& Program, const FunctionPrototype& Function) {
     for (const auto& H : Function.Handlers) {
         if (H.Start < PreviousStart || H.Start >= H.End || H.End > Code.size() ||
             H.CatchPc >= Code.size() || (H.Start <= H.CatchPc && H.CatchPc < H.End) ||
-            H.CatchLocal >= Function.LocalCount) Invalid("invalid handler region");
+            H.CatchLocal >= Function.LocalCount || H.LiveTemporaries > Function.MaxRegisters - Function.LocalCount) Invalid("invalid handler region");
         while (!Active.empty() && Active.back().End <= H.Start) Active.pop_back();
         if (!Active.empty() && (Active.back().End < H.End ||
             (Active.back().Start == H.Start && Active.back().End == H.End))) Invalid("overlapping handlers");
@@ -148,7 +158,7 @@ void VerifyFunction(const Module& Program, const FunctionPrototype& Function) {
         SeenLocalSlots[Variable.Slot] = true;
         if (Variable.StartPc > Variable.EndPc || Variable.EndPc > Code.size())
             Invalid("invalid debug local variable range");
-        if (Variable.Slot < Function.ParameterCount &&
+        if (Variable.Slot < Function.CaptureCount + Function.ParameterCount &&
             (Variable.StartPc != 0 || Variable.EndPc != Code.size()))
             Invalid("debug parameter range must cover the function");
     }
@@ -193,6 +203,7 @@ bool Module::Accepts(std::string_view Type, const Value& Input) const {
     if (auto Mask = PrimitiveTypeMask(Type)) {
         return (Mask & TypeBit(Input.GetType())) != 0;
     }
+    if (Type.starts_with("descriptor:") || Type.starts_with("reflection:")) return AcceptsReflectionType(Type, Input);
     if (Type == "Error") {
         return Input.GetType() == ValueType::Object && Input.GetObjectType() == ObjectType::Error;
     }
@@ -244,7 +255,7 @@ bool Module::Accepts(std::string_view Type, const Value& Input) const {
         if (Input.GetType() != ValueType::Object) {
             return false;
         }
-        auto* Function = FunctionObject::FromObject(Input.AsObject());
+        auto* Function = CallablePrototype(Input.AsObject());
         if (!Function) {
             return false;
         }
@@ -273,6 +284,22 @@ bool Module::Accepts(std::string_view Type, const Value& Input) const {
         }
         Actual.Parameters.resize(Body.ParameterCount, "dynamic");
         Actual.Result = Body.ReturnType.empty() ? "dynamic" : Body.ReturnType;
+        std::string RequiredSignature;
+        if (Body.CaptureCount && !Body.Defaults.empty() && Body.Defaults.back()) {
+            auto Required = FunctionType::Parse(Type);
+            auto Count = Required.Parameters.size();
+            if (Count > Body.ParameterCount ||
+                std::any_of(Body.Defaults.begin() + Count, Body.Defaults.end(), [](const auto& D) { return !D; }))
+                return false;
+            for (size_t I = 0; I < Count; ++I) {
+                if (!Required.Parameters[I].ends_with('?')) continue;
+                if (!Body.Defaults[I]) return false;
+                Required.Parameters[I].pop_back();
+            }
+            Actual.Parameters.resize(Count);
+            RequiredSignature = Required.Text();
+            Type = RequiredSignature;
+        }
         auto ActualType = Actual.Text();
         const Module* Owner = Function->GetOwner().get();
         if (Owner == this && Type == ActualType) {
@@ -365,10 +392,15 @@ void Module::Validate() const {
         for (const auto& Base : Type.Supertypes) ValidateUtf8(Base);
         if (Type.Name.empty() || !Names.insert(Type.Name).second || Type.ImportName.empty() != Type.ImportAlias.empty()) Invalid("invalid class declaration");
         if (Type.Fields.size() > MaxConstants || Type.Supertypes.size() > MaxConstants) Invalid("oversized class declaration");
+        if (Type.Constructor && (Type.Interface || *Type.Constructor >= Constants.size() ||
+            Constants[*Type.Constructor].Type != Constant::Kind::Function ||
+            !Constants[*Type.Constructor].Function || Constants[*Type.Constructor].Function->CaptureCount ||
+            !Constants[*Type.Constructor].Function->ParameterCount)) Invalid("invalid constructor");
         for (const auto* Table : {&Type.Methods, &Type.StaticMethods, &Type.MethodReferences})
             for (const auto& [Name, Function] : *Table) {
                 ValidateUtf8(Name);
-                if (Function >= Constants.size() || Constants[Function].Type != Constant::Kind::Function)
+                if (Function >= Constants.size() || Constants[Function].Type != Constant::Kind::Function ||
+                    !Constants[Function].Function || Constants[Function].Function->CaptureCount)
                     Invalid("invalid method function");
             }
         std::unordered_set<std::string> Fields;

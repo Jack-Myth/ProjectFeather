@@ -26,7 +26,9 @@ private:
 
 class ReflectionRecord : public NativeObject {
 public:
-    explicit ReflectionRecord(NativeObjectType& Type) : NativeObject(Type) {}
+    explicit ReflectionRecord(NativeObjectType& Type, std::string_view StaticType = {})
+        : NativeObject(Type), StaticType(StaticType) {}
+    std::string_view StaticType;
     ObjectType GetObjectType() const override {
         return ObjectType::Host;
     }
@@ -56,7 +58,7 @@ public:
 
 class TypeDescriptor final : public ReflectionRecord {
 public:
-    explicit TypeDescriptor(NativeObjectType& Type) : ReflectionRecord(Type) {}
+    explicit TypeDescriptor(NativeObjectType& Type) : ReflectionRecord(Type, "descriptor:Descriptor") {}
     std::string Name, Kind;
     std::shared_ptr<const Module> Owner;
     std::uint32_t Index = 0;
@@ -65,61 +67,10 @@ public:
     std::map<std::string, Entries> Metadata;
 };
 
-Value ParseDecimal(ReflectionArgs Args) {
-    if (Args[0].GetType() != ValueType::String) return Value::Error("expected decimal string");
-    std::string_view Text = Args[0].AsString();
-    if (Text.starts_with('+')) {
-        Text.remove_prefix(1);
-        if (Text.starts_with('-')) return Value::Error("invalid decimal sign");
-    }
-    double Number;
-    auto End = Text.data() + Text.size();
-    auto [Ptr, Error] = std::from_chars(Text.data(), End, Number);
-    if (Error != std::errc{} || Ptr != End || !std::isfinite(Number)) return Value::Error("invalid finite decimal");
-    return Value::Number(Number);
-}
-
-Value ParseInteger(ReflectionArgs Args, bool Byte) {
-    if (Args[0].GetType() != ValueType::String) return Value::Error("expected integer string");
-    int Radix = 10;
-    if (Args.size() == 2) {
-        if (!Args[1].IsNumeric()) return Value::Error("expected numeric radix");
-        double Base = Args[1].AsNumber();
-        if (Base != std::trunc(Base) || Base < 0 || Base == 1 || Base > 36)
-            return Value::Error("radix must be 0 or 2..36");
-        Radix = static_cast<int>(Base);
-    }
-    std::string_view Text = Args[0].AsString();
-    bool Negative = Text.starts_with('-');
-    if (Negative || Text.starts_with('+')) Text.remove_prefix(1);
-    if (Radix == 0) {
-        Radix = 10;
-        if (Text.starts_with("0x") || Text.starts_with("0X")) Radix = 16;
-        if (Text.starts_with("0o") || Text.starts_with("0O")) Radix = 8;
-        if (Text.starts_with("0b") || Text.starts_with("0B")) Radix = 2;
-        if (Radix != 10) Text.remove_prefix(2);
-    }
-    std::uint64_t Magnitude;
-    auto End = Text.data() + Text.size();
-    auto [Ptr, Error] = std::from_chars(Text.data(), End, Magnitude, Radix);
-    if (Error != std::errc{} || Ptr != End || Magnitude > 9007199254740991ULL)
-        return Value::Error("invalid or out-of-range integer");
-    if (Byte) {
-        if (Magnitude > 255 || (Negative && Magnitude)) return Value::Error("byte out of range");
-        return Value::Byte(static_cast<std::uint8_t>(Magnitude));
-    }
-    double Number = static_cast<double>(Magnitude);
-    return Value::Number(Negative ? -Number : Number);
-}
-
 class TypeModule final : public ReflectionRecord {
 public:
     explicit TypeModule(NativeObjectType& Type) : ReflectionRecord(Type), Machine(Type.GetVm()) {
-        for (const auto& [Key, Name] : std::map<std::string, std::string>{
-                 {"Null", "null"}, {"Bool", "bool"}, {"Byte", "byte"}, {"Number", "number"},
-                 {"String", "string"}, {"Array", "Array"}, {"Object", "ScriptObject"},
-                 {"Function", "Function"}, {"Error", "Error"}, {"ByteBuffer", "ByteBuffer"},
-                 {"NativeObject", "NativeObject"}}) {
+        for (auto [Key, Name] : ReflectionTypes::Builtins) {
             Properties.emplace(Key, [this, Name] { return Builtin(Name); });
         }
         Method("Of", 1, [this](ReflectionArgs A) { return Of(A[0]); });
@@ -150,6 +101,33 @@ private:
         return Value::FromScript(A);
     }
 
+    static void AddParser(TypeDescriptor& D, std::string Name, Value Default,
+                          bool TakesRadix, auto Parse) {
+        for (bool ByRef : {false, true}) {
+            unsigned Required = ByRef ? 2 : 1;
+            D.Method(ByRef ? "Try" + Name : Name, Required, Required + TakesRadix,
+                     [=](ReflectionArgs Args) {
+                if (Args[0].GetType() != ValueType::String) return Value::Error("expected string to parse");
+                auto* Result = ByRef ? LocalReference::Resolve(Args[1]) : nullptr;
+                if (ByRef && !Result) return Value::Error("expected byref result");
+                int Radix = 10;
+                if (Args.size() > Required) {
+                    if (!Args.back().IsNumeric()) return Value::Error("expected numeric radix");
+                    double Base = Args.back().AsNumber();
+                    if (Base != std::trunc(Base) || Base < 0 || Base == 1 || Base > 36)
+                        return Value::Error("radix must be 0 or 2..36");
+                    Radix = static_cast<int>(Base);
+                }
+                auto Parsed = Parse(Args[0].AsString(), Radix);
+                if (Result) {
+                    Result->Set(Parsed.value_or(Default));
+                    return Value::Bool(Parsed.has_value());
+                }
+                return Parsed ? *Parsed : Value::Error("invalid or out-of-range input");
+            });
+        }
+    }
+
     Value Builtin(const std::string& Name) {
         auto& Slot = Builtins[Name];
         if (Slot.GetType() == ValueType::Null) {
@@ -165,18 +143,32 @@ private:
             }
             Slot = Make(Name, Kind, {}, 0, nullptr);
             auto& D = Descriptor(Slot);
+            D.StaticType = D.Name; // Builtin slots are keyed by the runtime name.
             if (Name == "number") {
-                D.Method("Parse", 1, ParseDecimal);
-                D.Method("ParseInt", 1, 2, [](ReflectionArgs A) { return ParseInteger(A, false); });
+                AddParser(D, "Parse", Value::Number(0), false,
+                          [](std::string_view Text, int) { return TextConversions::ParseDecimal(Text); });
+                AddParser(D, "ParseInt", Value::Number(0), true,
+                          [](std::string_view Text, int Radix) { return TextConversions::ParseInteger(Text, false, Radix); });
             } else if (Name == "byte") {
-                D.Method("Parse", 1, 2, [](ReflectionArgs A) { return ParseInteger(A, true); });
+                AddParser(D, "Parse", Value::Byte(0), true,
+                          [](std::string_view Text, int Radix) { return TextConversions::ParseInteger(Text, true, Radix); });
             } else if (Name == "bool") {
-                D.Method("Parse", 1, [](ReflectionArgs A) {
-                    if (A[0].GetType() == ValueType::String) {
-                        if (A[0].AsString() == "true") return Value::Bool(true);
-                        if (A[0].AsString() == "false") return Value::Bool(false);
-                    }
-                    return Value::Error("expected true or false");
+                AddParser(D, "Parse", Value::Bool(false), false,
+                          [](std::string_view Text, int) { return TextConversions::ParseBool(Text); });
+            } else if (Name == "string") {
+                D.Method("Join", 2, [](ReflectionArgs A) { return TextConversions::Join(A[0], A[1]); });
+                D.Method("IsEmpty", 1, [](ReflectionArgs A) {
+                    if (A[0].GetType() != ValueType::String) return Value::Error("expected string");
+                    return Value::Bool(A[0].AsString().empty());
+                });
+                D.Method("FromCodePoint", 1, [](ReflectionArgs A) {
+                    if (!A[0].IsNumeric()) return Value::Error("expected Unicode code point");
+                    double N = A[0].AsNumber();
+                    if (N != std::trunc(N) || !(N >= 0 && N <= 0x10ffff) || (N >= 0xd800 && N <= 0xdfff))
+                        return Value::Error("invalid Unicode scalar value");
+                    std::string Text;
+                    AppendUtf8(Text, static_cast<std::uint32_t>(N));
+                    return Value::String(std::move(Text));
                 });
             }
         }
@@ -240,9 +232,8 @@ private:
         if (Name.starts_with("(")) {
             return Builtin("Function");
         }
-        for (auto B : {"null", "bool", "number", "byte", "string", "Array", "ByteBuffer", "Error", "Function",
-                       "ScriptObject", "NativeObject"}) {
-            if (B == Name) {
+        for (auto B : ReflectionTypes::Builtins) {
+            if (B.Name == Name) {
                 return Builtin(Name);
             }
         }
@@ -386,7 +377,7 @@ private:
             if (T.Kind != "class") {
                 return Value::Error("expected constructible script class");
             }
-            return Value::FromScript(Machine.CreateInstance(T.Owner, T.Index));
+            return ConstructClass(Machine, T.Owner, T.Index, {});
         });
         for (std::string Category : {"Fields", "Methods", "StaticMethods", "EnumEntries"}) {
             T.Method("Get" + Category, 0, [this, &T, Category](ReflectionArgs) {
@@ -430,13 +421,13 @@ private:
 
     Value Field(TypeDescriptor& T, const std::string& Name, const std::string& Type,
                 const NativeValueType* Native) {
-        auto F = std::make_shared<ReflectionRecord>(*GetNativeObjectType());
+        auto F = std::make_shared<ReflectionRecord>(*GetNativeObjectType(), "reflection:Field");
         F->Members = {{"Name", Value::String(Name)}, {"TypeName", Value::String(Type)}};
         F->Properties["Type"] = [this, &T, Type, Native] {
             if (Native && Native->Class) {
-                if (auto* C = dynamic_cast<NativeClassBase*>(Machine.FindNativeObjectType(*Native->Class))) {
-                    return NativeType(C);
-                }
+                auto* Type = Machine.FindNativeObjectType(*Native->Class);
+                if (auto* C = dynamic_cast<NativeClassBase*>(Type)) return NativeType(C);
+                if (auto* E = dynamic_cast<NativeEnumType*>(Type)) return ScriptType(E->Owner, 0, true);
             }
             return Resolve(T.Owner, Type);
         };
@@ -447,7 +438,7 @@ private:
                     return Value::Error("invalid field receiver");
                 }
                 auto Key = Value::String(Name);
-                if (Write && !(Native ? Native->Accepts(A[1]) : T.Owner->Accepts(Type, A[1]))) {
+                if (Write && !(Native ? Native->Accepts(A[1], Machine) : T.Owner->Accepts(Type, A[1]))) {
                     return Value::Error("expected " + Type);
                 }
                 if (Native) {
@@ -463,7 +454,7 @@ private:
 
     Value MethodInfo(TypeDescriptor& T, const std::string& Name, bool Static, std::vector<std::string> Params,
                      const std::string& Result, unsigned Index) {
-        auto M = std::make_shared<ReflectionRecord>(*GetNativeObjectType());
+        auto M = std::make_shared<ReflectionRecord>(*GetNativeObjectType(), "reflection:Method");
         M->Members = {{"Name", Value::String(Name)},
                       {"ReturnTypeName", Value::String(Result)},
                       {"IsStatic", Value::Bool(Static)},
@@ -517,7 +508,7 @@ private:
         if (Category == "EnumEntries") {
             if (T.Kind == "enum") {
                 for (const auto& E : T.Owner->Enums[T.Index].Entries) {
-                    auto Info = std::make_shared<ReflectionRecord>(*GetNativeObjectType());
+                    auto Info = std::make_shared<ReflectionRecord>(*GetNativeObjectType(), "reflection:EnumEntry");
                     Info->Members = {{"Name", Value::String(E.Name)}, {"Value", Value::Number(E.Value)}};
                     Entries.emplace_back(E.Name, Value::FromObject(Info));
                 }

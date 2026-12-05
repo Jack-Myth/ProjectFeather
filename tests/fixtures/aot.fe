@@ -8,6 +8,36 @@ def Loop() {
 def Fib(n) { if (n < 2) { return n; } return Fib(n - 1) + Fib(n - 2); }
 def Add(a, b) { return a + b; }
 def Twice(n) { return n * 2; }
+def BitAndLeaf(a,b) { return a & b; }
+def BitOrLeaf(a,b) { return a | b; }
+def BitXorLeaf(a,b) { return a ^ b; }
+def ShiftLeftLeaf(a,b) { return a << b; }
+def ShiftRightLeaf(a,b) { return a >> b; }
+def ModLeaf(a,b) { return a % b; }
+def ForBits(a,mask) {
+    var sum = 0;
+    for (var i = 0; i < 16; i += 1) {
+        var v = (((a[i] as number) ^ i) | mask) as number;
+        sum = sum + (((v << 2) >> 1) & 127) % 13;
+    }
+    return sum;
+}
+def ForAssign(a) {
+    var sum = 0;
+    for (var i = 0; i < 16; i = i + 1) { sum = sum + (a[i] as number); }
+    return sum;
+}
+def ForBound(a,n) {
+    var sum = 0;
+    for (var i = 0; i < n; i += 1) { sum = sum + (a[i] as number); }
+    return sum;
+}
+def WhileCompound(a) {
+    var sum = 0;
+    var i = 0;
+    while (i < 16) { sum = sum + (a[i] as number); i += 1; }
+    return sum;
+}
 def Triple(n) { return n * 3; }
 def Apply(n) { return Twice(n); }
 def Divide(a, b) { return a / b; }

@@ -69,6 +69,9 @@ def main() {
     collections.Sort(party, ByHp);
     Check(party[0] == pet && party[1] == boss && party[2] == tied, "stable sort");
     Check(collections.BinarySearch(party, pet, ByHp) == 0, "custom binary search");
+    var direction = -1;
+    collections.Sort(party, @[direction](a: Enemy, b: Enemy) { return direction * ByHp(a, b); });
+    Check(party[0] == boss && party[2] == pet, "capturing native comparator");
     caught = false;
     try { collections.Sort(a, FailLater); } catch (err) { caught = err.message == "comparison failed"; }
     Check(caught && a[0] == 9 && a[1] == 1 && a[2] == -2, "sort rollback and error identity");

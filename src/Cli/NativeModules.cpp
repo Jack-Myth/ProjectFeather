@@ -1,7 +1,4 @@
 #include <Feather/Config.h>
-#ifdef FEATHER_ENABLE_FFI
-#include <Feather/Ffi.h>
-#endif
 #include "NativeModules.h"
 #include "Support.h"
 
@@ -78,7 +75,6 @@ std::filesystem::path NativeModules::LibraryPath(const std::filesystem::path& Di
 }
 
 std::optional<std::string> NativeModules::Export(std::string_view Name, const std::filesystem::path& Library) {
-    if (Name == "ffi") return {};
     auto Handle = OpenLibrary(std::filesystem::canonical(Library));
     try {
         auto Register = FindEntry<NativeExportEntry>(Handle.get(), NativeExportEntryName);
@@ -99,13 +95,6 @@ std::optional<Value> NativeModules::Resolve(
     Vm& Machine, std::string_view Name, const std::vector<std::filesystem::path>& Paths,
     NativeModuleHost* Host) {
     if (auto Found = ByName.find(std::string(Name)); Found != ByName.end()) return Found->second;
-    if (Name == "ffi") {
-#ifdef FEATHER_ENABLE_FFI
-        return ByName.emplace("ffi", Foreign::Utilities(Machine)).first->second;
-#else
-        return Value::Error("FFI is disabled in this build");
-#endif
-    }
     for (const auto& Directory : Paths) {
         auto Candidate = LibraryPath(Directory, Name);
         if (!std::filesystem::is_regular_file(Candidate)) continue;

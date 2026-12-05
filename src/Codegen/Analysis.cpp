@@ -163,6 +163,7 @@ ReplayKind SimpleReplay(const FunctionPrototype& Body, const Module& Owner) {
             break;
         case Op::CheckType: case Op::GetField: case Op::GetIndex: case Op::GetIndexOffset: case Op::Clear:
         case Op::Move: case Op::LoadBool: case Op::LoadNull:
+        case Op::Mod: case Op::BitAnd: case Op::BitOr: case Op::BitXor: case Op::ShiftLeft: case Op::ShiftRight:
         case Op::Add: case Op::Sub: case Op::Mul: case Op::Div: case Op::Negate:
         case Op::AddConst: case Op::SubConst: case Op::MulConst:
         case Op::Less: case Op::LessEqual: case Op::Equal: case Op::NotEqual: break;
@@ -174,7 +175,7 @@ ReplayKind SimpleReplay(const FunctionPrototype& Body, const Module& Owner) {
 }
 
 ReplayPlan ClassifyReplay(const FunctionPrototype& Body, const Module& Owner) {
-    if (Body.Code.empty() || Body.Code.size() > 128 || Body.MaxRegisters > LeafRegisterLimit ||
+    if (Body.CaptureCount || Body.Code.empty() || Body.Code.size() > 128 || Body.MaxRegisters > LeafRegisterLimit ||
         !Body.Handlers.empty()) return {};
 #ifdef FEATHER_TYPE_CONTRACTS
     if (NeedsParameterCheck(Body) || PrimitiveTypeMask(Body.ReturnType) != UINT8_MAX) return {};
@@ -404,6 +405,9 @@ void FindGuardFacts(Analysis& Info, const FunctionPrototype& Body, const Module&
         case Op::CheckType:
             if (Owner.Constants[I.Bx].Text == "number") Facts[I.A].Number = Pc;
             break;
+        case Op::Mod: case Op::BitAnd: case Op::BitOr: case Op::BitXor: case Op::ShiftLeft: case Op::ShiftRight:
+            NumericResult = true;
+            break;
         case Op::LoadNull: case Op::LoadBool: case Op::GetGlobal:
         case Op::SetGlobal: case Op::Equal: case Op::NotEqual:
             break;
@@ -444,6 +448,7 @@ bool Writes(const Instruction& I, unsigned N) {
 bool LoopOpcode(Op Code) {
     if (RegionOpcode(Code)) return true;
     switch (Code) {
+    case Op::Mod: case Op::BitAnd: case Op::BitOr: case Op::BitXor: case Op::ShiftLeft: case Op::ShiftRight:
     case Op::LoadConst: case Op::LoadBool: case Op::LoadNull: case Op::Clear:
     case Op::GetField: case Op::SetField: case Op::GetIndex: case Op::GetIndexOffset: case Op::SetIndex:
     case Op::GetGlobal: case Op::ResolveMethod: case Op::CallGlobal: case Op::Call: case Op::CallMethod:
@@ -658,6 +663,8 @@ Analysis::Analysis(const FunctionPrototype& Function, const Module& Owner, unsig
         Operand(D.A, I.A);
         Operand(D.B, I.BC.B);
         Operand(D.C, I.BC.C);
+        if (I.Code == Op::MakeClosure)
+            Window(I.BC.C, I.BC.C + Owner.Constants[I.BC.B].Function->CaptureCount);
         if (I.Code == Op::Clear) Window(I.A, I.BC.B + 1u);
         if (D.A == Role::Window || D.B == Role::Window) {
             const uint32_t Base = D.A == Role::Window ? I.A : I.BC.B;

@@ -1,6 +1,6 @@
 # 模块与标准库
 
-[导入与模块搜索路径](#导入) · [delegate](#delegate) · [文件模块](#文件模块) · [Native 动态库](#native-动态库) · [stdio](#stdio) · [json](#json) · [os](#os) · [process](#process) · [time](#time) · [text](#text) · [network](#network) · [audio](#audio) · [window](#window) · [render2d](#render2d)
+[导入与模块搜索路径](#导入) · [delegate](#delegate) · [文件模块](#文件模块) · [Native 动态库](#native-动态库) · [stdio](#stdio) · [json](#json) · [os](#os) · [process](#process) · [time](#time) · [text](#text) · [network](#network) · [audio](#audio) · [window](#window) · [render](#render)
 
 ## 导入
 
@@ -145,7 +145,7 @@ extern "C" const NativeModuleDescriptor* FeatherNativeModuleV2();
 
 Native 模块和宿主链接同一配置的 libfeather，并使用匹配的工具链、C++ 运行时和安装头文件。动态链接时，两者共用同一个运行时库。`extern "C"` 只固定导出符号名。入口样例见 [StdIoModule.cpp](modules/stdio/StdIoModule.cpp)，模块构建定义见 [modules/meson.build](modules/meson.build)。
 
-Windows 构建与发行包把 SDL3 动态库放在 `modules/`，供同目录的 `audio.felib.dll`、`window.felib.dll` 和 `render2d.felib.dll` 共用。
+Windows 构建与发行包把 SDL3 动态库放在 `modules/`，供同目录的 `audio.felib.dll` 和 `window.felib.dll` 共用。
 
 各 Native 模块的实现和私有头文件放在 `modules/<模块名>/`。宿主通过通用加载接口传入服务，`stdio` 的流实现位于 `modules/stdio/StdIo.h`。固定长度的缓冲区属于运行时，模块通过 `<Feather/ByteBuffer.h>` 使用它。网络收发、字节码和 VM 间消息都可以独立于 `stdio` 使用缓冲区。
 
@@ -204,7 +204,7 @@ Meson 调用 `feather export-native <模块名> <动态库> <输出.fdecl>` 生�
 
 目标 VM 在当前调用返回后按队列顺序派发消息。缺少函数所在的脚本模块时，CLI 会尝试加载并初始化，且会核对程序版本。执行函数使用目标 VM 的模块全局变量。入口线程可在主循环中调用 `threads.Pump(maxMessages)` 处理消息，`main` 返回后继续排空队列，CLI 在队列和执行中的消息都完成后退出。worker 初始化失败时关闭该 worker，未被 `Join` 取走的执行错误会在 CLI 退出前报告。
 
-worker 启动时继承创建线程的模块搜索路径，并可导入 `audio` 和 `render2d`。开窗、播放和事件轮询等操作遵循实际平台与 SDL 后端的线程要求。
+worker 启动时继承创建线程的模块搜索路径，并可导入 `audio` 和 `window`。开窗、播放和事件轮询等操作遵循实际平台与 SDL 后端的线程要求。
 
 ### VM 间消息参数
 
@@ -226,22 +226,25 @@ worker 启动时继承创建线程的模块搜索路径，并可导入 `audio` �
 |---|---|
 | `stdio.Console.Print(value)` | 写入一个基础值并刷新输出流；成功返回 `null`。 |
 | `stdio.Console.PrintLine(value)` | 同上，随后写入 `\n`；成功返回 `null`。 |
-| `stdio.Console.InputLine()` | 读取一行，去掉行尾换行；EOF 返回 `null`，正常行返回 UTF-8 `string`。 |
+| `stdio.Console.InputLine()` | 读取一行，去掉行尾换行；返回 UTF-8 `string`，EOF 抛出 `Error("end of input")`。 |
 
 输出支持 `null`、bool、number、byte 和 string。对象、错误参数个数、输出失败或无效 UTF-8 输入返回 Error 值。number 使用经典 locale 的十进制表示；此显示格式只用于人类阅读，不承诺与 Feather 字面量或文件格式相同。`InputLine` 不打印提示；可先调用 `Print`。
 
 ### IO
 
-所有文件以二进制模式打开；路径为 UTF-8 字符串，按进程当前工作目录解析相对路径。首版不设路径沙箱，宿主可选择不安装 `IO`。每个文件句柄属于创建它的 `StdIoLibrary` 实例，不能传给另一个库实例的 `IO` 方法。句柄析构时关闭底层文件；显式关闭后再次使用返回 Error。IO 故障、错误参数或模式不允许的操作均返回 Error 值。
+所有文件以二进制模式打开；路径为 UTF-8 字符串，按进程当前工作目录解析相对路径。首版不设路径沙箱，宿主可选择不安装 `IO`。句柄析构时关闭底层文件；显式关闭后再次使用返回 Error。IO 故障、错误参数或模式不允许的操作均返回 Error 值。
 
 | 调用 | 返回及行为 |
 |---|---|
-| `stdio.IO.OpenFile(path, mode)` | 返回文件句柄；模式为 `r`、`w`、`a`、`r+`、`w+`、`a+`。`w` 截断，`a` 追加，`+` 同时允许读写。 |
-| `stdio.IO.CloseFile(handle)` | 关闭成功返回 `true`。 |
-| `stdio.IO.Seek(handle, offset, origin)` | `origin` 为 `start`、`current`、`end`；返回移动后的字节位置。 |
-| `stdio.IO.Tell(handle)` | 返回当前字节位置。 |
-| `stdio.IO.Read(handle, count)` | 最多读取 `count` 字节，返回 `ByteBuffer`；EOF 返回空缓冲区。单次 `count` 不超过 16 MiB。 |
-| `stdio.IO.Write(handle, data)` | `data` 是 byte（一个原始字节）、string（UTF-8 字节）或 `ByteBuffer`；完整写入时返回写入字节数。 |
+| `stdio.IO.FileHandle.Open(path, mode)` 或 `stdio.IO.OpenFile(path, mode)` | 返回文件句柄；模式为 `r`、`w`、`a`、`r+`、`w+`、`a+`。`w` 截断，`a` 追加，`+` 同时允许读写。 |
+| `f.Close()` | 关闭成功返回 `true`。 |
+| `f.Seek(offset, origin)` | `origin` 为 `start`、`current`、`end`；返回移动后的字节位置。 |
+| `f.Tell()` | 返回当前字节位置。 |
+| `f.Read(count)` | 最多读取 `count` 字节，返回 `ByteBuffer`；EOF 返回空缓冲区。单次 `count` 不超过 16 MiB。 |
+| `f.WriteText(text)`、`f.WriteBytes(buffer)`、`f.WriteByte(value)` | 分别写入 UTF-8 字符串、ByteBuffer 或单个 byte，返回写入的字节数。 |
+| `f.IsOpen()`、`f.Flush()` | 查询打开状态，或刷新可写文件。刷新成功返回 true。 |
+| `f.IsEof()` | 查看可读句柄的下一字节，保留文件位置。 |
+| `f.ReadLine(): string` | 去除行尾 CRLF 或 LF，保留无换行符的最后一行。EOF 抛出 `Error("end of file")`。 |
 
 `offset`、`count` 和位置是整数，精确表示范围为双精度数值的 ±(2^53−1)；`count` 非负。读写共享一个文件位置；同一个 `+` 句柄在读写方向之间切换时，先调用 `Seek`。`Read` 不将任意二进制数据误作 UTF-8 字符串，也不会在 EOF 自动关闭句柄。
 
@@ -258,7 +261,7 @@ worker 启动时继承创建线程的模块搜索路径，并可导入 `audio` �
 
 用 `StdIoLibrary(Vm&, input, output)` 构造时，模块、Console/IO 命名空间、方法及资源对象均绑定到当前 VM；类型注册管理对象身份与生命周期。ByteBuffer 是固定长度可写的二进制数据，文件句柄应显式关闭。
 
-byte 控制台输出为十进制 0～255，不作为字符打印。IO 的整数参数接受 byte 或符合原范围要求的 number；`IO.Write(handle, byte(255))` 恰写一个 0xFF 字节。`Get` 同时支持 byte/number 索引。
+byte 控制台输出为十进制 0～255，不作为字符打印。IO 的整数参数接受 byte 或符合原范围要求的 number；`f.WriteByte(byte(255))` 恰写一个 0xFF 字节。`Get` 同时支持 byte/number 索引。
 
 路径参数使用 UTF-8，不允许空路径或内嵌 NUL。以下方法位于 `stdio.IO`，系统调用失败会产生 Error。
 
@@ -266,9 +269,8 @@ byte 控制台输出为十进制 0～255，不作为字符打印。IO 的整数�
 |---|---|
 | `ReadAllBytes(path)` / `ReadAllText(path)` | 读取整个文件，分别返回 ByteBuffer、经验证的 UTF-8 string。保留原始换行、BOM 和 NUL。 |
 | `WriteAllBytes(path, buffer)` / `WriteAllText(path, text)` | 创建或截断文件，写入全部内容，关闭成功后返回 true。 |
-| `Flush(handle)` / `ReadLine(handle)` | Flush 刷新可写句柄并返回 true。ReadLine 从可读句柄读取 UTF-8 文本，去掉 LF 或 CRLF，保留末尾无换行的一行。空行返回空串，EOF 返回 null。 |
-| `Exists(path)` / `Stat(path)` | Exists 检查目录项（含悬空符号链接）。Stat 对缺失路径产生 Error，否则返回含 Exists、IsFile、IsDirectory、IsSymlink、Size、ModifiedTime 的对象。文件大小以字节计，其他类型为 0。类型、大小和 Unix 修改时间（秒）取自链接目标，悬空链接的时间为 null。 |
-| `ListDir(path)` / `TempDir()` | 分别返回直接子项的 UTF-8 名称数组（顺序未指定）和系统临时目录的 UTF-8 路径。 |
+| `Exists(path)` / `Stat(path)` | Exists 检查目录项（含悬空符号链接）。Stat 对缺失路径产生 Error，否则返回只读的 `stdio.IO.FileStat`。`Exists`、`IsFile`、`IsDirectory`、`IsSymlink` 为 bool，`Size` 为 number，`ModifiedTime` 为 Unix 秒数或 null。文件大小以字节计，其他类型为 0。类型、大小和 Unix 修改时间（秒）取自链接目标，悬空链接的时间为 null。 |
+| `ListDir(path): Array<string>` / `TempDir()` | 分别返回直接子项的 UTF-8 名称数组（顺序未指定）和系统临时目录的 UTF-8 路径。 |
 | `CreateDirectories(path)` | 递归创建目录，目标目录已存在时也返回 true。 |
 | `CopyFile(source, destination, overwrite = false)` | 复制文件，默认在目标已存在时产生 Error。成功返回 true。 |
 | `Rename(source, destination)` | 在同一文件系统内重命名，可替换已有普通文件。成功返回 true。 |
@@ -300,8 +302,9 @@ byte 控制台输出为十进制 0～255，不作为字符打印。IO 的整数�
 
 | 调用 | 语义 |
 |---|---|
-| `Args()` | 返回当前 VM 启动参数的字符串数组副本，不含程序名和脚本路径。 |
-| `GetEnv(name)` | 返回进程环境变量的 UTF-8 值，缺失返回 null，空值返回空字符串。 |
+| `Args(): Array<string>` | 返回当前 VM 启动参数的字符串数组副本，不含程序名和脚本路径。 |
+| `GetEnv(name: string): string` | 返回进程环境变量的 UTF-8 值；缺失或值为空时返回空字符串。 |
+| `HasEnv(name: string): bool` | 变量存在时返回 true，包括值为空字符串的情况。 |
 | `SetEnv(name, value)` / `UnsetEnv(name)` | 设置或删除进程环境变量，成功返回 true。变量名必须非空且不含等号。 |
 | `Cwd()` / `SetCwd(path)` | 读取或更改进程当前目录，设置成功返回 true。 |
 | `Platform()` / `Arch()` | 平台标识包括 `windows`、`linux`、`macos`。架构标识包括 `x64`、`arm64`、`x86`、`arm`。 |
@@ -311,9 +314,9 @@ byte 控制台输出为十进制 0～255，不作为字符打印。IO 的整数�
 
 ## process
 
-`process.Run(executable, args = null, options = null)` 同步执行命令名或可执行文件路径。参数以字符串数组逐项传递，空格和引号属于参数内容。Windows 使用 CreateProcessW，POSIX 使用 fork/execvp。标准输入为 EOF。
+`process.Run(executable: string, args: Array<string> = null, options = null): process.ProcessResult` 同步执行命令名或可执行文件路径。参数以字符串数组逐项传递，空格和引号属于参数内容。Windows 使用 CreateProcessW，POSIX 使用 fork/execvp。标准输入为 EOF。
 
-`options.Cwd` 指定子进程工作目录。`options.Env` 是字符串键值对象，在继承的进程环境上追加或覆盖变量。执行完成后返回含 `ExitCode`、`Stdout`、`Stderr` 的对象。两个输出流并发读取，分别保留原始 UTF-8 文本。子进程的非零退出码保留在结果中。启动失败、参数类型错误或输出包含非法 UTF-8 时产生 Error。POSIX 信号终止记作 128 加信号编号。
+`options.Cwd` 指定子进程工作目录。`options.Env` 是字符串键值对象，在继承的进程环境上追加或覆盖变量。执行完成后返回只读的 `process.ProcessResult`，其中 `ExitCode` 为 number，`Stdout` 和 `Stderr` 为 string。两个输出流并发读取，分别保留原始 UTF-8 文本。子进程的非零退出码保留在结果中。启动失败、参数类型错误或输出包含非法 UTF-8 时产生 Error。POSIX 信号终止记作 128 加信号编号。
 
 ## math
 
@@ -378,14 +381,14 @@ GUID 下唯一。
 | `clock.Reset()` | 把 Clock 基准重置到当前单调时间，返回 `null`。 |
 
 `Sleep` 和 `SleepUntil` 会派发已注册的 VM idle 服务（如 network 接收回调），不创建线程，也不自动处理窗口事件。需要在等待期间响应窗口
-事件时应使用 `render2d.WaitEvent`；帧率、固定时间步、最大 delta、FPS 统计和任务调度
+事件时应使用 `Window.WaitEvent`；帧率、固定时间步、最大 delta、FPS 统计和任务调度
 均由脚本框架实现。
 
 ### 日历与 ISO 8601
 
 | 签名 | 结果与边界 |
 |---|---|
-| `ToUtc(unixSeconds)`、`ToLocal(unixSeconds)` | 返回日历对象，Unix 秒可以为负。日期与格式化操作先舍入到最近毫秒，正好半毫秒时取较晚时刻。 |
+| `ToUtc(unixSeconds)`、`ToLocal(unixSeconds)` | 返回只读的 `time.DateTime`，各日历字段均为 number。Unix 秒可以为负。日期与格式化操作先舍入到最近毫秒，正好半毫秒时取较晚时刻。 |
 | `FromUtc(year,month,day,hour=0,minute=0,second=0,millisecond=0)`、`FromLocal(year,month,day,hour=0,minute=0,second=0,millisecond=0)` | 返回带小数的 Unix 秒。参数须为整数，按公历严格校验。夏令时跳过的本地时间报 Error，回拨时重复的时间取较早时刻。 |
 | `LocalOffsetSeconds(unixSeconds = null)` | 返回当地墙钟相对 UTC 的有符号秒数，含该时刻的夏令时。null 或省略时使用宿主当前 Unix 时间。 |
 | `FormatIso8601(unixSeconds, utc = true)` | 输出 `YYYY-MM-DDTHH:mm:ss`，非零毫秒追加 `.mmm`。UTC 追加 Z，本地追加 ±HH:MM。历史偏移含零散秒且无法用整分钟表示时返回 Error。 |
@@ -400,7 +403,6 @@ GUID 下唯一。
 | `text.Format(template, ...values)` | 返回 string。`{}` 依次取值，`{0}` 等显式索引不推进顺序位置，`{{` 和 `}}` 产生字面花括号。支持 null、bool、byte、number、string。非法占位符或缺少参数产生 Error。 |
 | `text.FormatNumber(value, precision = -1)` | 默认输出可往返的最短表示。0..100 指定小数位数，使用小数点且与区域设置无关。 |
 | `text.FormatInt(value, radix = 10)` | 将 ±(2^53−1) 范围内的整数转为 2..36 进制的小写字符串，保留负号，无进制前缀。 |
-| `text.Join(items, separator)` | 按顺序拼接字符串数组，空数组返回空串。非字符串元素产生 Error。 |
 
 `import text;` 提供按 Unicode 码点处理 UTF-8 字符串的接口。
 
@@ -424,15 +426,15 @@ GUID 下唯一。
 | Accept(listener) | 返回新的已连接 TCP socket；无连接返回 null。 |
 | Connect(socket, address, port) | 启动 TCP 连接；true 完成、false 仍在连接，失败返回 Error 并关闭 socket。 |
 | FinishConnect(socket) | 非阻塞查询连接结果；true 完成、false 仍待定、Error 失败并关闭。 |
-| Poll(socket, read, write, timeoutMs = 0) | 至少选择一个方向，等待 0～60000 整数毫秒；返回 Readable/Writable/TimedOut。就绪也可能意味着 EOF/错误，需执行操作确认。不会派发接收回调。 |
-| Send(socket, data, offset = 0, count = 剩余长度) | TCP 发送，返回实际发送字节数；null 表示 would-block。必须按返回数量推进偏移，不能假定一次发完。空数据返回 0。 |
-| Receive(socket, maxBytes = 65536) | TCP 读取最多指定正数字节，返回 ByteBuffer；null 为 would-block，false 为 EOF。TCP 是字节流，返回值不代表完整应用消息。 |
-| SendTo(socket, data, address, port) | UDP 发送一个数据报；返回字节数或 null（would-block），空数据报成功返回 0。 |
-| ReceiveFrom(socket, maxBytes = 65507) | 返回 {Data: ByteBuffer, Address: 数值IP, Port: 来源端口}；null 表示 would-block。maxBytes 可以为 0，以接收空数据报。 |
+| Poll(socket, read, write, timeoutMs = 0) | 至少选择一个方向，等待 0～60000 整数毫秒；返回只读的 `network.PollResult`，其 Readable、Writable、TimedOut 为 bool。就绪也可能意味着 EOF/错误，需执行操作确认。不会派发接收回调。 |
+| Send(socket, data, offset = 0, count = 剩余长度) | TCP 发送，返回实际发送字节数；-1 表示 would-block。必须按返回数量推进偏移，不能假定一次发完。空数据返回 0。 |
+| Receive(socket, maxBytes = 65536) | TCP 读取最多指定正数字节，返回 ByteBuffer；null 为 would-block，空 ByteBuffer 为 EOF。TCP 是字节流，返回值不代表完整应用消息。 |
+| SendTo(socket, data, address, port) | UDP 发送一个数据报；返回字节数或 -1（would-block），空数据报成功返回 0。 |
+| ReceiveFrom(socket, maxBytes = 65507) | 返回只读的 `network.Datagram`，含 Data: ByteBuffer、Address: string 和 Port: number；null 表示 would-block。maxBytes 可以为 0，以接收空数据报。 |
 | OnReceive(socket, callback) | 注册接收回调，callback(event)；null 注销。TCP 必须已连接且未读到 EOF，UDP 必须先 Bind。 |
 | ShutdownWrite(socket) | TCP 半关闭发送方向，保留接收，重复调用安全。 |
 | Close(socket) | 关闭并注销接收回调，重复调用安全。 |
-| LocalAddress(socket) / PeerAddress(socket) | 返回 {Address, Port}；PeerAddress 仅限已连接 TCP。 |
+| LocalAddress(socket) / PeerAddress(socket) | 返回只读的 `network.Endpoint`，含 Address: string 和 Port: number；PeerAddress 仅限已连接 TCP。 |
 | Resolve(host, family = "ipv4") | 显式同步系统地址解析，返回该地址族的首个数值 IP。可能阻塞，不在游戏关键循环内调用。 |
 | Buffer(...parts) | 拼接 byte、string 或 ByteBuffer，得到固定长度的 ByteBuffer；无参数得到空缓冲区。 |
 
@@ -517,37 +519,41 @@ def main() {
 | Window 实例方法 | 行为 |
 |---|---|
 | `IsOpen() -> bool`、`Close() -> void` | 关闭释放窗口，可重复关闭。 |
-| `GetMetrics() -> dynamic` | 返回 `WindowWidth`、`WindowHeight`、`PixelWidth`、`PixelHeight`、`PixelDensity`、`DisplayScale`、`Minimized`。关闭后尺寸和缩放为零。 |
+| `GetMetrics() -> window.WindowMetrics` | 返回只读快照，`Minimized` 为 bool，其余字段为 number：`WindowWidth`、`WindowHeight`、`PixelWidth`、`PixelHeight`、`PixelDensity`、`DisplayScale`、`Minimized`。关闭后尺寸和缩放为零。 |
 | `SetTitle(title)`、`SetSize(width, height)`、`SetFullscreen(enabled)`、`SetResizable(enabled)` | 更新标题、逻辑尺寸、全屏和可调整大小状态。窗口系统可能异步应用调整，可在 Resize 后重读指标。 |
-| `PollEvent()`、`WaitEvent(timeoutMs = -1)` | 返回此窗口的下一个事件对象。队列为空时 Poll 返回 null。Wait 接受整数毫秒，-1 无限等待，0 轮询，超时返回 null。 |
+| `PollEvent() -> window.WindowEvent`、`WaitEvent(timeoutMs: number = -1) -> window.WindowEvent` | 返回此窗口的下一个事件对象。队列为空时 Poll 返回 null。Wait 接受整数毫秒，-1 无限等待，0 轮询，超时返回 null。 |
 | `CaptureMouse(captured)`、`SetCursorVisible(visible)` | 捕获鼠标到 SDL 当前具有鼠标焦点的窗口，或更改 SDL 光标可见性。参数为 bool。 |
 | `StartTextInput()`、`StopTextInput()` | 启停此窗口的文本输入。 |
 | `GetClipboardText() -> string`、`SetClipboardText(text)` | 读取或写入系统剪贴板的 UTF-8 文本。 |
 
 设置方法均返回 void。窗口操作和事件泵应在视频主线程执行。关闭后仅可查询指标、查询打开状态或重复关闭。
 
+所有事件都继承或直接使用 `window.WindowEvent`。只读属性 `Type` 的类型为名义枚举 `window.WindowEvent.Kind`。例如，退出请求可用 `ev.Type == window.WindowEvent.Kind.Quit` 判断。覆盖全部成员的 `select (ev.Type)` 表达式可省略 default。
+
 | 事件的 `Type` | 附带字段与语义 |
 |---|---|
 | Quit | 系统请求退出时分发给所有窗口，单个窗口的关闭请求只发给该窗口。脚本决定何时 Close。 |
-| Resize | `Metrics` 为处理尺寸、像素密度、显示缩放或最小化状态变化时取得的指标。 |
-| KeyDown、KeyUp | `Key` 为 SDL 键名，`Repeat` 为重复标志。 |
-| TextInput | `Text` 为已提交的 UTF-8 文本。 |
+| Resize | `ResizeEvent.Metrics: WindowMetrics` 为处理尺寸、像素密度、显示缩放或最小化状态变化时取得的指标。 |
+| KeyDown、KeyUp | `KeyEvent.Key: string` 为 SDL 键名，`Repeat: bool` 为重复标志。 |
+| TextInput | `TextInputEvent.Text: string` 为已提交的 UTF-8 文本。 |
 | MouseMove | `X`、`Y` 为窗口逻辑坐标，`DeltaX`、`DeltaY` 为相对移动量。 |
 | MouseDown、MouseUp | `X`、`Y`、`Button`。按钮编号 1、2、3 分别为左、中、右键。 |
 | MouseWheel | `X`、`Y` 为鼠标位置，`DeltaX`、`DeltaY` 为滚轮量，正方向为右和上。 |
 | FocusGained、FocusLost | 键盘焦点进入或离开此窗口。 |
 
+鼠标事件均为 `window.MouseEvent`，五个字段均为 number。所有事件字段均为只读。检查 `ev is window.MouseEvent` 后，可用 `(ev as window.MouseEvent).X` 读取逻辑坐标。
+
 原生消费者使用 [WindowSurface.hpp](modules/WindowSurface.hpp)，从已加载的 `window.felib` 显式解析 `FeatherGetWindowSurfaceV1`，传入 Feather 值地址、快照地址和缓冲区大小。返回 1 表示查询成功。快照包含平台、借用的句柄、指标、打开状态及版本号。Win32/Cocoa 的 Window 为 HWND/NSWindow*，X11 为 Display* 与 XID，Wayland 为 wl_display* 与 wl_surface*。无原生表面的驱动返回 Unknown 和零句柄。应持有窗口对象并在视频线程使用句柄。关闭后句柄归零。相邻查询的版本不同表示表面状态发生变化。
 
 ## render
 
-`import render;` 导入底层渲染模块。Meson 根据原生注册信息生成 `render.fdecl`。路径参数使用 UTF-8。资源加载和解码可以在打开设备之前执行。以下属性均为只读。
+`window` 与 `render` 组成统一图形栈：前者管理窗口和输入，后者通过 `render.Device.Create(w, config)` 在该窗口绘制。内置文本绘制使用的 quad shader 源码和预编译头文件位于 `modules/render/`。Meson 根据原生注册信息生成 `render.fdecl`。路径参数使用 UTF-8。资源加载和解码可以在打开设备之前执行。以下属性均为只读。
 
 ### 设备与绘制
 
 | 类 | 工厂、方法与属性 |
 |---|---|
-| `Device` | `Create(win=null, config=null)`、`IsOpen()`、`Close()`、`GetBackend()`、`GetSize() → {Width, Height}`、`Resize(width, height)`。帧内依序调用 `BeginFrame()`、一组或多组 `BeginPass(target=null, clear=null)` / `EndPass()`、`EndFrame()`。 |
+| `Device` | `Create(win=null, config=null)`、`IsOpen()`、`Close()`、`GetBackend()`、`GetSize() → render.Size`（只读数值 Width、Height）、`Resize(width, height)`。帧内依序调用 `BeginFrame()`、一组或多组 `BeginPass(target=null, clear=null)` / `EndPass()`、`EndFrame()`。 |
 | `Device` 的 pass 方法 | `SetViewport(x,y,width,height)`、`SetViewTransform(view=null,projection=null)`、`SetScissor(x,y=null,width=null,height=null)`（传 null 清除）、`SetPipeline(pipeline)`、`SetVertexBuffer(vb,startVertex=0,vertexCount=-1)`、`SetIndexBuffer(ib,firstIndex=0,indexCount=-1)`、`SetTexture(stage,uniform,texture)`、`SetUniform(uniform,data)`、`Draw()`、`DrawText(font,text,x,y,size,color=null)`、`DrawInstanced(instanceCount,stride,instanceBytes)`。 |
 | `VertexLayout` | `Create(attributes)`，属性为 `Stride` 和 `AttributeCount`。每项指定 `Semantic`、`Type`、`Count`（1–4），可加 `Normalized`、`AsInt`。类型支持 Float、Uint8、Int16、Half。语义支持 Position、Normal、Tangent、Bitangent、Color0–3、Indices、Weight 和 TexCoord0–7。 |
 | `VertexBuffer` | `Create(device,layout,data,isDynamic=false)`、`Update(startVertex,data,srcOffset=0,byteLength=-1)`。传入 ByteBuffer，动态缓冲区也可传入字节长度。 |
@@ -578,11 +584,11 @@ def main() {
 | `Image.Clear(r,g=0,b=0,a=255)`、`SetPixel(x,y,r,g=0,b=0,a=255)`、`FlipY()` | 分别原地填色、写入像素和上下翻转，返回 void。分量为 0 到 255 的整数，按实际通道数写入。 |
 | `Image.GetPixel(x,y) → Array<number>` | 返回该像素的所有实际通道。像素和矩形操作严格检查边界，非法区间产生 Error。 |
 | `Font.Load(path,faceIndex=0)`、`Font.Decode(bytes,faceIndex=0)` | 返回 Font，持有自己的 TTF/OTF/TTC 字体数据。TTC 的 faceIndex 从零起算，单字体仅接受 0，索引越界或字体目录损坏产生 Error。stb_truetype 用于读取可信字体资产。 |
-| `Font.GetMetrics(size)` | 返回像素单位的 `{Ascent, Descent, LineGap, LineHeight}`。size 按 ascent 到 descent 的高度缩放；LineHeight = Ascent − Descent + LineGap。 |
+| `Font.GetMetrics(size)` | 返回只读的 `render.FontMetrics`，像素单位的数值字段为 `{Ascent, Descent, LineGap, LineHeight}`。size 按 ascent 到 descent 的高度缩放；LineHeight = Ascent − Descent + LineGap。 |
 | `Font.GetKerning(codepoint1,codepoint2,size) → number` | 两个 Unicode 标量值在指定字号下的字偶距调整量，单位为像素。 |
-| `Font.MeasureText(text,size)` | 返回 `{Width, Height, Baseline, LineHeight}`。Width 取最长行的 advance，含字偶距。LF 开启新行，空串占一行。Baseline 为首行 Ascent。 |
-| `Font.RasterizeGlyph(codepoint,size)` | 返回 `{Image, Width, Height, Advance, BearingX, BearingY}`。Image 是 R8 覆盖率。以屏幕 Y 向下为例，位图左上角为 (penX + BearingX, baselineY − BearingY)。空格返回 0×0 图像、空 ByteBuffer，并保留 Advance。 |
-| `Font.BakeAtlas(textOrCodepoints,size,atlasWidth=512,atlasHeight=512,padding=1,format="R8")` | 返回 `{Image, Width, Height, LineHeight, Ascent, Descent, Glyphs}`。接受 UTF-8 文本或 Unicode 标量值数组，保留首次出现顺序并去重，按行打包。R8 保存覆盖率，RGBA8 的 RGB 恒为 255，Alpha 等于 R8 的覆盖率。每项含 `Codepoint, X, Y, Width, Height, U0, V0, U1, V1, Advance, BearingX, BearingY`。XY 从左上起算，UV 为矩形边界除以图集尺寸。空格不占像素，空间不足产生 Error。 |
+| `Font.MeasureText(text,size)` | 返回只读的 `render.TextMetrics`，数值字段为 `{Width, Height, Baseline, LineHeight}`。Width 取最长行的 advance，含字偶距。LF 开启新行，空串占一行。Baseline 为首行 Ascent。 |
+| `Font.RasterizeGlyph(codepoint,size)` | 返回只读的 `render.RasterizedGlyph`，字段为 `{Image, Width, Height, Advance, BearingX, BearingY}`。Image 是 R8 覆盖率。以屏幕 Y 向下为例，位图左上角为 (penX + BearingX, baselineY − BearingY)。空格返回 0×0 图像、空 ByteBuffer，并保留 Advance。 |
+| `Font.BakeAtlas(textOrCodepoints,size,atlasWidth=512,atlasHeight=512,padding=1,format="R8")` | 返回只读的 `render.GlyphAtlas`，字段为 `{Image, Width, Height, LineHeight, Ascent, Descent, Glyphs}`。接受 UTF-8 文本或 Unicode 标量值数组，保留首次出现顺序并去重，按行打包。R8 保存覆盖率，RGBA8 的 RGB 恒为 255，Alpha 等于 R8 的覆盖率。Glyphs 为 `Array<render.AtlasGlyph>`，每项含 `Codepoint, X, Y, Width, Height, U0, V0, U1, V1, Advance, BearingX, BearingY`。XY 从左上起算，UV 为矩形边界除以图集尺寸。空格不占像素，空间不足产生 Error。 |
 
 ### CPU 网格
 
@@ -592,89 +598,12 @@ def main() {
 | `VertexCount`、`IndexCount`、`VertexStride`、`Is32BitIndex` | 步长固定 48 字节。顶点数最多 65536 时使用 uint16 索引，更多时使用 uint32。 |
 | `GetVertices() → ByteBuffer`、`GetIndices() → ByteBuffer` | 返回独立拷贝。顶点按 float32 交错打包，Position.xyz、Normal.xyz、TexCoord0.uv、Color0.rgba 分别从字节 0、12、24、32 开始。缺省 UV 为零，缺省颜色为白。 |
 | `GetLayoutAttributes()`、`CreateVertexLayout() → VertexLayout` | 前者返回可直接传给 VertexLayout.Create 的属性数组。后者一步创建相同布局。 |
-| `GetSubMeshes()` | 按输入顺序返回 `{Name, FirstIndex, IndexCount, MaterialIndex}` 数组。索引已重定位到共用顶点缓冲区。MaterialIndex 缺省为 -1。 |
-| `GetMaterials()` | 返回 `{Name, BaseColor, Metallic, Roughness, BaseColorTexture}` 数组。BaseColor 为线性 RGBA 四分量；BaseColorTexture 是 glTF textures 数组下标，缺省为 -1。 |
-| `GetBounds()` | 返回网格局部坐标的 `{Min:[x,y,z], Max:[x,y,z]}`。 |
+| `GetSubMeshes()` | 按输入顺序返回 `Array<render.SubMesh>`，元素的只读字段为 `{Name, FirstIndex, IndexCount, MaterialIndex}`。索引已重定位到共用顶点缓冲区。MaterialIndex 缺省为 -1。 |
+| `GetMaterials()` | 返回 `Array<render.MaterialInfo>`，元素的只读字段为 `{Name, BaseColor, Metallic, Roughness, BaseColorTexture}`。BaseColor 为 `Array<number>`，表示线性 RGBA 四分量；BaseColorTexture 是 glTF textures 数组下标，缺省为 -1。 |
+| `GetBounds()` | 返回只读的 `render.Bounds`；Min 和 Max 是包含局部坐标 x、y、z 的 `Array<number>`。 |
 
 OBJ 读取 v、vt、vn、f，支持正负索引、简单平面多边形三角化以及 o/g 分组。缺省法线按面计算。glTF 2.0 使用 Feather 的 JSON 解析器，接受 GLB BIN、base64 data URI 和相对路径 buffer。支持紧密或交错的 POSITION、NORMAL、TEXCOORD_0、COLOR_0，颜色支持归一化整数和浮点分量。三角形列表、条带和扇形均输出三角形列表，可使用显式索引或顶点顺序。每个 primitive 对应一个子网格；读取 mesh 局部几何和基础 PBR 参数。稀疏 accessor、压缩几何和点线拓扑超出此加载器的范围。
 
-
-## render2d
-
-### 边界
-
-`render2d` 是独立的可选 Native 模块，全部实现收在 `modules/render2d/`，不属于 VM core，也不向 Feather 的安装头文件暴露渲染接口。脚本通过 `import render2d;` 显式取得它。模块提供命令式的二维绘制能力，不保存场景树，也不理解背景、立绘、对话框或存档槽位。剧情框架在 Feather 中保存这些状态，并在每帧重新发出绘制命令。
-
-标准实现以 SDL3 管理窗口和事件，以 bgfx 提交图形命令。SDL 指针、bgfx handle、View、pipeline、framebuffer 及具体 Vulkan、Direct3D、Metal、OpenGL 对象均不进入脚本接口。
-
-默认启用 `build_modules`，在支持的平台使用 wrap 中固定版本的 SDL3/bgfx 生成 `render2d.felib`。关闭模块构建时会跳过图形依赖。内置 quad shader 的源码保存在 `modules/render2d/*.sc`，各后端字节码随仓库保存；正常构建不要求额外编译 shader 工具，也不把这些内置 shader 暴露给脚本。
-
-### 脚本接口
-
-模块导出以下只读函数：
-
-- `CreateRenderContext(config)`：创建并打开唯一的活动窗口。`config` 是 `object()`，支持 `Title`、`WindowWidth`、`WindowHeight`、`RenderWidth`、`RenderHeight`、`VSync`、`Resizable`。未提供的字段使用 1280x720、标题 `Feather`、VSync 与可调整大小窗口。尺寸必须是 1..16384 的整数。同一 VM 同时只能有一个打开的 context。
-- `Close(context)`：确定性关闭窗口和图形设备；重复关闭成功。NativeObject 析构只作为兜底。
-- `LoadTexture(context, path)`、`LoadFont(context, path)`：创建属于该 context 的资源。路径在创建时做词法规范化并保存为 UTF-8 路径标识；相对路径仍相对进程工作目录，绝对路径仍保持绝对。首版文件资源在首次使用时加载。
-- `BeginRender(context, r, g, b, a)`：开始一帧并清除画面，颜色分量为 0..1。
-- `DrawTexture(context, texture, x, y, width, height, r, g, b, a)`。
-- `DrawText(context, font, text, x, y, size, r, g, b, a)`。首版不承诺复杂文字塑形；具体字形缓存属于 backend。
-- `EndRender(context)`：提交并显示当前帧。
-- `PollEvent(context)` 与 `WaitEvent(context, timeoutMilliseconds)` 返回 `EventBase`，无事件或等待超时时返回 `null`。根据 `event.Type` 判断后，用 `var mouse = event as r.MouseEvent;` 读取具体字段（`r` 为模块别名）。`PointerDown/PointerUp/PointerMove` 返回 `MouseEvent`；`KeyDown/KeyUp` 返回带 `Key` 的 `KeyEvent`；下文列出的尺寸和显示状态事件返回带 `Metrics: WindowMetrics` 的 `WindowEvent`。其余通知返回仅含 `Type` 的 `EventBase`。
-- `IsOpen(context)`：窗口未关闭时返回 `true`。
-
-所有绘制坐标均使用 `RenderWidth` x `RenderHeight` 的逻辑像素空间，窗口大小只决定显示缩放。绘制覆盖顺序就是调用顺序。首版不提供自定义 QuadShader、DrawQuad、旋转、裁剪、render target、混合状态或任意底层 uniform；需要时在保持后端无关的前提下另行扩展。
-
-### 帧状态和错误
-
-`BeginRender` 与 `EndRender` 必须严格配对。重复 Begin、帧外 Draw/End、使用关闭 context、将资源用于其他 context、资源加载失败及 backend 失败均返回语言 Error，不得静默忽略。关闭事件使 `IsOpen` 返回 false，但仍允许脚本显式 `Close`。
-
-模块函数是无状态 `NativeSingletonType`；RenderContext、Texture 和 Font 是带类型的 NativeObject。资源不会直接暴露底层句柄。
-
-### 窗口尺寸与布局
-
-`GetWindowMetrics(context)` 返回 `WindowWidth/WindowHeight`（窗口客户区逻辑单位）、`PixelWidth/PixelHeight`（drawable 实际像素）、`PixelDensity`（SDL 像素密度）、`DisplayScale`（SDL 建议内容缩放系数）和 `Minimized`。这两个缩放系数不是物理 DPI 数值，不应重复乘到绘制坐标。初始布局可直接查询，无需等待事件。
-
-`PollEvent` / `WaitEvent` 增加 `WindowResized`、`PixelSizeChanged`、`DisplayScaleChanged`、`Minimized`、`Restored`。事件携带 `Metrics`，为处理事件时查询的当前尺寸（连续 resize 可能已合并到更新的状态）。这些事件由窗口轮询推进，Sleep 不代替轮询窗口事件。
-
-`SetViewport(context, x, y, width, height)` 在 BeginRender 之前设置窗口逻辑单位的目标区域，将固定 RenderWidth/RenderHeight 画布映射到该区域；纹理与文字共用投影，区域外绘制被裁剪，整窗使用 BeginRender 的清屏色。`SetViewport(context, null)` 恢复默认整窗拉伸，不改变现有程序的默认效果。viewport 是临时显示状态，窗口尺寸变化后由脚本重新计算；不序列化。
-
-`WindowToCanvas(context, windowX, windowY)` 返回画布坐标 `X/Y` 和 `InsideViewport`。鼠标事件同样携带画布 `X/Y`、原始逻辑窗口 `WindowX/WindowY` 和 `InsideViewport`；留边外坐标不钳制，由标志判定是否响应。事件使用当时设置的 viewport；如同轮事件中修改布局，可用 WindowX/WindowY 重新换算。最小化、零 drawable 或零 viewport 不提交绘制，逆变换安全返回 (0,0,false)，Begin/End 仍须配对。
-
-等比缩放留边由 Feather 层决定，例如每帧绘制前：
-
-```feather
-var m = render.GetWindowMetrics(context);
-var scale = m.WindowWidth / 1600;
-if (m.WindowHeight / 900 < scale) { scale = m.WindowHeight / 900; }
-render.SetViewport(context,
-    (m.WindowWidth - 1600 * scale) / 2,
-    (m.WindowHeight - 900 * scale) / 2,
-    1600 * scale, 900 * scale);
-```
-
-上述示例对应 RenderWidth=1600、RenderHeight=900；尺寸/DPI 变化不改变棋盘的逻辑坐标。文字沿用现有按虚拟字号缓存的字形，极高倍率下的清晰度增强不属于本次接口补齐。
-
-关闭 context 会在 bgfx shutdown 之前释放该设备登记的图片纹理和字体字形纹理。脚本仍可持有资源包装对象；之后析构不再次释放 GPU 句柄，也不会误释放新 context 复用的句柄。正常先释放资源和重复 Close 同样安全。真实设备测试为 graphics suite，需要可用桌面/GPU；无图形环境可用 `meson test --no-suite graphics`。
-
-#### DrawLine
-
-`DrawLine(context, x1, y1, x2, y2, width, r, g, b, a)` 在 BeginRender/EndRender
-之间画直线，成功返回 true。坐标、线宽为画布单位，RGBA 沿用现有绘制参数规则。
-实现为两个三角形组成的平头矩形，与纹理/文字共享投影、viewport 裁剪与 alpha 混合，
-不依赖 GPU 宽线支持。线宽必须为正且有限；非有限坐标、无法表示的几何边界返回 Error。
-相同起终点成功但不画任何像素。独立线段不提供额外端点或折线连接样式。
-
-### 控件渲染接口（FeatherWidgets 首版）
-
-- `MeasureText(context,font,text,size)` 可在帧外调用，返回 `Width/Height/Baseline/LineHeight`。宽度是最大行 advance（含同绘制实现的 kerning），高度为行数乘 size，换行步长和 LineHeight 均为 size；空字符串 Width=0，仍有一个行盒。不承诺可见 glyph 包围盒、自动换行、shaping 或字体 fallback。font 仍按 context 校验和延迟加载。
-- `FillRect(context,x,y,width,height,r,g,b,a)` 在帧内使用内置白纹理绘制实心矩形。尺寸非负，所有参数有限，RGBA 为 0..1；成功 true，错误返回 Error。
-- `SetClipRect(context,x,y,width,height)` 在帧内设置画布单位的矩形裁剪，与当前 viewport 的 framebuffer scissor 相交。允许负位置，尺寸非负；零面积不提交绘制。`SetClipRect(context,null)` 恢复当前 viewport 的裁剪。BeginRender 每帧重置；该接口不会改变投影/输入坐标，不是 clip stack。嵌套父子交集由脚本库算好后传入，不序列化 clip。
-- `CaptureMouse(context,bool)` 请求/释放系统鼠标捕获，成功 true，SDL 失败返回 Error；不是独立窗口、相对鼠标模式或控件焦点管理。关闭窗口会释放平台资源。控件焦点、pressed、capture target 仍由脚本维护。
-- PointerDown/PointerUp/PointerMove 增加 `Button`，按钮事件取 SDL button 编号（1 左、2 中、3 右），Move 为 0。原字段不变。
-- 新增 `FocusLost/FocusGained/PointerLeave/PointerEnter` 窗口事件，仅有 Type；无文本/IME/键盘修饰键扩展。
-
-这些接口只增加 render2d 包装层能力，不修改原有函数签名、VM/语言语义或磁盘格式。后端 C++ 协议的新增虚函数有默认不支持错误，原有测试后端可不实现；提供这些新功能的后端需实现相应方法。
 
 ## 外部函数声明（Windows x64）
 
@@ -687,45 +616,19 @@ declare def GetExitCodeProcess(process: pointer, byref code: uint32): int32 from
 
 ABI 整数类型包括 int8、uint8、int16、uint16、int32、uint32，以及 intptr（按有符号指针宽度传递，数值须处于脚本安全整数范围），与 float32、float64 一样，在脚本侧使用 number。传给整数参数的值必须为范围内的整数。pointer 接受指针或 null；utf8z、utf16z 接受 string 输入，编码缓冲区存活至本次调用结束。void 仅用于返回值。调用带 byref 的参数时写 `GetExitCodeProcess(handle, byref code)`。实参必须为可写局部变量，同一调用中两次引用同一变量共享存储，且须采用相同 ABI 类型。
 
-Meson 的 `-Dffi=disabled` 同时移除外部函数运行时、libffi 依赖及 ffi 工具。关闭版编译器拒绝外部声明，VM 在校验阶段拒绝含 FFI 指令的 .fbc。默认 `auto` 在 Windows x64 启用，也可显式指定 `-Dffi=enabled`。Feather 原生模块由独立的加载器管理，嵌入宿主可继续提供自己注册的类型和函数。
+Meson 的 `-Dffi=disabled` 同时移除外部函数运行时、libffi 依赖及视图的指针方法。关闭版编译器拒绝外部声明，VM 在校验阶段拒绝含 FFI 指令的 .fbc。默认 `auto` 在 Windows x64 启用，也可显式指定 `-Dffi=enabled`。Feather 原生模块由独立的加载器管理，嵌入宿主可继续提供自己注册的类型和函数。
 
-## ffi（Windows x64）
+### stdio.IO.ByteBufferView
 
-`import ffi;` 加载外部函数绑定模块。调用 `ffi.Bind(库名, 导出名, 返回描述符, 参数描述符...)` 时解析导出并准备固定参数签名。成功时返回可调用对象，失败时返回 Feather Error。裸 DLL 名使用 Windows 默认安全搜索目录；带目录的相对路径按进程工作目录解析。绑定持有 DLL 句柄。
+`var view = stdio.IO.ByteBufferView(buf);` 创建共享视图。只读属性 `Buffer` 返回原 ByteBuffer，`Length` 返回字节数。`LittleEndian` 默认 true，可设为 false 以读写大端数值。
 
-```feather
-import ffi;
-var len = ffi.Bind("kernel32.dll", "lstrlenW", ffi.Int32ByVal, ffi.Str.UTF16);
-var getExitCode = ffi.Bind("kernel32.dll", "GetExitCodeProcess",
-    ffi.Int32ByVal, ffi.PointerByVal, ffi.UInt32ByRef);
-var current = ffi.Bind("kernel32.dll", "GetCurrentProcess", ffi.PointerByVal);
+`GetInt8(offset)` 和 `SetInt8(offset, value)` 等方法按字节偏移访问字段，允许未对齐访问。数值后缀包括 Int8、UInt8、Int16、UInt16、Int32、UInt32、Float32、Float64 和 IntPtr。读取返回 number，写入返回 void。整数必须在字段范围内，IntPtr 还须在 ±(2^53−1) 内。越界访问或超出范围会抛出 Error。
 
-def main() {
-    var count = len("雪😀"); // 3 个 UTF-16 码元
-    var code = ffi.Ref(0);
-    if (getExitCode(current(), code) == 1) { return code.Val; }
-}
-```
-
-- 标量名称为 `Int8`、`UInt8`、`Int16`、`UInt16`、`Int32`、`UInt32`、`Float32`、`Float64`、`Pointer`，各有 `ByVal` 和 `ByRef` 后缀。返回位置接受 ByVal 类型或 `ffi.Void`。整数输入检查范围和小数部分，UInt8 读回为 Feather byte。指针接受 null 或 FFI 返回的不透明指针对象。
-- ByRef 参数接受 `ffi.Ref(initial)`，调用前后通过 `Val` 读写。一个调用中同类型的重复引用共享地址，冲突类型返回 Error。
-- `ffi.Str.UTF8` 和 `ffi.Str.UTF16` 接受字符串或 null，分别传入只读、以零结尾的 UTF-8 或 UTF-16 数据。带内嵌 NUL 的字符串返回 Error。
-- `ffi.Param(n)` 接受恰有 n 个 byte 元素的 Feather array，按指针传递。原生端的修改在返回时写回原数组。同一数组重复传参时共享地址。字段布局、填充和编码由脚本包装函数处理。
-- 引用、字符串、数组的参数地址仅供本次同步调用使用。绑定必须与真实导出原型匹配。首版支持 Windows x64 默认 C ABI 的固定签名，结构体可按指针传入。
-
-### 原生缓冲区与回调（Windows x64）
-
-`ByteBuffer(n)` 创建固定长度的可写字节缓冲区，内容初始为零。长度以字节计。文件读取、网络和文本编码使用同一种缓冲区。`ffi.Ptr(buffer, byteOffset = 0)` 返回持有缓冲区的不透明指针。如果外部函数保存地址，脚本应保留该指针或缓冲区，直到外部代码停止使用。
-
-偏移以字节计，须为 0 到缓冲区长度之间的整数。等于长度时得到尾后指针，仅供比较或作为区间终点。偏移指针持有整个缓冲区。`ffi.Ptr(callback)` 返回回调自身，回调不接受偏移参数。
-
-`ffi.SamePtr(a, b)` 比较两个原生地址，返回布尔值。两侧均可传入 FFI 指针、回调或 null，其他类型返回 Error。
-
-`ffi.Struct.SetUInt32(buf, byteOffset, value)` 等按本机字节序写入，返回 null；`GetUInt32(buf, byteOffset)` 读取。类型后缀为 Int8、UInt8、Int16、UInt16、Int32、UInt32、Float32、Float64、IntPtr、Pointer。支持未对齐字段，参数、数值范围和访问越界错误返回 Error。所有 ByteBuffer 均可写。IntPtr 来回转换的整数限于 ±(2^53−1)，完整的地址和值应按 Pointer 原样传递。
+启用 FFI 时，`view.Ptr(offset = 0)` 返回持有底层缓冲区的 pointer，可直接传给外部声明。偏移等于 Length 时取得尾后指针。若原生代码保存地址，脚本需保留缓冲区或指针直到使用结束。`stdio.IO.ByteBufferView.SamePtr(a, b)` 比较两个指针、回调或 null 的原生地址。`GetPointer(offset)` 和 `SetPointer(offset, value)` 始终按本机字节序访问地址。
 
 SetPointer 接受 null、FFI 指针或回调，并持有目标。脚本覆盖字段或其部分字节后，解除原字段对目标的持有。循环缓冲区引用返回 Error。GetPointer 读取通过 SetPointer 存入且仍然匹配的地址时保留其所有者；原生函数写入的新地址按外部借用指针处理，其有效期由该函数决定。
 
-无 `from` 的 `declare def` 在模块内声明原生回调签名。调用方直接传入签名匹配的 Feather 函数。需要写入结构体时，用 `函数 as 回调类型` 取得同一个原生入口，例如 `ffi.Struct.SetPointer(wc, 8, WndProc as WindowProc)`。
+无 `from` 的 `declare def` 在模块内声明原生回调签名。调用方直接传入签名匹配的 Feather 函数。需要写入结构体时，用 `函数 as 回调类型` 取得同一个原生入口，例如 `stdio.IO.ByteBufferView(wc).SetPointer(8, WndProc as WindowProc)`。
 
 ```feather
 declare def LocaleProc(pointer, uint32, intptr): int32;
@@ -740,7 +643,7 @@ def main() { return EnumSystemLocalesEx(Visit, 0, 0, null); }
 
 | 签名 | 结果与边界 |
 |---|---|
-| `ToUtc(unixSeconds)`、`ToLocal(unixSeconds)` | 返回日历对象，Unix 秒可以为负。日期与格式化操作先舍入到最近毫秒，正好半毫秒时取较晚时刻。 |
+| `ToUtc(unixSeconds)`、`ToLocal(unixSeconds)` | 返回只读的 `time.DateTime`，各日历字段均为 number。Unix 秒可以为负。日期与格式化操作先舍入到最近毫秒，正好半毫秒时取较晚时刻。 |
 | `FromUtc(year,month,day,hour=0,minute=0,second=0,millisecond=0)`、`FromLocal(year,month,day,hour=0,minute=0,second=0,millisecond=0)` | 返回带小数的 Unix 秒。参数须为整数，按公历严格校验。夏令时跳过的本地时间报 Error，回拨时重复的时间取较早时刻。 |
 | `LocalOffsetSeconds(unixSeconds = null)` | 返回当地墙钟相对 UTC 的有符号秒数，含该时刻的夏令时。null 或省略时使用宿主当前 Unix 时间。 |
 | `FormatIso8601(unixSeconds, utc = true)` | 输出 `YYYY-MM-DDTHH:mm:ss`，非零毫秒追加 `.mmm`。UTC 追加 Z，本地追加 ±HH:MM。历史偏移含零散秒且无法用整分钟表示时返回 Error。 |
@@ -776,14 +679,22 @@ Map 和 Set 共用键规则。null 仅匹配 null，bool 按布尔值，字符�
 
 ## 内建 type 模块
 
-解析方法挂在内置类型描述符上，均要求完整字符串，不删除前后空白。输入类型、格式、范围或参数数量错误时产生 Error。
+解析方法挂在内置类型描述符上，均要求完整字符串，不删除前后空白。直接调用时编译器检查参数类型、数量和返回类型。`Parse` 和 `ParseInt` 遇到格式或范围错误时产生 Error。
 
 | 调用 | 解析规则 |
 |---|---|
-| `type.Number.Parse(text)` | 有限十进制 number，支持符号、小数和十进制指数。 |
-| `type.Number.ParseInt(text, radix = 10)` | 带可选正负号的整数，结果范围 ±(2^53−1)。显式进制为 2..36，数字字母不区分大小写。radix 为 0 时识别 0x、0b、0o（大小写均可），无前缀按十进制解析。 |
-| `type.Byte.Parse(text, radix = 10)` | 同样的进制规则，结果为 0..255 的 byte。 |
-| `type.Bool.Parse(text)` | 仅接受小写 `"true"` 和 `"false"`。 |
+| `type.Number.Parse(text: string): number` | 有限十进制 number，支持符号、小数和十进制指数。 |
+| `type.Number.ParseInt(text: string, radix: number = 10): number` | 带可选正负号的整数，结果范围 ±(2^53−1)。显式进制为 2..36，数字字母不区分大小写。radix 为 0 时识别 0x、0b、0o（大小写均可），无前缀按十进制解析。 |
+| `type.Byte.Parse(text: string, radix: number = 10): byte` | 同样的进制规则，结果为 0..255 的 byte。 |
+| `type.Bool.Parse(text: string): bool` | 仅接受小写 `"true"` 和 `"false"`。 |
+| `type.Number.TryParse(text: string, byref result: number): bool` | 按 Number.Parse 规则解析，失败时写入 0。 |
+| `type.Number.TryParseInt(text: string, byref result: number, radix: number = 10): bool` | 按 Number.ParseInt 规则解析，失败时写入 0。 |
+| `type.Byte.TryParse(text: string, byref result: byte, radix: number = 10): bool` | 按 Byte.Parse 规则解析，失败时写入 byte(0)。 |
+| `type.Bool.TryParse(text: string, byref result: bool): bool` | 按 Bool.Parse 规则解析，失败时写入 false。 |
+
+`TryParse` 和 `TryParseInt` 成功时写入解析值并返回 true，输入格式错误或数值越界时写入表中的默认值并返回 false。调用方必须用 `byref` 传入类型匹配的变量。非法 radix（非整数或不属于 0、2..36）和运行时缺少有效引用均产生 Error。
+
+`type.String.Join(items: Array<string>, separator: string): string` 按顺序连接字符串。`type.String.FromCodePoint(codePoint: number): string` 将 Unicode 标量值编码为 UTF-8；小数、代理码点和越界值产生 Error。`type.String.IsEmpty(value: string): bool` 检查字符串长度是否为零。
 
 使用 `import type;`。`type.Of(value)` 返回运行时类型描述符（枚举成员的运行时类型是 number）。`type.From(target)` 接受脚本类、接口、枚举命名空间、原生类及描述符，其他目标产生 Error。`type.Is(value, target)` 使用相同的目标形式，null 只匹配 type.Null。模块提供 Null、Bool、Byte、Number、String、Array、Object、Function、Error、ByteBuffer、NativeObject 描述符。
 

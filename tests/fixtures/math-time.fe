@@ -181,7 +181,7 @@ def main() {
     Check(r.Bytes(9).Length == 9, "byte buffer lengths");
 
     var stamp = time.FromUtc(2024, 2, 29, 12, 34, 56, 789);
-    var utc = time.ToUtc(stamp);
+    var utc: time.DateTime = time.ToUtc(stamp);
     Check(utc.Year == 2024, "UTC calendar");
     Check(utc.Month == 2, "UTC calendar");
     Check(utc.Day == 29, "UTC calendar");
@@ -194,10 +194,10 @@ def main() {
     Check(utc.Millisecond == 789, "UTC clock");
     Check(time.ToUtc(time.FromUtc(2000, 2, 29)).DayOfYear == 60, "century leap years");
     Check(time.ToUtc(time.FromUtc(1900, 3, 1)).DayOfYear == 60, "century leap years");
-    var local = time.ToLocal(stamp);
-    Check(time.FromLocal(local.Year as number, local.Month as number, local.Day as number, local.Hour as number, local.Minute as number, local.Second as number, local.Millisecond as number) == stamp, "local round trip");
+    var local: time.DateTime = time.ToLocal(stamp);
+    Check(time.FromLocal(local.Year, local.Month, local.Day, local.Hour, local.Minute, local.Second, local.Millisecond) == stamp, "local round trip");
     Check(local.OffsetSeconds == time.LocalOffsetSeconds(stamp), "local offset");
-    Check(time.FromUtc(local.Year as number, local.Month as number, local.Day as number, local.Hour as number, local.Minute as number, local.Second as number, local.Millisecond as number) - stamp == local.OffsetSeconds, "offset direction");
+    Check(time.FromUtc(local.Year, local.Month, local.Day, local.Hour, local.Minute, local.Second, local.Millisecond) - stamp == local.OffsetSeconds, "offset direction");
     Check(time.FormatIso8601(stamp) == "2024-02-29T12:34:56.789Z", "UTC format");
     Check(time.ParseIso8601(time.FormatIso8601(stamp, false)) == stamp, "local ISO round trip");
     Check(time.ParseIso8601("1969-12-31T23:59:59.999Z") == -0.001, "negative fractional parse");

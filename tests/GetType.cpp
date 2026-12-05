@@ -39,6 +39,7 @@ void CheckReflectedModules() {
         export def WorkerType() { return type.From(model.Worker); }
         export def StateType() { return type.From(model.State); }
         export def WorkType() { return type.From(model.Work); }
+        export def NumberType() { return type.Number; }
     )", Resolve);
     auto Root = Compile(R"(
         import type;
@@ -122,10 +123,13 @@ void CheckReflectedModules() {
             if (byte(10) is a.State) { return 45; }
             if (type.Is(null, type.Null) == false) { return 46; }
             if (e.GetEnumName(99) != null) { return 47; }
-            try { first.Name = "changed"; return 48; } catch (err) {}
+            var entryName: string = first.Name;
+            if (entryName != "Idle") { return 48; }
             try { type.From(1); return 49; } catch (err) {}
             try { e.CreateInstance(); return 50; } catch (err) {}
             try { f.Get(array()); return 51; } catch (err) {}
+            var indirect: number = mirror.NumberType().Parse("17");
+            if (indirect != 17) { return 120; }
             if (mirror.WorkerType() != t) { return 52; }
             if (mirror.StateType() != e) { return 53; }
             if (mirror.WorkType() != type.From(b.Work)) { return 54; }
@@ -174,6 +178,8 @@ void CheckReflectedModules() {
             try { amount.Invoke(child, args); return 80; } catch (err) {}
             try { m.Invoke(obj, array()); return 81; } catch (err) {}
             try { amount.Invoke(obj, array()); return 82; } catch (err) {}
+            var parameterCount: number = m.ParameterCount;
+            if (parameterCount != 1) { return 119; }
             if (type.Number.Parse("+1.25e2") != 125) { return 101; }
             if (type.Number.ParseInt("-0b101", 0) != -5) { return 102; }
             if (type.Number.ParseInt("010") != 10) { return 103; }
@@ -189,7 +195,32 @@ void CheckReflectedModules() {
             try { type.Number.Parse("1e999"); return 111; } catch (err) {}
             try { type.Number.ParseInt("9007199254740993"); return 112; } catch (err) {}
             try { type.Number.ParseInt("1", 1); return 113; } catch (err) {}
-            try { type.Number.ParseInt("1", 10, 1); return 114; } catch (err) {}
+            var number: number = type.Number.Parse("1.5");
+            var octet: byte = type.Byte.Parse("ff", 16);
+            var truth: bool = type.Bool.Parse("true");
+            if (number != 1.5 || octet != byte(255) || !truth) { return 121; }
+            var ok: bool = type.Number.TryParse("3.5", byref number);
+            if (!ok || number != 3.5) { return 122; }
+            if (type.Number.TryParse("1e999", byref number) || number != 0) { return 123; }
+            if (!type.Number.TryParseInt("-10", byref number) || number != -10) { return 124; }
+            if (!type.Number.TryParseInt("ff", byref number, 16) || number != 255) { return 125; }
+            if (type.Number.TryParseInt("9007199254740992", byref number) || number != 0) { return 126; }
+            if (!type.Byte.TryParse("10", byref octet) || octet != byte(10)) { return 127; }
+            if (!type.Byte.TryParse("0xff", byref octet, 0) || octet != byte(255)) { return 128; }
+            if (type.Byte.TryParse("256", byref octet) || type.Of(octet) != type.Byte || octet != byte(0)) { return 129; }
+            if (!type.Bool.TryParse("false", byref truth) || truth) { return 130; }
+            truth = true;
+            if (type.Bool.TryParse("True", byref truth) || truth) { return 131; }
+            try { type.Byte.TryParse("bad", byref octet, 1); return 132; } catch (err) {}
+            try { type.Number.TryParseInt("bad", byref number, 99); return 133; } catch (err) {}
+            var words: Array<string> = array();
+            words.Add(type.String.FromCodePoint(128512));
+            words.Add("x");
+            var joined: string = type.String.Join(words, "/");
+            if (joined != "😀/x" || type.String.IsEmpty(joined) || !type.String.IsEmpty("")) { return 114; }
+            try { type.String.FromCodePoint(55296); return 118; } catch (err) {}
+            try { type.String.FromCodePoint(1114112); return 118; } catch (err) {}
+            try { type.String.FromCodePoint(1.5); return 118; } catch (err) {}
             try { type.Bool.Parse("True"); return 115; } catch (err) {}
             try { type.Byte.Parse("256"); return 116; } catch (err) {}
             try { type.Byte.Parse("-1"); return 117; } catch (err) {}
@@ -212,7 +243,7 @@ void CheckReflectedModules() {
     });
     Root = DeserializeProgram(SerializeProgram(Root));
     const auto Image = SerializeProgram(Model);
-    Check(Image.at(8) == 14 && Image.at(9) == 0, "enum image version");
+    Check(Image.at(8) == 18 && Image.at(9) == 0, "enum image version");
     Model = DeserializeProgram(Image);
     Check(SerializeProgram(Model) == Image, "enum image round-trip");
     Vm Machine(Root.Program);
@@ -232,6 +263,19 @@ void CheckReflectedModules() {
 int main() {
     try {
         CheckReflectedModules();
+        for (auto Expr : {"type.From(1).GetEnumEntries()[0].Name = \"changed\"", "type.Of()", "type.Of(1, 2)", "type.Number.Parse(1)", "type.Byte.Parse(\"1\", true)", "type.Bool.Parse(false)",
+                          "type.Number.ParseInt(\"1\", 10, 1)", "type.String.Join(1, \"\")",
+                          "var n: number = 0; type.Number.TryParse(\"1\", n)",
+                          "var s: string = \"\"; type.Number.TryParse(\"1\", byref s)",
+                          "var b: byte = byte(0); type.Number.TryParseInt(\"1\", byref b)",
+                          "var n: number = 0; type.Byte.TryParse(\"1\", byref n)",
+                          "var b: bool = false; type.Bool.TryParse(\"true\", b)",
+                          "type.String.IsEmpty(3)", "type.String.FromCodePoint(\"3\")"}) {
+            bool Rejected = false;
+            try { Compile(std::string("import type; def f() { ") + Expr + "; }"); }
+            catch (const std::exception&) { Rejected = true; }
+            Check(Rejected, "invalid descriptor call compiled");
+        }
         auto Program = Compile(R"(
             import type;
             var alias = type.Of;
@@ -243,9 +287,8 @@ int main() {
                 r[2] = type.Of(byte(255)).Name; r[3] = type.Of(255).Name;
                 r[4] = type.Of("hello").Name; r[5] = type.Of(object()).Name;
                 r[6] = type.Of(f).Name; try { byte(256); } catch (err) { r[7] = type.Of(err).Name; }
-                r[8] = type.Of(type.Of).Name; try { alias().Name; } catch (err) { r[9] = type.Of(err).Name; }
-                try { alias(1, 2).Name; } catch (err) { r[10] = type.Of(err).Name; }
-                r[11] = type.Of(byte(1) + byte(2)).Name;
+                r[8] = type.Of(type.Of).Name;
+                r[9] = type.Of(byte(1) + byte(2)).Name;
                 return r;
             }
         )");
@@ -255,11 +298,18 @@ int main() {
         auto Result = Machine.Run(Program.Functions.at("main"));
         auto Root = Machine.AddToRoot(Result);
         const char* Expected[] = {"null", "bool", "byte", "number", "string",
-            "ScriptObject", "Function", "Error", "NativeObject", "Error", "Error", "number"};
-        for (int I = 0; I < 12; ++I) {
+            "ScriptObject", "Function", "Error", "NativeObject", "number"};
+        for (int I = 0; I < 10; ++I) {
             auto Item = Result.AsScriptObject()->GetRaw(Value::Number(I));
             Check(Item && Item->AsString() == Expected[I], "type name mismatch");
         }
+        auto NumberDescriptor = Machine.GetTypeModule().AsNativeObject()->GetMember(Value::String("Number"));
+        auto TryParse = NumberDescriptor.AsNativeObject()->GetMember(Value::String("TryParse"));
+        Check(Machine.Call(TryParse, {Value::String("1"), Value::Number(0)}).IsError(),
+              "TryParse requires a live result reference");
+        auto Alias = Machine.GetGlobal("alias");
+        Check(Machine.Call(Alias, {}).IsError() && Machine.Call(Alias, {Value{}, Value{}}).IsError(),
+              "host reflection arity check");
         Machine.SetGlobal("type", Value::Number(7));
         Check(Machine.Run(Program.Functions.at("inspect"), {Value::Byte(0)}).AsString() == "byte",
               "first-class builtin alias");

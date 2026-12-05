@@ -1,7 +1,9 @@
 #include <Feather/Config.h>
 #include "../FunctionType.hpp"
 #include "../Value/StringMembers.h"
+#include "../Value/ReflectionTypes.hpp"
 #include "../Value/BufferMembers.h"
+#include "../Value/ArrayMembers.h"
 #include <cmath>
 #ifdef FEATHER_ENABLE_FFI
 #include "../ForeignAbi.hpp"
@@ -25,12 +27,13 @@ namespace Feather {
 namespace {
 
 enum class TokenKind {
-    End, Name, Number, String, Def, Var, Export, Return, If, Else, While, Break,
-    Class, Interface, Extend, Implement, Static, Override, Colon, As, Dynamic, This,
-    Import, Try, Catch, Throw, Declare, ByRef, Continue, Null,
+    End, Name, Number, String, Def, Var, Export, Return, If, Else, While, For, Select, Out, Case, Default, Break,
+    Class, Interface, Extend, Implement, Static, Override, Super, Public, Protected, Private, Colon, As, Dynamic, This,
+    Import, Try, Catch, Finally, Throw, Declare, ByRef, Continue, Null,
     True, False, Byte, Object, LeftParen, RightParen, LeftBrace, RightBrace,
     LeftBracket, RightBracket, Comma, Dot, Semicolon, Assign, Equal, NotEqual,
-    And, Arrow, Is, Enum, TypeAlias, Less, LessEqual, Greater, GreaterEqual, Plus, Minus, Star, Slash, QuickHash, QuickDollar,
+    And, Or, Not, Mod, BitAnd, BitXor, BitOr, BitNot, ShiftLeft, ShiftRight,
+    Compound, Arrow, Is, Enum, TypeAlias, Less, LessEqual, Greater, GreaterEqual, Plus, Minus, Star, Slash, QuickHash, QuickDollar,
     QuickAmpersand, QuickRightAngle, At
 };
 struct Token {
@@ -39,6 +42,7 @@ struct Token {
     std::size_t Offset;
     std::size_t Line;
     std::size_t Column;
+    TokenKind CompoundOperator = TokenKind::End;
 };
 [[noreturn]] void Fail(const Token& At, const std::string& Message) {
     throw std::runtime_error("source byte " + std::to_string(At.Offset) + " (" +
@@ -62,10 +66,9 @@ public:
     std::vector<Token> Scan() {
         if (auto Invalid = InvalidUtf8(Input)) {
             Token At{TokenKind::End, {}, *Invalid, 1, 1};
-            for (std::size_t I = 0; I < *Invalid; ++I) {
-                if (Input[I] == '\n') { ++At.Line; At.Column = 1; }
-                else ++At.Column;
-            }
+            while (Position < *Invalid) Advance();
+            At.Line = Line;
+            At.Column = Column;
             Fail(At, "invalid UTF-8 source");
         }
         std::vector<Token> Output;
@@ -73,14 +76,22 @@ public:
         while (Position < Input.size()) {
             char C = Input[Position];
             if (C == ' ' || C == '\t' || C == '\r' || C == '\n') {
-                if (C == '\n') AtLineStart = true;
+                if (C == '\n' || C == '\r') AtLineStart = true;
                 Advance(); continue;
             }
             if (C == '/' && Position + 1 < Input.size() && Input[Position + 1] == '/') {
-                while (Position < Input.size() && Input[Position] != '\n') Advance();
+                while (Position < Input.size() && Input[Position] != '\n' && Input[Position] != '\r') Advance();
                 continue;
             }
             Token Start{TokenKind::End, {}, Position, Line, Column};
+            if (Input.substr(Position, 2) == "/*") {
+                Advance(); Advance();
+                while (Position < Input.size() && Input.substr(Position, 2) != "*/") Advance();
+                if (Position == Input.size()) Fail(Start, "unterminated block comment");
+                Advance(); Advance();
+                AtLineStart = false;
+                continue;
+            }
             if (AtLineStart && (C == '#' || C == '$' || C == '&' || C == '>')) {
                 Start.Kind = C == '#' ? TokenKind::QuickHash :
                              C == '$' ? TokenKind::QuickDollar :
@@ -108,13 +119,15 @@ public:
                 static const std::unordered_map<std::string, TokenKind> Keywords{
                     {"class", TokenKind::Class}, {"interface", TokenKind::Interface}, {"this", TokenKind::This}, {"dynamic", TokenKind::Dynamic},
                     {"extend", TokenKind::Extend}, {"implement", TokenKind::Implement},
-                    {"static", TokenKind::Static}, {"override", TokenKind::Override}, {"as", TokenKind::As},
+                    {"super", TokenKind::Super}, {"public", TokenKind::Public}, {"protected", TokenKind::Protected},
+                    {"private", TokenKind::Private}, {"static", TokenKind::Static}, {"override", TokenKind::Override}, {"as", TokenKind::As},
                     {"typedef", TokenKind::TypeAlias}, {"enum", TokenKind::Enum}, {"is", TokenKind::Is}, {"declare", TokenKind::Declare}, {"byref", TokenKind::ByRef},
                     {"def", TokenKind::Def}, {"var", TokenKind::Var},
                     {"import", TokenKind::Import}, {"export", TokenKind::Export}, {"return", TokenKind::Return},
-                    {"try", TokenKind::Try}, {"catch", TokenKind::Catch}, {"throw", TokenKind::Throw},
+                    {"try", TokenKind::Try}, {"catch", TokenKind::Catch}, {"finally", TokenKind::Finally}, {"throw", TokenKind::Throw},
                     {"if", TokenKind::If}, {"else", TokenKind::Else}, {"while", TokenKind::While},
-                    {"break", TokenKind::Break}, {"continue", TokenKind::Continue},
+                    {"for", TokenKind::For}, {"select", TokenKind::Select}, {"out", TokenKind::Out},
+                    {"case", TokenKind::Case}, {"default", TokenKind::Default}, {"break", TokenKind::Break}, {"continue", TokenKind::Continue},
                     {"null", TokenKind::Null}, {"true", TokenKind::True}, {"false", TokenKind::False},
                     {"object", TokenKind::Object}, {"byte", TokenKind::Byte}};
                 auto Found = Keywords.find(Start.Text);
@@ -164,9 +177,11 @@ public:
             } else {
                 Advance();
                 switch (C) {
-                case '&':
-                    if (Position == Input.size() || Input[Position] != '&') Fail(Start, "expected '&&'");
-                    Advance(); Start.Kind = TokenKind::And; break;
+                case '&': Start.Kind = Take('&') ? TokenKind::And : TokenKind::BitAnd; break;
+                case '|': Start.Kind = Take('|') ? TokenKind::Or : TokenKind::BitOr; break;
+                case '^': Start.Kind = TokenKind::BitXor; break;
+                case '~': Start.Kind = TokenKind::BitNot; break;
+                case '%': Start.Kind = TokenKind::Mod; break;
                 case ':': Start.Kind = TokenKind::Colon; break;
                 case '@': Start.Kind = TokenKind::At; break;
                 case '(': Start.Kind = TokenKind::LeftParen; break;
@@ -179,6 +194,8 @@ public:
                 case '.': Start.Kind = TokenKind::Dot; break;
                 case ';': Start.Kind = TokenKind::Semicolon; break;
                 case '<':
+                    if (Take('<')) { Start.Kind = TokenKind::ShiftLeft; break; }
+                    [[fallthrough]];
                 case '>':
                     if (Position < Input.size() && Input[Position] == '=') {
                         Advance();
@@ -201,9 +218,20 @@ public:
                 case '!':
                     if (Position < Input.size() && Input[Position] == '=') {
                         Advance(); Start.Kind = TokenKind::NotEqual;
-                    } else Fail(Start, "expected '=' after '!'");
+                    } else Start.Kind = TokenKind::Not;
                     break;
                 default: Fail(Start, "unexpected character");
+                }
+                switch (Start.Kind) {
+                case TokenKind::Plus: case TokenKind::Minus: case TokenKind::Star: case TokenKind::Slash:
+                case TokenKind::Mod: case TokenKind::BitAnd: case TokenKind::BitOr: case TokenKind::BitXor:
+                case TokenKind::ShiftLeft:
+                    if (Take('=')) {
+                        Start.CompoundOperator = Start.Kind;
+                        Start.Kind = TokenKind::Compound;
+                    }
+                    break;
+                default: break;
                 }
             }
             Output.push_back(std::move(Start));
@@ -213,25 +241,38 @@ public:
         return Output;
     }
 private:
+    bool Take(char C) {
+        if (Position == Input.size() || Input[Position] != C) return false;
+        Advance();
+        return true;
+    }
     void Advance() {
-        if (Input[Position++] == '\n') { ++Line; Column = 1; }
-        else ++Column;
+        const char C = Input[Position++];
+        if (C == '\r' || C == '\n') {
+            if (C == '\r' || Position < 2 || Input[Position - 2] != '\r') ++Line;
+            Column = 1;
+        } else ++Column;
     }
     std::string_view Input;
     std::size_t Position = 0, Line = 1, Column = 1;
 };
 
 struct FunctionAst;
-enum class NodeKind { Import, AnonymousFunction, Literal, Name, Byte, Object, Member, Call, Construct, VirtualCall, Cast, ForeignFunction, FunctionRef, MethodRef, Unary, Binary, Assign,
-    Try, Throw, MakeError, Var, Return, If, While, Break, Continue, Block, Expression };
+enum class NodeKind { Import, AnonymousFunction, Literal, Name, Byte, Object, ArrayLiteral, Member, Call, Construct, VirtualCall, Cast, ForeignFunction, FunctionRef, MethodRef, Unary, Binary, Assign,
+    Try, Throw, MakeError, Var, Return, If, While, For, Select, SelectValue, Out, Case, Break, Continue, Block, QuickLine, Expression };
 struct Node {
     NodeKind Kind;
     Token At;
     std::string Name;
     std::unique_ptr<FunctionAst> Function;
     Value Literal;
+    const Node* Target = nullptr;
+    bool HasFinally = false;
+    bool BareCapture = false;
+    std::vector<std::string> Keys;
+    bool Exhaustive = false;
     bool ByRef = false, CheckedRef = false;
-    std::string Type, CallbackType, TypeArguments, ReadContract;
+    std::string Type, CallbackType, TypeArguments, ReadContract, ErasedCallable;
     std::uint32_t Index = 0, OwnerIndex = 0;
     TokenKind Operator = TokenKind::End;
     std::vector<std::unique_ptr<Node>> Children;
@@ -244,6 +285,7 @@ struct FunctionAst {
     Token At;
     std::string Name;
     std::vector<std::string> Parameters;
+    std::vector<std::string> Captures;
     std::vector<std::optional<Value>> Defaults;
     NodePtr Body;
     std::vector<std::string> ParameterTypes;
@@ -258,6 +300,7 @@ struct FunctionAst {
 struct ClassAst {
     ClassAst() = default;
     ClassAst(ClassAst&&) = default;
+    ClassAst& operator=(ClassAst&&) = default;
     ClassAst(const ClassAst&) = delete;
     Token At;
     bool Interface = false;
@@ -268,6 +311,7 @@ struct ClassAst {
     std::vector<std::string> ImportedSupers;
     std::vector<ClassField> ImportedFields;
     std::map<std::string, std::uint32_t> ImportedBodies;
+    std::map<std::string, MemberAccess> Access;
     std::string Parent;
     std::vector<std::string> Interfaces, TypeParameters, ColonBases;
     std::vector<FunctionAst> Methods;
@@ -340,31 +384,8 @@ public:
                 if (!Declared.insert(Name.Text).second) {
                     Fail(Name, "duplicate global declaration");
                 }
-                EnumLayout Layout{Name.Text};
-                Expect(TokenKind::LeftBrace, "expected '{'");
-                std::unordered_set<std::string> Members;
-                double Next = 0;
-                do {
-                    auto Member = Expect(TokenKind::Name, "expected enum member");
-                    if (!Members.insert(Member.Text).second) {
-                        Fail(Member, "duplicate enum member");
-                    }
-                    if (Match(TokenKind::Assign)) {
-                        if (!Check(TokenKind::Number) && !Check(TokenKind::Minus)) {
-                            Fail(Peek(), "expected integer literal");
-                        }
-                        Next = ParseLiteral().AsNumber();
-                    }
-                    if (Next < INT32_MIN || Next > INT32_MAX || Next != std::trunc(Next)) {
-                        Fail(Member, "enum value must be a signed 32-bit integer");
-                    }
-                    Layout.Entries.push_back({Member.Text, static_cast<std::int32_t>(Next++)});
-                } while (Match(TokenKind::Comma) && !Check(TokenKind::RightBrace));
-                Expect(TokenKind::RightBrace, "expected '}'");
-                if (Exported) {
-                    Result.Exports.push_back(Name.Text);
-                }
-                Result.Enums.emplace_back(Name, std::move(Layout));
+                if (Exported) Result.Exports.push_back(Name.Text);
+                ParseEnum(Result, Name);
             } else if (Match(TokenKind::TypeAlias)) {
                 if (Exported) {
                     Fail(Previous(), "type aliases are local to the module");
@@ -378,10 +399,9 @@ public:
                 Result.Aliases.emplace_back(Name, TypeName());
                 Expect(TokenKind::Semicolon, "expected ';'");
             } else if (Match(TokenKind::Class) || Match(TokenKind::Interface)) {
-                auto Type = ParseClass(Previous().Kind == TokenKind::Interface);
-                if (!Declared.insert(Type.At.Text).second) Fail(Type.At, "duplicate global declaration");
-                if (Exported) Result.Exports.push_back(Type.At.Text);
-                Result.Classes.push_back(std::move(Type));
+                const auto& Name = ParseClass(Previous().Kind == TokenKind::Interface, Result);
+                if (!Declared.insert(Name.Text).second) Fail(Name, "duplicate global declaration");
+                if (Exported) Result.Exports.push_back(Name.Text);
             } else if (Check(TokenKind::Declare) || Check(TokenKind::Def)) {
                 bool Foreign = Match(TokenKind::Declare);
                 Expect(TokenKind::Def, "expected def");
@@ -424,7 +444,7 @@ private:
     std::unordered_map<std::string, std::string> ExpandedAliases;
     std::unordered_set<std::string> Expanding;
     std::unordered_map<std::string, std::string> CallbackTypes;
-    const std::vector<std::string>* ClassParameters = nullptr;
+    std::vector<const std::vector<std::string>*> ParameterScopes;
     std::string TypeName(bool Cast = false) {
         DepthGuard Guard(Depth, Peek());
         if (Match(TokenKind::LeftParen)) {
@@ -450,11 +470,18 @@ private:
         }
         if (Match(TokenKind::Byte) || Match(TokenKind::Null) || Match(TokenKind::Dynamic)) return Previous().Text;
         auto Name = Expect(TokenKind::Name, "expected type name");
-        if (Match(TokenKind::Dot)) {
+        if (!Check(TokenKind::Dot)) {
+            for (auto It = ParameterScopes.rbegin(); It != ParameterScopes.rend(); ++It) {
+                if (std::ranges::find(**It, Name.Text) == (*It)->end()) continue;
+                if (It != ParameterScopes.rbegin()) Fail(Name, "nested type cannot capture enclosing type parameter " + Name.Text);
+                return Name.Text;
+            }
+        }
+        Name.Text = LexicalType(Name.Text);
+        while (Match(TokenKind::Dot))
             Name.Text += "." + Expect(TokenKind::Name, "expected qualified type name").Text;
+        if (Name.Text.find('.') != Name.Text.npos) {
             QualifiedTypeReferences.push_back(Name);
-        } else if (ClassParameters && std::ranges::find(*ClassParameters, Name.Text) != ClassParameters->end()) {
-            return Name.Text;
         } else if (auto It = AliasPositions.find(Name.Text); It != AliasPositions.end()) {
             if (auto Cached = ExpandedAliases.find(Name.Text); Cached != ExpandedAliases.end()) {
                 return Cached->second;
@@ -464,7 +491,11 @@ private:
             }
             auto Saved = Position;
             Position = It->second;
+            auto Scopes = std::exchange(TypeScopes, {});
+            auto Params = std::exchange(ParameterScopes, {});
             auto Type = TypeName();
+            ParameterScopes = std::move(Params);
+            TypeScopes = std::move(Scopes);
             Position = Saved;
             Expanding.erase(Name.Text);
             ExpandedAliases.emplace(Name.Text, Type);
@@ -515,7 +546,7 @@ private:
             }
             if (!Take(TokenKind::Name))
                 return Take(TokenKind::Dynamic) || Take(TokenKind::Byte) || Take(TokenKind::Null);
-            if (Take(TokenKind::Dot) && !Take(TokenKind::Name)) return false;
+            while (Take(TokenKind::Dot)) if (!Take(TokenKind::Name)) return false;
             if (!Take(TokenKind::Less)) return true;
             do { if (!Self(Self, Depth + 1)) return false; } while (Take(TokenKind::Comma));
             return Take(TokenKind::Greater);
@@ -527,10 +558,49 @@ private:
         auto End = GenericEnd(Position);
         return End && (Tokens[End].Kind == TokenKind::LeftParen || Tokens[End].Kind == TokenKind::Dot);
     }
-    ClassAst ParseClass(bool Interface) {
+    void ParseEnum(ProgramAst& Result, const Token& Name) {
+        EnumLayout Layout{Name.Text};
+        Expect(TokenKind::LeftBrace, "expected '{'");
+        std::unordered_set<std::string> Members;
+        double Next = 0;
+        do {
+            auto Member = Expect(TokenKind::Name, "expected enum member");
+            if (!Members.insert(Member.Text).second) {
+                Fail(Member, "duplicate enum member");
+            }
+            if (Match(TokenKind::Assign)) {
+                if (!Check(TokenKind::Number) && !Check(TokenKind::Minus)) {
+                    Fail(Peek(), "expected integer literal");
+                }
+                Next = ParseLiteral().AsNumber();
+            }
+            if (Next < INT32_MIN || Next > INT32_MAX || Next != std::trunc(Next)) {
+                Fail(Member, "enum value must be a signed 32-bit integer");
+            }
+            Layout.Entries.push_back({Member.Text, static_cast<std::int32_t>(Next++)});
+        } while (Match(TokenKind::Comma) && !Check(TokenKind::RightBrace));
+        Expect(TokenKind::RightBrace, "expected '}'");
+        Result.Enums.emplace_back(Name, std::move(Layout));
+    }
+    // Collect direct type members before parsing signatures and method bodies.
+    std::vector<std::map<std::string, std::string>> TypeScopes;
+    std::string LexicalType(const std::string& Name) const {
+        auto Dot = Name.find('.');
+        for (auto Scope = TypeScopes.rbegin(); Scope != TypeScopes.rend(); ++Scope) {
+            auto It = Scope->find(Name.substr(0, Dot));
+            if (It != Scope->end()) return It->second + Name.substr(It->first.size());
+        }
+        return Name;
+    }
+    const Token& ParseClass(bool Interface, ProgramAst& Result, std::string Prefix = {}) {
+        DepthGuard Guard(Depth, Peek());
+        // Reserve the enclosing layout before any recursively parsed members.
+        auto Index = Result.Classes.size();
+        Result.Classes.emplace_back();
         ClassAst Type;
         Type.Interface = Interface;
         Type.At = Expect(TokenKind::Name, "expected type name");
+        Type.At.Text = Prefix + Type.At.Text;
         if (Match(TokenKind::Less)) {
             do {
                 auto P = Expect(TokenKind::Name, "expected type parameter");
@@ -540,7 +610,7 @@ private:
             } while (Match(TokenKind::Comma));
             Expect(TokenKind::Greater, "expected '>' after type parameters");
         }
-        ClassParameters = &Type.TypeParameters;
+        ParameterScopes.push_back(&Type.TypeParameters);
         if (!Interface && Match(TokenKind::Colon)) {
             do { Type.ColonBases.push_back(TypeName()); } while (Match(TokenKind::Comma));
         }
@@ -550,10 +620,47 @@ private:
         }
         Expect(TokenKind::LeftBrace, "expected type body");
         std::unordered_set<std::string> Names;
+        auto& Members = TypeScopes.emplace_back();
+        unsigned Braces = 0;
+        for (size_t I = Position; I + 1 < Tokens.size(); ++I) {
+            auto K = Tokens[I].Kind;
+            if (K == TokenKind::RightBrace) {
+                if (!Braces) break;
+                --Braces;
+            } else if (K == TokenKind::LeftBrace) ++Braces;
+            else if (!Braces && (K == TokenKind::Class || K == TokenKind::Interface || K == TokenKind::Enum)) {
+                const auto& Name = Tokens[I+1].Text;
+                Members.emplace(Name, Type.At.Text + "." + Name);
+            }
+        }
         while (!Match(TokenKind::RightBrace)) {
+            Visibility Level = Visibility::Public;
+            if (Match(TokenKind::Private)) Level = Visibility::Private;
+            else if (Match(TokenKind::Protected)) Level = Visibility::Protected;
+            else Match(TokenKind::Public);
+            auto RecordAccess = [&](const std::string& Name) {
+                if (Level == Visibility::Public) return;
+                if (Interface) Fail(Peek(), "interface members must be public");
+                Type.Access.emplace(Name, MemberAccess{Level, Type.At.Text});
+            };
+            if (!Interface && (Check(TokenKind::Class) || Check(TokenKind::Interface) || Check(TokenKind::Enum))) {
+                auto Kind = Tokens[Position++].Kind;
+                auto Name = Peek();
+                RecordAccess(Name.Text);
+                if (!Names.insert(Name.Text).second) Fail(Name, "duplicate member");
+                if (Kind == TokenKind::Enum) {
+                    Name = Expect(TokenKind::Name, "expected enum name");
+                    Name.Text = Type.At.Text + "." + Name.Text;
+                    ParseEnum(Result, Name);
+                } else {
+                    ParseClass(Kind == TokenKind::Interface, Result, Type.At.Text + ".");
+                }
+                continue;
+            }
             if (!Interface && Check(TokenKind::Var)) {
                 auto Field = ParseStatement();
                 if (!Names.insert(Field->Name).second) Fail(Field->At, "duplicate member");
+                RecordAccess(Field->Name);
                 Type.Fields.push_back(std::move(Field));
                 continue;
             }
@@ -576,6 +683,13 @@ private:
             Method.Static = Static; Method.Override = Override;
             ParseParameters(Method);
             if (Match(TokenKind::Colon)) Method.ReturnType = TypeName();
+            if (Name.Text == Type.At.Text.substr(Prefix.size())) {
+                if (Static || Override || Interface || !Method.ReturnType.empty())
+                    Fail(Name, "invalid constructor declaration");
+                Method.Name = "#ctor";
+                Method.ReturnType = "void";
+            }
+            RecordAccess(Method.Name);
             if (Meta && Name.Text != "meta:call") {
                 bool Setter = Name.Text == "meta:index_set";
                 if (Method.Parameters.size() != (Setter ? 2u : 1u) || !Method.ReferenceParameters.empty() ||
@@ -590,8 +704,10 @@ private:
             else Method.Body = ParseBlock();
             Type.Methods.push_back(std::move(Method));
         }
-        ClassParameters = nullptr;
-        return Type;
+        TypeScopes.pop_back();
+        ParameterScopes.pop_back();
+        Result.Classes[Index] = std::move(Type);
+        return Result.Classes[Index].At;
     }
     Value ParseLiteral() {
         Token Item = Tokens[Position++];
@@ -746,12 +862,23 @@ private:
         if (Match(TokenKind::Try)) {
             auto Result = Make(NodeKind::Try, Previous());
             Result->Children.push_back(ParseBlock());
-            Expect(TokenKind::Catch, "expected catch after try block");
-            Expect(TokenKind::LeftParen, "expected '('");
-            Result->Name = Expect(TokenKind::Name, "expected catch variable").Text;
-            if (Match(TokenKind::Colon) && TypeName() != "Error") Fail(Previous(), "catch requires Error");
-            Expect(TokenKind::RightParen, "expected ')'");
-            Result->Children.push_back(ParseBlock());
+            if (Match(TokenKind::Catch)) {
+                Expect(TokenKind::LeftParen, "expected '('");
+                Result->Name = Expect(TokenKind::Name, "expected catch variable").Text;
+                if (Match(TokenKind::Colon) && TypeName() != "Error") Fail(Previous(), "catch requires Error");
+                Expect(TokenKind::RightParen, "expected ')'");
+                Result->Children.push_back(ParseBlock());
+            }
+            if (Match(TokenKind::Finally)) {
+                Result->HasFinally = true;
+                auto OuterLoopDepth = std::exchange(FinallyLoopDepth, ActiveLoops.size());
+                auto OuterSelect = std::exchange(FinallySelectBoundary, ActiveSelect);
+                auto WasFinally = std::exchange(InFinally, true);
+                Result->Children.push_back(ParseBlock());
+                InFinally = WasFinally;
+                FinallyLoopDepth = OuterLoopDepth;
+                FinallySelectBoundary = OuterSelect;
+            } else if (Result->Name.empty()) Fail(Peek(), "expected catch or finally after try block");
             return Result;
         }
         if (Match(TokenKind::Throw)) {
@@ -761,6 +888,7 @@ private:
             return Result;
         }
         if (Match(TokenKind::Return)) {
+            if (InFinally) Fail(Previous(), "return cannot leave finally");
             auto Result = Make(NodeKind::Return, Previous());
             if (!Check(TokenKind::Semicolon)) Result->Children.push_back(ParseExpression());
             Expect(TokenKind::Semicolon, "expected ';'"); return Result;
@@ -771,7 +899,61 @@ private:
             Result->Children.push_back(ParseExpression());
             Expect(TokenKind::RightParen, "expected ')'");
             Result->Children.push_back(ParseBlock());
-            if (Match(TokenKind::Else)) Result->Children.push_back(ParseBlock());
+            if (Match(TokenKind::Else)) Result->Children.push_back(Check(TokenKind::If) ? ParseStatement() : ParseBlock());
+            return Result;
+        }
+        std::string Label;
+        if (Check(TokenKind::Name) && Tokens[Position + 1].Kind == TokenKind::Colon) {
+            Label = Peek().Text;
+            Position += 2;
+            if (!Check(TokenKind::For) && !Check(TokenKind::While)) Fail(Peek(), "label requires for or while");
+            if (std::ranges::find(ActiveLoops, Label, &Node::Name) != ActiveLoops.end())
+                Fail(Peek(), "duplicate active loop label: " + Label);
+        }
+        if (Match(TokenKind::For)) {
+            auto Scope = Make(NodeKind::Block, Previous());
+            auto Loop = Make(NodeKind::For, Previous());
+            Expect(TokenKind::LeftParen, "expected '('");
+            if (Check(TokenKind::Var)) Scope->Children.push_back(ParseStatement());
+            else if (!Match(TokenKind::Semicolon)) {
+                auto Init = Make(NodeKind::Expression, Peek());
+                Init->Children.push_back(ParseExpression());
+                Scope->Children.push_back(std::move(Init));
+                Expect(TokenKind::Semicolon, "expected ';'");
+            }
+            if (Check(TokenKind::Semicolon)) {
+                auto Always = Make(NodeKind::Literal, Peek());
+                Always->Literal = Value::Bool(true);
+                Loop->Children.push_back(std::move(Always));
+            } else Loop->Children.push_back(ParseExpression());
+            Expect(TokenKind::Semicolon, "expected ';'");
+            auto Update = Make(NodeKind::Block, Peek());
+            if (!Check(TokenKind::RightParen)) {
+                auto Expr = Make(NodeKind::Expression, Peek());
+                Expr->Children.push_back(ParseExpression());
+                Update->Children.push_back(std::move(Expr));
+            }
+            Expect(TokenKind::RightParen, "expected ')'");
+            Loop->Children.push_back(std::move(Update));
+            Loop->Name = Label;
+            ActiveLoops.push_back(Loop.get());
+            Loop->Children.push_back(ParseBlock());
+            ActiveLoops.pop_back();
+            Scope->Children.push_back(std::move(Loop));
+            return Scope;
+        }
+        if (Match(TokenKind::Select)) return ParseSelect(false);
+        if (Match(TokenKind::Out)) {
+            auto Result = Make(NodeKind::Out, Previous());
+            if (InFinally && ActiveSelect == FinallySelectBoundary) Fail(Result->At, "out cannot leave finally");
+            if (!ActiveSelect) Fail(Result->At, "out outside select");
+            Result->Target = ActiveSelect;
+            if (!Check(TokenKind::Semicolon)) Result->Children.push_back(ParseExpression());
+            if (ActiveSelect->Kind == NodeKind::SelectValue && Result->Children.empty())
+                Fail(Result->At, "expression select requires out with a value");
+            if (ActiveSelect->Kind == NodeKind::Select && !Result->Children.empty())
+                Fail(Result->At, "statement select requires bare out");
+            Expect(TokenKind::Semicolon, "expected ';'");
             return Result;
         }
         if (Match(TokenKind::While)) {
@@ -779,22 +961,67 @@ private:
             Expect(TokenKind::LeftParen, "expected '('");
             Result->Children.push_back(ParseExpression());
             Expect(TokenKind::RightParen, "expected ')'");
-            ++LoopDepth;
+            Result->Name = Label;
+            ActiveLoops.push_back(Result.get());
             Result->Children.push_back(ParseBlock());
-            --LoopDepth;
+            ActiveLoops.pop_back();
             return Result;
         }
         if (Match(TokenKind::Break) || Match(TokenKind::Continue)) {
             auto At = Previous();
-            if (LoopDepth == 0)
-                Fail(At, At.Kind == TokenKind::Break
-                    ? "break outside loop" : "continue outside loop");
+            auto Result = Make(At.Kind == TokenKind::Break ? NodeKind::Break : NodeKind::Continue, At);
+            if (Match(TokenKind::Name)) {
+                auto Loop = std::ranges::find(ActiveLoops, Previous().Text, &Node::Name);
+                if (Loop == ActiveLoops.end()) Fail(Previous(), "unknown loop label: " + Previous().Text);
+                if (InFinally && static_cast<size_t>(Loop - ActiveLoops.begin()) < FinallyLoopDepth)
+                    Fail(Previous(), "loop target outside finally");
+                Result->Target = *Loop;
+            } else {
+                if (InFinally && ActiveLoops.size() == FinallyLoopDepth) Fail(At, At.Text + " cannot leave finally");
+                if (ActiveLoops.empty()) Fail(At, At.Text + " outside loop");
+                Result->Target = ActiveLoops.back();
+            }
             Expect(TokenKind::Semicolon, "expected ';'");
-            return Make(At.Kind == TokenKind::Break ? NodeKind::Break : NodeKind::Continue, At);
+            return Result;
         }
         auto Result = Make(NodeKind::Expression, Peek());
         Result->Children.push_back(ParseExpression());
         Expect(TokenKind::Semicolon, "expected ';'"); return Result;
+    }
+    NodePtr ParseSelect(bool ValueForm) {
+        auto Result = Make(ValueForm ? NodeKind::SelectValue : NodeKind::Select, Previous());
+        Expect(TokenKind::LeftParen, "expected '('");
+        Result->Children.push_back(ParseExpression());
+        Expect(TokenKind::RightParen, "expected ')'");
+        Expect(TokenKind::LeftBrace, "expected '{'");
+        auto Outer = std::exchange(ActiveSelect, Result.get());
+        while (!Match(TokenKind::RightBrace)) {
+            auto Arm = Make(NodeKind::Case, Peek());
+            // Store stacked labels together, followed by their shared block.
+            do {
+                auto Label = Make(NodeKind::Case, Peek());
+                if (Match(TokenKind::Case)) Label->Children.push_back(ParseExpression());
+                else {
+                    Expect(TokenKind::Default, "expected case or default");
+                    if (Result->Exhaustive) Fail(Label->At, "duplicate default");
+                    Result->Exhaustive = true;
+                }
+                Expect(TokenKind::Colon, "expected ':'");
+                Arm->Children.push_back(std::move(Label));
+            } while (Check(TokenKind::Case) || Check(TokenKind::Default));
+            auto Body = Make(NodeKind::Block, Arm->At);
+            while (!Check(TokenKind::Case) && !Check(TokenKind::Default) && !Check(TokenKind::RightBrace))
+                Body->Children.push_back(ParseStatement());
+            if (ValueForm && Body->Children.size() == 1 && Body->Children.front()->Kind == NodeKind::Expression) {
+                auto& Statement = *Body->Children.front();
+                Statement.Kind = NodeKind::Out;
+                Statement.Target = Result.get();
+            }
+            Arm->Children.push_back(std::move(Body));
+            Result->Children.push_back(std::move(Arm));
+        }
+        ActiveSelect = Outer;
+        return Result;
     }
     NodePtr ParseQuickLine(const Token& At) {
         const char* Function = nullptr;
@@ -805,7 +1032,7 @@ private:
         case TokenKind::QuickRightAngle: Function = "__quick_operator_right_angle_bucket"; break;
         default: Fail(At, "internal invalid quick operator");
         }
-        auto Statement = Make(NodeKind::Expression, At);
+        auto Statement = Make(NodeKind::QuickLine, At);
         auto Call = Make(NodeKind::Call, At);
         auto Target = Make(NodeKind::Name, At);
         Target->Name = Function;
@@ -819,57 +1046,75 @@ private:
     NodePtr ParseExpression() { DepthGuard Guard(Depth, Peek()); return ParseAssignment(); }
     NodePtr ParseAssignment() {
         DepthGuard Guard(Depth, Peek());
-        auto Left = ParseBinary(&Parser::ParseEquality, {TokenKind::And});
-        if (!Match(TokenKind::Assign)) return Left;
-        auto At = Previous();
+        auto Left = ParseInfix(1);
+        auto At = Peek();
+        TokenKind Operation = TokenKind::Assign;
+        if (RightShift(TokenKind::GreaterEqual)) {
+            Position += 2;
+            Operation = TokenKind::ShiftRight;
+        } else if (Match(TokenKind::Compound)) {
+            Operation = At.CompoundOperator;
+        } else if (!Match(TokenKind::Assign)) return Left;
         if (Left->Kind != NodeKind::Name && Left->Kind != NodeKind::Member)
             Fail(At, "invalid assignment target");
         auto Result = Make(NodeKind::Assign, At);
+        Result->Operator = Operation;
         Result->Children.push_back(std::move(Left));
         Result->Children.push_back(ParseAssignment()); return Result;
     }
-    NodePtr ParseEquality() {
-        return ParseBinary(&Parser::ParseComparison, {TokenKind::Equal, TokenKind::NotEqual});
+    // Keep right angles separate for generic type lists. Only adjacent tokens form a shift.
+    bool RightShift(TokenKind Second) const {
+        return Check(TokenKind::Greater) && Tokens[Position + 1].Kind == Second &&
+            Tokens[Position + 1].Offset == Peek().Offset + 1;
     }
-    NodePtr ParseComparison() {
-        return ParseBinary(&Parser::ParseTerm,
-                           {TokenKind::Less, TokenKind::LessEqual, TokenKind::Greater, TokenKind::GreaterEqual});
-    }
-    NodePtr ParseTerm() {
-        return ParseBinary(&Parser::ParseFactor, {TokenKind::Plus, TokenKind::Minus});
-    }
-    NodePtr ParseFactor() {
-        return ParseBinary(&Parser::ParseUnary, {TokenKind::Star, TokenKind::Slash});
-    }
-    NodePtr ParseBinary(NodePtr (Parser::*Operand)(), std::initializer_list<TokenKind> Operators) {
-        auto Left = (this->*Operand)();
-        while (true) {
-            bool Found = false;
-            for (auto Kind : Operators) {
-                if (Match(Kind)) {
-                    Found = true;
-                    break;
-                }
-            }
-            if (!Found) {
-                return Left;
-            }
-            auto At = Previous();
-            auto Result = Make(NodeKind::Binary, At);
-            Result->Operator = At.Kind;
-            Result->Children.push_back(std::move(Left));
-            Result->Children.push_back((this->*Operand)());
-            Left = std::move(Result);
+    static int Precedence(TokenKind Kind) {
+        switch (Kind) {
+        case TokenKind::Or: return 1;
+        case TokenKind::And: return 2;
+        case TokenKind::BitOr: return 3;
+        case TokenKind::BitXor: return 4;
+        case TokenKind::BitAnd: return 5;
+        case TokenKind::Equal: case TokenKind::NotEqual: return 6;
+        case TokenKind::Less: case TokenKind::LessEqual: case TokenKind::Greater: case TokenKind::GreaterEqual: return 7;
+        case TokenKind::Is: case TokenKind::As: return 8;
+        case TokenKind::ShiftLeft: case TokenKind::ShiftRight: return 9;
+        case TokenKind::Plus: case TokenKind::Minus: return 10;
+        case TokenKind::Star: case TokenKind::Slash: case TokenKind::Mod: return 11;
+        default: return 0;
         }
     }
+    NodePtr ParseInfix(int Minimum) {
+        auto Left = ParseUnary();
+        while (!RightShift(TokenKind::GreaterEqual)) {
+            auto At = Peek();
+            const bool Shift = RightShift(TokenKind::Greater);
+            if (Shift) At.Kind = TokenKind::ShiftRight;
+            int Level = Precedence(At.Kind);
+            if (Level < Minimum) break;
+            Position += Shift ? 2 : 1;
+            if (At.Kind == TokenKind::As || At.Kind == TokenKind::Is) {
+                auto Cast = Make(NodeKind::Cast, At);
+                Cast->Type = TypeName(true);
+                Cast->Children.push_back(std::move(Left));
+                Left = ParsePostfix(std::move(Cast));
+            } else {
+                auto Result = Make(NodeKind::Binary, At);
+                Result->Operator = At.Kind;
+                Result->Children.push_back(std::move(Left));
+                Result->Children.push_back(ParseInfix(Level + 1));
+                Left = std::move(Result);
+            }
+        }
+        return Left;
+    }
     NodePtr ParseUnary() {
-        if (!Match(TokenKind::Minus)) return ParsePostfix();
+        if (!Match(TokenKind::Minus) && !Match(TokenKind::BitNot) && !Match(TokenKind::Not)) return ParsePostfix(ParsePrimary());
         DepthGuard Guard(Depth, Previous());
         auto Result = Make(NodeKind::Unary, Previous());
+        Result->Operator = Previous().Kind;
         Result->Children.push_back(ParseUnary()); return Result;
     }
-    NodePtr ParsePostfix() {
-        auto Left = ParsePrimary();
+    NodePtr ParsePostfix(NodePtr Left) {
         while (true) {
             if ((Left->Kind == NodeKind::Name || Left->Kind == NodeKind::Member) && Check(TokenKind::Less) && GenericContinuation()) {
                 ++Position;
@@ -897,11 +1142,6 @@ private:
                 Result->Children.push_back(std::move(Left));
                 Result->Children.push_back(ParseExpression());
                 Expect(TokenKind::RightBracket, "expected ']'"); Left = std::move(Result);
-            } else if (Match(TokenKind::As) || Match(TokenKind::Is)) {
-                auto Cast = Make(NodeKind::Cast, Previous());
-                Cast->Type = TypeName(true);
-                Cast->Children.push_back(std::move(Left));
-                Left = std::move(Cast);
             } else {
                 return Left;
             }
@@ -914,17 +1154,66 @@ private:
             --Position;
             auto Result = Make(NodeKind::Literal, At); Result->Literal = ParseLiteral(); return Result;
         }
-        if (Match(TokenKind::At)) {
-            DepthGuard Guard(Depth, At);
-            auto SavedLoopDepth = LoopDepth;
-            LoopDepth = 0;
-            auto Result = Make(NodeKind::AnonymousFunction, At);
-            Result->Function = std::make_unique<FunctionAst>(ParseFunction(At, ""));
-            LoopDepth = SavedLoopDepth;
+        if (Match(TokenKind::LeftBracket) || Match(TokenKind::LeftBrace)) {
+            const bool Object = At.Kind == TokenKind::LeftBrace;
+            const auto Close = Object ? TokenKind::RightBrace : TokenKind::RightBracket;
+            auto Result = Make(Object ? NodeKind::Object : NodeKind::ArrayLiteral, At);
+            std::unordered_set<std::string> Seen;
+            while (!Check(Close)) {
+                if (Object) {
+                    if (!Match(TokenKind::Name) && !Match(TokenKind::String)) Fail(Peek(), "expected object key");
+                    auto Key = Previous();
+                    if (!Seen.insert(Key.Text).second) Fail(Key, "duplicate object key: " + Key.Text);
+                    Result->Keys.push_back(Key.Text);
+                    Expect(TokenKind::Colon, "expected ':' after object key");
+                }
+                Result->Children.push_back(ParseExpression());
+                if (!Match(TokenKind::Comma)) break;
+            }
+            Expect(Close, Object ? "expected '}'" : "expected ']'");
             return Result;
         }
-        if (Match(TokenKind::Name) || Match(TokenKind::This)) {
-            auto Result = Make(NodeKind::Name, At); Result->Name = At.Text; return Result;
+        if (Match(TokenKind::Select)) return ParseSelect(true);
+        if (Match(TokenKind::At)) {
+            DepthGuard Guard(Depth, At);
+            auto Result = Make(NodeKind::AnonymousFunction, At);
+            std::vector<std::string> Captures;
+            if (Match(TokenKind::LeftBracket)) {
+                std::unordered_set<std::string> Seen;
+                while (!Check(TokenKind::RightBracket)) {
+                    if (Match(TokenKind::ByRef)) Fail(Previous(), "byref capture is not supported");
+                    auto Name = Match(TokenKind::This) ? Previous() : Expect(TokenKind::Name, "expected capture name");
+                    if (!Seen.insert(Name.Text).second) Fail(Name, "duplicate capture: " + Name.Text);
+                    Captures.push_back(Name.Text);
+                    if (Name.Kind != TokenKind::This && Match(TokenKind::Assign)) {
+                        Result->Children.push_back(ParseExpression());
+                    } else {
+                        auto Source = Make(NodeKind::Name, Name);
+                        Source->Name = Name.Text;
+                        Source->BareCapture = true;
+                        Result->Children.push_back(std::move(Source));
+                    }
+                    if (!Match(TokenKind::Comma)) break;
+                }
+                Expect(TokenKind::RightBracket, "expected ']'");
+            }
+            auto SavedFinally = std::exchange(InFinally, false);
+            auto SavedLoops = std::exchange(ActiveLoops, {});
+            auto Outer = std::exchange(ActiveSelect, nullptr);
+            Result->Function = std::make_unique<FunctionAst>(ParseFunction(At, ""));
+            for (const auto& P : Result->Function->Parameters)
+                if (std::ranges::find(Captures, P) != Captures.end()) Fail(At, "capture collides with parameter: " + P);
+            Result->Function->Captures = std::move(Captures);
+            InFinally = SavedFinally;
+            ActiveLoops = std::move(SavedLoops);
+            ActiveSelect = Outer;
+            return Result;
+        }
+        if (Match(TokenKind::Name) || Match(TokenKind::This) || Match(TokenKind::Super)) {
+            auto Result = Make(NodeKind::Name, At);
+            Result->Name = At.Text;
+            if (!TypeScopes.empty()) Result->Type = LexicalType(At.Text);
+            return Result;
         }
         if (Match(TokenKind::Byte)) {
             Expect(TokenKind::LeftParen, "expected '(' after byte");
@@ -946,7 +1235,11 @@ private:
     std::vector<Token> Tokens, QualifiedTypeReferences;
     std::size_t Position = 0;
     std::size_t Depth = 0;
-    std::size_t LoopDepth = 0;
+    std::vector<const Node*> ActiveLoops;
+    bool InFinally = false;
+    size_t FinallyLoopDepth = 0;
+    const Node* FinallySelectBoundary = nullptr;
+    const Node* ActiveSelect = nullptr;
 };
 
 struct ConstantIndices {
@@ -969,6 +1262,7 @@ public:
         Output.EmitFunctionBody(Function);
         Prototype.DebugName = Function.Name.empty() ? "<anonymous>" : Function.Name;
         Prototype.ParameterCount = static_cast<std::uint32_t>(Function.Parameters.size());
+        Prototype.CaptureCount = static_cast<unsigned>(Function.Captures.size());
         Prototype.Defaults = Function.Defaults;
         Prototype.ParameterTypes = Function.ParameterTypes;
         for (std::size_t I = 0; I < Function.AbiParameters.size(); ++I)
@@ -980,8 +1274,12 @@ public:
         Output.FinishFrame(Prototype);
     }
     void AddParameters(const FunctionAst& Function) {
-        if (Function.Parameters.size() > 65'536) Fail(Function.At, "too many parameters");
-        ParameterCount = static_cast<unsigned>(Function.Parameters.size());
+        if (Function.Parameters.size() + Function.Captures.size() > 65'536) Fail(Function.At, "too many parameters");
+        ParameterCount = static_cast<unsigned>(Function.Parameters.size() + Function.Captures.size());
+        for (const auto& Name : Function.Captures) {
+            Scopes.back()[Name] = LocalCount;
+            LocalVariables.push_back({Name, LocalCount++, 0, SIZE_MAX});
+        }
         for (const auto& Name : Function.Parameters) {
             auto Slot = LocalCount++;
             if (Function.ReferenceParameters.contains(Name)) RefSlots.insert(Slot);
@@ -1005,7 +1303,8 @@ public:
 #endif
         for (unsigned I = 0; I < Function.ParameterTypes.size(); ++I) {
             const auto& Type = Function.ParameterTypes[I];
-            if (Type.starts_with("callback(") && !RefSlots.contains(I)) ABx(Op::MakeCallback, I, StringConstant(Type));
+            auto Slot = static_cast<unsigned>(Function.Captures.size()) + I;
+            if (Type.starts_with("callback(") && !RefSlots.contains(Slot)) ABx(Op::MakeCallback, Slot, StringConstant(Type));
         }
         for (const auto& Statement : Function.Body->Children) EmitStatement(*Statement, false);
         if (Function.Body->Children.empty() || Function.Body->Children.back()->Kind != NodeKind::Return) {
@@ -1042,13 +1341,20 @@ public:
             Release(Temp);
         };
         for (const auto& F : Ast.Functions) Define(F.At, F.Name, Op::LoadConst, Functions.at(F.Name));
+        std::vector<unsigned> NestedEnums;
         for (unsigned I = 0; I < Ast.Enums.size(); ++I) {
             const auto& [At, E] = Ast.Enums[I];
-            if (E.ImportAlias.empty()) Define(At, E.Name, Op::EnumValue, I);
+            if (!E.ImportAlias.empty()) continue;
+            if (E.Name.find('.') == E.Name.npos) Define(At, E.Name, Op::EnumValue, I);
+            else NestedEnums.push_back(I);
         }
         for (unsigned I = 0; I < Ast.Classes.size(); ++I) {
             const auto& C = Ast.Classes[I];
             if (C.Alias.empty()) Define(C.At, C.At.Text, Op::ClassValue, I);
+        }
+        for (auto I : NestedEnums) {
+            const auto& [At, E] = Ast.Enums[I];
+            Define(At, E.Name, Op::EnumValue, I);
         }
         for (const auto& S : Ast.Statements) EmitStatement(*S, true);
         BreakableGuard Synthetic(CurrentBreakable, false);
@@ -1127,6 +1433,8 @@ private:
         }
     }
     struct LoopContext {
+        size_t CleanupDepth;
+        unsigned TempBase;
         std::vector<std::size_t> ContinueJumps;
         std::vector<std::size_t> BreakJumps;
     };
@@ -1181,6 +1489,10 @@ private:
         if (S.Kind == NodeKind::Try || (S.Kind == NodeKind::Var && !TopLevel)) {
             if (LocalCount == 65536) Fail(S.At, "too many local slots");
             Slots.emplace(&S, LocalCount++);
+            if (S.HasFinally) {
+                if (LocalCount > 65534) Fail(S.At, "too many local slots");
+                LocalCount += 2; // Saved transfer value and continuation number.
+            }
         }
         if (S.ByRef) AddressTaken.insert(S.Name);
         for (const auto& Child : S.Children) PlanLocals(*Child, false);
@@ -1212,7 +1524,7 @@ private:
     void ABx(Op O, unsigned A, unsigned B) { RecordLocation(); Code.ABx(O, A, B); }
     std::size_t Jump(Op O = Op::Jump, unsigned A = 0) { RecordLocation(); return Code.AsBx(O, A); }
     std::optional<unsigned> PlainLocal(const Node& N) const {
-        if (N.Kind != NodeKind::Name || !N.CallbackType.empty()) return {};
+        if (N.Kind != NodeKind::Name || !N.CallbackType.empty() || !N.ReadContract.empty()) return {};
         auto Slot = FindLocal(N.Name);
         return Slot && !RefSlots.contains(*Slot) ? Slot : std::nullopt;
     }
@@ -1238,6 +1550,105 @@ private:
             Scopes.pop_back();
         }
     }
+    struct CleanupContext {
+        unsigned Value, Reason;
+        std::vector<const Node*> Transfers;
+        std::vector<size_t> Entries;
+    };
+    std::vector<CleanupContext*> Cleanups;
+
+    size_t TargetDepth(const Node& S) const {
+        if (S.Kind == NodeKind::Return) return 0;
+        if (S.Kind == NodeKind::Out) return Selects.at(S.Target).CleanupDepth;
+        return Loops.at(S.Target).CleanupDepth;
+    }
+    // A transfer enters each crossed cleanup outside its protected PC range.
+    // Locals survive exception handling inside the finally body.
+    void Transfer(const Node& S, std::optional<unsigned> Saved = {}) {
+        if (Cleanups.size() > TargetDepth(S)) {
+            auto& Cleanup = *Cleanups.back();
+            if (!S.Children.empty()) {
+                if (Saved) ABC(Op::Move, Cleanup.Value, *Saved);
+                else EmitExpr(*S.Children[0], Cleanup.Value);
+            }
+            Cleanup.Transfers.push_back(&S);
+            ABx(Op::LoadConst, Cleanup.Reason, ConstantFor(Value::Number(static_cast<double>(Cleanup.Transfers.size())), S.At));
+            Cleanup.Entries.push_back(Jump());
+        } else if (S.Kind == NodeKind::Return) {
+            if (Saved && !S.Children.empty()) ABC(Op::Return, *Saved);
+            else EmitReturn(S.Children.empty() ? nullptr : S.Children[0].get());
+        } else if (S.Kind == NodeKind::Out) {
+            auto& Select = Selects.at(S.Target);
+            if (!S.Children.empty()) {
+                if (Saved) ABC(Op::Move, Select.Destination, *Saved);
+                else EmitExpr(*S.Children[0], Select.Destination);
+            }
+            Select.Exits.push_back(Jump());
+        } else {
+            auto& Loop = Loops.at(S.Target);
+            if (FreeReg > Loop.TempBase) ABC(Op::Clear, Loop.TempBase, FreeReg - 1);
+            auto& Jumps = S.Kind == NodeKind::Break ? Loop.BreakJumps : Loop.ContinueJumps;
+            Jumps.push_back(Jump());
+        }
+    }
+
+    void EmitTry(const Node& S) {
+        auto Slot = Slots.at(&S);
+        CleanupContext Cleanup{Slot + 1, Slot + 2};
+        if (S.HasFinally) Cleanups.push_back(&Cleanup);
+        auto Protect = [&](size_t Start, size_t End, size_t Handler) {
+            if (Start < End) Handlers.push_back({static_cast<unsigned>(Start), static_cast<unsigned>(End),
+                static_cast<unsigned>(Handler), static_cast<std::uint16_t>(Slot),
+                static_cast<std::uint16_t>(FreeReg - LocalCount)});
+        };
+
+        auto Start = Code.Offset();
+        ++TryDepth;
+        EmitBlock(*S.Children[0], true);
+        --TryDepth;
+        auto End = Jump();
+        if (!S.Name.empty()) {
+            auto Catch = Code.Offset();
+            Protect(Start, End, Catch);
+            Scopes.push_back({{S.Name, Slot}});
+            ScopeSymbols.push_back({LocalVariables.size()});
+            LocalVariables.push_back({S.Name, Slot, Catch, 0});
+            if (S.HasFinally) ++TryDepth;
+            EmitBlock(*S.Children[1], false);
+            if (S.HasFinally) --TryDepth;
+            for (auto I : ScopeSymbols.back()) LocalVariables[I].EndPc = Code.Offset();
+            ScopeSymbols.pop_back();
+            Scopes.pop_back();
+            Start = Catch;
+            Code.PatchJump(End, Code.Offset());
+            if (!S.HasFinally) return;
+            End = Jump();
+        }
+
+        Cleanups.pop_back();
+        Protect(Start, End, Code.Offset());
+        // Reason -1 rethrows, 0 falls through, positive values resume transfers.
+        ABx(Op::LoadConst, Cleanup.Reason, ConstantFor(Value::Number(-1), S.At));
+        auto Exceptional = Jump();
+        Code.PatchJump(End, Code.Offset());
+        ABx(Op::LoadConst, Cleanup.Reason, ConstantFor(Value::Number(0), S.At));
+        Code.PatchJump(Exceptional, Code.Offset());
+        for (auto Pc : Cleanup.Entries) Code.PatchJump(Pc, Code.Offset());
+        EmitBlock(*S.Children.back(), true);
+        auto Normal = Jump(Op::JumpIfFalse, Cleanup.Reason);
+        for (size_t I = 0; I < Cleanup.Transfers.size(); ++I) {
+            auto Test = Reserve();
+            ABx(Op::LoadConst, Test, ConstantFor(Value::Number(static_cast<double>(I + 1)), S.At));
+            ABC(Op::Equal, Test, Test, Cleanup.Reason);
+            auto Next = Jump(Op::JumpIfFalse, Test);
+            Release(Test, false);
+            Transfer(*Cleanup.Transfers[I], Cleanup.Value);
+            Code.PatchJump(Next, Code.Offset());
+        }
+        ABC(Op::Throw, Slot);
+        Code.PatchJump(Normal, Code.Offset());
+    }
+
     void EmitStatement(const Node& S, bool TopLevel) {
         DepthGuard Guard(Depth, S.At);
         SourceGuard Source(CurrentAt, S.At);
@@ -1260,43 +1671,31 @@ private:
             ABC(Op::Throw, Operand(*S.Children[0], true, false));
             Release(Mark, false);
             return;
-        case NodeKind::Return: EmitReturn(S.Children.empty() ? nullptr : S.Children[0].get()); break;
-        case NodeKind::Try: {
-            auto Start = Code.Offset();
-            ++TryDepth;
-            EmitBlock(*S.Children[0], true);
-            --TryDepth;
-            auto End = Jump();
-            auto Catch = Code.Offset();
-            auto Slot = Slots.at(&S);
-            if (Start != End) Handlers.push_back({static_cast<unsigned>(Start), static_cast<unsigned>(End),
-                static_cast<unsigned>(Catch), static_cast<std::uint16_t>(Slot)});
-            Scopes.push_back({{S.Name, Slot}});
-            ScopeSymbols.push_back({LocalVariables.size()});
-            LocalVariables.push_back({S.Name, Slot, Catch, 0});
-            EmitBlock(*S.Children[1], false);
-            for (auto I : ScopeSymbols.back()) LocalVariables[I].EndPc = Code.Offset();
-            ScopeSymbols.pop_back();
-            Scopes.pop_back();
-            Code.PatchJump(End, Code.Offset());
+        case NodeKind::Return: case NodeKind::Out: case NodeKind::Break: case NodeKind::Continue:
+            Transfer(S);
             break;
-        }
+        case NodeKind::Try: EmitTry(S); break;
         case NodeKind::Block: EmitBlock(S, true); break;
-        case NodeKind::While: {
+        case NodeKind::Select: EmitSelect(S, 0); break;
+        case NodeKind::For: case NodeKind::While: {
+            const bool IsFor = S.Kind == NodeKind::For;
             const auto& Condition = *S.Children[0];
-            const auto& Block = *S.Children[1];
+            const auto& Block = *S.Children[IsFor ? 2 : 1];
+            const auto& Tail = *S.Children[1]; // for update or while body
             // A counted loop needs a separate guard for zero trips and continue.
             const auto Counter = Condition.Kind == NodeKind::Binary && Condition.Operator == TokenKind::Less
                 ? PlainLocal(*Condition.Children[0]) : std::nullopt;
             const bool Counted = Counter && Condition.Children[1]->Kind == NodeKind::Literal &&
-                Condition.Children[1]->Literal.GetType() == ValueType::Number && !Block.Children.empty() &&
-                Block.Children.back()->Kind == NodeKind::Expression &&
-                Block.Children.back()->Children[0]->Kind == NodeKind::Assign;
+                Condition.Children[1]->Literal.GetType() == ValueType::Number && IsUnitIncrement(Tail, *Counter);
             const auto Head = Code.Offset();
             const auto Entry = Counted ? EmitCondition(Condition, false) : Jump();
             const auto Body = Code.Offset();
-            Loops.emplace_back();
+            auto& Loop = Loops[&S];
+            Loop.CleanupDepth = Cleanups.size();
+            Loop.TempBase = FreeReg;
             EmitBlock(Block, true);
+            const auto Update = Code.Offset();
+            if (IsFor) EmitBlock(Tail, true);
             const auto Test = Counted ? Head : Code.Offset();
             if (Counted) {
                 auto Back = Jump();
@@ -1308,9 +1707,9 @@ private:
                 Code.PatchJump(Entry, Test);
                 Code.PatchJump(EmitCondition(Condition, true), Body);
             }
-            for (auto Pc : Loops.back().ContinueJumps) Code.PatchJump(Pc, Test);
-            for (auto Pc : Loops.back().BreakJumps) Code.PatchJump(Pc, Code.Offset());
-            Loops.pop_back();
+            for (auto Pc : Loop.ContinueJumps) Code.PatchJump(Pc, IsFor ? Update : Test);
+            for (auto Pc : Loop.BreakJumps) Code.PatchJump(Pc, Code.Offset());
+            Loops.erase(&S);
             break;
         }
         case NodeKind::If: {
@@ -1319,7 +1718,7 @@ private:
             if (S.Children.size() == 2 && Test.Kind == NodeKind::Binary && Test.Operator == TokenKind::Less &&
                 Block.Children.size() == 1 && Block.Children[0]->Kind == NodeKind::Expression) {
                 const auto& Assignment = *Block.Children[0]->Children[0];
-                if (Assignment.Kind == NodeKind::Assign) {
+                if (Assignment.Kind == NodeKind::Assign && Assignment.Operator == TokenKind::Assign) {
                     const auto Candidate = PlainLocal(*Test.Children[0]);
                     const auto Best = PlainLocal(*Test.Children[1]);
                     if (Candidate && Best && PlainLocal(*Assignment.Children[0]) == Best &&
@@ -1335,30 +1734,51 @@ private:
             if (S.Children.size() == 3) {
                 auto End = Jump();
                 Code.PatchJump(Exit, Code.Offset());
-                EmitBlock(*S.Children[2], true);
+                EmitStatement(*S.Children[2], false);
                 Code.PatchJump(End, Code.Offset());
             } else Code.PatchJump(Exit, Code.Offset());
             break;
         }
-        case NodeKind::Break: Loops.back().BreakJumps.push_back(Jump()); break;
-        case NodeKind::Continue: Loops.back().ContinueJumps.push_back(Jump()); break;
-        case NodeKind::Expression: {
+        case NodeKind::QuickLine: case NodeKind::Expression: {
             const auto& E = *S.Children[0];
-            if (E.Kind == NodeKind::Assign && E.Children[0]->Kind == NodeKind::Name) {
+            if (E.Kind == NodeKind::Assign && E.Operator == TokenKind::Plus) {
+                const auto Local = PlainLocal(*E.Children[0]);
+                const auto& Rhs = *E.Children[1];
+                if (Local && E.Children[0]->ReadContract.empty() && Rhs.Kind == NodeKind::Literal &&
+                    Rhs.CallbackType.empty() && Rhs.ReadContract.empty() && Rhs.Literal.GetType() == ValueType::Number) {
+                    SourceGuard At(CurrentAt, E.At);
+                    ABC(Op::AddConst, *Local, *Local, ConstantFor(Rhs.Literal, Rhs.At));
+                    break;
+                }
+            }
+            if (E.Kind == NodeKind::Assign && E.Operator == TokenKind::Assign && E.Children[0]->Kind == NodeKind::Name) {
                 const auto& Target = *E.Children[0];
                 if (auto L = PlainLocal(Target)) { EmitExpr(*E.Children[1], *L); break; }
             }
-            if (E.Kind == NodeKind::Assign && E.Children[0]->Kind == NodeKind::Member) {
+            if (E.Kind == NodeKind::Assign && E.Operator == TokenKind::Assign && E.Children[0]->Kind == NodeKind::Member) {
                 EmitMemberStore(*E.Children[0], *E.Children[1], std::nullopt);
                 break;
             }
-            if (E.Kind == NodeKind::Call || E.Kind == NodeKind::VirtualCall) EmitCall(E, 0, true);
+            if ((E.Kind == NodeKind::Call || E.Kind == NodeKind::VirtualCall) && E.ReadContract.empty()) EmitCall(E, 0, true);
             else EmitExpr(E, Reserve());
             break;
         }
         default: Fail(S.At, "internal invalid statement");
         }
         Release(Mark);
+    }
+    bool IsUnitIncrement(const Node& Block, unsigned Counter) const {
+        if (Block.Children.empty() || Block.Children.back()->Kind != NodeKind::Expression) return false;
+        const auto& E = *Block.Children.back()->Children[0];
+        if (E.Kind != NodeKind::Assign || PlainLocal(*E.Children[0]) != Counter) return false;
+        const Node* Step = E.Children[1].get();
+        if (E.Operator == TokenKind::Assign) {
+            if (Step->Kind != NodeKind::Binary || Step->Operator != TokenKind::Plus ||
+                PlainLocal(*Step->Children[0]) != Counter) return false;
+            Step = Step->Children[1].get();
+        } else if (E.Operator != TokenKind::Plus) return false;
+        return Step->Kind == NodeKind::Literal && Step->Literal.GetType() == ValueType::Number &&
+            Step->Literal.AsNumber() == 1;
     }
     // A local without an escaped reference cannot be rebound by a getter or call.
     // Parameters may contain a raised host value, so preserve their read order.
@@ -1480,6 +1900,36 @@ private:
         ABC(Method ? Op::CallMethod : Op::Call, Dst, Base, Count, Flags);
         Release(Mark, false);
     }
+    // A generic method has one erased body. At a concrete use site, forward through
+    // a typed function when the returned callable still has its erased signature.
+    void RefineCallable(const Node& N, unsigned Target) {
+        auto Test = Reserve();
+        ABC(Op::Move, Test, Target);
+        ABx(Op::IsType, Test, StringConstant(N.ReadContract));
+        auto Ready = Jump(Op::JumpIfTrue, Test);
+        ABx(Op::CheckType, Target, StringConstant(N.ErasedCallable));
+
+        auto Type = FunctionType::Parse(N.ReadContract);
+        auto F = std::make_shared<FunctionPrototype>();
+        F->CaptureCount = 1;
+        F->ParameterCount = static_cast<unsigned>(Type.Parameters.size());
+        F->ParameterTypes = Type.Parameters;
+        F->ReturnType = Type.Result;
+        F->Defaults.resize(F->ParameterCount);
+        F->DebugName = "<generic callable>";
+        Emitter Adapter(Program, Indices, N.At);
+        Adapter.LocalCount = Adapter.FreeReg = 1 + F->ParameterCount;
+        auto Base = Adapter.Reserve(Adapter.LocalCount);
+        for (unsigned I = 0; I < Adapter.LocalCount; ++I) Adapter.ABC(Op::Move, Base + I, I);
+        Adapter.ABC(Op::Call, Base, Base, F->ParameterCount);
+        if (Type.Result != "void" && Type.Result != "dynamic")
+            Adapter.ABx(Op::CheckType, Base, StringConstant(Type.Result));
+        Adapter.ABC(Op::Return, Base);
+        Adapter.FinishFrame(*F);
+        if (Program.Constants.size() >= 65536) Fail(N.At, "too many constants");
+        ABC(Op::MakeClosure, Target, Program.AddFunction(std::move(F)), Target);
+        Code.PatchJump(Ready, Code.Offset());
+    }
     void EmitExpr(const Node& N, unsigned Dst, bool ClearTemps = true) {
         DepthGuard Guard(Depth, N.At);
         SourceGuard Source(CurrentAt, N.At);
@@ -1495,7 +1945,8 @@ private:
             // A failed read must leave an assignment destination untouched.
             auto Temp = Dst >= LocalCount ? Dst : Reserve();
             Owns = EmitValue(N, Temp);
-            ABx(Op::CheckType, Temp, StringConstant(N.ReadContract));
+            if (N.ErasedCallable.empty()) ABx(Op::CheckType, Temp, StringConstant(N.ReadContract));
+            else RefineCallable(N, Temp);
             if (Temp != Dst) ABC(Op::Move, Dst, Temp);
         } else Owns = EmitValue(N, Dst);
         Release(Mark, ClearTemps);
@@ -1517,8 +1968,76 @@ private:
         if (V != *Dst) ABC(Op::Move, *Dst, V);
         Owning[V] = true;
     }
+    static Op ArithmeticOp(TokenKind Kind) {
+        switch (Kind) {
+        case TokenKind::Plus: return Op::Add;
+        case TokenKind::Minus: return Op::Sub;
+        case TokenKind::Star: return Op::Mul;
+        case TokenKind::Slash: return Op::Div;
+        case TokenKind::Mod: return Op::Mod;
+        case TokenKind::ShiftLeft: return Op::ShiftLeft;
+        case TokenKind::ShiftRight: return Op::ShiftRight;
+        case TokenKind::BitAnd: return Op::BitAnd;
+        case TokenKind::BitOr: return Op::BitOr;
+        case TokenKind::BitXor: return Op::BitXor;
+        default: throw std::logic_error("invalid arithmetic operator");
+        }
+    }
+    void EmitCompound(const Node& N, unsigned Dst) {
+        const auto& Target = *N.Children[0];
+        const auto Value = Reserve();
+        unsigned Receiver = 0, Key = 0;
+        bool Named = Target.At.Kind == TokenKind::Dot;
+        if (Target.Kind == NodeKind::Member) {
+            Receiver = Operand(*Target.Children[0], false);
+            Key = Named ? ConstantFor(Target.Children[1]->Literal, Target.At) : Operand(*Target.Children[1], false);
+            ABC(Named ? Op::GetField : Op::GetIndex, Value, Receiver, Key);
+            if (!Target.ReadContract.empty()) ABx(Op::CheckType, Value, StringConstant(Target.ReadContract));
+        } else EmitExpr(Target, Value);
+        Owning[Value] = true;
+        ABC(ArithmeticOp(N.Operator), Value, Value, Operand(*N.Children[1]));
+        if (Target.Kind == NodeKind::Member) ABC(Named ? Op::SetField : Op::SetIndex, Value, Receiver, Key);
+        else if (auto Local = FindLocal(Target.Name)) {
+            if (RefSlots.contains(*Local)) ABC(Op::WriteRef, Value, *Local);
+            else ABC(Op::Move, *Local, Value);
+        } else ABx(Op::SetGlobal, Value, StringConstant(Target.Name));
+        ABC(Op::Move, Dst, Value);
+    }
+    void EmitSelect(const Node& N, unsigned Dst) {
+        auto& Context = Selects[&N];
+        Context.CleanupDepth = Cleanups.size();
+        Context.Destination = Dst;
+        auto Subject = Operand(*N.Children[0], false);
+        std::vector<std::vector<std::size_t>> Entries(N.Children.size());
+        std::size_t Default = 0;
+        for (std::size_t I = 1; I < N.Children.size(); ++I) {
+            const auto& Arm = *N.Children[I];
+            for (std::size_t J = 0; J + 1 < Arm.Children.size(); ++J) {
+                const auto& Label = *Arm.Children[J];
+                if (Label.Children.empty()) { Default = I; continue; }
+                SourceGuard Source(CurrentAt, Label.At);
+                auto Test = Reserve();
+                auto Key = Operand(*Label.Children[0]);
+                ABC(Op::Equal, Test, Subject, Key);
+                Release(Test + 1);
+                Entries[I].push_back(Jump(Op::JumpIfTrue, Test));
+                Release(Test);
+            }
+        }
+        Entries[Default].push_back(Jump());
+        for (std::size_t I = 1; I < N.Children.size(); ++I) {
+            for (auto Pc : Entries[I]) Code.PatchJump(Pc, Code.Offset());
+            if (Owning[Subject]) ABC(Op::Clear, Subject, Subject);
+            EmitBlock(*N.Children[I]->Children.back(), true);
+            Context.Exits.push_back(Jump());
+        }
+        if (!Default) Code.PatchJump(Entries[0].front(), Code.Offset());
+        for (auto Pc : Context.Exits) Code.PatchJump(Pc, Code.Offset());
+        Selects.erase(&N);
+    }
     bool EmitValue(const Node& N, unsigned Dst) {
         switch (N.Kind) {
+        case NodeKind::SelectValue: EmitSelect(N, Dst); break;
         case NodeKind::Import: {
             auto Base = Reserve(2);
             ABx(Op::GetGlobal, Base, StringConstant("#"));
@@ -1531,14 +2050,62 @@ private:
             auto F = std::make_shared<FunctionPrototype>();
             CompileFunction(Program, Indices, *N.Function, *F);
             if (Program.Constants.size() >= 65536) Fail(N.At, "too many constants");
-            ABx(Op::LoadConst, Dst, Program.AddFunction(std::move(F)));
-            return false;
+            auto Index = Program.AddFunction(std::move(F));
+            if (N.Children.empty()) {
+                ABx(Op::LoadConst, Dst, Index);
+                return false;
+            }
+            auto Base = FreeReg;
+            for (const auto& Capture : N.Children) EmitExpr(*Capture, Reserve());
+            ABC(Op::MakeClosure, Dst, Index, Base);
+            break;
         }
         case NodeKind::FunctionRef: ABx(Op::LoadConst, Dst, N.Index); return false;
-        case NodeKind::Construct: ABx(Op::NewInstance, Dst, N.Index); break;
+        case NodeKind::Construct: {
+            if (N.Children.empty()) {
+                ABx(Op::NewInstance, Dst, N.Index);
+                break;
+            }
+            auto Instance = Reserve();
+            ABx(Op::NewInstance, Instance, N.Index);
+            Owning[Instance] = true;
+            auto Base = Reserve();
+            EmitExpr(*N.Children.front(), Base);
+            ABC(Op::Move, Reserve(), Instance);
+            for (size_t I = 1; I < N.Children.size(); ++I)
+                EmitArgument(*N.Children[I], Reserve());
+            ABC(Op::Call, 0, Base, static_cast<unsigned>(N.Children.size()), Instruction::Discard);
+            ABC(Op::Move, Dst, Instance);
+            break;
+        }
         case NodeKind::MethodRef: ABx(Op::MethodRef, Dst, N.Index); break;
         case NodeKind::ForeignFunction: ABC(Op::ForeignFunction, Dst, N.OwnerIndex, N.Index); break;
-        case NodeKind::Object: ABC(Op::NewObject, Dst); break;
+        case NodeKind::ArrayLiteral: case NodeKind::Object: {
+            const bool Array = N.Kind == NodeKind::ArrayLiteral;
+            if (!Array && N.Children.empty()) {
+                ABC(Op::NewObject, Dst);
+                break;
+            }
+            auto Container = Reserve();
+            if (Array) ABC(Op::CallGlobal, Container, StringConstant("#array"));
+            else ABC(Op::NewObject, Container);
+            for (unsigned I = 0; I < N.Children.size(); ++I) {
+                auto Base = FreeReg;
+                if (Array) {
+                    Reserve(3);
+                    ABC(Op::ResolveMethod, Base, Container, StringConstant("Add"));
+                    EmitExpr(*N.Children[I], Base + 2);
+                    ABC(Op::CallMethod, 0, Base, 1, Instruction::Discard);
+                } else {
+                    auto Value = Operand(*N.Children[I]);
+                    ABC(Op::SetField, Value, Container, StringConstant(N.Keys[I]), Instruction::Discard);
+                }
+                Release(Base);
+            }
+            ABC(Op::Move, Dst, Container);
+            Owning[Container] = true;
+            break;
+        }
         case NodeKind::Literal:
             if (N.Literal.GetType() == ValueType::Null) ABC(Op::LoadNull, Dst);
             else if (N.Literal.GetType() == ValueType::Bool) ABC(Op::LoadBool, Dst, N.Literal.AsBool());
@@ -1551,7 +2118,21 @@ private:
             break;
         }
         case NodeKind::MakeError: ABC(Op::MakeError, Dst, Operand(*N.Children[1])); break;
-        case NodeKind::Unary: ABC(Op::Negate, Dst, Operand(*N.Children[0])); return false;
+        case NodeKind::Unary:
+            if (N.Operator == TokenKind::Not) {
+                auto Falsy = EmitCondition(*N.Children[0], false);
+                ABC(Op::LoadBool, Dst, 0);
+                auto End = Jump();
+                Code.PatchJump(Falsy, Code.Offset());
+                ABC(Op::LoadBool, Dst, 1);
+                Code.PatchJump(End, Code.Offset());
+            } else if (N.Operator == TokenKind::BitNot) {
+                auto Input = Operand(*N.Children[0]);
+                auto Mask = Reserve();
+                ABx(Op::LoadConst, Mask, ConstantFor(Value::Number(-1), N.At));
+                ABC(Op::BitXor, Dst, Input, Mask);
+            } else ABC(Op::Negate, Dst, Operand(*N.Children[0]));
+            return false;
         case NodeKind::Byte: {
             const auto& V = *N.Children[0];
             if (V.Kind == NodeKind::Literal && V.Literal.IsNumeric()) {
@@ -1575,10 +2156,10 @@ private:
         }
         case NodeKind::Call: case NodeKind::VirtualCall: EmitCall(N, Dst); break;
         case NodeKind::Binary: {
-            if (N.Operator == TokenKind::And) {
+            if (N.Operator == TokenKind::And || N.Operator == TokenKind::Or) {
                 auto Temp = Reserve();
                 EmitExpr(*N.Children[0], Temp);
-                auto End = Jump(Op::JumpIfFalse, Temp);
+                auto End = Jump(N.Operator == TokenKind::And ? Op::JumpIfFalse : Op::JumpIfTrue, Temp);
                 EmitExpr(*N.Children[1], Temp);
                 Code.PatchJump(End, Code.Offset());
                 ABC(Op::Move, Dst, Temp);
@@ -1627,7 +2208,7 @@ private:
                 O = Op::NotEqual;
                 break;
             default:
-                Fail(N.At, "invalid binary operator");
+                O = ArithmeticOp(N.Operator);
             }
             ABC(O, Dst, B, C);
             if (O != Op::Add && O != Op::Equal && O != Op::NotEqual) {
@@ -1638,6 +2219,7 @@ private:
         }
         case NodeKind::Assign: case NodeKind::Member: {
             bool Set = N.Kind == NodeKind::Assign;
+            if (Set && N.Operator != TokenKind::Assign) { EmitCompound(N, Dst); break; }
             const auto& T = Set ? *N.Children[0] : N;
             if (Set && T.Kind == NodeKind::Name) {
                 auto L = FindLocal(T.Name);
@@ -1705,7 +2287,13 @@ private:
     std::vector<std::unordered_map<std::string, std::uint32_t>> Scopes;
     std::vector<std::vector<std::size_t>> ScopeSymbols;
     std::vector<LocalVariableInfo> LocalVariables;
-    std::vector<LoopContext> Loops;
+    std::unordered_map<const Node*, LoopContext> Loops;
+    struct SelectContext {
+        size_t CleanupDepth;
+        unsigned Destination;
+        std::vector<std::size_t> Exits;
+    };
+    std::unordered_map<const Node*, SelectContext> Selects;
 };
 
 #include "ClassAnalysis.inc"

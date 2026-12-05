@@ -13,19 +13,6 @@ if get_option('debugger')
   test('debug-socket-transport', SocketTests)
 endif
 
-# Requires a desktop/GPU; run this suite in graphical validation environments.
-if BuildModules and Render2DModuleAvailable
-  Render2DDeviceTests = executable('render2d-device-tests', 'Render2DDevice.cpp',
-    '../modules/render2d/Render2DBgfx.cpp',
-    include_directories : Render2DModuleIncludes,
-    cpp_args : Render2DModuleCppArgs,
-    dependencies : Render2DModuleDependencies)
-  test('render2d-device', Render2DDeviceTests,
-    args : [meson.project_source_root() / 'assets/feather-logo.png',
-            meson.project_source_root() / 'subprojects/bgfx-cmake/bgfx/examples/runtime/font/droidsans.ttf'],
-    suite : 'graphics', is_parallel : false, timeout : 60)
-endif
-
 if not CompilerEnabled
   subdir_done()
 endif
@@ -107,7 +94,17 @@ test('stdio', StdIoTests)
 if BuildModules
   WindowTests = executable('window-tests', 'Window.cpp', '../modules/window/Window.cpp',
     dependencies : FeatherDependency)
-  test('window-mock-script', WindowTests, args : files('fixtures/window.fe'))
+  WindowBytecode = custom_target('window-bytecode', input : files('fixtures/window.fe'), output : 'window.fbc',
+    command : [FeatherCompilerCli, '@INPUT@', '-o', '@OUTPUT@'], depends : NativeDeclarationFiles)
+  test('window-mock-script', WindowTests, args : [WindowBytecode])
+  if JitEnabled
+    test('window-mock-jit', WindowTests, args : [WindowBytecode, '--jit'])
+  endif
+  if AotEnabled
+    WindowNative = custom_target('window-mock-fnc', input : WindowBytecode, output : 'window.fnc',
+      command : [FeatherCompilerCli, '--aot', '@INPUT@', '-o', '@OUTPUT@'])
+    test('window-mock-aot', WindowTests, args : [WindowNative, '--aot'])
+  endif
   WindowSurfaceTests = executable('window-surface-tests', 'WindowSurface.cpp',
     '../src/Cli/File.cpp', '../src/Cli/NativeModules.cpp',
     dependencies : [FeatherDependency, Sdl3Dependency, NativeLoaderSystemDependency])
@@ -117,18 +114,13 @@ if BuildModules
     '../src/Cli/File.cpp', '../src/Cli/NativeModules.cpp',
     dependencies : [FeatherDependency, NativeLoaderSystemDependency])
   test('system-host', SystemHostTests, args : [meson.project_build_root() / 'modules'],
-    depends : SystemModuleTargets)
+    depends : SystemModuleTargets + [StdioNativeModule, TimeNativeModule, NetworkNativeModule, TextNativeModule])
 endif
-Render2DTests = executable('render2d-tests', 'Render2D.cpp',
-  '../modules/render2d/Render2D.cpp',
-  include_directories : include_directories('../modules/render2d'),
-  dependencies : FeatherDependency)
-test('render2d-core', Render2DTests)
 TimeTests = executable('time-tests', 'Time.cpp',
   '../modules/time/Time.cpp', '../modules/time/Calendar.cpp',
   dependencies : FeatherDependency)
 test('time-core', TimeTests)
-if BuildModules and Render2DModuleAvailable
+if BuildModules and RenderModuleAvailable
   RenderHostTests = executable('render-host-tests', 'Render.cpp',
     '../src/Cli/File.cpp', '../src/Cli/NativeModules.cpp',
     dependencies : [FeatherDependency, NativeLoaderSystemDependency])
@@ -151,9 +143,6 @@ if BuildModules and Render2DModuleAvailable
     env : {'SDL_VIDEO_DRIVER': 'dummy'})
   test('render-bytecode', FeatherVmCli, args : [RenderBytecode] + ShaderArgs, depends : NativeDeclarationFiles,
     env : {'SDL_VIDEO_DRIVER': 'dummy'})
-  test('cli-render2d-import', FeatherCli,
-    args : ['run', meson.current_source_dir() / 'fixtures/cli-render2d-import.fe'],
-    depends : Render2DNativeModule)
 endif
 ModuleLoaderTests = executable('module-loader-tests', 'ModuleLoader.cpp',
   '../src/Cli/File.cpp', '../src/Cli/ModuleLoader.cpp', '../src/Cli/NativeModules.cpp',
@@ -191,6 +180,39 @@ endif
 
 AnonymousFunctionTests = executable('anonymous-function-tests', 'AnonymousFunction.cpp', dependencies : FeatherDependency)
 test('anonymous-function', AnonymousFunctionTests)
+
+CoreSyntax = files('fixtures/core-syntax.fe')
+test('core-syntax-interpreter', FeatherCli, args : ['run', '--jit=off', CoreSyntax])
+CoreBytecode = custom_target('core-syntax-fbc', input : CoreSyntax, output : 'core-syntax.fbc',
+  command : [FeatherCompilerCli, '@INPUT@', '-o', '@OUTPUT@'])
+test('core-syntax-bytecode', FeatherVmCli, args : ['--jit=off', CoreBytecode])
+if JitEnabled
+  test('core-syntax-jit', FeatherCli, args : ['run', '--jit=eager', CoreSyntax])
+endif
+if AotEnabled
+  CoreNative = custom_target('core-syntax-fnc', input : CoreBytecode, output : 'core-syntax.fnc',
+    command : [FeatherCompilerCli, '--aot', '@INPUT@', '-o', '@OUTPUT@'])
+  test('core-syntax-aot', FeatherVmCli, args : ['--jit=off', CoreNative])
+endif
+
+NestedSource = files('fixtures/nested-types.fe')
+test('nested-types-interpreter', FeatherCli, args : ['run', '--jit=off', NestedSource])
+NestedImages = []
+foreach Name : ['nested-types', 'nested-library']
+  NestedImages += custom_target(Name + '-fbc', input : 'fixtures/' + Name + '.fe', output : Name + '.fbc',
+    command : [FeatherCompilerCli, '@INPUT@', '-o', '@OUTPUT@'])
+endforeach
+test('nested-types-bytecode', FeatherVmCli, args : ['--jit=off', NestedImages[0]], depends : NestedImages)
+if JitEnabled
+  test('nested-types-jit', FeatherVmCli, args : ['--jit=eager', NestedImages[0]], depends : NestedImages)
+endif
+if AotEnabled
+  NestedNative = custom_target('nested-types-fnc', input : NestedImages[0], output : 'nested-types.fnc',
+    command : [FeatherCompilerCli, '--aot', '@INPUT@', '-o', '@OUTPUT@'])
+  NestedLibraryNative = custom_target('nested-library-fnc', input : NestedImages[1], output : 'nested-library.fnc',
+    command : [FeatherCompilerCli, '--aot', '@INPUT@', '-o', '@OUTPUT@'])
+  test('nested-types-aot', FeatherVmCli, args : ['--jit=off', NestedNative], depends : NestedLibraryNative)
+endif
 
 StringSource = files('fixtures/strings.fe')
 test('string-interpreter', FeatherCli, args : ['run', '--jit=off', StringSource])
@@ -237,6 +259,16 @@ GenericDeclaration = custom_target('generic-declaration', output : 'generic-expo
   command : [FeatherCli, 'export-native', 'exportonly', ExportOnlyFixture, '@OUTPUT@'])
 GenericTests = executable('generic-tests', 'Generics.cpp', dependencies : FeatherDependency)
 test('generic-contracts', GenericTests, args : [GenericDeclaration])
+if JitEnabled
+  test('nested-native-jit', GenericTests, args : [GenericDeclaration, '--jit'])
+endif
+if AotEnabled
+  NestedSdkBytecode = custom_target('nested-native-fbc', input : GenericDeclaration, output : 'nested-native.fbc',
+    command : [GenericTests, '@INPUT@', '--emit', '@OUTPUT@'])
+  NestedSdkNative = custom_target('nested-native-fnc', input : NestedSdkBytecode, output : 'nested-native.fnc',
+    command : [FeatherCompilerCli, '--aot', '@INPUT@', '-o', '@OUTPUT@'])
+  test('nested-native-aot', GenericTests, args : [GenericDeclaration, '--aot', NestedSdkNative])
+endif
 test('native-export-only', FeatherCli, args : ['export-native', 'exportonly', ExportOnlyFixture,
   meson.current_build_dir() / 'exportonly.fdecl'])
 
@@ -344,6 +376,17 @@ test('cli-audio-bytecode', FeatherVmCli, args : [AudioTestBytecode],
   env : AudioTestEnv, workdir : meson.current_build_dir(),
   depends : [AudioNativeModule, StdioNativeModule, TimeNativeModule, DelegateModuleBytecode])
 
+ViewSource = files('fixtures/stdio-view.fe')
+test('stdio-view-interpreter', FeatherCli, args : ['run', '--jit=off', ViewSource], depends : NativeDeclarationFiles)
+if JitEnabled
+  test('stdio-view-jit', FeatherCli, args : ['run', '--jit=eager', ViewSource], depends : NativeDeclarationFiles)
+endif
+if AotEnabled
+  ViewNative = custom_target('stdio-view-fnc', input : ViewSource, output : 'stdio-view.fnc',
+    depends : NativeDeclarationFiles, command : [FeatherCompilerCli, '--aot', '@INPUT@', '-o', '@OUTPUT@'])
+  test('stdio-view-aot', FeatherVmCli, args : ['--jit=off', ViewNative], depends : StdioNativeModule)
+endif
+test('cli-removed-ffi-module', FeatherCli, args : ['run', files('fixtures/removed-ffi.fe')], should_fail : true)
 if FfiEnabled
   FfiFixture = shared_library('ffi-fixture', 'FfiFixture.cpp',
     include_directories : include_directories('../include'), name_prefix : '', install : false)
@@ -353,17 +396,17 @@ if FfiEnabled
   FfiBytecode = custom_target('ffi-bytecode', depends : NativeDeclarationFiles, input : FfiSource, output : 'ffi.fbc', build_by_default : true,
     command : [FeatherCompilerCli, '@INPUT@', '-o', '@OUTPUT@'])
   test('ffi-source', FeatherCli, args : ['run', FfiSource],
-    workdir : meson.current_build_dir(), depends : [FfiFixture, TextNativeModule])
+    workdir : meson.current_build_dir(), depends : [FfiFixture, TextNativeModule, StdioNativeModule])
   if JitEnabled
     test('jit-ffi-eager', FeatherVmCli, args : ['--jit=eager', FfiBytecode],
-      workdir : meson.current_build_dir(), depends : [FfiFixture, TextNativeModule])
+      workdir : meson.current_build_dir(), depends : [FfiFixture, TextNativeModule, StdioNativeModule])
   endif
   if AotEnabled
     FfiNative = custom_target('ffi-test-fnc', input : FfiBytecode, output : 'ffi.fnc', build_by_default : true,
       command : [FeatherCompilerCli, '--aot', '@INPUT@', '-o', '@OUTPUT@'])
     test('aot-ffi', FeatherVmCli, args : [FfiNative], workdir : meson.current_build_dir(),
-      depends : [FfiFixture, TextNativeModule])
+      depends : [FfiFixture, TextNativeModule, StdioNativeModule])
   endif
   test('ffi-bytecode', FeatherVmCli, args : [FfiBytecode],
-    workdir : meson.current_build_dir(), depends : [FfiFixture, TextNativeModule])
+    workdir : meson.current_build_dir(), depends : [FfiFixture, TextNativeModule, StdioNativeModule])
 endif

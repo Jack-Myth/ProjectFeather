@@ -1,4 +1,10 @@
 #include <Feather/NativeClass.h>
+#include "NativeEnum.hpp"
+#include <cmath>
+#include <Feather/Config.h>
+#ifdef FEATHER_ENABLE_FFI
+#include <Feather/Ffi.h>
+#endif
 #include <Feather/ByteBuffer.h>
 
 namespace Feather {
@@ -12,10 +18,19 @@ bool NativeValueType::Accepts(const Value& V) const {
     case Unspecified: case Dynamic: return true;
     case Void: return V.GetType() == ValueType::Null;
     case Number: return V.GetType() == ValueType::Number;
+    case Enumeration:
+        return V.GetType() == ValueType::Number && V.AsNumber() >= INT32_MIN && V.AsNumber() <= INT32_MAX &&
+               V.AsNumber() == std::trunc(V.AsNumber());
     case Byte: return V.GetType() == ValueType::Byte;
     case Bool: return V.GetType() == ValueType::Bool;
     case String: return V.GetType() == ValueType::String;
     case Array: return V.IsScriptObject() && V.AsScriptObject()->IsArray();
+    case Pointer:
+#ifdef FEATHER_ENABLE_FFI
+        return Foreign::IsPointer(V);
+#else
+        return V.GetType() == ValueType::Null;
+#endif
     case Buffer: return V.GetType() == ValueType::Null || ByteBufferData(V);
     case Instance:
         if (V.GetType() == ValueType::Null) return true;
@@ -27,8 +42,14 @@ bool NativeValueType::Accepts(const Value& V) const {
     }
     return false;
 }
+bool NativeValueType::Accepts(const Value& V, const Vm& Machine) const {
+    if (Tag != Enumeration) return Accepts(V);
+    auto* Type = dynamic_cast<NativeEnumType*>(Machine.FindNativeObjectType(*Class));
+    return Type && Type->Owner->Accepts(Class->Name, V);
+}
 std::string NativeValueType::Name() const {
     if (Class) return Class->Name;
+    if (Tag == Pointer) return "pointer";
     if (Tag == Array) return "Array";
     constexpr const char* Names[] = {"void","bool","number","byte","string","dynamic","ByteBuffer"};
     return Tag == Unspecified ? "" : Names[Tag];
@@ -43,7 +64,9 @@ void NativeSignature::Validate() const {
     for (const auto& P : Parameters) {
         Check(P);
         if (P.Default) {
-            if (P.Default->GetType() == ValueType::Object || !P.Type.Accepts(*P.Default))
+            bool OptionalValue = P.Default->GetType() == ValueType::Null &&
+                (P.Type.Tag == NativeValueType::Array || P.Type.Tag == NativeValueType::Number);
+            if (P.Default->GetType() == ValueType::Object || (!OptionalValue && !P.Type.Accepts(*P.Default)))
                 throw std::invalid_argument("invalid native parameter default: " + P.Name);
             Optional = true;
         } else if (Optional) throw std::invalid_argument("required parameter follows a default");
@@ -65,12 +88,13 @@ Value NativeBinding::Call(Vm& Machine, const Value& Self, std::span<const Value>
     for (std::size_t I = 0; I < Args.size(); ++I) {
         const auto& P = I < Params.size() ? Params[I] : *Declaration.Rest;
         bool Numeric = P.Type.Tag == NativeValueType::Number && Args[I].IsNumeric();
-        if (!Numeric && !P.Type.Accepts(Args[I])) return Value::Error(P.Name + " expects " + P.Type.Name());
+        bool NullDefault = Args[I].GetType() == ValueType::Null && P.Default && P.Default->GetType() == ValueType::Null;
+        if (!NullDefault && !Numeric && !P.Type.Accepts(Args[I], Machine)) return Value::Error(P.Name + " expects " + P.Type.Name());
     }
     NativeCallFrame Frame(Machine, Self, Args, Declaration);
     try {
         auto Result = Body(Frame);
-        if (!Result.IsError() && !Declaration.Result.Accepts(Result))
+        if (!Result.IsError() && !Declaration.Result.Accepts(Result, Machine))
             return Value::Error("native return value expects " + Declaration.Result.Name());
         return Result;
     } catch (const IdleCallbackFault&) { throw; }
@@ -108,11 +132,24 @@ private:
 };
 class ClassObject final : public NativeObject {
 public:
+    bool IsCallable() const override {
+        const auto& Id = Owner->GetId();
+        auto* Factory = Owner->FindStaticMethod("New");
+        if (Id.Name.find('.') == Id.Name.npos || !Factory) return false;
+        const auto& Result = Factory->GetSignature().Result;
+        return Result.Tag == NativeValueType::Instance && Result.Class->Module == Id.Module &&
+               Result.Class->Name.substr(0, Result.Class->Name.find('<')) == Id.Name;
+    }
+    Value Call(const std::vector<Value>& Args) override {
+        if (!IsCallable()) return Value::Error("native class has no constructor");
+        return Owner->FindStaticMethod("New")->Call(Owner->GetVm(), {}, Args);
+    }
     NativeClassBase* GetRepresentedClass() const override { return Owner.get(); }
     explicit ClassObject(std::shared_ptr<NativeClassBase> Owner) : NativeObject(*Owner), Owner(std::move(Owner)) {}
     ObjectType GetObjectType() const override { return ObjectType::Host; }
     Value GetMember(const Value& Key) override {
         if (Key.GetType() != ValueType::String) return Value::Error("expected method name");
+        if (const auto* Nested = FindGcVisibleMember(Key.AsString())) return *Nested;
         if (auto* Static = Owner->FindStaticMethod(Key.AsString())) {
             class Function final : public NativeObject {
             public:

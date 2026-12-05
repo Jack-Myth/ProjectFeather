@@ -13,7 +13,7 @@ option(
 option('build_modules', type : 'boolean', value : true, description : 'Build native .felib and script modules')
 
 option('ffi', type : 'feature', value : 'auto',
-  description : 'Enable foreign function declarations and FFI utilities on Windows x64')
+  description : 'Enable foreign function declarations and buffer pointer interop on Windows x64')
 
 option('type_contracts', type : 'feature', value : 'auto',
   description : 'Check script call contracts in the VM (auto enables checks in debug builds)')

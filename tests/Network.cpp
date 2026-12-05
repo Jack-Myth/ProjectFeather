@@ -131,6 +131,10 @@ int main() {
         Check(Member(Machine.GetGlobal("last"), "Kind").AsString() == "eof", "TCP EOF event missing");
         Check(Good(Net, "Send", {Pair.Server, S("q")}).AsNumber() == 1, "half-close forbids reverse send");
         Check(ReceiveBytes(Net, Pair.Client, 1) == "q", "half-close reverse receive");
+        Good(Net, "ShutdownWrite", {Pair.Server});
+        Ready(Net, Pair.Client, true);
+        auto Eof = Good(Net, "Receive", {Pair.Client});
+        Check(ByteBufferData(Eof) && ByteBufferData(Eof)->empty(), "TCP EOF requires an empty buffer");
         ClosePair(Net, Pair);
         Good(Net, "Close", {Pair.Client});
         Check(Call(Net, "Receive", {Pair.Client}).IsError(), "closed socket accepted");
@@ -140,11 +144,10 @@ int main() {
         bool Backpressure = false;
         for (int I = 0; I < 64; ++I) {
             auto Sent = Good(Net, "Send", {Pressure.Client, Large});
-            if (Sent.GetType() == ValueType::Null || Sent.AsNumber() < 1024 * 1024) {
-                Backpressure = true; break;
-            }
+            if (Sent.AsNumber() == -1) { Backpressure = true; break; }
+            Check(Sent.AsNumber() > 0 && Sent.AsNumber() <= 1024 * 1024, "invalid TCP send count");
         }
-        Check(Backpressure, "TCP short send/would-block not observed");
+        Check(Backpressure, "TCP would-block sentinel not observed");
         ClosePair(Net, Pressure);
 
         auto U = Good(Net, "CreateUdp");

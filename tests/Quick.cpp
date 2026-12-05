@@ -54,6 +54,8 @@ public:
 int main() {
     try {
         auto Compiled = Compile(R"(
+            /* a multiline comment before the first quick line
+               &inside the comment */
             // A regular comment is skipped by the lexer.
               >你好，我是XXX  // ignored
             #接受|拒绝

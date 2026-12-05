@@ -172,6 +172,11 @@ private:
     const Codegen::ReplayPlan* Guards = nullptr;
     int GuardBytes() const { return static_cast<int>(Guards->Fields.size() * sizeof(void*)); }
     bool SavesFlag = false;
+    int CallAlignment() const {
+        // Entry RSP is 8 mod 16. The fast-loop frame preserves that parity.
+        if (Guards) return (8 + GuardBytes()) % 16;
+        return SavesFlag ? 0 : 8;
+    }
     Label Miss, Restart;
     void Return() {
         if (Guards) A.add(rsp, GuardBytes());
@@ -1098,7 +1103,7 @@ private:
 
         const int Slots = Known ? Known->RegisterCount : Codegen::LeafRegisterLimit + 1;
         const int Bytes = Window + Slots * sizeof(VmValue);
-        const int Alignment = SavesFlag ? 0 : 8;
+        const int Alignment = CallAlignment();
         const int FrameSize = ((Bytes + 15 - Alignment) & ~15) + Alignment;
         A.push(Registers);
         A.push(X64::State);
@@ -1258,6 +1263,64 @@ private:
         }
     }
 
+    void NumericBinary(const Instruction& I) {
+        auto Slow = A.new_label(), Done = A.new_label();
+        if (I.Code != Op::Mod) {
+            auto Convert = [&](unsigned N, Gp Out) {
+                A.movq(xmm0, Slot(N));
+                A.cvttsd2si(Out, xmm0);
+                // Boxed tags are NaNs. The indefinite result also covers infinity and overflow.
+                A.cmp(Out, INT32_MIN);
+                A.je(Slow);
+                A.cvtsi2sd(xmm1, Out);
+                A.ucomisd(xmm0, xmm1);
+                A.jne(Slow);
+            };
+            Convert(I.BC.B, eax);
+            Convert(I.BC.C, r10d);
+            switch (I.Code) {
+            case Op::BitAnd: A.and_(eax, r10d); break;
+            case Op::BitOr: A.or_(eax, r10d); break;
+            case Op::BitXor: A.xor_(eax, r10d); break;
+            default:
+                A.mov(r11, rcx); // RCX holds the VM window on Windows.
+                A.mov(ecx, r10d);
+                if (I.Code == Op::ShiftLeft) A.shl(eax, cl);
+                else A.sar(eax, cl);
+                A.mov(rcx, r11);
+                break;
+            }
+            A.cvtsi2sd(xmm0, eax);
+            A.movq(rax, xmm0);
+            A.jmp(Done);
+        }
+        A.bind(Slow);
+        // The two saved arguments and the optional layout pair preserve alignment.
+        const bool SaveLayout = CachedLayout != UINT32_MAX;
+        const int Bytes = X64::ShadowSpace + CallAlignment() + (SaveLayout ? 16 : 0);
+        A.push(Registers);
+        A.push(X64::State);
+        if (Bytes) A.sub(rsp, Bytes);
+        if (SaveLayout) {
+            A.mov(qword_ptr(rsp, X64::ShadowSpace), r8);
+            A.movq(qword_ptr(rsp, X64::ShadowSpace + 8), xmm5);
+        }
+        A.mov(X64::State, Slot(I.BC.C));
+        A.mov(Registers, Slot(I.BC.B));
+        A.mov(X64::ThirdArgument.r32(), static_cast<unsigned>(I.Code));
+        A.call(imm(reinterpret_cast<uintptr_t>(FeatherGetRuntimeAbi()->NumericBinary)));
+        if (SaveLayout) {
+            A.mov(r8, qword_ptr(rsp, X64::ShadowSpace));
+            A.movq(xmm5, qword_ptr(rsp, X64::ShadowSpace + 8));
+        }
+        if (Bytes) A.add(rsp, Bytes);
+        A.pop(X64::State);
+        A.pop(Registers);
+        A.cmp(rax, -1);
+        A.je(Cold());
+        A.bind(Done);
+        A.mov(Slot(I.A), rax);
+    }
     void EmitInstruction(const Instruction& I) {
         switch (I.Code) {
         case Op::Move:
@@ -1285,6 +1348,9 @@ private:
         case Op::Add: case Op::Sub: case Op::Mul: case Op::Div:
         case Op::AddConst: case Op::SubConst: case Op::MulConst:
             Arithmetic(I);
+            break;
+        case Op::Mod: case Op::BitAnd: case Op::BitOr: case Op::BitXor: case Op::ShiftLeft: case Op::ShiftRight:
+            NumericBinary(I);
             break;
         case Op::Negate:
             Number(I.BC.B, xmm0);
@@ -1366,6 +1432,7 @@ private:
         case Op::GetField: case Op::SetField: Field(I); break;
         case Op::GetGlobal: case Op::SetGlobal: Global(I); break;
         case Op::GetIndex: case Op::GetIndexOffset: case Op::SetIndex: Index(I); break;
+        case Op::MakeClosure: // Allocate and register the GC object at the VM safepoint.
         default: A.jmp(Cold()); break;
         }
     }
