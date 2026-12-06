@@ -148,8 +148,8 @@ struct Builder {
         for (unsigned R = W->Base; R < W->End; ++R)
             Args.push_back(Read(R));
         bool Direct = O == Op::CallDirect && !(Inst.Flags & Instruction::ImportTarget);
-        bool Guarded =
-            Site && Site->Tag == IrSite::Kind::Callable && !Direct && !(Inst.Flags & Instruction::ImportTarget);
+        bool Guarded = Site && Site->Tag == IrSite::Kind::Callable &&
+                       (O == Op::CallVirtual || O == Op::CallMethod || O == Op::Call);
         if (Guarded) {
             auto Check = Emit(K::GuardCallable, Repr::Void, Args, Site->Identity);
             IR.Nodes[Check].Target = Site->Target;
@@ -201,6 +201,12 @@ struct Builder {
             return;
         }
         switch (O) {
+        case Op::ConcatStrings: {
+            std::vector<ValueId> Parts;
+            for (unsigned J = 0; J < C; ++J) Parts.push_back(Read(B + J));
+            Write(A, Emit(K::ConcatStrings, Repr::Boxed, std::move(Parts), 0, Out));
+            break;
+        }
         case Op::IsType: {
             const auto& Type = IR.Owner->Types[Inst.Bx];
             if (Type.Kind == TypeKind::Primitive && Type.Name != "void" && PrimitiveRange(Type.Name).Limit)
@@ -299,6 +305,8 @@ struct Builder {
         case Op::CallForeign: {
             std::vector<ValueId> Args;
             for (unsigned J = 0; J < C; ++J) Args.push_back(Read(A + 1 + J));
+            if (Foreign::ParseSignature(IR.Owner->Constants[B].Text).Direct(Inst.Flags))
+                Args.push_back(Emit(K::ResolveForeign, Repr::Ptr, {}, B));
             auto Result = Emit(K::CallForeign, Repr::Boxed, std::move(Args), B);
             Write(A, Result);
             if (Inst.Flags) {
@@ -600,6 +608,21 @@ bool ProvenScalarReturn(const FunctionIR& F, unsigned Function, ValueId V) {
         return false;
     }
 }
+bool ReplayableCallback(const FunctionIR& F) {
+    // A callback without a physical VM frame can retry scalar arithmetic and
+    // guards. Calls, stores and activation-dependent helpers need a VM frame.
+    return std::ranges::all_of(F.Nodes, [](const IrNode& N) {
+        switch (N.Op) {
+        case IrOp::Parameter: case IrOp::Phi: case IrOp::Constant: case IrOp::Null: case IrOp::Absent:
+        case IrOp::F64Bin: case IrOp::F64Cmp: case IrOp::F64Neg: case IrOp::F64MinAssign:
+        case IrOp::I64Bin: case IrOp::I64Cmp: case IrOp::ToIntegerBits: case IrOp::ByteToF64:
+        case IrOp::F64ToI64Checked: case IrOp::I64ToF64: case IrOp::Box: case IrOp::Unbox:
+        case IrOp::GuardNumber: case IrOp::CheckValue: case IrOp::CheckReturn: case IrOp::CounterStart:
+        case IrOp::SafepointPoll: return true;
+        default: return false;
+        }
+    });
+}
 // Direct entries start with a clear VM-local flag. A returning direct call also
 // guarantees it is clear. Cold exits transfer control without returning a value.
 bool MayCollectOnDirectPath(const FunctionIR& F) {
@@ -622,8 +645,14 @@ bool HasDirectEntry(const Module& Owner, unsigned Id) {
     return !Body.CaptureCount && Body.Handlers.empty() && Body.RestType.empty() &&
            Owner.Verification(Body).AddressTaken.empty();
 }
-bool InlineReceiverProven(const FunctionIR& F, const IrNode& N) {
+std::span<const ValueId> CallArguments(const FunctionIR& F, const IrNode& N) {
+    const auto O = F.Owner->Constants[N.Function].Function->Code[N.Pc].Code;
+    // The callable identity guard excludes the [null, field] method convention.
+    return std::span(N.Inputs).subspan(O == Op::Call || O == Op::CallMethod);
+}
+bool CallReceiverProven(const FunctionIR& F, const IrNode& N) {
     const auto& I = F.Owner->Constants[N.Function].Function->Code[N.Pc];
+    if (N.Guarded && I.Code == Op::CallVirtual) return true;
     if (!N.Guarded || I.Code != Op::CallMethod || N.Inputs.size() < 2) return false;
     const auto& Self = F.Nodes[N.Inputs[1]];
     const auto& Method = F.Nodes[N.Inputs[0]];
@@ -632,16 +661,16 @@ bool InlineReceiverProven(const FunctionIR& F, const IrNode& N) {
            Method.Op == IrOp::RuntimeOp && Method.Key == unsigned(Op::ResolveMethod) &&
            std::ranges::all_of(F.Owner->Classes, [&](auto& C) {
                return C.Name == Params[0] ||
+                      std::ranges::find(C.Supertypes, Params[0]) != C.Supertypes.end() ||
                       std::ranges::none_of(C.Methods, [&](auto& M) { return M.second == N.Target; });
            });
 }
 bool CanCallDirect(const FunctionIR& F, const IrNode& N) {
-    if (N.Op != IrOp::CallDirect || N.Guarded || !HasDirectEntry(*F.Owner, N.Target)) return false;
+    if (N.Op != IrOp::CallDirect || !HasDirectEntry(*F.Owner, N.Target)) return false;
     auto& I = F.Owner->Constants[N.Function].Function->Code[N.Pc];
     auto& Target = *F.Owner->Constants[N.Target].Function;
-    return I.Code == Op::CallDirect && !(I.Flags & (Instruction::ImportTarget | Instruction::Tail)) &&
-           Target.ParameterCount == N.Inputs.size() &&
-           (!Target.NeedsParameterCheck() || (I.Flags & Instruction::ArgumentsProven));
+    return (N.Guarded || I.Code == Op::CallDirect) && !(I.Flags & (Instruction::ImportTarget | Instruction::Tail)) &&
+           Target.ParameterCount == CallArguments(F, N).size();
 }
 IrProfile PredictIrSites(const Module& Owner) {
     IrProfile Profile;

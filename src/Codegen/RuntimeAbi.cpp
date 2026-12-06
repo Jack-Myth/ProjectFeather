@@ -49,6 +49,7 @@ const FeatherRuntimeAbi* FeatherGetRuntimeAbi(void) {
                                            },
                                            Feather::RuntimeBridge::TryConcat,
                                            Feather::RuntimeBridge::LookupStringSlot,
+                                           Feather::RuntimeBridge::ConcatStrings,
 #if FEATHER_ENABLE_AOT
                                            &Offsets,
 #else

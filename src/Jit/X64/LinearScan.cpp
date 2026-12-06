@@ -109,6 +109,7 @@ Allocation::Allocation(const FunctionIR& F, bool DirectEntry) : Blocks(F.Blocks.
     };
     std::vector<std::vector<Range>> Ranges(F.Nodes.size());
     std::vector<unsigned> Calls;
+    std::vector<unsigned> ForeignCalls;
     unsigned Base = 0;
     for (BlockId B = 0; B < Blocks.size(); ++B) {
         for (auto& [V, S] : Blocks[B]) {
@@ -130,7 +131,8 @@ Allocation::Allocation(const FunctionIR& F, bool DirectEntry) : Blocks(F.Blocks.
                 StoreCall = I.Code == Op::SetField || I.Code == Op::SetIndex ||
                             ((I.Code == Op::ArraySet || I.Code == Op::ArrayAppend) && !(I.Flags & Instruction::Proven));
             }
-            if ((N.Effects & MayCall) || N.Op == IrOp::NewInstance || N.Op == IrOp::NewArray ||
+            if (N.Op == IrOp::CallForeign) ForeignCalls.push_back(Pos - 1);
+            else if ((N.Effects & MayCall) || N.Op == IrOp::NewInstance || N.Op == IrOp::NewArray ||
                 N.Op == IrOp::LookupStringSlot || N.Op == IrOp::TryConcat ||
                 StoreCall)
                 Calls.push_back(Pos - 1);
@@ -166,6 +168,11 @@ Allocation::Allocation(const FunctionIR& F, bool DirectEntry) : Blocks(F.Blocks.
         unsigned Count = 0;
         for (auto& R : Ranges[V]) {
             Count += unsigned(std::ranges::upper_bound(Calls, R.Last) - std::ranges::lower_bound(Calls, R.First));
+            // Only values live through the C call benefit from its nonvolatile bank.
+            // Charge a reload as well as the save for these intervals.
+            if (R.First < R.Last)
+                Count += 2 * unsigned(std::lower_bound(ForeignCalls.begin(), ForeignCalls.end(), R.Last) -
+                                  std::upper_bound(ForeignCalls.begin(), ForeignCalls.end(), R.First));
             R.CallsThrough = Count;
         }
         Queue.emplace(Ranges[V][0].First, V, 0);

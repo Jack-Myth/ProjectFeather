@@ -2,6 +2,7 @@
 #include <Feather/Runtime.h>
 
 namespace Feather::Bytecode {
+inline constexpr unsigned MaxConcatParts = 32;
 enum class Kind { Uninit, Null, Bool, Byte, Number, String, Class, NonNullClass, Contract, Ref, ImportHead, ImportSelf, Dynamic };
 struct Fact {
     Kind Tag = Kind::Uninit;

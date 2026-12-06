@@ -402,3 +402,20 @@ def BoolIndex(flags:Array<bool>, index:number):bool { return flags[index]; }
 def BoolBounds(index:number):bool { var empty:Array<bool> = []; return empty[index]; }
 def BoxedAppend(items:Array<Base>, child:Base) { items.Add(child); }
 def BoxedOwner():Array<Base> { var items:Array<Base> = [null]; return items; }
+
+class LocalDepth {
+    def CountLocal(n:number, octet:number):number {
+        if (n == 0) { return byte(octet) + 0; }
+        return 1 + this.CountLocal(n - 1, octet);
+    }
+}
+export class PublicDepth {
+    def CountPublic(n:number, octet:number):number {
+        if (n == 0) { return byte(octet) + 0; }
+        return 1 + this.CountPublic(n - 1, octet);
+    }
+}
+var localDepth = LocalDepth();
+var publicDepth = PublicDepth();
+def LocalMethodDepth(n:number, octet:number = 1):number { return 1 + localDepth.CountLocal(n, octet); }
+def PublicMethodDepth(n:number, octet:number = 1):number { return 1 + publicDepth.CountPublic(n, octet); }

@@ -140,6 +140,8 @@ static void VerifyStructure(const Module& Program, const FunctionPrototype& Func
             if (Signature.Params.size() != I.BC.C || I.A + unsigned(I.BC.C) >= Function.MaxRegisters)
                 Invalid("invalid foreign call window");
         }
+        if (I.Code == Op::ConcatStrings && (I.BC.C < 2 || I.BC.C > MaxConcatParts || unsigned(I.BC.B) + I.BC.C > Function.MaxRegisters))
+            Invalid("invalid string concatenation window");
         if (I.Code == Op::CallStringMethod || I.Code == Op::CallBufferMethod) {
             if (I.BC.B + unsigned(I.Flags) >= Function.MaxRegisters) Invalid("invalid builtin argument window");
             const auto& Name = Program.Constants[I.BC.C].Text;
@@ -444,6 +446,9 @@ struct Analysis {
             Out = {O == Op::NumCmp ? Kind::Bool : Kind::Number}; break;
         case Op::IsBuiltinBuffer: Out = {Kind::Bool}; break;
         case Op::CheckStringReceiver: Put(S, A, {Kind::String}); return;
+        case Op::ConcatStrings:
+            for (unsigned J = 0; J < C; ++J) Require(Read(S, B + J).Tag == Kind::String);
+            Out = {Kind::String}; break;
         case Op::StringByteAt:
             Require(L.Tag == Kind::String && (R.Tag == Kind::Number || R.Tag == Kind::Byte));
             Out = {Kind::Byte}; break;
@@ -484,6 +489,7 @@ struct Analysis {
                 return;
             }
             const FunctionPrototype* Target;
+            bool StableParameters = true;
             if (O == Op::CallVirtual) {
                 const auto& Ref = M.MethodRefs[B];
                 Receiver(V, Ref);
@@ -491,9 +497,21 @@ struct Analysis {
                 auto It = Owner.MethodReferences.find(Ref.Name);
                 Require(It != Owner.MethodReferences.end() && It->second < M.Constants.size());
                 Target = M.Constants[It->second].Function.get();
+                // An override may specialize an erased type parameter. Its entry
+                // contract can be stronger than the wrapper's erased signature.
+                auto Decl = Owner.MemberContracts.find(Ref.Name);
+                if (Decl != Owner.MemberContracts.end()) {
+                    const auto& Params = M.Types.at(Decl->second).Children;
+                    Require(Target && Params.size() == Target->ParameterCount);
+                    for (unsigned N = 1; N < Params.size(); ++N) {
+                        auto Id = Params[N - 1];
+                        StableParameters &= Closed[Id] && (M.Types[Id].Kind == TypeKind::Dynamic ||
+                            (N < Target->ParameterTypes.size() && Target->ParameterTypes[N] == M.TypeName(Id)));
+                    }
+                } else StableParameters = false;
             } else Target = M.Constants[B].Function.get();
             Require(Target != nullptr);
-            bool Proven = C + unsigned(O == Op::CallVirtual) == Target->ParameterCount;
+            bool Proven = StableParameters && C + unsigned(O == Op::CallVirtual) == Target->ParameterCount;
             for (unsigned N = (O == Op::CallVirtual); N < C + unsigned(O == Op::CallVirtual); ++N) {
                 std::string_view Name = N < Target->ParameterTypes.size() ? Target->ParameterTypes[N] : Target->RestType;
                 const auto Actual = Read(S, A + N);

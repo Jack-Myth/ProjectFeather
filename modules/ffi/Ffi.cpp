@@ -5,6 +5,9 @@
 #include "../../src/Vm/LocalReference.hpp"
 #include "../../src/Vm/Internal.h"
 #include "../../src/ForeignRuntime.h"
+#if FEATHER_ENABLE_JIT
+#include "../../src/Codegen/RuntimeBridge.h"
+#endif
 #include <Feather/FileModulePath.hpp>
 #include <Feather/Utf8.hpp>
 #include <array>
@@ -77,8 +80,8 @@ private:
 class Callback final : public Pointer {
 public:
     const std::string Signature;
-    Callback(NativeObjectType& T, Factory& F, Value Function, const std::string& Descriptor)
-        : Pointer(T, nullptr, {}), Signature(Descriptor), Objects(F), Thread(std::this_thread::get_id()), Target(std::move(Function)),
+    Callback(NativeObjectType& T, Factory& F, Value Callable, const std::string& Descriptor)
+        : Pointer(T, nullptr, {}), Signature(Descriptor), Objects(F), Thread(std::this_thread::get_id()), Target(std::move(Callable)),
           Function(FunctionObject::FromObject(Target.AsObject())->Runtime) {
         SetGcVisibleMember("target", Target);
         auto Typespec = Foreign::CallbackAbi(Descriptor);
@@ -90,11 +93,21 @@ public:
             Types.push_back(Abi(Params.back().Base, Ref));
         }
 #if FEATHER_ENABLE_JIT
-        if (F.GetVm().GetJitMode() != JitMode::Off) {
+        bool UseStub = F.GetVm().GetJitMode() != JitMode::Off;
+#if FEATHER_ENABLE_AOT
+        UseStub |= Function.AotEntry != nullptr;
+#endif
+        if (UseStub) {
             if (!F.CallbackCode) F.CallbackCode = Jit::CreateCallbackArena();
             for (unsigned J = 0; J < Params.size(); ++J)
                 if (Params[J].Base == Kind::Ptr || Params[J].Base == Kind::Word) CheckedInputs.push_back(J);
-            Stub = F.CallbackCode->Compile(Params, Result.Base, this, EnterScalars);
+#ifdef _WIN32
+            if (!Function.Body->CaptureCount && Params.size() == Function.Body->ParameterCount) {
+                RuntimeBridge::BindCallback(F.GetVm(), Function, Direct);
+                Direct.OwnerThreadId = GetCurrentThreadId();
+            }
+#endif
+            Stub = F.CallbackCode->Compile(Params, Result.Base, this, Direct, EnterScalars);
             if (Stub) { Address = Stub.get(); return; }
         }
 #endif
@@ -108,6 +121,9 @@ public:
         if (Key.GetType() == ValueType::String && Key.AsString() == "LastError") {
             if (WrongThread.exchange(false))
                 return Value::FromObject(std::make_shared<ErrorObject>("callback called from another thread"));
+#if FEATHER_ENABLE_JIT
+            Direct.PendingError = false;
+#endif
             auto Last = std::exchange(Failure, Value{});
             return Last.IsError() ? Value::FromObject(Last.AsNativeObject()) : Last;
         }
@@ -152,8 +168,10 @@ private:
             }
         } catch (const std::exception& E) { C.RecordFailure(E); }
         catch (...) {}
+        C.Direct.PendingError = C.Failure.IsError();
         return 0;
     }
+    Jit::CallbackDirect Direct;
     std::shared_ptr<void> Stub;
     std::vector<unsigned> CheckedInputs;
 #endif

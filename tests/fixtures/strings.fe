@@ -73,7 +73,37 @@ def EqualPair(a, b, expected: bool) {
     if (a == b) { Check(expected); } else { Check(!expected); }
     if (a != b) { Check(!expected); } else { Check(expected); }
 }
+def Three(a: string, b: string, c: string): string { return a + b + c; }
+def Five(s: string): string { return s + s + (s + s) + s; }
+def Fifteen(s: string): string {
+    return s + s + s + s + s + s + s + s + s + s + s + s + s + s + s;
+}
+def Log(byref trace: string, part: string): string {
+    trace += part;
+    return part;
+}
+def CheckConcats() {
+    var longPart = "abcdefghijklmnopqrstuvwxyz0123456789";
+    Check(Three("", "", "") == "");
+    Check(Three("", "中", "") == "中");
+    Check(Three("", longPart, "") == longPart);
+    Check(Three("0123456789012345678901234567", "中", "!") == "0123456789012345678901234567中!");
+    Check(Three("01234567890123456789012345678", "中", "!") == "01234567890123456789012345678中!");
+    Check(Five("中") == "中中中中中");
+    Check(Five("abcdefgh") == "abcdefghabcdefghabcdefghabcdefghabcdefgh");
+    Check("x" + "x" + "x" + "x" + "x" + "x" + "x" + "x" + "x" + "x" + "x" + "x" + "x" + "x" + "x" + "x" + "x" + "x" + "x" + "x" + "x" + "x" + "x" + "x" + "x" + "x" + "x" + "x" + "x" + "x" + "x" + "x" + "x" + "x" == "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx");
+    Check(Fifteen("a") == "aaaaaaaaaaaaaaa");
+    Check(Fifteen("中") == "中中中中中中中中中中中中中中中");
+    var trace: string = "";
+    var joined = Log(byref trace, "a") + Log(byref trace, "b") + Log(byref trace, "c");
+    Check(joined == "abc");
+    Check(trace == "abc");
+    var s: string = "original";
+    s += "a" + (s = "b") + "c";
+    Check(s == "originalabc");
+}
 def main() {
+    CheckConcats();
     var octets = "A中🙂";
     var byteIndex: byte = "\t".ByteAt(0);
     var boundByte = octets.ByteAt;

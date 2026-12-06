@@ -1,4 +1,5 @@
 #include "IrInternal.h"
+#include "../ForeignAbi.hpp"
 #include "../Bytecode/Instruction.h"
 #include "../Vm/NumericBinary.hpp"
 #include <algorithm>
@@ -235,11 +236,8 @@ void Inline(FunctionIR& IR, const IrProfile& Profile, IrOptimizationStats& Stats
                   std::ranges::any_of(F.Code,[](auto& Op) {
                       return Op.Code == Feather::Op::CallDirect && (Op.Flags & Instruction::Tail);
                   })))) continue;
-            Values Args = N.Inputs;
-            if (N.Guarded && (Inst.Code == Op::Call || Inst.Code == Op::CallMethod)) {
-                // GuardCallable verifies the non-null callable-head convention.
-                Args.erase(Args.begin());
-            }
+            auto Inputs = CallArguments(IR, N);
+            Values Args(Inputs.begin(), Inputs.end());
             if (Args.size() != F.ParameterCount) continue;
             auto Child = BuildIr(IR.Owner, N.Target, Verified, Profile);
             SimplifyPhis(Child);
@@ -395,7 +393,7 @@ void Hoist(FunctionIR& IR, IrOptimizationStats& Stats) {
             } else
                 Outside.insert(P);
         }
-        if (Outside.size() != 1 ||
+        if (Outside.empty() ||
             (Loop.size() == 1 && std::ranges::find(IR.Blocks[Header].Pred, Header) == IR.Blocks[Header].Pred.end()))
             continue;
         while (!Work.empty()) {
@@ -403,6 +401,62 @@ void Hoist(FunctionIR& IR, IrOptimizationStats& Stats) {
             Work.pop_back();
             for (auto P : IR.Blocks[B].Pred)
                 if (Loop.insert(P).second) Work.push_back(P);
+        }
+        if (Outside.size() > 1) {
+            // Native loop entries bypass the source preheader. Resolve the same
+            // symbol on every external edge and carry it around the backedge.
+            const auto& Pred = IR.Blocks[Header].Pred;
+            if (IR.Blocks[Header].CatchPc != NoId || std::set<BlockId>(Pred.begin(), Pred.end()).size() != Pred.size())
+                continue;
+            for (auto B : Loop) {
+                Values Code;
+                for (auto V : IR.Blocks[B].Code)
+                    if (IR.Nodes[V].Op == K::ResolveForeign) Code.push_back(V);
+                for (auto V : Code) {
+                    auto Target = IR.Nodes[V];
+                    auto CanMove = [&](BlockId P) {
+                        auto& Edges = IR.Blocks[P].End.Edges;
+                        auto E = std::ranges::find(Edges, Header, &Edge::To);
+                        return E != Edges.end() && E->State != NoId &&
+                               IR.States[E->State].Function == Target.Function &&
+                               IR.States[E->State].Caller == IR.States[Target.State].Caller;
+                    };
+                    if (!std::ranges::all_of(Outside, CanMove)) continue;
+                    for (auto P : IR.Blocks[Header].Pred) {
+                        for (auto& E : IR.Blocks[P].End.Edges) {
+                            if (E.To != Header) continue;
+                            if (!Outside.contains(P)) { E.Args.push_back(V); continue; }
+                            auto S = IR.States[E.State];
+                            S.Stage = Phase::BeforeOp;
+                            Target.State = StateId(IR.States.size());
+                            Target.Pc = S.Pc;
+                            Target.Speculative = true;
+                            IR.States.push_back(std::move(S));
+                            auto Id = ValueId(IR.Nodes.size());
+                            IR.Nodes.push_back(Target);
+                            E.Args.push_back(Id);
+                            if (IR.Blocks[P].End.Edges.size() == 1) IR.Blocks[P].Code.push_back(Id);
+                            else {
+                                IrBlock Pad;
+                                Pad.Code.push_back(Id);
+                                Pad.End = {Exit::Jump, NoId, NoId, {E}};
+                                E = {BlockId(IR.Blocks.size()), {}, E.State};
+                                IR.Blocks.push_back(std::move(Pad));
+                            }
+                        }
+                    }
+                    std::erase(IR.Blocks[B].Code, V);
+                    IR.Blocks[Header].Params.push_back(V);
+                    IR.Nodes[V] = {K::Phi, Repr::Ptr, Target.Function, Target.Pc, {}, Target.Key};
+                    ++Stats.GuardsHoisted;
+                    RebuildLinks(IR);
+                    Dom = Dominators(IR);
+                    Outside.clear();
+                    for (auto P : IR.Blocks[Header].Pred)
+                        if (!Dom.Dominates(Header, P)) Outside.insert(P);
+                }
+            }
+            continue;
         }
         auto Pre = *Outside.begin();
         auto Incoming = std::ranges::find(IR.Blocks[Pre].End.Edges, Header, &Edge::To);
@@ -432,7 +486,7 @@ void Hoist(FunctionIR& IR, IrOptimizationStats& Stats) {
                 // Failing the speculative test only materializes the loop entry.
                 // The original bytecode decides if/when to throw, after all
                 // intervening index checks and side effects.
-                if (N.Op == K::GuardNonNull && !N.Speculative && EntryState != NoId && C.Exceptions.empty()) {
+                if ((N.Op == K::GuardNonNull || N.Op == K::ResolveForeign) && !N.Speculative && EntryState != NoId && C.Exceptions.empty()) {
                     auto S = IR.States[EntryState];
                     if (S.Function != N.Function || S.Caller != IR.States[N.State].Caller) return false;
                     S.Stage = Phase::BeforeOp;
@@ -805,7 +859,15 @@ void LowerAffineLoops(FunctionIR& IR, IntegerRanges& Exact, IrOptimizationStats&
                 auto N = IR.Nodes[V];
                 Integer[V] = static_cast<ValueId>(IR.Nodes.size());
                 IR.Nodes.push_back({Add ? K::I64Bin : K::Phi, Repr::I64, N.Function, N.Pc});
-                Exact[Integer[V]] = {0, MaxExact};
+                auto Upper = MaxExact;
+                if (J == Col) {
+                    auto Seed = FloatLiteral(IR, Entry.Args[J]);
+                    auto Bound = FloatLiteral(IR, Limit);
+                    auto Stride = FloatLiteral(IR, Step);
+                    if (Seed && Bound && Stride)
+                        Upper = std::max(int64_t(*Seed), int64_t(*Bound) + int64_t(*Stride));
+                }
+                Exact[Integer[V]] = {0, Upper};
             }
             auto Seed = J == Col ? Initial : AtEntry(Entry.Args[J], 0);
             for (auto [V, Add] : Family) {
@@ -896,6 +958,42 @@ void LowerOffsets(FunctionIR& IR, IntegerRanges& Exact) {
             Code.push_back(V);
         }
         B.Code = std::move(Code);
+    }
+}
+
+void LowerForeignIntegers(FunctionIR& IR, const IntegerRanges& Exact) {
+    for (auto& Block : IR.Blocks) {
+        Values Code;
+        for (auto V : Block.Code) {
+            if (IR.Nodes[V].Op == K::CallForeign) {
+                auto Sig = Foreign::ParseSignature(IR.Owner->Constants[IR.Nodes[V].Key].Text);
+                if (IR.Nodes[V].Inputs.size() > Sig.Params.size()) {
+                    for (unsigned J = 0; J < Sig.Params.size(); ++J) {
+                        auto Kind = Sig.Params[J].Base;
+                        if (Sig.Params[J].ByRef || !Foreign::Integral(Kind)) continue;
+                        auto Box = IR.Nodes[V].Inputs[J];
+                        if (IR.Nodes[Box].Op != K::Box) continue;
+                        auto Scalar = IR.Nodes[Box].Inputs[0];
+                        auto [Low, High] = Foreign::IntegerBounds(Kind);
+                        if (auto X = FloatLiteral(IR, Scalar)) {
+                            if (!(*X >= Low && *X <= High && std::trunc(*X) == *X)) continue;
+                            auto Id = ValueId(IR.Nodes.size());
+                            IR.Nodes.push_back({K::Constant, Repr::I64, IR.Nodes[V].Function, IR.Nodes[V].Pc,
+                                                {}, uint64_t(int64_t(*X))});
+                            Code.push_back(Id);
+                            IR.Nodes[V].Inputs[J] = Id;
+                        } else if (IR.Nodes[Scalar].Op == K::I64ToF64) {
+                            auto Id = IR.Nodes[Scalar].Inputs[0];
+                            auto R = Exact.find(Id);
+                            if (R != Exact.end() && R->second.Min >= Low && R->second.Max <= High)
+                                IR.Nodes[V].Inputs[J] = Id;
+                        }
+                    }
+                }
+            }
+            Code.push_back(V);
+        }
+        Block.Code = std::move(Code);
     }
 }
 
@@ -1120,6 +1218,7 @@ IrOptimizationStats OptimizeIr(FunctionIR& IR, const IrProfile& Profile) {
     LowerAffineLoops(IR, Exact, Stats);
     SimplifyBitwise(IR, Exact);
     LowerOffsets(IR, Exact);
+    LowerForeignIntegers(IR, Exact);
     SimplifyBounds(IR, Exact);
     NumberValues(IR, false);
     NumberValues(IR, true);

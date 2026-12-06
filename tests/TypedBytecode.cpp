@@ -25,9 +25,11 @@ Instruction& Site(FunctionPrototype& F, Op Code) {
 }
 void InvalidPrograms() {
     auto Source = Compile(R"(
-        class Box { var x: number; def Hit(y: number): number { return this.x + y; } }
+        export class Box { var x: number; def Hit(y: number): number { return this.x; } }
         def read(b: Box): number { return b.x; }
         def hit(b: Box): number { return b.Hit(3); }
+        def concat(n: number, s: string): string { return s + s + s; }
+        def pair(s: string): string { return s + s; }
         def octet(s: string): byte { return s.ByteAt(0); }
         def square(n: number): number { return n*n; }
         def append() { var flags:Array<bool>=[]; flags.Add(true); }
@@ -41,6 +43,10 @@ void InvalidPrograms() {
         Reject([&] { M->Validate(); });
         Reject([&] { Vm Machine(M); });
     };
+    Check(std::ranges::count(Function(Source, "pair").Code, Op::Add, &Instruction::Code) == 1, "pair concat path");
+    Change("concat", [](auto& F) { auto& I = Site(F, Op::ConcatStrings); Check(I.BC.C == 3, "concat arity"); I.BC.C = 1; });
+    Change("concat", [](auto& F) { Site(F, Op::ConcatStrings).BC.B = 0; });
+    Change("concat", [](auto& F) { Site(F, Op::ConcatStrings).BC.B = F.MaxRegisters - 1; });
     Change("octet", [](auto& F) { auto& I = Site(F, Op::StringByteAt); I.BC.C = I.BC.B; });
     Change("octet", [](auto& F) { auto& I = Site(F, Op::StringByteAt); I.BC.B = I.BC.C; });
     Change("append", [](auto& F) {
@@ -58,6 +64,13 @@ void InvalidPrograms() {
     Change("call", [](auto& F) { Site(F,Op::CallDirect).BC.B = UINT16_MAX; });
     Change("call", [](auto& F) { Site(F,Op::LoadConst) = {Op::LoadBool,0,Site(F,Op::LoadConst).A,{{1,0}}}; });
     Change("write", [](auto& F) { auto& I = Site(F,Op::LoadConst); I = {Op::LoadBool,0,I.A,{}}; });
+    {
+        auto M = *Source.Program;
+        auto& Box = M.Classes.front();
+        for (auto Id : {Box.Methods.at("Hit"), Box.MethodReferences.at("Hit")})
+            M.Constants[Id].EditFunction().ParameterTypes[1] = "bool";
+        Reject([&] { M.Validate(); });
+    }
     auto Bytes = SerializeProgram(Source);
     auto Encoded = std::bit_cast<std::array<std::uint8_t,8>>(*std::ranges::find(Function(Source,"square").Code,
                                                      Op::NumBin, &Instruction::Code));
@@ -159,6 +172,7 @@ void Execution() {
         def negate(n:number):number { return -n; }
         def bytes(n:byte,m:number):number {return n+m;}
         def less(n:number,m:number):bool {return n<m;}
+        def identity(s: string): string { return "" + s + ""; }
         def debug(n:number):number {var v=n; return v*n;}
     )");
     auto Loaded = DeserializeProgram(SerializeProgram(P));
@@ -166,6 +180,9 @@ void Execution() {
     Vm M(Loaded.Program);
     Loaded.Initialize(M);
     auto Run = [&](const char* Name, std::vector<Value> Args = {}) { return M.Run(Loaded.Functions.at(Name), Args); };
+    auto LongPart = Value::String(std::string(64, 'x'));
+    auto Identity = Run("identity", {LongPart});
+    Check(&Identity.AsString() == &LongPart.AsString(), "single nonempty part lost its storage");
     Check(!Run("flags").AsBool(), "typed array writes");
     const auto& Flags = Function(Loaded,"flags").Code;
     for (auto O : {Op::NewArray, Op::ArrayAppend, Op::ArraySet, Op::ArrayGet})

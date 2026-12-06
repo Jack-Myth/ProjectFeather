@@ -47,6 +47,8 @@ def Negative(n: number): number { return 0 - n; }
 def SumMixed(a: number, b: number, c: number, d: number, e: number): number { return a + b + c + d + e; }
 def CallbackThrows(n: number): number { throw Error("callback failure"); }
 def OutsideRange(n: number): number { return 4294967296; }
+var failedCalls = 0;
+def CountAndFail(n: number): number { failedCalls += 1; return 4294967296; }
 def Change(byref a: number, byref b: number): number { a = a + 1; return b; }
 def CheckMemory() {
     var buf: ByteBuffer = ByteBuffer(16);
@@ -140,7 +142,9 @@ def CheckMemory() {
     if (stdio.IO.ByteBufferView.SamePtr(cb, Negative as SameIntProc) != true) { throw Error("badCallbackAddress"); }
     if (stdio.IO.ByteBufferView.SamePtr(cb, Negative as FloatProc)) { throw Error("badAbiIdentity"); }
     if (InvokeFloat(Negative) != -2.5) { throw Error("badFloatCallback"); }
-    if (InvokeMixed(SumMixed) != 1) { throw Error("mixed callback ABI"); }
+    for (var i = 0; i < 3; i += 1) {
+        if (InvokeMixed(SumMixed) != 1) { throw Error("mixed callback ABI"); }
+    }
     if (InvokeReference(Change) != 11) { throw Error("badReferenceCallback"); }
     if (InvokeCallback(CallbackThrows, 0) != 0) { throw Error("callback exception escaped"); }
     if ((CallbackThrows as IntProc).LastError.message != "callback failure") { throw Error("callback exception lost"); }
@@ -152,6 +156,10 @@ def CheckMemory() {
     if (cb.LastError != null) { throw Error("staleError"); }
     if (InvokeCallback(OutsideRange, 0) != 0) { throw Error("invalidResult"); }
     if (type.Of((OutsideRange as IntProc).LastError).Name != "Error") { throw Error("missingCallbackError"); }
+    for (var i = 0; i < 3; i += 1) {
+        if (InvokeCallback(CountAndFail, 0) != 0 || failedCalls != i + 1) { throw Error("callback replayed"); }
+        if (type.Of((CountAndFail as IntProc).LastError).Name != "Error") { throw Error("lost range error"); }
+    }
 }
 def RepeatNative(n: number): number { return InvokeNested(RepeatNative, n); }
 def ForwardUpdate(byref a: number, byref b: number) {

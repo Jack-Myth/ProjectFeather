@@ -24,6 +24,16 @@ endif
 
 ClassTests = executable('class-tests', 'Classes.cpp', dependencies : FeatherDependency)
 test('class-dispatch', ClassTests)
+ClassCalls = files('fixtures/class-calls.fe')
+test('class-calls-interpreter', FeatherCli, args : ['run', '--jit=off', ClassCalls])
+if JitEnabled
+  test('class-calls-jit', FeatherCli, args : ['run', '--jit=eager', ClassCalls])
+endif
+if AotEnabled
+  ClassCallsNative = custom_target('class-calls-fnc', input : ClassCalls, output : 'class-calls.fnc',
+    command : [FeatherCompilerCli, '--aot', '@INPUT@', '-o', '@OUTPUT@'])
+  test('class-calls-aot', FeatherVmCli, args : [ClassCallsNative])
+endif
 GenericBytecode = custom_target('generics-bytecode', input : 'fixtures/generics.fe', output : 'generics.fbc',
   command : [FeatherCompilerCli, '@INPUT@', '-o', '@OUTPUT@'])
 test('generic-bytecode', FeatherVmCli, args : [GenericBytecode])
@@ -77,10 +87,21 @@ test('cli-multifile-cycle', FeatherCli,
 ClassArtifacts = []
 foreach Name : ['oop-base', 'oop-main', 'oop-leaf']
   ClassArtifacts += custom_target(Name + '-fbc', input : 'fixtures/' + Name + '.fe', output : Name + '.fbc',
-    command : [FeatherCompilerCli, '@INPUT@', '-o', '@OUTPUT@'], build_by_default : true)
+    command : [FeatherCompilerCli, '@INPUT@', '-o', '@OUTPUT@'], depends : ClassArtifacts, build_by_default : true)
 endforeach
-test('cli-class-modules', FeatherCli, args : ['run', meson.current_source_dir() / 'fixtures/oop-main.fe'])
+test('cli-class-modules', FeatherCli, args : ['run', '--jit=off', meson.current_source_dir() / 'fixtures/oop-main.fe'])
+if JitEnabled
+  test('class-calls-jit-import', FeatherCli, args : ['run', '--jit=eager', meson.current_source_dir() / 'fixtures/oop-main.fe'])
+endif
 test('cli-class-bytecode-modules', FeatherVmCli, args : [ClassArtifacts[1]], depends : ClassArtifacts)
+if AotEnabled
+  OopNative = []
+  foreach Name : ['oop-base', 'oop-main']
+    OopNative += custom_target(Name + '-fnc', input : 'fixtures/' + Name + '.fe', output : Name + '.fnc',
+      command : [FeatherCompilerCli, '--aot', '@INPUT@', '-o', '@OUTPUT@'], depends : OopNative)
+  endforeach
+  test('class-calls-aot-import', FeatherVmCli, args : [OopNative[1]], depends : OopNative)
+endif
 test('cli-transitive-types', FeatherVmCli, args : [ClassArtifacts[2]], depends : ClassArtifacts)
 
 CachedSource = configure_file(

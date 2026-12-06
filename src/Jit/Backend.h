@@ -5,6 +5,7 @@ struct NativeFunction {
     virtual ~NativeFunction() = default;
     NativeEntry Entry = nullptr;
     const void* DirectEntry = nullptr;
+    bool Replayable = false;
     size_t Bytes = 0;
 };
 class Backend {

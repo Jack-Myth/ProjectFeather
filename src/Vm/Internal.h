@@ -83,6 +83,10 @@ using NativeEntry = uint32_t (*)(VmValue* Registers, FeatherNativeActivation* St
 }
 class FunctionObject;
 struct FunctionRuntime {
+#if FEATHER_ENABLE_CODEGEN
+    mutable const void* CallbackEntry = nullptr;
+    mutable FeatherDirectContext CallbackContext{};
+#endif
 #if FEATHER_ENABLE_AOT
     mutable FeatherAotEntry AotEntry = nullptr;
     mutable std::shared_ptr<void> AotBinding;
@@ -283,11 +287,8 @@ struct NativeContext {
 
 struct ExecutionState {
 #if FEATHER_ENABLE_CODEGEN
-    struct RootSpan {
-        const RootSpan* Parent;
-        std::span<const uint64_t> Bits;
-    };
-    const RootSpan* NativeRoots = nullptr;
+    const FeatherRootSpan* NativeRoots = nullptr;
+    std::exception_ptr AllocationException;
     struct DirectFrame {
         uint32_t Function, Pc, Arguments;
         std::vector<uint64_t> Buffer;

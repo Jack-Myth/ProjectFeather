@@ -39,6 +39,7 @@ struct Parameter {
     bool ByRef = false;
     std::string CallbackType;
 };
+inline bool Integral(Kind K) { return (K >= Kind::I8 && K <= Kind::U32) || K == Kind::Word; }
 inline bool Floating(Kind K) { return K == Kind::F32 || K == Kind::F64; }
 inline bool Unsigned(Kind K) { return K == Kind::U8 || K == Kind::U16 || K == Kind::U32; }
 inline unsigned Width(Kind K) {

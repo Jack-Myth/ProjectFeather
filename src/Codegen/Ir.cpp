@@ -1,5 +1,6 @@
 #include "IrInternal.h"
 #include "BoxedType.hpp"
+#include "../ForeignAbi.hpp"
 #include "../Bytecode/Instruction.h"
 #include <algorithm>
 #include <sstream>
@@ -16,8 +17,8 @@ const char* IrName(K O) {
         "LoadArrayData", "LoadArrayLen",  "LoadArrayElem", "StoreArrayElem", "WriteBarrier",    "CallDirect",
         "CallVirtual",   "CallDynamic",   "GuardAppendCapacity", "ArrayAppend", "NewArray",       "NewInstance",     "SafepointPoll",
         "RuntimeOp",     "InlineEnter",   "CheckReturn",   "InlineLeave",    "InlineArgument",  "CheckStore", "EntryAt", "EntrySlot", "F64MinAssign", "CounterStart",
-        "TryConcat", "LookupStringSlot", "LoadDictionaryValue", "StoreDictionaryValue", "LoadFieldBase",
-        "GuardBuffer", "GuardString", "BufferLength", "StringLength", "LoadStringByte", "LoadBufferByte", "StoreBufferByte", "IsPrimitive", "CallForeign"};
+        "TryConcat", "ConcatStrings", "LookupStringSlot", "LoadDictionaryValue", "StoreDictionaryValue", "LoadFieldBase",
+        "GuardBuffer", "GuardString", "BufferLength", "StringLength", "LoadStringByte", "LoadBufferByte", "StoreBufferByte", "IsPrimitive", "CallForeign", "ResolveForeign"};
     return Names[static_cast<unsigned>(O)];
 }
 Address AddressOf(K Op) {
@@ -83,6 +84,8 @@ unsigned RequiredEffects(const IrNode& N, const Instruction& I) {
                    : MayThrow;
     case K::StoreDictionaryValue:
         return MayWrite | MayDeopt;
+    case K::ConcatStrings:
+        return MayCall | MayGC | MayThrow;
     case K::TryConcat:
     case K::LookupStringSlot:
     case K::LoadDictionaryValue:
@@ -114,6 +117,7 @@ unsigned RequiredEffects(const IrNode& N, const Instruction& I) {
     case K::GuardBuffer: case K::GuardString:
     case K::GuardNumber:
     case K::GuardCallable:
+    case K::ResolveForeign:
     case K::CounterStart:
     case K::GuardShape:
     case K::F64ToI64Checked:
@@ -325,7 +329,7 @@ void Signature(const FunctionIR& IR, const IrNode& N) {
     };
     switch (N.Op) {
     case K::Phi:
-        Require(N.Inputs.empty() && (N.Type == R::F64 || N.Type == R::I64 || N.Type == R::Bool || N.Type == R::Boxed),
+        Require(N.Inputs.empty() && (N.Type == R::F64 || N.Type == R::I64 || N.Type == R::Bool || N.Type == R::Boxed || N.Type == R::Ptr),
                 "phi type");
         break;
     case K::EntryAt:
@@ -460,6 +464,12 @@ void Signature(const FunctionIR& IR, const IrNode& N) {
     case K::ArrayAppend:
         Match(R::Void, {R::Boxed, R::I64, R::Boxed});
         break;
+    case K::ConcatStrings:
+        Require(BodyOf(IR, N.Function).Code[N.Pc].Code == Op::ConcatStrings && N.Type == R::Boxed &&
+                N.Inputs.size() == BodyOf(IR, N.Function).Code[N.Pc].BC.C &&
+                std::ranges::all_of(N.Inputs, [&](auto V) { return IR.Nodes.at(V).Type == R::Boxed; }),
+                "string concatenation signature");
+        break;
     case K::TryConcat:
         Match(R::Boxed, {R::Boxed, R::Boxed});
         break;
@@ -493,8 +503,28 @@ void Signature(const FunctionIR& IR, const IrNode& N) {
     case K::Projection:
         Require(N.Inputs.size() == 1 && (IR.Nodes.at(N.Inputs[0]).Op == K::RuntimeOp || IR.Nodes.at(N.Inputs[0]).Op == K::CallForeign), "projection");
         break;
+    case K::ResolveForeign:
+        Match(R::Ptr, {});
+        break;
+    case K::CallForeign: {
+        auto Sig = Foreign::ParseSignature(IR.Owner->Constants.at(N.Key).Text);
+        const auto& I = BodyOf(IR, N.Function).Code.at(N.Pc);
+        bool Direct = Sig.Direct(I.Flags);
+        Require(N.Type == R::Boxed && N.Inputs.size() == Sig.Params.size() + Direct, "foreign call ABI");
+        if (Direct) {
+            auto& Target = IR.Nodes.at(N.Inputs.back());
+            Require(Target.Type == R::Ptr && (Target.Op == K::ResolveForeign || Target.Op == K::Phi) &&
+                    Target.Key == N.Key, "foreign entry");
+        }
+        for (unsigned J = 0; J < Sig.Params.size(); ++J) {
+            auto Type = IR.Nodes.at(N.Inputs[J]).Type;
+            auto& P = Sig.Params[J];
+            Require(Type == R::Boxed || (Direct && !P.ByRef && Type == R::I64 && Foreign::Integral(P.Base)),
+                    "foreign argument");
+        }
+        break;
+    }
     case K::CallDirect:
-    case K::CallForeign:
     case K::CallDynamic:
     case K::CallVirtual:
     case K::GuardCallable:
@@ -520,7 +550,7 @@ std::vector<std::vector<ValueId>> RootMaps(const FunctionIR& IR) {
     auto Use = [&](LiveSet& Live, ValueId V) {
         if (V == NoId) return;
         auto& N = IR.Nodes.at(V);
-        if (N.Type == Repr::Ptr) V = N.Inputs.at(0); // Interior storage keeps its owning array alive.
+        if (N.Type == Repr::Ptr && N.Op != K::ResolveForeign && N.Op != K::Phi) V = N.Inputs.at(0); // Interior storage keeps its owning array alive.
         auto& Owner = IR.Nodes[V];
         using T = Bytecode::Kind;
         if (Owner.Type == Repr::Boxed && Owner.Op != K::Absent && Owner.Fact.Tag != T::Number &&
@@ -757,12 +787,12 @@ void VerifyIr(const FunctionIR& IR) {
                             IR.Nodes[N.Previous].Inputs == N.Inputs,
                         "missing callable guard");
             }
-            Require(!N.Speculative || N.Op == K::GuardNonNull || N.Op == K::GuardBounds, "speculative opcode");
+            Require(!N.Speculative || N.Op == K::GuardNonNull || N.Op == K::GuardBounds || N.Op == K::ResolveForeign, "speculative opcode");
             if (N.Op == K::CallDirect || N.Op == K::GuardCallable || N.Op == K::InlineEnter) BodyOf(IR, N.Target);
             if (N.Op == K::CallDirect || N.Op == K::CallDynamic || N.Op == K::CallVirtual)
                 Require(N.Committed != NoId, "missing call continuation");
             if (N.Op == K::CallForeign)
-                Require(I.Code == Op::CallForeign && I.BC.B == N.Key && I.BC.C == N.Inputs.size(),
+                Require(I.Code == Op::CallForeign && I.BC.B == N.Key && N.Inputs.size() == I.BC.C + unsigned(!N.Inputs.empty() && IR.Nodes[N.Inputs.back()].Type == Repr::Ptr),
                         "foreign signature or argument window mismatch");
             if (N.Op == K::LoadSlot || N.Op == K::StoreSlot) {
                 Require(I.Code == (N.Op == K::LoadSlot ? Op::LoadSlot : Op::StoreSlot) &&
@@ -849,6 +879,10 @@ void VerifyIr(const FunctionIR& IR) {
                 Use(E.Args[J], P);
                 auto& Phi = IR.Nodes[IR.Blocks[E.To].Params[J]];
                 Require(IR.Nodes[E.Args[J]].Type == Phi.Type, "phi representation");
+                if (Phi.Type == Repr::Ptr) {
+                    const auto& A = IR.Nodes[E.Args[J]];
+                    Require((A.Op == K::ResolveForeign || A.Op == K::Phi) && A.Key == Phi.Key, "foreign entry phi");
+                }
                 Require(Implies(*IR.Owner, IR.Nodes[E.Args[J]], Phi.Fact), "phi semantic type");
             }
         for (auto& E : Block.Exceptions) {

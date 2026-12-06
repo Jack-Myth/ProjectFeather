@@ -7,6 +7,16 @@ export class Enemy implement Damageable {
 }
 export def Apply(target: Damageable): number { return target.Hit(3); }
 
+class LocalBase {
+    def Score(): number { return 1; }
+    def ReadScore(): number { return this.Score() + 10; }
+}
+export class PublicChild : LocalBase {}
+export def ThroughPrivateBase(target: PublicChild): number {
+    var base: LocalBase = target;
+    return base.Score() + base.ReadScore();
+}
+
 export class Lookup {
     var label: string = "field";
     var stored: number;

@@ -278,6 +278,7 @@ struct Node {
     bool ByRef = false, CheckedRef = false;
     std::optional<TypeId> AppliedType, FactoryType, CallContract, RefContract, ArrayReceiver;
     std::optional<std::uint16_t> FixedOwner, DirectTarget, ImportRef;
+    bool StringAddition = false;
     std::string Type, CallbackType, TypeArguments, ReadContract, ErasedCallable;
     std::uint32_t Index = 0, OwnerIndex = 0;
     TokenKind Operator = TokenKind::End;
@@ -1863,6 +1864,11 @@ private:
         if (RefSlots.contains(*L)) ABC(Op::Move, Dst, *L);
         else ABC(Op::LocalRef, Dst, *L, Arg.RefContract.value_or(0), Arg.RefContract.has_value());
     }
+    void CheckCallArguments(const Node& N, unsigned First) {
+        for (size_t I = 1; I < N.Children.size(); ++I)
+            if (auto Type = N.Children[I]->CallContract)
+                ABx(Op::CheckType, First + unsigned(I - 1), *Type);
+    }
     void EmitCall(const Node& N, unsigned Dst, bool Discard = false, bool Tail = false) {
         SourceGuard Source(CurrentAt, N.At);
         const auto& Target = *N.Children[0];
@@ -1982,14 +1988,10 @@ private:
             for (unsigned I = 0; I < Count; ++I) {
                 auto Slot = I || Virtual ? Reserve() : Base;
                 EmitArgument(*N.Children[I + 1], Slot);
-                if (I == 0 && !Virtual && N.FixedOwner) GuardReceiver(Slot, *N.FixedOwner);
             }
-            for (unsigned I = 0; I < Count; ++I) {
-                if (auto Type = N.Children[I + 1]->CallContract)
-                    ABx(Op::CheckType, Base + unsigned(Virtual) + I, *Type);
-            }
-            auto Ref = Virtual ? MemberRef(Program.MethodRefs, *N.FixedOwner, N.Name) : *Direct;
-            ABC(Virtual ? Op::CallVirtual : Op::CallDirect, Base, Ref, Count, Flags);
+            CheckCallArguments(N, Base + unsigned(Virtual));
+            if (Direct) ABC(Op::CallDirect, Base, *Direct, Count + unsigned(Virtual), Flags);
+            else ABC(Op::CallVirtual, Base, MemberRef(Program.MethodRefs, *N.FixedOwner, N.Name), Count, Flags);
             if (!Discard && Base != Dst) ABC(Op::Move, Dst, Base);
             Release(Mark, false);
             return;
@@ -2144,8 +2146,42 @@ private:
         default: throw std::logic_error("invalid arithmetic operator");
         }
     }
+    static bool StringSum(const Node& N) {
+        return N.Kind == NodeKind::Binary && N.StringAddition;
+    }
+    void EmitConcat(const Node& N, unsigned Dst) {
+        const auto Base = FreeReg;
+        unsigned Count = 0;
+        auto Part = [&](auto&& Self, const Node& E) -> void {
+            if (StringSum(E)) {
+                Self(Self, *E.Children[0]);
+                Self(Self, *E.Children[1]);
+                return;
+            }
+            if (Count == Bytecode::MaxConcatParts) {
+                ABC(Op::ConcatStrings, Base, Base, Count);
+                Owning[Base] = true;
+                Release(Base + 1);
+                Count = 1;
+            }
+            auto Slot = Reserve();
+            EmitExpr(E, Slot);
+            ABx(Op::CheckType, Slot, Program.AddType("string"));
+            ++Count;
+        };
+        Part(Part, *N.Children[0]);
+        Part(Part, *N.Children[1]);
+        ABC(Op::ConcatStrings, Dst, Base, Count);
+    }
     void EmitCompound(const Node& N, unsigned Dst) {
         const auto& Target = *N.Children[0];
+        if (N.StringAddition && StringSum(*N.Children[1])) {
+            if (auto Local = PlainLocal(Target)) {
+                EmitConcat(N, *Local);
+                if (Dst != *Local) ABC(Op::Move, Dst, *Local);
+                return;
+            }
+        }
         const auto Value = Reserve();
         unsigned Receiver = 0, Key = 0;
         bool Named = Target.At.Kind == TokenKind::Dot;
@@ -2231,11 +2267,11 @@ private:
             ABx(N.AppliedType ? Op::NewTypedInstance : Op::NewInstance, Instance, N.AppliedType ? *N.AppliedType : N.Index);
             Owning[Instance] = true;
             auto Base = Reserve();
-            EmitExpr(*N.Children.front(), Base);
-            ABC(Op::Move, Reserve(), Instance);
+            ABC(Op::Move, Base, Instance);
             for (size_t I = 1; I < N.Children.size(); ++I)
                 EmitArgument(*N.Children[I], Reserve());
-            ABC(Op::Call, 0, Base, static_cast<unsigned>(N.Children.size()), Instruction::Discard);
+            CheckCallArguments(N, Base + 1);
+            ABC(Op::CallDirect, Base, N.Children.front()->Index, static_cast<unsigned>(N.Children.size()), Instruction::Discard);
             ABC(Op::Move, Dst, Instance);
             break;
         }
@@ -2316,6 +2352,10 @@ private:
         }
         case NodeKind::Call: case NodeKind::VirtualCall: EmitCall(N, Dst); break;
         case NodeKind::Binary: {
+            if (N.StringAddition && (StringSum(*N.Children[0]) || StringSum(*N.Children[1]))) {
+                EmitConcat(N, Dst);
+                return true;
+            }
             if (N.Operator == TokenKind::And || N.Operator == TokenKind::Or) {
                 auto Temp = Reserve();
                 EmitExpr(*N.Children[0], Temp);
@@ -2488,11 +2528,10 @@ static CompiledProgram CompileUnit(std::string_view Source, const DeclarationRes
     }
     CompiledProgram Result;
     Result.UsesQuickOperators = UsesQuickOperators;
-    Result.Exports = std::move(Ast.Exports);
     Result.NativeDeclaration = Native.has_value();
     if (Native) {
         for (const auto& Statement : Ast.Statements)
-            if (Statement->Kind == NodeKind::Var && std::find(Result.Exports.begin(), Result.Exports.end(), Statement->Name) != Result.Exports.end())
+            if (Statement->Kind == NodeKind::Var && std::ranges::find(Ast.Exports, Statement->Name) != Ast.Exports.end())
                 Result.NativeValueTypes.emplace(Statement->Name, Statement->Type);
     }
     Result.Program = std::make_shared<Module>();
@@ -2511,6 +2550,7 @@ static CompiledProgram CompileUnit(std::string_view Source, const DeclarationRes
     ClassAnalysis Analyzer(Ast, *Result.Program, Native.has_value());
     Analyzer.Import(Resolve);
     Analyzer.Run(Indices, HostGlobals);
+    Result.Exports = std::move(Ast.Exports);
     for (auto& Function : Ast.Functions) {
         auto& Body = Result.Program->Constants[Result.Functions.at(Function.Name)].EditFunction();
         Body.DeclaredType = ClassAnalysis::DeclarationType(*Result.Program, Function, {});

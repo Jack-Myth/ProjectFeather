@@ -181,6 +181,77 @@ template <class Edit> void Reject(FunctionIR IR, Edit Mutate) {
     throw std::runtime_error("verifier accepted damaged IR");
 }
 #if FEATHER_ENABLE_COMPILER
+void ForeignLoop() {
+    auto P = Compile(R"(
+        declare def Mix(a: float64, i: int32, k: uint32): float64 from "unused.dll";
+        def Loop(): number {
+            var a = 0;
+            for (var i = 0; i < 65536; i += 1) { a = Mix(a, i, 255); }
+            return a;
+        }
+        def Step(a: number, i: number): number { return (a * 3 + i) % 65521; }
+    )");
+    auto M = P.Program->FreezeModule();
+    for (auto Resume : {false, true}) {
+        auto Id = P.Functions.at("Loop");
+        auto IR = BuildIr(M, Id, M->Verification(*M->Constants[Id].Function), {}, Resume);
+        OptimizeIr(IR);
+        auto C = std::ranges::find(IR.Nodes, K::CallForeign, &IrNode::Op);
+        Check(C != IR.Nodes.end() && IR.Nodes[C->Inputs[1]].Type == Repr::I64 &&
+              IR.Nodes[C->Inputs[2]].Type == Repr::I64, "scalar FFI integer proofs");
+        for (const auto& N : IR.Nodes)
+            if (N.Op == K::ResolveForeign) Check(N.Speculative, "foreign target inside loop");
+        Check(!ReplayableCallback(IR), "effectful callback cannot replay");
+    }
+    auto Id = P.Functions.at("Step");
+    auto IR = BuildIr(M, Id, M->Verification(*M->Constants[Id].Function));
+    OptimizeIr(IR);
+    Check(ReplayableCallback(IR), "arithmetic callback needs VM frame");
+}
+
+void ClassCalls() {
+    auto P = Compile(R"(
+        class Pair {
+            var x:number; var y:number;
+            def Pair(x:number,y:number) { this.x=x; this.y=y; }
+            def Sum():number { return this.x+this.y; }
+            static def Make(x:number):Pair { return Pair(x,1); }
+        }
+        export class Counter { def Next(x:number):number { return x+1; } }
+        class DerivedCounter : Counter {}
+        def local():number { return Pair.Make(4).Sum()+1; }
+        def typed(c:Counter):number { try { return c.Next(1)+1; } catch(e) { throw e; } }
+        def dynamicCall(c) { try { return c.Next(1)+1; } catch(e) { throw e; } }
+    )");
+    auto M = P.Program->FreezeModule();
+    const auto& Pair = *std::ranges::find(M->Classes, "Pair", &ClassLayout::Name);
+    const auto& Make = *M->Constants[Pair.StaticMethods.at("Make")].Function;
+    auto Ctor = std::ranges::find(Make.Code, Op::CallDirect, &Instruction::Code);
+    Check(Ctor != Make.Code.end() && Ctor->BC.B == Pair.Constructor && Ctor->BC.C == 3 &&
+          Ctor->Flags == (Instruction::ArgumentsProven | Instruction::Discard), "constructor target and ABI");
+    auto State = Bytecode::StateAt(*M, Make, static_cast<unsigned>(Ctor - Make.Code.begin()));
+    auto Self = std::prev(State.upper_bound(Ctor->A))->second;
+    Check(Self.Tag == Bytecode::Kind::NonNullClass && M->Classes[Self.Id].Name == "Pair", "constructor receiver proof");
+    auto Profile = PredictIrSites(*M);
+    for (auto Name : {"typed", "dynamicCall"}) {
+        auto Id = P.Functions.at(Name);
+        auto IR = BuildIr(M, Id, M->Verification(*M->Constants[Id].Function), Profile);
+        OptimizeIr(IR, Profile);
+        auto Call = std::ranges::find(IR.Nodes, K::CallDirect, &IrNode::Op);
+        Check(Call != IR.Nodes.end() && Call->Guarded && CanCallDirect(IR, *Call), "guarded direct entry");
+        Check(CallReceiverProven(IR, *Call), "inherited receiver contract after callable guard");
+        auto& I = M->Constants[Id].Function->Code[Call->Pc];
+        auto Args = CallArguments(IR, *Call);
+        Check(Args.size() == 2 && Args.front() == Call->Inputs[I.Code == Op::CallMethod], "method argument window");
+        Check(I.Code == Op::CallMethod || (I.Flags & Instruction::ArgumentsProven), "missing virtual proof");
+    }
+    auto Id = P.Functions.at("local");
+    auto IR = BuildIr(M, Id, M->Verification(*M->Constants[Id].Function));
+    OptimizeIr(IR);
+    for (auto Name : {"Pair.Make", "Pair.#ctor", "Pair.Sum"})
+        Check(Inlined(IR, Name), "missing class call inline without profile");
+    Check(Count(IR, K::GuardCallable) == 0 && Count(IR, K::StoreSlot) == 2, "closed constructor and method lowering");
+}
 void Adversarial() {
     auto P = Compile(R"(
         class Cell { var x:number; }
@@ -396,6 +467,19 @@ int main(int argc, char** argv) {
 #if FEATHER_ENABLE_COMPILER
         Check(argc == 4, "expected three workload paths");
         Adversarial();
+        {
+            auto P = Compile("def join(s: string): string { return s+s+s+s+s; }");
+            auto Owner = P.Program->FreezeModule();
+            auto Id = P.Functions.at("join");
+            auto IR = BuildIr(Owner, Id, Owner->Verification(*Owner->Constants[Id].Function));
+            OptimizeIr(IR);
+            VerifyIr(IR);
+            auto N = std::ranges::find(IR.Nodes, K::ConcatStrings, &IrNode::Op);
+            Check(N != IR.Nodes.end() && N->Inputs.size() == 5 && N->State != NoId && !N->Roots.empty() &&
+                  (N->Effects & (MayGC | MayThrow)) == (MayGC | MayThrow), "five-part concatenation state");
+        }
+        ClassCalls();
+        ForeignLoop();
 #endif
         for (int I = 1; I < argc; ++I)
             Suite(argv[I]);

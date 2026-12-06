@@ -488,7 +488,7 @@ enum class Op : std::uint8_t {
     Mod, BitAnd, BitOr, BitXor, ShiftLeft, ShiftRight, MakeClosure, PublishDef, NewTypedInstance, BindFactory, NewArray,
     NumBin, NumCmp, NumNeg, ByteToNum, CheckNonNull, LoadSlot, StoreSlot, CallDirect, CallVirtual, ArrayGet, ArraySet, ArrayLength, ArrayAppend, BindImport, ResolveImport,
     StringLength, ByteBufferLength, CheckStringReceiver, IsBuiltinBuffer, ByteBufferGet, ByteBufferSet,
-    CallStringMethod, CallBufferMethod, StringByteAt
+    CallStringMethod, CallBufferMethod, StringByteAt, ConcatStrings
 };
 
 struct Instruction {
@@ -823,6 +823,7 @@ private:
     VmValue BoxString(std::string_view Text, const std::shared_ptr<const std::string>& Storage = {});
     VmValue FindShortString(std::string_view Text) const;
     VmValue NewString(std::string_view Text, const std::shared_ptr<const std::string>& Storage);
+    VmValue ConcatStrings(const VmValue* Parts, size_t Count);
     template<bool Allocate> VmValue ConcatStrings(VmString* Left, VmString* Right);
     VmNativeBox* BoxNative(const std::shared_ptr<NativeObject>& Native, ModuleInstance* Instance = nullptr);
     void BindImport(const Module& Importer, const std::string& Alias, VmValue Value);

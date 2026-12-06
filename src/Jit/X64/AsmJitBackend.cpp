@@ -94,12 +94,14 @@ struct Emitter {
             for (auto V : N.Roots)
                 Use(V);
             Capacity = std::max(Capacity, unsigned(N.Roots.size()));
-            if (N.Op == K::CallForeign && N.Inputs.size() <= 8) {
-                ForeignCount = std::max(ForeignCount, unsigned(N.Inputs.size()) + 1);
-                Outgoing = std::max(Outgoing, unsigned(N.Inputs.size()));
+            if (N.Op == K::CallForeign && !N.Inputs.empty() && F.Nodes[N.Inputs.back()].Type == Repr::Ptr) {
+                auto Arity = unsigned(N.Inputs.size() - 1);
+                ForeignCount = std::max(ForeignCount, Arity + 1);
+                Outgoing = std::max(Outgoing, Arity);
             }
             if (N.Op == K::CallVirtual || CanCallDirect(F, N))
                 Outgoing = std::max(Outgoing, 2 + unsigned(N.Inputs.size()));
+            if (N.Op == K::ConcatStrings) Outgoing = std::max(Outgoing, 4 + unsigned(N.Inputs.size()));
             if (N.Op == K::Projection) Outputs.try_emplace({N.Inputs[0], unsigned(N.Key)}, unsigned(Outputs.size()));
         }
         for (auto& S : F.States)
@@ -119,7 +121,7 @@ struct Emitter {
         Spills = OutputsBase + unsigned(Outputs.size()) * 8;
         ForeignArgs = Spills + Places.SpillWords * 8;
         Scratch = ForeignArgs + ForeignCount * 8;
-        Saved = (Scratch + Capacity * 8 + 15) & ~15u;
+        Saved = (Scratch + Capacity * 8 + sizeof(FeatherRootSpan) + 15) & ~15u;
         SavedXmm = (Saved + 8 * std::popcount(NonvolatileGp()) + 15) & ~15u;
         FrameBytes = SavedXmm + 16 * std::popcount(Places.XmmMask & PreservedXmm) + 8;
 #ifdef _WIN32
@@ -283,10 +285,11 @@ struct Emitter {
             }
         }
     }
-    void SaveVolatile(bool Save) {
+    void SaveVolatile(bool Save, bool ThroughOnly = false) {
         uint32_t GP = 0, XMM = 0;
         for (auto& [V, S] : Places.Blocks[B]) {
             if (!ColdPath && (Pos < S.First || Pos > S.Last)) continue;
+            if (ThroughOnly && (Pos == S.First || Pos == S.Last)) continue;
             if (S.Place.Kind == Bank::Gp) GP |= 1u << S.Place.Index;
             if (S.Place.Kind == Bank::Xmm) XMM |= 1u << S.Place.Index;
         }
@@ -308,6 +311,26 @@ struct Emitter {
     // Arguments are staged before occupying fixed ABI registers. This also
     // permits an operand to already live in another argument's destination.
     void Arg(unsigned I, Gp R) { A.mov(Word(8 * I), R); }
+    // Link this native frame's boxed roots across calls that can allocate.
+    void RootSpan(const IrNode& N, bool Enter) {
+        if (N.Roots.empty()) return;
+        unsigned Record = Scratch + Capacity * 8;
+        if (Enter) Pack(N.Roots);
+        if (Fast) {
+            A.mov(rax, Word(Context));
+            A.mov(rax, qword_ptr(rax, offsetof(FeatherDirectContext, Activation)));
+        } else A.mov(rax, r15);
+        auto Head = qword_ptr(rax, offsetof(FeatherNativeActivation, Roots));
+        if (Enter) {
+            A.mov(r10, Head);
+            A.mov(Word(Record + offsetof(FeatherRootSpan, Parent)), r10);
+            A.lea(r10, ptr(rsp, Scratch));
+            A.mov(Word(Record + offsetof(FeatherRootSpan, Values)), r10);
+            A.mov(dword_ptr(rsp, Record + offsetof(FeatherRootSpan, Count)), unsigned(N.Roots.size()));
+            A.lea(r10, ptr(rsp, Record));
+        } else A.mov(r10, Word(Record + offsetof(FeatherRootSpan, Parent)));
+        A.mov(Head, r10);
+    }
     void ActivationArg() {
         if (Fast) {
             A.mov(rax, Word(Context));
@@ -526,6 +549,22 @@ struct Emitter {
         A.mov(rax, UINT64_MAX);
         A.jmp(Done);
     }
+    void CheckCallArguments(const IrNode& N) {
+        const auto& Target = *Fn(N.Target).Body;
+        if ((Inst(N).Flags & Instruction::ArgumentsProven) || !Target.NeedsParameterCheck()) return;
+        auto Args = CallArguments(F, N);
+        auto Miss = ExitAt(N.State);
+        for (unsigned J = 0; J < Target.ParameterTypes.size(); ++J) {
+            if (J == 0 && CallReceiverProven(F, N)) continue;
+            auto Range = PrimitiveRange(Target.ParameterTypes[J]);
+            if (!Range.Limit) {
+                A.jmp(Miss);
+                return;
+            }
+            Read(rax, Loc(Args[J]));
+            GuardRange(Range.First, Range.Limit, Miss);
+        }
+    }
     void Direct(ValueId V) {
         const auto& N = F.Nodes[V];
 #ifndef FEATHER_TYPE_CONTRACTS
@@ -560,6 +599,7 @@ struct Emitter {
         }
         auto Slow = A.new_label(), End = A.new_label();
         bool Self = !Virtual && N.Target == F.Function;
+        if (!Virtual) CheckCallArguments(N);
         if (Virtual) {
             const auto& I = Inst(N);
             const auto& Name = F.Owner->MethodRefs[N.Key].Name;
@@ -621,14 +661,20 @@ struct Emitter {
             A.test(r11, r11);
             A.jz(Slow);
         }
+        if (!N.Roots.empty()) {
+            A.mov(Word(Next), r10);
+            RootSpan(N, true);
+            A.mov(r10, Word(Next));
+        }
         SaveVolatile(true);
         std::vector<Copy> Args;
-        for (unsigned J = 0; J < N.Inputs.size(); ++J) {
+        auto Actual = CallArguments(F, N);
+        for (unsigned J = 0; J < Actual.size(); ++J) {
             unsigned Index = J + 2;
             if (Index < Arguments.size())
-                Args.push_back({{Bank::Gp, Arguments[Index].id()}, Loc(N.Inputs[J])});
+                Args.push_back({{Bank::Gp, Arguments[Index].id()}, Loc(Actual[J])});
             else {
-                Read(rax, Loc(N.Inputs[J]));
+                Read(rax, Loc(Actual[J]));
                 A.mov(Word(ShadowSpace + 8 * (Index - unsigned(Arguments.size()))), rax);
             }
         }
@@ -644,6 +690,11 @@ struct Emitter {
         else
             A.call(r11);
         SaveVolatile(false);
+        if (!N.Roots.empty()) {
+            A.mov(r11, rax);
+            RootSpan(N, false);
+            A.mov(rax, r11);
+        }
         A.cmp(rax, -1);
         A.je(ExitAt(N.State, true));
         Write(Loc(V), rax);
@@ -916,12 +967,23 @@ void Emitter::ForeignCall(ValueId V) {
     if (!S.Direct(I.Flags)) { Step(V); return; }
     const auto& Site = Fn(N.Function).ForeignSites[N.Key];
     auto Miss = ExitAt(N.State);
-    A.mov(r11, reinterpret_cast<uintptr_t>(&Site));
-    A.cmp(qword_ptr(r11, offsetof(ForeignSite, Entry)), 0);
-    A.je(Miss);
+    std::array<bool, 8> DirectArg{};
     for (unsigned J = 0; J < S.Params.size(); ++J) {
         auto K = S.Params[J].Base;
-        Read(rax, Loc(N.Inputs[J]));
+        const auto& Input = F.Nodes[N.Inputs[J]];
+        auto L = Loc(N.Inputs[J]);
+        // Fixed ABI arguments cannot overwrite literals, spills or nonvolatile registers.
+        if (!S.Params[J].ByRef && (Input.Type == Repr::I64 || (K == Kind::F64 && Input.Fact.Tag == Bytecode::Kind::Number)) &&
+            (L.Kind == Bank::Stack || L.Kind == Bank::Literal || (L.Kind == Bank::Gp && (PreservedGp & (1u << L.Index))) ||
+             (L.Kind == Bank::Xmm && (PreservedXmm & (1u << L.Index))))) {
+            DirectArg[J] = true;
+            continue;
+        }
+        Read(rax, L);
+        if (Input.Type == Repr::I64) {
+            A.mov(Word(ForeignArgs + J * 8), rax);
+            continue;
+        }
         if (K == Kind::Ptr || K == Kind::Utf8) {
             auto Null = A.new_label(), Done = A.new_label();
             A.cmp(rax, LiteralWord(VmValue::NullTag));
@@ -975,33 +1037,45 @@ void Emitter::ForeignCall(ValueId V) {
         }
         A.mov(Word(ForeignArgs + J * 8), rax);
     }
-    SaveVolatile(true);
+    const bool HasCells = std::ranges::any_of(S.Params, &Parameter::ByRef);
+    SaveVolatile(true, !HasCells);
+    Read(r11, Loc(N.Inputs.back()));
     CArguments Layout;
     for (unsigned J = 0; J < S.Params.size(); ++J) {
         auto& Param = S.Params[J];
         auto Raw = Word(ForeignArgs + J * 8);
-        if (Param.ByRef) A.lea(rax, Raw);
-        else A.mov(rax, Raw);
         auto Arg = Layout.Next(Param);
+        if (DirectArg[J]) {
+            auto Source = Loc(N.Inputs[J]);
+            if (Arg.Location == CArgument::Bank::Gp) { Read(Arguments[Arg.Index], Source); continue; }
+            if (Arg.Location == CArgument::Bank::Xmm) { Float(xmm(Arg.Index), Source); continue; }
+            Read(rax, Source);
+        } else if (Param.ByRef) A.lea(rax, Raw);
+        else A.mov(rax, Raw);
         switch (Arg.Location) {
         case CArgument::Bank::Gp: A.mov(Arguments[Arg.Index], rax); break;
         case CArgument::Bank::Xmm: A.movq(xmm(Arg.Index), rax); break;
         case CArgument::Bank::Stack: A.mov(Word(ShadowSpace + Arg.Index * 8), rax); break;
         }
     }
-    A.mov(r11, reinterpret_cast<uintptr_t>(&Site));
-    A.mov(r10, qword_ptr(r11, offsetof(ForeignSite, Depth)));
+    auto LoadDepth = [&] {
+        if (Site.Depth) A.mov(r10, reinterpret_cast<uintptr_t>(Site.Depth));
+        else {
+            A.mov(r10, reinterpret_cast<uintptr_t>(&Site.Depth));
+            A.mov(r10, qword_ptr(r10));
+        }
+    };
+    LoadDepth();
     A.inc(dword_ptr(r10));
-    A.call(qword_ptr(r11, offsetof(ForeignSite, Entry)));
-    A.mov(r11, reinterpret_cast<uintptr_t>(&Site));
-    A.mov(r10, qword_ptr(r11, offsetof(ForeignSite, Depth)));
+    A.call(r11);
+    LoadDepth();
     A.dec(dword_ptr(r10));
     if (Floating(S.Result)) A.movq(rax, xmm0);
     unsigned Return = ForeignArgs + unsigned(S.Params.size()) * 8;
-    A.mov(Word(Return), rax);
-    SaveVolatile(false);
+    if (HasCells) A.mov(Word(Return), rax);
+    SaveVolatile(false, !HasCells);
     auto BoxC = [&](Kind K, unsigned Position, unsigned Offset, ValueId Previous) {
-        A.mov(rax, Word(Offset));
+        if (HasCells) A.mov(rax, Word(Offset));
         if (K == Kind::Ptr || K == Kind::Word || (!Position && K == Kind::U8)) {
             Arg(2, rax);
             if (Previous == NoId) ImmArg(3, VmValue::NullTag);
@@ -1387,6 +1461,22 @@ void Emitter::Emit(ValueId V) {
         }
         break;
     }
+    case K::ConcatStrings:
+        RootSpan(N, true);
+        for (unsigned J = 0; J < N.Inputs.size(); ++J) {
+            Read(rax, Input(J));
+            Arg(4 + J, rax);
+        }
+        ActivationArg();
+        AddrArg(1, 32);
+        ImmArg(2, N.Inputs.size());
+        Call(Abi->ConcatStrings, 3);
+        A.mov(r11, rax);
+        RootSpan(N, false);
+        A.mov(rax, r11);
+        A.cmp(rax, -1);
+        A.je(Miss());
+        break;
     case K::TryConcat:
     case K::LookupStringSlot:
         ActivationArg();
@@ -1645,6 +1735,10 @@ void Emitter::Emit(ValueId V) {
             A.mov(r10, Target);
             A.cmp(rax, r10);
             A.jne(Miss());
+            if (I.Code == Op::CallMethod) {
+                Read(rax, Input(1));
+                ScriptObject(Miss());
+            }
         }
         return;
     }
@@ -1655,26 +1749,19 @@ void Emitter::Emit(ValueId V) {
             A.cmp(dword_ptr(r15, offsetof(FeatherNativeActivation, DepthBudget)), Depth);
             A.jb(Miss());
         }
-        const auto& Target = *Fn(N.Target).Body;
-        if (!(I.Flags & Instruction::ArgumentsProven) && Target.NeedsParameterCheck()) {
-            unsigned Skip = I.Code == Op::Call || I.Code == Op::CallMethod;
-            for (unsigned J = 0; J < Target.ParameterTypes.size(); ++J) {
-                if (J == 0 && InlineReceiverProven(F, N)) continue;
-                auto Range = PrimitiveRange(Target.ParameterTypes[J]);
-                if (!Range.Limit) {
-                    A.jmp(Miss());
-                    return;
-                }
-                Read(rax, Input(J + Skip));
-                GuardRange(Range.First, Range.Limit, Miss());
-            }
-        }
+        CheckCallArguments(N);
         return;
     }
     case K::CallVirtual:
     case K::CallDirect:
         Direct(V);
         return;
+    case K::ResolveForeign:
+        A.mov(rax, reinterpret_cast<uintptr_t>(&Fn(N.Function).ForeignSites[N.Key].Entry));
+        A.mov(rax, qword_ptr(rax));
+        A.test(rax, rax);
+        A.jz(Miss());
+        break;
     case K::CallForeign: ForeignCall(V); return;
     case K::RuntimeOp:
         if (I.Code == Op::JumpIfTrue || I.Code == Op::JumpIfFalse) {
@@ -1949,6 +2036,7 @@ class X64Backend final : public Backend {
             Fast.A.set_offset(Code.code_size());
             Fast.Entry = Fast.SelfDirect = Generate.SelfDirect;
             Fast.Run();
+            Result->Replayable = ReplayableCallback(Graph);
             Direct = Fast.Entry;
 #ifdef _WIN32
             Result->Rows.push_back(Fast.UnwindRow);

@@ -145,7 +145,7 @@ std::size_t Vm::CollectGarbageImpl(Collection Kind) {
     for (auto* State = ActiveExecution; State; State = State->GcParent) {
 #if FEATHER_ENABLE_CODEGEN
         for (auto R = State->NativeRoots; R; R = R->Parent)
-            for (auto Bits : R->Bits) MarkValue(VmValue{Bits});
+            for (auto Bits : std::span(R->Values, R->Count)) MarkValue(VmValue{Bits});
 #endif
         const auto& Frames = State->Frames;
         for (const auto& Entry : State->CallArguments) MarkValue(Entry);

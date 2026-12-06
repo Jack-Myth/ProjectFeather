@@ -1,0 +1,86 @@
+import vm;
+
+class Box<T> {
+    var value: T;
+    def Box(value: T) { this.value = value; }
+    static def Create(value: T): Box<T> { return Box<T>(value); }
+}
+class Envelope<T> {
+    var inner: Box<T>;
+    def Envelope(value: T) { this.inner = Box<T>(value); }
+}
+class Node {
+    var weight: number;
+    def Node(depth: number = 0) {
+        if (depth < 0) { throw Error("constructor"); }
+        this.weight = 1;
+        if (depth > 0) { this.weight += Node(depth - 1).weight; }
+    }
+    static def Make(n: number): Node { return Node(n); }
+    def Walk(depth: number, fail: bool): number {
+        if (depth == 0) {
+            vm.GC.Collect();
+            if (fail) { throw Error("private recursion"); }
+            return this.weight;
+        }
+        var live = Box<number>(depth);
+        return this.Walk(depth - 1, fail) + live.value;
+    }
+}
+class Child : Node {
+    def Child(n: number) { super(n); }
+}
+export class Open {
+    def Marker(flag: bool): number { return 7; }
+    def WalkOpen(depth: number, fail: bool): number {
+        if (depth == 0) {
+            vm.GC.Collect();
+            if (fail) { throw Error("virtual recursion"); }
+            return 1;
+        }
+        var live = Box<number>(depth);
+        return this.WalkOpen(depth - 1, fail) + live.value;
+    }
+}
+interface Sink<T> { def Size(x:T):number; }
+class NumberSink : Sink<number> {
+    def Size(x:number):number { return 5; }
+}
+def ThroughRaw(s:Sink, x:dynamic):number { return s.Size(x) + 1; }
+// The handler keeps this call out of the SSA inliner.
+def DynamicWalk(target, depth) {
+    try { return target.WalkOpen(depth, false) + 1; }
+    catch (e) { throw e; }
+}
+def DynamicMarker(target, flag) {
+    try { return target.Marker(flag) + 1; }
+    catch (e) { throw e; }
+}
+def main() {
+    if (Node().weight != 1 || Node.Make(2).weight != 3 || Child(4).weight != 5) {
+        throw Error("constructor arguments");
+    }
+    var box = Box<Box<string>>.Create(Box<string>("kept"));
+    if (box.value.value != "kept") { throw Error("factory environment"); }
+    var inner: dynamic = Envelope<string>("typed").inner;
+    if (!(inner is Box<string>) || inner is Box<number>) { throw Error("constructor environment"); }
+    var local = Node();
+    var exposed = Open();
+    for (var i = 0; i < 8; i += 1) {
+        if (local.Walk(42, false) != 904 || DynamicWalk(exposed, 42) != 905) {
+            throw Error("recursive result or lost GC root");
+        }
+    }
+    var catches = 0;
+    try { Node(-1); } catch (e) { if (e.message == "constructor") { catches += 1; } }
+    try { local.Walk(42, true); } catch (e) { if (e.message == "private recursion") { catches += 1; } }
+    try { exposed.WalkOpen(42, true); } catch (e) { if (e.message == "virtual recursion") { catches += 1; } }
+    try { DynamicWalk(exposed, "wrong"); } catch (e) { catches += 1; }
+    if (DynamicMarker(exposed, true) != 8) { throw Error("bool argument"); }
+    try { DynamicMarker(exposed, byte(1)); } catch (e) { catches += 1; }
+    var sink:dynamic = NumberSink();
+    if (ThroughRaw(sink as Sink, 7) != 6) { throw Error("generic interface"); }
+    try { ThroughRaw(sink as Sink, "wrong"); } catch (e) { catches += 1; }
+    if (catches != 6) { throw Error("call exceptions"); }
+    return true;
+}

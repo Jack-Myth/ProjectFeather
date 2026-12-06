@@ -1,4 +1,5 @@
 #include "Verifier.h"
+#include "../TypeParameters.hpp"
 #include <algorithm>
 #include <set>
 #include <ranges>
@@ -117,9 +118,20 @@ BoundLayouts BindLayouts(const Module& M) {
             if (D.Override == Added || (!Added && (Access(C, D.Name) > Access(*Parent, D.Name) ||
                 !SameMethod(M, C, *Parent, D.Name)))) Invalid("invalid override " + C.Name + "." + D.Name);
             auto Target = C.Interface ? C.MethodReferences.at(D.Name) : C.Methods.at(D.Name);
+            const auto& Reference = *M.Constants.at(C.MethodReferences.at(D.Name)).Function;
+            const auto Member = C.MemberContracts.find(D.Name);
+            if (Member == C.MemberContracts.end()) Invalid("missing method signature " + C.Name + "." + D.Name);
+            const auto& Signature = M.Types.at(Member->second);
+            if (Signature.Kind != TypeKind::FunctionSignature || Reference.ParameterTypes.empty() ||
+                Reference.ParameterTypes.front() != C.Name || Reference.ParameterTypes.size() != Signature.Children.size())
+                Invalid("inconsistent method parameters " + C.Name + "." + D.Name);
+            for (size_t J = 1; J < Reference.ParameterTypes.size(); ++J) {
+                const auto& P = Reference.ParameterTypes[J];
+                auto Expected = EraseType(M.TypeName(Signature.Children[J - 1]), TypeParametersOf(M, C.Name));
+                if ((P.empty() ? "dynamic" : P) != Expected) Invalid("inconsistent method parameter " + C.Name + "." + D.Name);
+            }
             if (!C.Interface) {
                 const auto& Body = *M.Constants.at(Target).Function;
-                const auto& Reference = *M.Constants.at(C.MethodReferences.at(D.Name)).Function;
                 if (!Body.ParameterCount || Body.ParameterCount != Reference.ParameterCount ||
                     Body.ParameterTypes != Reference.ParameterTypes || Body.RestType != Reference.RestType ||
                     Body.ReturnType != Reference.ReturnType)
@@ -127,10 +139,8 @@ BoundLayouts BindLayouts(const Module& M) {
                 if (Body.DeclaredType) {
                     if (*Body.DeclaredType >= M.Types.size()) Invalid("invalid method signature");
                     const auto& BodyType = M.Types[*Body.DeclaredType];
-                    auto Member = C.MemberContracts.find(D.Name);
-                    if (Member == C.MemberContracts.end() || BodyType.Children.empty() ||
-                        M.Types.at(Member->second).Kind != TypeKind::FunctionSignature ||
-                        !std::ranges::equal(BodyType.Children | std::views::drop(1), M.Types.at(Member->second).Children))
+                    if (BodyType.Children.empty() ||
+                        !std::ranges::equal(BodyType.Children | std::views::drop(1), Signature.Children))
                         Invalid("inconsistent declared method signature " + C.Name + "." + D.Name);
                 }
             }

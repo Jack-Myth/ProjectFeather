@@ -87,6 +87,8 @@ void NativeImage::Bind(Vm& Machine, const std::string& Id) const {
         auto& Runtime = *Values.at(F.Constant).NativeBox()->Script;
         Runtime.Sites.Functions = Bound->Functions.data();
         Runtime.AotEntry = F.Entry;
+        Runtime.CallbackContext.Functions = reinterpret_cast<const void* const*>(Bound->Functions.data());
+        Runtime.CallbackEntry = F.CallbackEntry;
         Runtime.AotBinding = Bound;
     }
     Machine.ActivateAot();

@@ -35,7 +35,7 @@ struct FunctionEmitter {
     V* ClearFlag() { return KnownClear ? B.getTrue() : B.CreateIsNull(Load(Arg(3), B.getInt8Ty())); }
     std::vector<Block*> Blocks, Cold;
     std::vector<V*> Values;
-    V *Window, *Scratch, *Next;
+    V *Window, *Scratch, *Next, *RootRecord, *ConcatParts;
     V* DirectContext = nullptr;
     V* SavedArgs[7]{};
     V* Arg(unsigned J) { return SavedArgs[J]; }
@@ -246,6 +246,33 @@ struct FunctionEmitter {
                                 : B.getFalse();
         return B.CreateAnd(Ok, B.CreateOr(B.CreateIsNull(Check), Fits));
     }
+    void CheckCallArguments(const IrNode& N, unsigned TargetId) {
+        const auto& I = F.Owner->Constants[N.Function].Function->Code[N.Pc];
+        const auto& Target = *F.Owner->Constants[TargetId].Function;
+        if ((I.Flags & Instruction::ArgumentsProven) || !Target.NeedsParameterCheck()) return;
+        auto Args = CallArguments(F, N);
+        for (unsigned J = 0; J < Target.ParameterTypes.size(); ++J) {
+            if (J == 0 && (N.Op == K::CallVirtual || CallReceiverProven(F, N))) continue;
+            auto Range = PrimitiveRange(Target.ParameterTypes[J]);
+            auto Fits = Range.Limit ? B.CreateICmpULT(B.CreateSub(Values.at(Args[J]), B.getInt64(Range.First)),
+                                                      B.getInt64(Range.Limit - Range.First)) : B.getFalse();
+            Continue(Fits, ExitBlock(N.State));
+        }
+    }
+    V* PushRoots(const IrNode& N) {
+        if (N.Roots.empty()) return nullptr;
+        Pack(N.Roots);
+        auto Head = Addr(Arg(4), offsetof(FeatherNativeActivation, Roots));
+        auto Parent = B.CreateLoad(B.getPtrTy(), Head);
+        B.CreateStore(Parent, Addr(RootRecord, offsetof(FeatherRootSpan, Parent)));
+        B.CreateStore(Scratch, Addr(RootRecord, offsetof(FeatherRootSpan, Values)));
+        B.CreateStore(B.getInt32(unsigned(N.Roots.size())), Addr(RootRecord, offsetof(FeatherRootSpan, Count)));
+        B.CreateStore(RootRecord, Head);
+        return Parent;
+    }
+    void PopRoots(V* Parent) {
+        if (Parent) B.CreateStore(Parent, Addr(Arg(4), offsetof(FeatherNativeActivation, Roots)));
+    }
     V* Direct(const IrNode& N, unsigned TargetId) {
         auto& S = F.States[N.State];
         const auto& I = F.Owner->Constants[N.Function].Function->Code[N.Pc];
@@ -274,18 +301,21 @@ struct FunctionEmitter {
             return llvm::PoisonValue::get(B.getInt64Ty());
         }
 #endif
-        if (!DirectEntries[TargetId] || Target.ParameterCount != N.Inputs.size() ||
-            (Target.NeedsParameterCheck() && !(I.Flags & Instruction::ArgumentsProven)) ||
-            (I.Flags & Instruction::Tail) || (I.Code == Op::CallDirect && !CanCallDirect(F, N)))
+        auto Actual = CallArguments(F, N);
+        if (!DirectEntries[TargetId] || Target.ParameterCount != Actual.size() ||
+            (I.Flags & Instruction::Tail) || (N.Op == K::CallDirect && !CanCallDirect(F, N)))
             return Step(N);
+        CheckCallArguments(N, TargetId);
         auto Budget = Depth();
         auto Cost = B.getInt32(CallDepth(F, N.State));
         Continue(B.CreateAnd(B.CreateICmpUGE(Budget, B.getInt32(CallDepth(F, N.State) + MaxInlineDepth)), ClearFlag()),
                  ExitBlock(N.State));
         std::vector<V*> Args{DirectContext, B.CreateSub(Budget, Cost)};
-        for (auto V : N.Inputs)
+        for (auto V : Actual)
             Args.push_back(Box(V));
+        auto Parent = PushRoots(N);
         auto Bits = B.CreateCall(DirectEntries[TargetId], Args);
+        PopRoots(Parent);
         auto Slow = NewBlock(), Done = NewBlock();
         B.CreateCondBr(B.CreateICmpEQ(Bits, B.getInt64(UINT64_MAX)), Slow, Done);
         B.SetInsertPoint(Slow);
@@ -456,15 +486,15 @@ struct FunctionEmitter {
             return B.getIntNTy(Width(K));
         };
         auto Site = Addr(At(Sites(N.Function), offsetof(SiteView, Foreign), P), sizeof(ForeignSite) * N.Key);
-        auto EntryPoint = At(Site, offsetof(ForeignSite, Entry), P);
-        Guard(B.CreateIsNotNull(EntryPoint));
+        auto EntryPoint = Values.at(N.Inputs.back());
         std::vector<V*> Args, Cells;
         std::vector<llvm::Type*> Types;
         for (unsigned J = 0; J < S.Params.size(); ++J) {
             auto K = S.Params[J].Base;
             V* Bits = Values.at(N.Inputs[J]);
             V* Raw;
-            if (K == Kind::Ptr || K == Kind::Utf8) {
+            if (F.Nodes[N.Inputs[J]].Type == Repr::I64) Raw = B.CreateTruncOrBitCast(Bits, CType(K));
+            else if (K == Kind::Ptr || K == Kind::Utf8) {
                 auto Null = B.GetInsertBlock(), Check = NewBlock(), Done = NewBlock();
                 B.CreateCondBr(B.CreateICmpEQ(Bits, B.getInt64(VmValue::NullTag)), Done, Check);
                 B.SetInsertPoint(Check);
@@ -767,6 +797,15 @@ struct FunctionEmitter {
             B.CreateStore(B.CreateTrunc(Values[N.Inputs[2]], B.getInt8Ty()), Address);
             return nullptr;
         }
+        case K::ConcatStrings: {
+            auto Count = unsigned(N.Inputs.size());
+            for (unsigned J = 0; J < Count; ++J) B.CreateStore(Box(N.Inputs[J]), Cell(ConcatParts, J));
+            auto Parent = PushRoots(N);
+            auto Bits = Helper(offsetof(FeatherRuntimeAbi, ConcatStrings), U64, {Arg(4), ConcatParts, B.getInt32(Count)});
+            PopRoots(Parent);
+            Guard(B.CreateICmpNE(Bits, B.getInt64(UINT64_MAX)));
+            return Bits;
+        }
         case K::TryConcat: {
             auto Bits = Helper(offsetof(FeatherRuntimeAbi, TryConcat), U64, {Arg(4), L, R});
             Guard(B.CreateICmpNE(Bits, B.getInt64(UINT64_MAX)));
@@ -989,28 +1028,23 @@ struct FunctionEmitter {
                                                       B.CreateICmpEQ(Expected, At(E, offsetof(MethodEntry, Target), U64))));
                 }
                 Guard(Hit);
-            } else
+            } else {
                 Guard(B.CreateICmpEQ(L, Expected));
+                if (I.Code == Op::CallMethod) Guard(Tagged(Values[N.Inputs[1]], VmValue::ScriptTag));
+            }
             return nullptr;
         }
         case K::InlineEnter: {
             unsigned Depth = CallDepth(F, N.State);
             Guard(B.CreateAnd(ClearFlag(), Fast ? B.getTrue() : B.CreateICmpUGE(this->Depth(), B.getInt32(Depth))));
-            if (!(I.Flags & Instruction::ArgumentsProven) &&
-                F.Owner->Constants[N.Target].Function->NeedsParameterCheck()) {
-                auto& Params = F.Owner->Constants[N.Target].Function->ParameterTypes;
-                unsigned Skip = I.Code == Op::Call || I.Code == Op::CallMethod;
-                for (unsigned J = 0; J < Params.size(); ++J) {
-                    if (J == 0 && InlineReceiverProven(F,N)) continue;
-                    auto Range = PrimitiveRange(Params[J]);
-                    if (!Range.Limit)
-                        Guard(B.getFalse());
-                    else
-                        Guard(B.CreateICmpULT(B.CreateSub(Values.at(N.Inputs.at(J + Skip)), B.getInt64(Range.First)),
-                                              B.getInt64(Range.Limit - Range.First)));
-                }
-            }
+            CheckCallArguments(N, N.Target);
             return nullptr;
+        }
+        case K::ResolveForeign: {
+            auto Site = Addr(At(Sites(N.Function), offsetof(SiteView, Foreign), P), sizeof(ForeignSite) * N.Key);
+            auto Target = At(Site, offsetof(ForeignSite, Entry), P);
+            Guard(B.CreateIsNotNull(Target));
+            return Target;
         }
         case K::CallForeign: return ForeignCall(N);
         case K::RuntimeOp: {
@@ -1113,7 +1147,13 @@ struct FunctionEmitter {
         Window = B.CreateAlloca(B.getPtrTy());
         B.CreateStore(Arg(2), Window);
         unsigned Capacity = 1;
-        for (auto& N : F.Nodes) Capacity = std::max(Capacity, unsigned(N.Roots.size()));
+        unsigned MaxParts = 0;
+        for (auto& N : F.Nodes) {
+            Capacity = std::max(Capacity, unsigned(N.Roots.size()));
+            if (N.Op == K::ConcatStrings) MaxParts = std::max(MaxParts, unsigned(N.Inputs.size()));
+        }
+        RootRecord = Stack(B.getInt64Ty(), sizeof(FeatherRootSpan) / 8);
+        if (MaxParts) ConcatParts = Stack(B.getInt64Ty(), MaxParts);
         for (auto& S : F.States) Capacity = std::max(Capacity, unsigned(S.Arguments.size()));
         constexpr unsigned StackWords = 128;
         if (Fast || Capacity <= StackWords)
@@ -1243,7 +1283,7 @@ void BuildModule(llvm::Module& M, const CompiledProgram& Program, std::string_vi
     auto P = B.getPtrTy();
     auto U32 = B.getInt32Ty();
     auto Entry = llvm::FunctionType::get(U32, {P, P, P, P, P, P, U32}, false);
-    auto Binding = llvm::StructType::get(U32, U32, P);
+    auto Binding = llvm::StructType::get(U32, U32, P, P);
     auto Image = llvm::StructType::get(P, P, P, P, P, U32, U32, U32);
     auto Header = llvm::StructType::get(U32, U32, U32, U32, U32, U32, P);
     auto Owner = Program.Program->FreezeModule();
@@ -1275,14 +1315,16 @@ void BuildModule(llvm::Module& M, const CompiledProgram& Program, std::string_vi
     for (unsigned N = 0; N < Entries.size(); ++N) {
         if (!Entries[N]) continue;
         FunctionEmitter{*Functions[N], *Entries[N], DirectEntries, false, IR(M.getContext())}.Run();
+        C* Callback = llvm::ConstantPointerNull::get(P);
         if (DirectEntries[N]) {
             auto Graph = BuildIr(Owner,N,Owner->Verification(*Owner->Constants[N].Function),Profile);
             OptimizeIr(Graph,Profile);
+            if (ReplayableCallback(Graph)) Callback = DirectEntries[N];
             FunctionEmitter{Graph, *DirectEntries[N], DirectEntries, true, IR(M.getContext())}.Run();
         }
         Table.push_back(llvm::ConstantStruct::get(
             Binding, B.getInt32(N), B.getInt32(static_cast<unsigned>(Owner->Constants[N].Function->Code.size())),
-            Entries[N]));
+            Entries[N], Callback));
         Functions[N].reset();
     }
     auto Bytes = SerializeProgram(Program);

@@ -69,12 +69,12 @@ enum class IrOp {
     EntrySlot,
     F64MinAssign,
     CounterStart,
-    TryConcat,
+    TryConcat, ConcatStrings,
     LookupStringSlot,
     LoadDictionaryValue,
     StoreDictionaryValue,
     LoadFieldBase,
-    GuardBuffer, GuardString, BufferLength, StringLength, LoadStringByte, LoadBufferByte, StoreBufferByte, IsPrimitive, CallForeign
+    GuardBuffer, GuardString, BufferLength, StringLength, LoadStringByte, LoadBufferByte, StoreBufferByte, IsPrimitive, CallForeign, ResolveForeign
 };
 enum Effect : unsigned { MayThrow = 1, MayGC = 2, MayCall = 4, MayResize = 8, MayWrite = 16, MayDeopt = 32 };
 enum class Address { None, ClassSlot, DynField, ArrayElem, ArrayMeta, Global, FrameHome, Dictionary, FieldBase, BufferBytes };
@@ -182,10 +182,12 @@ FEATHER_API FunctionIR BuildIr(std::shared_ptr<const Module> Owner, unsigned Fun
 // Both backends use the verified call window and the immutable target prototype.
 inline constexpr unsigned MaxInlineDepth = 3;
 FEATHER_API bool ProvenScalarReturn(const FunctionIR&, unsigned Function, ValueId);
+FEATHER_API bool ReplayableCallback(const FunctionIR&);
 FEATHER_API bool MayCollectOnDirectPath(const FunctionIR&);
 FEATHER_API unsigned CallDepth(const FunctionIR&, StateId);
 FEATHER_API bool HasDirectEntry(const Module&, unsigned Function);
-FEATHER_API bool InlineReceiverProven(const FunctionIR&, const IrNode&);
+FEATHER_API std::span<const ValueId> CallArguments(const FunctionIR&, const IrNode&);
+FEATHER_API bool CallReceiverProven(const FunctionIR&, const IrNode&);
 FEATHER_API bool CanCallDirect(const FunctionIR&, const IrNode&);
 struct IrOptimizationStats {
     unsigned CallsInlined = 0, LoadsHoisted = 0, GuardsHoisted = 0, IntegerCounters = 0;

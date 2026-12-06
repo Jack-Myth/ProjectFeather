@@ -8,11 +8,19 @@ export class Boss extend combat.Enemy {
 class DerivedLookup extend combat.Lookup {
     override def meta:index(key: string): number { return this.stored + 1; }
 }
+class ExternalChild : combat.PublicChild {
+    override def Score(): number { return 7; }
+}
 def ReplaceReceiver(items, other) {
     items[0] = other;
     return items[0].Hit(1);
 }
 def main() {
+    var local = combat.PublicChild();
+    for (var i = 0; i < 12; i += 1) {
+        if (combat.ThroughPrivateBase(local) != 12) { throw Error("inherited method"); }
+    }
+    if (combat.ThroughPrivateBase(ExternalChild()) != 24) { throw Error("external override"); }
     var entry: combat.Lookup = DerivedLookup();
     entry.label = "changed";
     if (entry["label"] != "changed") { return byte(-1); }

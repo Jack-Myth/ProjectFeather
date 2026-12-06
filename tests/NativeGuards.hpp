@@ -306,6 +306,19 @@ inline void TestScalarCalls(Vm& Machine, Vm& Interpreter) {
     Require(Depth(Machine, FrameStack::Limit - 1) == Depth(Interpreter, FrameStack::Limit - 1),
             "last valid VM frame");
     Require(Overflow(Machine) == Overflow(Interpreter), "wrong overflow site");
+    for (auto Name : {"LocalMethodDepth", "PublicMethodDepth"}) {
+        auto MethodOverflow = [&](Vm& M) {
+            auto Run = [&](unsigned N) { return M.Call(M.GetGlobal(Name), {Value::Number(N)}); };
+            Require(Run(FrameStack::Limit - 2).AsNumber() == FrameStack::Limit, "last valid method frame");
+            try { Run(FrameStack::Limit - 1); }
+            catch (const std::runtime_error& E) {
+                Require(std::string_view(E.what()) == "VM call depth exceeded", "method overflow error");
+                return M.GetFaultLocation().value().ByteOffset;
+            }
+            throw std::runtime_error("missing method frame limit");
+        };
+        Require(MethodOverflow(Machine) == MethodOverflow(Interpreter), "method overflow location");
+    }
 
     Require(Call("Forward", {Value::Number(3)}).AsNumber() == 6, "initial global target");
 
@@ -615,6 +628,19 @@ void TestNativeFrames(Vm& Machine, Vm& Reference, WithProbe Observe) {
                 Reference.GetErrorLocation(Expected).value().ByteOffset, "uncaught framed throw location");
     });
     Require(Trace->Frames.size() == 3 && Trace->Frames == NativeFrameProbe::Fault, "uncaught framed stack trace");
+    for (auto Name : {"LocalMethodDepth", "PublicMethodDepth"}) {
+        Run(Machine, Name, {Value::Number(6), Value::Number(1)});
+        Trace->Frames.clear();
+        Reference.SetDebugController(Trace);
+        auto Expected = Run(Reference, Name, {Value::Number(6), Value::Number(-1)});
+        Reference.SetDebugController(nullptr);
+        Observe(Function(Name), 0, [&] {
+            auto Actual = Run(Machine, Name, {Value::Number(6), Value::Number(-1)});
+            Require(Actual.IsError() && Expected.IsError() && Machine.GetErrorLocation(Actual).value().ByteOffset ==
+                    Reference.GetErrorLocation(Expected).value().ByteOffset, "recursive method fault location");
+        });
+        Require(Trace->Frames.size() == 8 && Trace->Frames == NativeFrameProbe::Fault, "recursive method stack trace");
+    }
 #endif
 
     for (unsigned N = 0; N < 2; ++N) {

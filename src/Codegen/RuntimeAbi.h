@@ -17,13 +17,19 @@ typedef struct FeatherNativeContext FeatherNativeContext;
 typedef struct FeatherFrame FeatherFrame;
 #endif
 
-enum { FeatherRuntimeAbiVersion = 19 };
+enum { FeatherRuntimeAbiVersion = 20 };
 #define FEATHER_NATIVE_TRANSFER UINT32_MAX
 // Nested native calls consume DepthBudget. On transfer, the host resumes the active VM frame.
+typedef struct FeatherRootSpan {
+    const struct FeatherRootSpan* Parent;
+    const uint64_t* Values;
+    uint32_t Count;
+} FeatherRootSpan;
 typedef struct FeatherNativeActivation {
     FeatherNativeContext* Context;
     uint32_t DepthBudget;
     uint32_t TailReusable;
+    const FeatherRootSpan* Roots;
 } FeatherNativeActivation;
 enum FeatherStepStatus { FeatherContinue, FeatherReturned, FeatherFault };
 typedef struct FeatherStepResult {
@@ -57,6 +63,8 @@ typedef struct FeatherRuntimeAbi {
     uint64_t (*TryConcat)(FeatherNativeActivation*, uint64_t Left, uint64_t Right); // UINT64_MAX on miss.
     // Interior pointer expires on any structural change. Never publish it in a VM frame.
     uint64_t* (*LookupStringSlot)(FeatherNativeActivation*, uint64_t Receiver, uint64_t Key);
+    // Allocating call. Roots links the live native frames until return.
+    uint64_t (*ConcatStrings)(FeatherNativeActivation*, const uint64_t* Parts, uint32_t Count);
     const FeatherObjectOffsets* ObjectOffsets;
     // Check a module-dependent element descriptor before a native store. Cannot enter script or collect.
     uint32_t (*AcceptsArrayElement)(FeatherScriptObject* Owner, uint64_t Value);

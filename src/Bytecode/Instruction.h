@@ -103,6 +103,7 @@ inline constexpr Descriptor Instructions[] = {
     {Form::ABC, Role::Destination, Role::Temporary, Role::String, 3, Flow::Next}, // CallStringMethod
     {Form::ABC, Role::Destination, Role::Temporary, Role::String, 7, Flow::Next}, // CallBufferMethod
     {Form::ABC, Role::Destination, Role::Register, Role::Register, 0, Flow::Next}, // StringByteAt
+    {Form::ABC, Role::Destination, Role::Register, Role::Immediate, 0, Flow::Next}, // ConcatStrings
 };
 inline constexpr bool IsNumericBinary(Op OpCode) {
     return (OpCode >= Op::Add && OpCode <= Op::Div) || (OpCode >= Op::Mod && OpCode <= Op::ShiftRight);

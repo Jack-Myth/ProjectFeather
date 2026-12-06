@@ -20,6 +20,7 @@
 #endif
 #if FEATHER_ENABLE_JIT
 #include "../Jit/JitEngine.h"
+#include "../Jit/Callback.h"
 #endif
 #include "LocalReference.hpp"
 #include "../Bytecode/Instruction.h"
@@ -47,6 +48,7 @@ struct VmLifetime {
 #endif
     int RootAnchor = 0;
 #if FEATHER_ENABLE_JIT
+    uint32_t CallbackBudget = 0;
     Jit::Engine Jit;
 #endif
 };
@@ -954,9 +956,36 @@ VmValue Vm::NewString(std::string_view Text, const std::shared_ptr<const std::st
     auto Result = VmValue::FromString(Box.get());
     StringHeap.push_back(std::move(Box));
     if (StringHeap.size() + NativeHeap.size() >= NextWrapperSweep && !GcSuppressionDepth) CollectionPending = true;
-    if (Text.size() <= ShortStringLength && ShortStrings.size() < ShortStringCapacity)
+    if (Text.empty() || (Text.size() <= ShortStringLength && ShortStrings.size() < ShortStringCapacity))
         ShortStrings.emplace(Result.AsString(), Result.StringBox());
     return Result;
+}
+
+VmValue Vm::ConcatStrings(const VmValue* Parts, size_t Count) {
+    size_t Total = 0, NonEmpty = 0, Last = 0;
+    for (size_t I = 0; I < Count; ++I) {
+        auto Length = Parts[I].AsString().size();
+        if (!Length) continue;
+        if (Length > SIZE_MAX - Total) throw std::length_error("string concatenation overflow");
+        Total += Length;
+        ++NonEmpty;
+        Last = I;
+    }
+    if (!Total) return BoxString("");
+    if (NonEmpty == 1) return Parts[Last];
+    if (Total <= ShortStringLength) {
+        char Buffer[ShortStringLength];
+        auto* Next = Buffer;
+        for (size_t I = 0; I < Count; ++I) {
+            const auto& Text = Parts[I].AsString();
+            Next = std::copy(Text.begin(), Text.end(), Next);
+        }
+        return BoxString(std::string_view(Buffer, Total));
+    }
+    auto Joined = std::make_shared<std::string>();
+    Joined->reserve(Total);
+    for (size_t I = 0; I < Count; ++I) Joined->append(Parts[I].AsString());
+    return BoxString(*Joined, Joined);
 }
 
 template<bool Allocate>
@@ -1668,6 +1697,21 @@ bool Vm::IsCallable(const Value& Input) const {
     if (Input.IsScriptObject()) return FindScriptMethod(*Input.AsScriptObject(), "meta:call") != nullptr;
     return Input.GetType() == ValueType::Object && !Input.IsScriptObject() && Input.AsNativeObject()->IsCallable();
 }
+#if FEATHER_ENABLE_JIT
+void RuntimeBridge::BindCallback(Vm& M, const FunctionRuntime& Target, Jit::CallbackDirect& D) {
+    if (Target.Function->GetOwner() != M.Program && !M.ModuleByProgram.contains(Target.Function->GetOwner().get())) return;
+    D.Entry = &Target.CallbackEntry;
+    D.Budget = &M.Lifetime->CallbackBudget;
+#if FEATHER_ENABLE_AOT
+    if (!Target.AotEntry)
+#endif
+        D.Mode = &M.Lifetime->Jit.Mode;
+    D.Context = &Target.CallbackContext;
+    Target.CallbackContext = {FeatherGetRuntimeAbi(), reinterpret_cast<const void* const*>(Target.Sites.Functions),
+                 reinterpret_cast<const uint64_t*>(Target.Constants),
+                 reinterpret_cast<const uint8_t*>(&M.CollectionPending), nullptr};
+}
+#endif
 Value Vm::CallVmValues(ExecutionState& State, const FunctionRuntime& Target, std::span<const VmValue> Args) {
     if (ActiveRuns + GcSuppressionDepth >= 64) throw std::runtime_error("VM reentrant call depth exceeded");
     if (Target.Function->GetOwner() != Program && !ModuleByProgram.contains(Target.Function->GetOwner().get()))
@@ -2883,19 +2927,27 @@ bool Vm::Dispatch::HasNative(const FunctionRuntime& Function) const {
 }
 
 uint32_t Vm::Dispatch::RunNative(FeatherNativeActivation& Activation, uint32_t Pc) {
+    Activation.Roots = Execution.NativeRoots;
+    Activation.TailReusable = !(Current->Flags & Frame::SlowReturnMask);
+    uint32_t Exit;
 #if FEATHER_ENABLE_AOT
-    if (Context->AotEntry) {
-        Activation.TailReusable = !(Current->Flags & Frame::SlowReturnMask);
-        return Context->AotEntry(Abi, &Context->Sites, R, &Machine.CollectionPending,
+    if (Context->AotEntry)
+        Exit = Context->AotEntry(Abi, &Context->Sites, R, &Machine.CollectionPending,
                                  &Activation, Context->Constants, Pc);
-    }
+    else
 #endif
 #if FEATHER_ENABLE_JIT
-    Activation.TailReusable = !(Current->Flags & Frame::SlowReturnMask);
-    return Context->Native->Entry(R, &Activation, Pc);
+        Exit = Context->Native->Entry(R, &Activation, Pc);
 #else
-    throw std::logic_error("missing native entry");
+        throw std::logic_error("missing native entry");
 #endif
+    // Direct and inlined frames must finish reconstruction before unwinding.
+    if (auto Error = std::exchange(Execution.AllocationException, {})) {
+        if (Exit != FEATHER_NATIVE_TRANSFER) RuntimeBridge::ResumeAt(&Activation, Exit);
+        if (!Execution.NativeException) Execution.NativeException = Error;
+        return FEATHER_NATIVE_TRANSFER;
+    }
+    return Exit;
 }
 
 // FeatherCall enters an exact-arity callee on the VM stack. Leave restores the caller and its current window.
@@ -2942,6 +2994,21 @@ VmValue* Vm::Dispatch::FrameCall(uint32_t Budget) {
         At = Result.NextPc;
     }
     return nullptr;
+}
+
+uint64_t RuntimeBridge::ConcatStrings(FeatherNativeActivation* A, const uint64_t* Parts, uint32_t Count) noexcept {
+    auto& E = A->Context->Execution;
+    auto Parent = std::exchange(E.NativeRoots, A->Roots);
+    uint64_t Result = UINT64_MAX;
+    try {
+        auto& Machine = A->Context->Machine;
+        if (Machine.CollectionPending) Machine.MaybeCollectGarbage();
+        Result = Machine.ConcatStrings(reinterpret_cast<const VmValue*>(Parts), Count).Bits;
+    } catch (...) {
+        E.AllocationException = std::current_exception();
+    }
+    E.NativeRoots = Parent;
+    return Result;
 }
 
 uint64_t RuntimeBridge::TryConcat(FeatherNativeActivation* Activation, uint64_t Left, uint64_t Right) noexcept {
@@ -3089,6 +3156,7 @@ InterpretSite:
             Registers[I.A] = VmValue::FromBool(Self.IsNativeObject() && Self.NativeBox()->Buffer);
             break;
         }
+        case Op::ConcatStrings: Registers[I.A] = Machine.ConcatStrings(Registers + I.BC.B, I.BC.C); break;
         case Op::StringByteAt: ReadStringByte(I); break;
         case Op::CheckStringReceiver:
         case Op::StringLength: case Op::ByteBufferLength:
@@ -3221,7 +3289,14 @@ InterpretSite:
         case Op::JumpIfFalse: case Op::JumpIfTrue:
             if (Checked(Registers[I.A]).IsTruthy() == (Instruction == Op::JumpIfTrue)) Ip += I.sBx;
             break;
-        case Op::CallDirect: case Op::CallVirtual: case Op::Call: case Op::CallGlobal: case Op::CallMethod: {
+        case Op::CallDirect:
+            if (!(I.Flags & Instruction::ImportTarget)) {
+                // Verified local function constants are bound to script runtimes by BindConstants.
+                EnterScript(I, *Constants[I.BC.B].NativeBox()->Script, {I.A, I.A, I.BC.C}, ObserveDispatch);
+                goto ResumeFrame;
+            }
+            [[fallthrough]];
+        case Op::CallVirtual: case Op::Call: case Op::CallGlobal: case Op::CallMethod: {
             const auto Window = ScriptCallWindow::Decode(I, Registers);
             const auto Callable = CallTarget(I, Window);
             if (Callable.IsNativeObject() && Callable.NativeBox()->Script) {
@@ -3361,6 +3436,7 @@ uint64_t RuntimeBridge::TryNewInstance(FeatherNativeActivation* A, uint32_t Func
 
 uint64_t* RuntimeBridge::BeginDirectExit(FeatherNativeActivation* A, uint32_t Function, uint32_t Pc,
                                          uint32_t Arguments, uint32_t Registers) noexcept {
+    if (!A) return nullptr; // A replayable callback resumes through its ordinary VM entry.
     auto& E = A->Context->Execution;
     if (E.NativeException) return nullptr;
     try {
@@ -3440,10 +3516,10 @@ void* RuntimeBridge::ReleaseInline(FeatherNativeActivation* A, uint32_t Count) n
 void* RuntimeBridge::StepState(FeatherNativeActivation* A, uint32_t Pc, const uint64_t* Roots,
                                uint32_t Count, uint32_t PollOnly, uint32_t* Next) noexcept {
     auto& D = *static_cast<Vm::Dispatch*>(A->Context);
-    ExecutionState::RootSpan Span{D.Execution.NativeRoots, {Roots, Count}};
+    FeatherRootSpan Span{D.Execution.NativeRoots, Roots, Count};
     struct Restore {
         ExecutionState& Execution;
-        const ExecutionState::RootSpan* Parent;
+        const FeatherRootSpan* Parent;
         ~Restore() { Execution.NativeRoots = Parent; }
     } RestoreRoots{D.Execution, Span.Parent};
     D.Execution.NativeRoots = &Span;
@@ -3512,6 +3588,21 @@ Value Vm::Execute(ExecutionState& Execution, bool CheckedCallback) {
     }
     std::optional<ActiveRunGuard> Guard;
     if (!Execution.GcParent) Guard.emplace(ActiveRuns);
+#if FEATHER_ENABLE_JIT
+    auto& Budget = Lifetime->CallbackBudget;
+    struct RestoreBudget {
+        uint32_t& Slot;
+        uint32_t Previous;
+        ~RestoreBudget() { Slot = Previous; }
+    } CallbackScope{Budget, Budget};
+    Budget = 0;
+    bool CompiledCallbacks = GetJitMode() != JitMode::Off;
+#if FEATHER_ENABLE_AOT
+    CompiledCallbacks |= Lifetime->HasAot;
+#endif
+    if (CompiledCallbacks && !HasDebugger() && InstructionsRemaining == SIZE_MAX && ActiveRuns + GcSuppressionDepth < 64)
+        Budget = 64 - ActiveRuns - GcSuppressionDepth;
+#endif
     auto* PreviousExecution = ActiveExecution;
     ActiveExecution = &Execution;
     struct RestoreExecution {
