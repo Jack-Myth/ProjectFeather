@@ -3,9 +3,8 @@
 namespace Feather::Jit {
 struct NativeFunction {
     virtual ~NativeFunction() = default;
-    std::vector<NativeEntry> Entries;
-    ReplayEntry Replay = nullptr;
-    bool Pure = false;
+    NativeEntry Entry = nullptr;
+    const void* DirectEntry = nullptr;
     size_t Bytes = 0;
 };
 class Backend {

@@ -4,6 +4,8 @@
 
 ## 导入
 
+模块区分顶层 `Def`、`Var`、`Import` 和 `Type`。初始化器在执行顶层语句前发布声明函数。重复初始化入口模块会重跑顶层语句，并复用已绑定的函数对象。宿主全局 setter、调试器和原生函数注册都检查目标模块的 `Def` 绑定。
+
 Feather 在顶层解析 `import Name;` 或 `import Alias from "specifier";`。宿主在编译时可通过 `DeclarationResolver` 提供模块声明，初始化时由以下接口提供实际的模块值。
 
 ```cpp
@@ -124,7 +126,7 @@ Native 根对象建议实现 `GetObjectType() == ObjectType::Host`、只读 `Get
 
 ### 动态库入口
 
-文件名只解决定位，还需要统一的入口。每个库导出固定符号 `FeatherNativeModuleV2`，其开发期接口见 `include/Feather/NativeModule.h`：
+文件名只解决定位，还需要统一的入口。每个库导出固定符号 `FeatherNativeModuleV3`，其开发期接口见 `include/Feather/NativeModule.h`：
 
 ```cpp
 struct NativeModuleContext {
@@ -138,7 +140,7 @@ struct NativeModuleDescriptor {
     const char* Name;               // 例如 "stdio"
     Value (*Create)(const NativeModuleContext&);
 };
-extern "C" const NativeModuleDescriptor* FeatherNativeModuleV2();
+extern "C" const NativeModuleDescriptor* FeatherNativeModuleV3();
 ```
 
 宿主打开文件后先查找该符号，核对非零 GUID、声明名与请求的裸名相同，再注册导出并执行可选的初始化；同一宿主已装入的另一个模块若使用相同 GUID，也会被拒绝。GUID 是模块作者维护的稳定身份，同一模块的各个 `NativeObjectType` 都使用它，类型身份由 GUID 与类型名共同组成；模块改名或文件换路径不应顺便更换 GUID。`stdio` 从上下文取得输入/输出流；缺失服务时返回明确错误。描述符通过校验后，宿主在调用 `Create` 前保留库句柄，因为创建过程可能已向 VM 注册类型或回调。只有成功返回的 Host 对象才会进入名称缓存。额外的宿主服务以后扩展上下文版本，模块不得自行假定所有宿主都允许文件 IO。
@@ -154,7 +156,7 @@ Windows 构建与发行包把 SDL3 动态库放在 `modules/`，供同目录的 
 模块在导出入口一次性注册原生类、成员和可调用的 C++ 实现。类的身份由模块 GUID 和类名确定。下面的 Counter 是可默认构造的普通 C++ 类型。
 
 ```cpp
-extern "C" FEATHER_NATIVE_EXPORT void FeatherExportTypesV2(Feather::NativeRegistry& Registry) {
+extern "C" FEATHER_NATIVE_EXPORT void FeatherExportTypesV3(Feather::NativeRegistry& Registry) {
     auto Counters = Registry.Class<Counter>("Counter");
     Counters.Method<&Counter::Reset>("Reset");
     Registry.Function("CreateCounter", {Counters.Key.Id, {}}, [Key = Counters.Key](NativeCallFrame& Frame) {
@@ -208,7 +210,7 @@ worker 启动时继承创建线程的模块搜索路径，并可导入 `audio` �
 
 ### VM 间消息参数
 
-宿主在源 VM 所属线程调用 `SerializeArguments(args)` 获取二进制归档，再把字节交给目标线程。目标线程调用 `DeserializeArguments(bytes)`，按类型标签和原顺序重建实参。脚本对象和数组在目标 VM 中分配，对象编号保留重复引用、循环引用和具名类实例的类型。返回的脚本对象遵循现有 `RootHandle` 规则。
+宿主在源 VM 所属线程调用 `SerializeArguments(args)` 获取二进制归档，再把字节交给目标线程。目标线程调用 `DeserializeArguments(bytes)`，按类型标签和原顺序重建实参。脚本对象和数组在目标 VM 中分配，对象编号保留重复引用和循环引用。FTM4 按声明身份编码实例类型、数组元素类型及其嵌套实参。数组在目标 VM 绑定元素描述符，并逐项检查恢复值。接收方在本 VM 解析类型、创建全部对象，再逐字段按实例契约恢复值。返回的脚本对象遵循现有 `RootHandle` 规则。
 
 当前归档支持 null、布尔、byte、number、字符串、脚本对象、数组和 `ByteBuffer`。`ByteBuffer` 记录原生类型 ID 和字节内容。函数及其他原生对象会被拒绝。归档用于运行时消息，格式当前没有长期兼容承诺。
 
@@ -657,7 +659,7 @@ def main() { return EnumSystemLocalesEx(Visit, 0, 0, null); }
 
 ## collections
 
-使用 `import collections;` 导入。类型参数在编译期检查并擦除。快照为浅拷贝，元素保留原引用。实例通过 GC 可见成员持有一个 VM 数组，数组中的键和值参与主代和年轻代追踪。
+使用 `import collections;` 导入。泛型实参在编译期检查，具名泛型静态工厂将实参传给原生调用。原生回调可通过 `NativeCallFrame::GetTypeEnvironment()` 读取实例或工厂环境。快照为浅拷贝，元素保留原引用。实例通过 GC 可见成员持有一个 VM 数组，数组中的键和值参与主代和年轻代追踪。
 
 | 接口 | 签名和行为 |
 |---|---|

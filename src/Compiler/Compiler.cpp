@@ -1,5 +1,7 @@
+#include "../Bytecode/Verifier.h"
 #include <Feather/Config.h>
 #include "../FunctionType.hpp"
+#include "../TypeParameters.hpp"
 #include "../Value/StringMembers.h"
 #include "../Value/ReflectionTypes.hpp"
 #include "../Value/BufferMembers.h"
@@ -267,11 +269,14 @@ struct Node {
     std::unique_ptr<FunctionAst> Function;
     Value Literal;
     const Node* Target = nullptr;
+    bool PromoteLeft = false, PromoteRight = false;
     bool HasFinally = false;
     bool BareCapture = false;
     std::vector<std::string> Keys;
     bool Exhaustive = false;
     bool ByRef = false, CheckedRef = false;
+    std::optional<TypeId> AppliedType, FactoryType, CallContract, RefContract, ArrayReceiver;
+    std::optional<std::uint16_t> FixedOwner, DirectTarget, ImportRef;
     std::string Type, CallbackType, TypeArguments, ReadContract, ErasedCallable;
     std::uint32_t Index = 0, OwnerIndex = 0;
     TokenKind Operator = TokenKind::End;
@@ -310,6 +315,9 @@ struct ClassAst {
     std::uint64_t Fingerprint = 0;
     std::vector<std::string> ImportedSupers;
     std::vector<ClassField> ImportedFields;
+    std::string ImportedParent;
+    unsigned ImportedPrefix = 0;
+    std::vector<MethodDeclaration> ImportedMethodOrder;
     std::map<std::string, std::uint32_t> ImportedBodies;
     std::map<std::string, MemberAccess> Access;
     std::string Parent;
@@ -1282,7 +1290,11 @@ public:
         }
         for (const auto& Name : Function.Parameters) {
             auto Slot = LocalCount++;
-            if (Function.ReferenceParameters.contains(Name)) RefSlots.insert(Slot);
+            if (Function.ReferenceParameters.contains(Name)) {
+                RefSlots.insert(Slot);
+                const auto& Type = Function.ParameterTypes[Slot - Function.Captures.size()];
+                if (!Type.empty() && Type != "dynamic") RefContracts.emplace(Slot, Program.AddType(Type));
+            }
             Scopes.back()[Name] = Slot;
             ScopeSymbols.back().push_back(LocalVariables.size());
             LocalVariables.push_back({Name, Slot, 0, std::numeric_limits<std::size_t>::max()});
@@ -1319,7 +1331,9 @@ public:
         }
         auto Mark = FreeReg;
         // A pending handler needs this frame. Keep the Return for calls the VM cannot reuse.
-        if (!TryDepth && Expression->Kind == NodeKind::Call && Expression->CallbackType.empty() && Expression->ReadContract.empty()) {
+        const bool CanTailCall = Expression->Kind == NodeKind::Call ||
+                                 (Expression->Kind == NodeKind::VirtualCall && Expression->FixedOwner);
+        if (!TryDepth && CanTailCall && Expression->CallbackType.empty() && Expression->ReadContract.empty()) {
             auto Result = Reserve();
             EmitCall(*Expression, Result, false, true);
             ABC(Op::Return, Result);
@@ -1328,19 +1342,24 @@ public:
         }
         Release(Mark, false);
     }
-    void EmitInitializer(const ProgramAst& Ast, const std::unordered_map<std::string, std::uint32_t>& Functions) {
+    void EmitInitializer(const ProgramAst& Ast) {
         for (const auto& S : Ast.Statements) PlanLocals(*S, true);
         FreeReg = MaxRegisters = LocalCount;
         auto Define = [&](const Token& At, const std::string& Name, Op Load, unsigned Id) {
             SourceGuard Source(CurrentAt, At);
             BreakableGuard Synthetic(CurrentBreakable, false);
             auto Temp = Reserve();
+            Program.DeclareBinding(Name, BindingKind::Type, Program.AddType(Name));
             ABx(Load, Temp, Id);
             ABx(Op::SetGlobal, Temp, StringConstant(Name));
             Owning[Temp] = Load == Op::ClassValue || Load == Op::EnumValue;
             Release(Temp);
         };
-        for (const auto& F : Ast.Functions) Define(F.At, F.Name, Op::LoadConst, Functions.at(F.Name));
+        for (const auto& F : Ast.Functions) {
+            SourceGuard Source(CurrentAt, F.At);
+            BreakableGuard Synthetic(CurrentBreakable, false);
+            ABx(Op::PublishDef, 0, StringConstant(F.Name));
+        }
         std::vector<unsigned> NestedEnums;
         for (unsigned I = 0; I < Ast.Enums.size(); ++I) {
             const auto& [At, E] = Ast.Enums[I];
@@ -1407,30 +1426,7 @@ private:
                 F.Code[Pc - 1].BC.C = static_cast<std::uint16_t>(Delta);
             }
         }
-        if (std::none_of(Removed.begin(), Removed.end(), [](bool Drop) { return Drop; })) return;
-        std::vector<unsigned> Offset(F.Code.size() + 1);
-        for (unsigned I = 0; I < F.Code.size(); ++I)
-            Offset[I + 1] = Offset[I] + !Removed[I];
-        for (unsigned Pc = 0; Pc < F.Code.size(); ++Pc) {
-            if (Removed[Pc]) continue;
-            auto I = F.Code[Pc];
-            auto Remap = [&](int Delta) {
-                return int(Offset[Pc + 1 + Delta]) - int(Offset[Pc]) - 1;
-            };
-            if (I.Code >= Op::Jump && I.Code <= Op::JumpIfTrue) I.sBx = Remap(I.sBx);
-            else if ((I.Code >= Op::BranchLess && I.Code <= Op::BranchNotEqual) || I.Code == Op::IncrementBranchLessConst)
-                I.BC.C = static_cast<std::uint16_t>(Remap(std::bit_cast<std::int16_t>(I.BC.C)));
-            auto NewPc = Offset[Pc];
-            F.Code[NewPc] = I;
-            if (NewPc != Pc) F.Locations[NewPc] = std::move(F.Locations[Pc]);
-            F.Locations[NewPc].Pc = NewPc;
-        }
-        F.Code.resize(Offset.back());
-        F.Locations.resize(Offset.back());
-        for (auto& L : F.LocalVariables) { L.StartPc = Offset[L.StartPc]; L.EndPc = Offset[L.EndPc]; }
-        for (auto& H : F.Handlers) {
-            H.Start = Offset[H.Start]; H.End = Offset[H.End]; H.CatchPc = Offset[H.CatchPc];
-        }
+        Bytecode::RemoveInstructions(F, Removed);
     }
     struct LoopContext {
         size_t CleanupDepth;
@@ -1531,7 +1527,7 @@ private:
     unsigned Operand(const Node& N, bool Borrow = true, bool ClearTemps = true,
                      std::optional<unsigned> Destination = {}) {
         if (Borrow && N.At.Line == CurrentAt->Line)
-            if (auto L = PlainLocal(N)) return *L;
+            if (auto L = PlainLocal(N); L && !AddressTaken.contains(N.Name)) return *L;
         // Only a private temporary can hold a partial result across a mutation or throw.
         auto Temp = Destination && *Destination >= LocalCount ? *Destination : Reserve();
         EmitExpr(N, Temp, ClearTemps);
@@ -1659,7 +1655,8 @@ private:
             auto Dst = TopLevel ? Reserve() : Slots.at(&S);
             if (S.Children.empty()) ABC(Op::LoadNull, Dst);
             else EmitExpr(*S.Children.front(), Dst);
-            if (TopLevel) ABx(Op::SetGlobal, Dst, StringConstant(S.Name));
+            if (TopLevel) ABx(Program.Bindings.at(S.Name).Kind == BindingKind::Import ? Op::BindImport : Op::SetGlobal,
+                              Dst, StringConstant(S.Name));
             else {
                 Scopes.back()[S.Name] = Dst;
                 ScopeSymbols.back().push_back(LocalVariables.size());
@@ -1848,6 +1845,10 @@ private:
         Release(Mark);
         return Target;
     }
+    void WriteRef(unsigned Input, unsigned Ref) {
+        if (RefContracts.contains(Ref)) ABx(Op::CheckType, Input, RefContracts.at(Ref));
+        ABC(Op::WriteRef, Input, Ref);
+    }
     void EmitArgument(const Node& Arg, unsigned Dst) {
         if (!Arg.ByRef) {
             EmitExpr(Arg, Dst);
@@ -1857,18 +1858,67 @@ private:
         if (!Arg.CheckedRef || !L || Arg.Name == "this") {
             Fail(Arg.At, "byref requires a writable local and a declared byref parameter");
         }
-        ABC(RefSlots.contains(*L) ? Op::Move : Op::LocalRef, Dst, *L);
+        if (RefSlots.contains(*L)) ABC(Op::Move, Dst, *L);
+        else ABC(Op::LocalRef, Dst, *L, Arg.RefContract.value_or(0), Arg.RefContract.has_value());
     }
     void EmitCall(const Node& N, unsigned Dst, bool Discard = false, bool Tail = false) {
         SourceGuard Source(CurrentAt, N.At);
         const auto& Target = *N.Children[0];
+        if (N.ArrayReceiver) {
+            auto Mark = FreeReg;
+            auto Self = Operand(*Target.Children[0], false);
+            ABx(Op::CheckType, Self, *N.ArrayReceiver);
+            auto Value = Operand(*N.Children[1]);
+            ABC(Op::ArrayAppend, Self, Value);
+            if (!Discard) ABC(Op::LoadBool, Dst, 1);
+            Release(Mark);
+            return;
+        }
         bool Virtual = N.Kind == NodeKind::VirtualCall;
-        bool Method = Virtual || (Target.Kind == NodeKind::Member && Target.At.Kind == TokenKind::Dot);
+        bool Method = Virtual || (Target.Kind == NodeKind::Member && Target.At.Kind == TokenKind::Dot && !Target.FactoryType);
         auto Count = static_cast<unsigned>(N.Children.size() - 1);
         auto Mark = FreeReg;
         bool Reuse = !Discard && Dst >= LocalCount && Dst + 1 == FreeReg;
         auto Base = Reuse ? Dst : FreeReg;
-        const auto Flags = Discard ? Instruction::Discard : Tail && !Method ? Instruction::Tail : 0;
+        const auto Flags = Discard ? Instruction::Discard : Tail && (!Method || (Virtual && N.FixedOwner)) ? Instruction::Tail : 0;
+        auto Direct = N.DirectTarget;
+        if (Target.Kind == NodeKind::FunctionRef && !Target.FactoryType) Direct = static_cast<std::uint16_t>(Target.Index);
+        if (N.ImportRef) {
+            Reserve(2 - unsigned(Reuse));
+            EmitExpr(*Target.Children[0], Base + 1);
+            ABC(Op::ResolveImport, Base, Base + 1, *N.ImportRef);
+            for (unsigned I = 0; I < Count; ++I) EmitArgument(*N.Children[I + 1], Reserve());
+            ABC(Op::CallDirect, Base, *N.ImportRef, Count, Flags | Instruction::ImportTarget);
+            if (!Discard && Base != Dst) ABC(Op::Move, Dst, Base);
+            Release(Mark, false);
+            return;
+        }
+        if (Direct || (Virtual && N.FixedOwner)) {
+            // The window starts with the receiver (virtual) or the first argument (direct).
+            // Capture the receiver before evaluating arguments which may replace its source.
+            if (!Reuse) Reserve();
+            if (Virtual) {
+                EmitExpr(Target, Base);
+                GuardReceiver(Base, *N.FixedOwner);
+            } else if (N.DirectTarget) {
+                // Publication is observable before argument evaluation, including during initialization.
+                ABx(Op::GetGlobal, Base, StringConstant(Target.Name));
+            }
+            for (unsigned I = 0; I < Count; ++I) {
+                auto Slot = I || Virtual ? Reserve() : Base;
+                EmitArgument(*N.Children[I + 1], Slot);
+                if (I == 0 && !Virtual && N.FixedOwner) GuardReceiver(Slot, *N.FixedOwner);
+            }
+            for (unsigned I = 0; I < Count; ++I) {
+                if (auto Type = N.Children[I + 1]->CallContract)
+                    ABx(Op::CheckType, Base + unsigned(Virtual) + I, *Type);
+            }
+            auto Ref = Virtual ? MemberRef(Program.MethodRefs, *N.FixedOwner, N.Name) : *Direct;
+            ABC(Virtual ? Op::CallVirtual : Op::CallDirect, Base, Ref, Count, Flags);
+            if (!Discard && Base != Dst) ABC(Op::Move, Dst, Base);
+            Release(Mark, false);
+            return;
+        }
         // A debugger can rebind the global even at a literal argument's
         // instruction boundary. Capture before any argument instructions.
         if (!Count && (Reuse || Discard) && !Method && Target.Kind == NodeKind::Name &&
@@ -1905,9 +1955,9 @@ private:
     void RefineCallable(const Node& N, unsigned Target) {
         auto Test = Reserve();
         ABC(Op::Move, Test, Target);
-        ABx(Op::IsType, Test, StringConstant(N.ReadContract));
+        ABx(Op::IsType, Test, Program.AddType(N.ReadContract));
         auto Ready = Jump(Op::JumpIfTrue, Test);
-        ABx(Op::CheckType, Target, StringConstant(N.ErasedCallable));
+        ABx(Op::CheckType, Target, Program.AddType(N.ErasedCallable));
 
         auto Type = FunctionType::Parse(N.ReadContract);
         auto F = std::make_shared<FunctionPrototype>();
@@ -1923,7 +1973,7 @@ private:
         for (unsigned I = 0; I < Adapter.LocalCount; ++I) Adapter.ABC(Op::Move, Base + I, I);
         Adapter.ABC(Op::Call, Base, Base, F->ParameterCount);
         if (Type.Result != "void" && Type.Result != "dynamic")
-            Adapter.ABx(Op::CheckType, Base, StringConstant(Type.Result));
+            Adapter.ABx(Op::CheckType, Base, Program.AddType(Type.Result));
         Adapter.ABC(Op::Return, Base);
         Adapter.FinishFrame(*F);
         if (Program.Constants.size() >= 65536) Fail(N.At, "too many constants");
@@ -1945,12 +1995,46 @@ private:
             // A failed read must leave an assignment destination untouched.
             auto Temp = Dst >= LocalCount ? Dst : Reserve();
             Owns = EmitValue(N, Temp);
-            if (N.ErasedCallable.empty()) ABx(Op::CheckType, Temp, StringConstant(N.ReadContract));
+            if (N.ErasedCallable.empty()) ABx(Op::CheckType, Temp, Program.AddType(N.ReadContract));
             else RefineCallable(N, Temp);
             if (Temp != Dst) ABC(Op::Move, Dst, Temp);
         } else Owns = EmitValue(N, Dst);
+        if (N.FactoryType) ABx(Op::BindFactory, Dst, *N.FactoryType);
         Release(Mark, ClearTemps);
         if (Dst >= LocalCount) Owning[Dst] = Owns;
+    }
+    unsigned MemberRef(std::vector<MemberReference>& Refs, unsigned Owner, const std::string& Name) {
+        MemberReference Ref{static_cast<std::uint16_t>(Owner), Name};
+        auto It = std::ranges::find(Refs, Ref);
+        if (It != Refs.end()) return static_cast<unsigned>(It - Refs.begin());
+        if (Refs.size() >= 65536) Fail(*CurrentAt, "too many member references");
+        Refs.push_back(std::move(Ref));
+        return static_cast<unsigned>(Refs.size() - 1);
+    }
+    unsigned PromoteByte(unsigned Input) {
+        unsigned Temp = Reserve();
+        ABC(Op::Move, Temp, Input);
+        ABx(Op::CheckType, Temp, Program.AddType("byte"));
+        ABC(Op::ByteToNum, Temp, Temp);
+        return Temp;
+    }
+    void GuardReceiver(unsigned Reg, unsigned Owner) {
+        ABx(Op::CheckType, Reg, Program.AddType(Program.Classes[Owner].Name));
+        ABC(Op::CheckNonNull, Reg);
+    }
+    void FieldOp(const Node& Target, bool Store, bool Named, unsigned Value, unsigned Receiver, unsigned Key, unsigned Flags = 0) {
+        if (Target.ArrayReceiver) {
+            ABx(Op::CheckType, Receiver, *Target.ArrayReceiver);
+            if (Named) ABC(Op::ArrayLength, Value, Receiver);
+            else ABC(Store ? Op::ArraySet : Op::ArrayGet, Value, Receiver, Key);
+        } else if (Target.FixedOwner) {
+            GuardReceiver(Receiver, *Target.FixedOwner);
+            auto Ref = MemberRef(Program.FieldRefs, *Target.FixedOwner, Target.Children[1]->Literal.AsString());
+            ABC(Store ? Op::StoreSlot : Op::LoadSlot, Value, Receiver, Ref);
+        } else {
+            auto O = Store ? (Named ? Op::SetField : Op::SetIndex) : (Named ? Op::GetField : Op::GetIndex);
+            ABC(O, Value, Receiver, Key, Flags);
+        }
     }
     void EmitMemberStore(const Node& Target, const Node& Input, std::optional<unsigned> Dst) {
         const auto& Receiver = *Target.Children[0];
@@ -1959,12 +2043,12 @@ private:
         auto B = Operand(Receiver, (Named || CanDefer(Receiver, Key)) && CanDefer(Receiver, Input));
         auto C = Named ? ConstantFor(Key.Literal, Key.At) : Operand(Key, CanDefer(Key, Input));
         if (!Dst) {
-            ABC(Named ? Op::SetField : Op::SetIndex, Operand(Input), B, C, Instruction::Discard);
+            FieldOp(Target, true, Named, Operand(Input), B, C, Instruction::Discard);
             return;
         }
         auto V = *Dst >= LocalCount ? *Dst : Reserve();
         EmitExpr(Input, V);
-        ABC(Named ? Op::SetField : Op::SetIndex, V, B, C);
+        FieldOp(Target, true, Named, V, B, C);
         if (V != *Dst) ABC(Op::Move, *Dst, V);
         Owning[V] = true;
     }
@@ -1991,14 +2075,14 @@ private:
         if (Target.Kind == NodeKind::Member) {
             Receiver = Operand(*Target.Children[0], false);
             Key = Named ? ConstantFor(Target.Children[1]->Literal, Target.At) : Operand(*Target.Children[1], false);
-            ABC(Named ? Op::GetField : Op::GetIndex, Value, Receiver, Key);
-            if (!Target.ReadContract.empty()) ABx(Op::CheckType, Value, StringConstant(Target.ReadContract));
+            FieldOp(Target, false, Named, Value, Receiver, Key);
+            if (!Target.ReadContract.empty()) ABx(Op::CheckType, Value, Program.AddType(Target.ReadContract));
         } else EmitExpr(Target, Value);
         Owning[Value] = true;
         ABC(ArithmeticOp(N.Operator), Value, Value, Operand(*N.Children[1]));
-        if (Target.Kind == NodeKind::Member) ABC(Named ? Op::SetField : Op::SetIndex, Value, Receiver, Key);
+        if (Target.Kind == NodeKind::Member) FieldOp(Target, true, Named, Value, Receiver, Key);
         else if (auto Local = FindLocal(Target.Name)) {
-            if (RefSlots.contains(*Local)) ABC(Op::WriteRef, Value, *Local);
+            if (RefSlots.contains(*Local)) WriteRef(Value, *Local);
             else ABC(Op::Move, *Local, Value);
         } else ABx(Op::SetGlobal, Value, StringConstant(Target.Name));
         ABC(Op::Move, Dst, Value);
@@ -2063,11 +2147,11 @@ private:
         case NodeKind::FunctionRef: ABx(Op::LoadConst, Dst, N.Index); return false;
         case NodeKind::Construct: {
             if (N.Children.empty()) {
-                ABx(Op::NewInstance, Dst, N.Index);
+                ABx(N.AppliedType ? Op::NewTypedInstance : Op::NewInstance, Dst, N.AppliedType ? *N.AppliedType : N.Index);
                 break;
             }
             auto Instance = Reserve();
-            ABx(Op::NewInstance, Instance, N.Index);
+            ABx(N.AppliedType ? Op::NewTypedInstance : Op::NewInstance, Instance, N.AppliedType ? *N.AppliedType : N.Index);
             Owning[Instance] = true;
             auto Base = Reserve();
             EmitExpr(*N.Children.front(), Base);
@@ -2087,15 +2171,12 @@ private:
                 break;
             }
             auto Container = Reserve();
-            if (Array) ABC(Op::CallGlobal, Container, StringConstant("#array"));
+            if (Array) ABx(Op::NewArray, Container, Program.Types.at(*N.AppliedType).Children.at(1));
             else ABC(Op::NewObject, Container);
             for (unsigned I = 0; I < N.Children.size(); ++I) {
                 auto Base = FreeReg;
                 if (Array) {
-                    Reserve(3);
-                    ABC(Op::ResolveMethod, Base, Container, StringConstant("Add"));
-                    EmitExpr(*N.Children[I], Base + 2);
-                    ABC(Op::CallMethod, 0, Base, 1, Instruction::Discard);
+                    ABC(Op::ArrayAppend, Container, Operand(*N.Children[I]));
                 } else {
                     auto Value = Operand(*N.Children[I]);
                     ABC(Op::SetField, Value, Container, StringConstant(N.Keys[I]), Instruction::Discard);
@@ -2131,7 +2212,10 @@ private:
                 auto Mask = Reserve();
                 ABx(Op::LoadConst, Mask, ConstantFor(Value::Number(-1), N.At));
                 ABC(Op::BitXor, Dst, Input, Mask);
-            } else ABC(Op::Negate, Dst, Operand(*N.Children[0]));
+            } else {
+                auto Arg = Operand(*N.Children[0]);
+                ABC(Op::Negate, Dst, N.PromoteLeft ? PromoteByte(Arg) : Arg);
+            }
             return false;
         case NodeKind::Byte: {
             const auto& V = *N.Children[0];
@@ -2144,10 +2228,9 @@ private:
         case NodeKind::Cast: {
             auto Temp = Dst >= LocalCount ? Dst : Reserve();
             EmitExpr(*N.Children[0], Temp);
-            ABx(N.At.Kind == TokenKind::Is        ? Op::IsType
-                : N.Type.starts_with("callback(") ? Op::MakeCallback
-                                                  : Op::CheckType,
-                Temp, StringConstant(N.Type));
+            if (N.At.Kind != TokenKind::Is && N.Type.starts_with("callback("))
+                ABx(Op::MakeCallback, Temp, StringConstant(N.Type));
+            else ABx(N.At.Kind == TokenKind::Is ? Op::IsType : Op::CheckType, Temp, *N.AppliedType);
             const bool Owns =
                 N.At.Kind != TokenKind::Is && N.Type != "number" && N.Type != "bool" && N.Type != "byte";
             Owning[Temp] = Owns;
@@ -2172,9 +2255,11 @@ private:
             const auto& Left = *N.Children[Commute ? 1 : 0];
             const auto& Right = *N.Children[Commute ? 0 : 1];
             auto B = Operand(Left, CanDefer(Left, Right), true, Dst);
+            if (Commute ? N.PromoteRight : N.PromoteLeft) B = PromoteByte(B);
             bool K = NumberLiteral(Right) &&
                      (N.Operator == TokenKind::Plus || N.Operator == TokenKind::Minus || N.Operator == TokenKind::Star);
             auto C = K ? ConstantFor(Right.Literal, Right.At) : Operand(Right);
+            if (Commute ? N.PromoteLeft : N.PromoteRight) C = PromoteByte(C);
             Op O;
             switch (N.Operator) {
             case TokenKind::Plus:
@@ -2228,7 +2313,7 @@ private:
                     if (*L != Dst) ABC(Op::Move, Dst, *L);
                 } else {
                     auto V = Operand(*N.Children[1]);
-                    if (L) ABC(Op::WriteRef, V, *L);
+                    if (L) WriteRef(V, *L);
                     else ABx(Op::SetGlobal, V, StringConstant(T.Name));
                     if (V != Dst) ABC(Op::Move, Dst, V);
                 }
@@ -2238,7 +2323,7 @@ private:
             const auto& Key = *T.Children[1];
             bool Named = T.At.Kind != TokenKind::LeftBracket && Key.Kind == NodeKind::Literal && Key.Literal.GetType() == ValueType::String;
             const auto& Receiver = *T.Children[0];
-            if (Key.Kind == NodeKind::Binary && Key.Children[1]->Kind == NodeKind::Literal &&
+            if (!T.ArrayReceiver && Key.Kind == NodeKind::Binary && Key.Children[1]->Kind == NodeKind::Literal &&
                 Key.Children[1]->Literal.GetType() == ValueType::Number &&
                 (Key.Operator == TokenKind::Plus || Key.Operator == TokenKind::Minus)) {
                 const auto Offset = Key.Children[1]->Literal.AsNumber() * (Key.Operator == TokenKind::Minus ? -1 : 1);
@@ -2252,7 +2337,7 @@ private:
             }
             auto B = Operand(Receiver, Named || CanDefer(Receiver, Key));
             auto C = Named ? ConstantFor(Key.Literal, Key.At) : Operand(Key);
-            ABC(Named ? Op::GetField : Op::GetIndex, Dst, B, C);
+            FieldOp(T, false, Named, Dst, B, C);
             break;
         }
         default: Fail(N.At, "invalid expression");
@@ -2280,6 +2365,7 @@ private:
     Builder Code;
     std::vector<InstructionLocation> Locations;
     std::unordered_set<std::uint32_t> RefSlots;
+    std::map<unsigned, TypeId> RefContracts;
     std::uint32_t LocalCount = 0;
     unsigned ParameterCount = 0;
     std::unordered_set<std::string> AddressTaken;
@@ -2332,32 +2418,38 @@ static CompiledProgram CompileUnit(std::string_view Source, const DeclarationRes
             if (Statement->Kind == NodeKind::Var && std::find(Result.Exports.begin(), Result.Exports.end(), Statement->Name) != Result.Exports.end())
                 Result.NativeValueTypes.emplace(Statement->Name, Statement->Type);
     }
-    Result.Program = std::shared_ptr<Module>(new Module, SourceDeclarations{});
-    auto& Declarations = *std::get_deleter<SourceDeclarations>(Result.Program);
+    Result.Program = std::make_shared<Module>();
     for (const auto& Function : Ast.Functions) {
         auto Prototype = std::make_shared<FunctionPrototype>();
-        Result.Functions.emplace(Function.Name, Result.Program->AddFunction(std::move(Prototype)));
+        auto Id = Result.Program->AddFunction(std::move(Prototype));
+        Result.Functions.emplace(Function.Name, Id);
+        Result.Program->DeclareBinding(Function.Name, BindingKind::Def, Id);
     }
     auto Initializer = std::make_shared<FunctionPrototype>();
     Result.Initializer = Result.Program->AddFunction(Initializer);
+    Result.Program->DeclarationInitializer = Result.Initializer;
     ConstantIndices Indices;
-    ClassAnalysis Analyzer(Ast, *Result.Program, Declarations, Native.has_value());
+    ClassAnalysis Analyzer(Ast, *Result.Program, Native.has_value());
     Analyzer.Import(Resolve);
     Analyzer.Run(Indices, HostGlobals);
     for (auto& Function : Ast.Functions) {
-        if (Function.ReturnType.find('<') != std::string::npos || Function.RestType.find('<') != std::string::npos ||
-            std::ranges::any_of(Function.ParameterTypes, [](const auto& P) { return P.find('<') != std::string::npos; }))
-            Declarations.FunctionSignatures[Function.Name] = {Function.ParameterTypes, Function.ReturnType, Function.RestType};
+        auto& Body = Result.Program->Constants[Result.Functions.at(Function.Name)].EditFunction();
+        Body.DeclaredType = ClassAnalysis::DeclarationType(*Result.Program, Function, {});
+        if (!Function.RestType.empty()) Body.DeclaredRest = Result.Program->AddType(Function.RestType);
         ClassAnalysis::EraseSignature(Function, {});
-        auto Prototype = Result.Program->Constants[Result.Functions.at(Function.Name)].Function;
-        Emitter::CompileFunction(*Result.Program, Indices, Function, *Prototype);
+        auto& Prototype = Result.Program->Constants[Result.Functions.at(Function.Name)].EditFunction();
+        Emitter::CompileFunction(*Result.Program, Indices, Function, Prototype);
     }
     Token Start{TokenKind::End, {}, 0, 1, 1};
     Emitter Output(*Result.Program, Indices, Start);
-    Output.EmitInitializer(Ast, Result.Functions);
+    Output.EmitInitializer(Ast);
     Initializer->DebugName = "<initializer>";
     Output.FinishFrame(*Initializer);
-    try { Result.Program->Validate(); }
+    try {
+        for (auto& Item : Result.Program->Constants)
+            if (Item.Function) Bytecode::SpecializeNumeric(*Result.Program, Item.EditFunction());
+        Result.Program->Validate();
+    }
     catch (const std::exception& Error) { Fail(Start, std::string("generated bytecode invalid: ") + Error.what()); }
     if (!Result.Program->Classes.empty() || !Result.Program->Enums.empty()) Result.Program->SourceIdentity = Module::Fingerprint(SerializeProgram(Result));
     return Result;

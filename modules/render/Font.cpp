@@ -133,7 +133,7 @@ Value Atlas(Font& P, Frame& F, NativeRegistry::ClassKey<AtlasGlyph> EntryKey,
     auto Format = F.ArgumentOrDefault(5).AsString();
     Check(Format == "R8" || Format == "RGBA8", "expected R8 or RGBA8");
     auto Img = BlankImage(W, H, 1);
-    auto Entries = F.Machine().CreateArray();
+    auto Entries = F.Machine().CreateArray(F.Machine().NativeDescriptor(EntryKey.Id));
     std::unordered_set<int> Seen;
     int X = Pad, Y = Pad, Row = 0;
     for (int C : Points) {

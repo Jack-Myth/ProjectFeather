@@ -68,6 +68,54 @@ void MemberInstructions() {
     ObjectValue->SetRaw(Value::String("present"), Value{});
     Check(ObjectValue->GetRaw(Value::String("present")).has_value(), "null is present member");
 }
+void FlatDictionary() {
+    auto Program = std::make_shared<Module>();
+    Builder Code;
+    Code.ABC(Op::LoadNull, 0);
+    Code.ABC(Op::Return, 0);
+    auto Idle = Function(Program, std::move(Code), 0);
+    Vm Machine(Program);
+    auto Root = Machine.AddToRoot(Value::FromScript(Machine.CreateScriptObject()));
+    auto* Dict = Root.Get().AsScriptObject();
+
+    // These keys start at the last bucket of every capacity through 256, forcing wraparound.
+    std::vector<std::string> Keys;
+    for (unsigned N = 0; Keys.size() < 180; ++N) {
+        auto Text = std::string(80, 'k') + std::to_string(N);
+        if ((std::hash<std::string_view>{}(Text) & 255) != 255) continue;
+        Dict->SetRaw(Value::String(Text), Value::Number(Keys.size()));
+        Keys.push_back(std::move(Text));
+    }
+    for (int I = 0; I < 600; ++I) Dict->SetRaw(Value::Number(I), Value::Number(I));
+    Dict->SetRaw(Value::Number(-0.0), Value{});
+    Dict->SetRaw(Value::Byte(7), Value::String("seven"));
+    const auto Nan = Value::Number(std::numeric_limits<double>::quiet_NaN());
+    Check(IsError(Dict->SetRaw(Nan, Value{})) && !Dict->GetRaw(Nan), "dictionary accepted NaN");
+    Machine.CollectGarbage(); // Promote the owner and sweep the long, non-interned key boxes.
+    auto* Child = Machine.CreateScriptObject();
+    Child->SetRaw(Value::String("value"), Value::String(std::string(90, 'v')));
+    Dict->SetRaw(Value::String(Keys.back()), Value::FromScript(Child));
+    const auto Before = Machine.GetGcStatistics();
+    while (Machine.GetScriptObjectCount() < Before.NextCollectionObjectCount) Machine.CreateScriptObject();
+    Machine.Run(Idle);
+    Check(Machine.GetGcStatistics().MinorCollectionCount > Before.MinorCollectionCount, "expected minor GC");
+    Machine.CollectGarbage();
+    auto Verify = [&](ScriptObject* Object) {
+        Check(Object->GetOwnEntries().size() == Keys.size() + 600, "dictionary size after overwrites");
+        for (size_t I = 0; I + 1 < Keys.size(); ++I)
+            Check(Object->GetRaw(Value::String(Keys[I])).value().AsNumber() == I, "collision chain lookup");
+        auto Child = Object->GetRaw(Value::String(Keys.back())).value().AsScriptObject();
+        Check(Child->GetRaw(Value::String("value")).value().AsString() == std::string(90, 'v'), "lost young child");
+        Check(Object->GetRaw(Value::Number(+0.0)).value().GetType() == ValueType::Null &&
+              !Object->GetRaw(Value::String("absent")), "stored null vs absent key");
+        Check(Object->GetRaw(Value::Number(7)).value().AsString() == "seven", "byte/number overwrite");
+    };
+    Verify(Dict);
+    Vm Target(Program);
+    auto Copy = Target.AddToRoot(Target.DeserializeArguments(Machine.SerializeArguments(std::array{Root.Get()})).at(0));
+    Target.CollectGarbage();
+    Verify(Copy.Get().AsScriptObject());
+}
 void NativeAndErrorMembers() {
     auto Program = std::make_shared<Module>();
     auto Key = Program->AddString("saved");
@@ -159,7 +207,7 @@ void ShapeAndDictionaryFallback() {
 
 int main() {
     try {
-        MemberInstructions(); NativeAndErrorMembers(); ShapeAndDictionaryFallback();
+        MemberInstructions(); FlatDictionary(); NativeAndErrorMembers(); ShapeAndDictionaryFallback();
         std::cout << "M2 tests passed\n";
         return 0;
     } catch (const std::exception& Failure) {

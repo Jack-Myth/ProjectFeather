@@ -223,6 +223,7 @@ void ShortStringReuse() {
 
 void GlobalRoots() {
     auto ModuleValue = std::make_shared<Module>();
+    ModuleValue->DeclareBinding("saved", BindingKind::Var);
     auto Name = ModuleValue->AddString("saved");
     auto Store = std::make_shared<FunctionPrototype>();
     Builder StoreCode;
@@ -467,6 +468,23 @@ void SparseRegisterRoots(JitMode Mode) {
     Check(Result.IsScriptObject() && Stats.TotalCollectedScriptObjects == 12 &&
           Stats.ScriptObjectCount == 2, "sparse register root lost across allocation");
 }
+void CompactArrayAccounting() {
+    Vm Machine(Program());
+    auto Compact = Machine.AddToRoot(Value::FromScript(Machine.CreateArray(Machine.PrimitiveDescriptor(ValueType::Bool))));
+    auto Boxed = Machine.AddToRoot(Value::FromScript(Machine.CreateArray()));
+    Machine.CollectGarbage();
+    const auto Empty = Machine.GetGcStatistics();
+    for (size_t I = 0; I < 50001; ++I) Compact.Get().AsScriptObject()->AppendArray(Value::Bool(I % 2 == 0));
+    const auto Filled = Machine.GetGcStatistics();
+    const auto Bytes = Filled.EstimatedScriptBytes - Empty.EstimatedScriptBytes;
+    Check(Bytes >= 50001 && Bytes < 100002, "compact capacity accounting");
+    Check(Filled.RememberedObjectCount == Empty.RememberedObjectCount, "scalar append remembered its owner");
+    for (size_t I = 0; I < 50001; ++I) Boxed.Get().AsScriptObject()->AppendArray(Value::Bool(false));
+    Check(Machine.GetGcStatistics().EstimatedScriptBytes - Filled.EstimatedScriptBytes == Bytes * sizeof(VmValue),
+          "boxed capacity accounting");
+    Machine.CollectGarbage();
+    Check(Compact.Get().AsScriptObject()->GetArrayElement(50000).AsBool(), "compact payload after major collection");
+}
 void FatalAllocationPath() {
     auto ModuleValue = std::make_shared<Module>();
     auto Body = std::make_shared<FunctionPrototype>();
@@ -485,7 +503,7 @@ void FatalAllocationPath() {
 int main() {
     try {
         CyclesAndRoots(); NativeVisibilityAndBoundaries(); GlobalRoots();
-        GenerationalCollection(); LargeOldGeneration();
+        GenerationalCollection(); LargeOldGeneration(); CompactArrayAccounting();
         AutomaticCollection(); CollectionPendingAtThreshold(); NativeCollectionDeferral();
         CollectionAfterWindowReuse(JitMode::Off); SparseRegisterRoots(JitMode::Off);
 #if FEATHER_ENABLE_JIT

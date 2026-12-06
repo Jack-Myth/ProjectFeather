@@ -72,9 +72,9 @@ void Export(NativeRegistry& Module) {
 }
 } // namespace
 
-extern "C" FEATHER_NATIVE_EXPORT const Feather::NativeModuleDescriptor* FeatherNativeModuleV2() {
+extern "C" FEATHER_NATIVE_EXPORT const Feather::NativeModuleDescriptor* FeatherNativeModuleV3() {
     static const Feather::NativeModuleDescriptor Descriptor{{{0x9e,0xdd,0xf7,0x88,0x11,0x67,0x49,0xb3,0xa1,0x89,0xd4,0x9c,0x76,0xba,0x09,0xa3}}, "json", nullptr};
     return &Descriptor;
 }
 
-extern "C" FEATHER_NATIVE_EXPORT void FeatherExportTypesV2(Feather::NativeRegistry& Registry) { Export(Registry); }
+extern "C" FEATHER_NATIVE_EXPORT void FeatherExportTypesV3(Feather::NativeRegistry& Registry) { Export(Registry); }

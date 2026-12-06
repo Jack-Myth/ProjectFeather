@@ -140,7 +140,7 @@ void RegisterMap(NativeRegistry& Registry) {
     });
     auto Column = [&](const char* Name, const char* Type, std::size_t Offset) {
         Bind(Name, {Map.Type(Type), {}}, [Offset](MapStorage& S, NativeCallFrame& F) {
-            auto* Result = F.Machine().CreateArray();
+            auto* Result = F.CreateArrayOfParameter(Offset);
             for (auto I : S.Order) Result->AppendArray(S.Rows->GetArrayElement(I * 2 + Offset));
             return Value::FromScript(Result);
         });
@@ -168,7 +168,7 @@ void RegisterSet(NativeRegistry& Registry) {
         return Value::Bool(S.Insert(F.Argument(0), nullptr));
     });
     Bind("ToArray", {Set.Type("Array<T>"), {}}, [](SetStorage& S, NativeCallFrame& F) {
-        auto* Result = F.Machine().CreateArray();
+        auto* Result = F.CreateArrayOfParameter(0);
         for (auto I : S.Order) Result->AppendArray(S.Rows->GetArrayElement(I));
         return Value::FromScript(Result);
     });
@@ -177,7 +177,11 @@ void RegisterSet(NativeRegistry& Registry) {
         Bind(Name, {Self, {{"other", Self}}}, [Key = Set.Key, Op](SetStorage& S, NativeCallFrame& F) {
             auto& Type = Key.In(F.Machine());
             auto& Other = Type.Get(F.Argument(0));
-            auto Result = Create(Type);
+            auto* Environment = F.GetTypeEnvironment();
+            auto Result = Environment
+                ? F.Machine().CallFactory(Type.ClassValue().AsNativeObject()->GetMember(Value::String("Create")), {}, *Environment)
+                : Create(Type);
+            if (Result.IsError()) return Result;
             auto& Out = Type.Get(Result);
             for (auto I : S.Order) {
                 auto V = S.Rows->GetArrayElement(I);
@@ -196,13 +200,13 @@ void RegisterSet(NativeRegistry& Registry) {
 }
 }
 
-extern "C" FEATHER_NATIVE_EXPORT const Feather::NativeModuleDescriptor* FeatherNativeModuleV2() {
+extern "C" FEATHER_NATIVE_EXPORT const Feather::NativeModuleDescriptor* FeatherNativeModuleV3() {
     static const Feather::NativeModuleDescriptor Descriptor{
         {{0x45,0x82,0x3a,0xad,0x19,0xda,0x4f,0x33,0xac,0x21,0xa9,0xbc,0x14,0x73,0x68,0x04}}, "collections", nullptr};
     return &Descriptor;
 }
 
-extern "C" FEATHER_NATIVE_EXPORT void FeatherExportTypesV2(Feather::NativeRegistry& Registry) {
+extern "C" FEATHER_NATIVE_EXPORT void FeatherExportTypesV3(Feather::NativeRegistry& Registry) {
     Feather::Collections::RegisterMap(Registry);
     Feather::Collections::RegisterSet(Registry);
     Feather::Collections::RegisterAlgorithms(Registry);

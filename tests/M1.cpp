@@ -116,6 +116,7 @@ void BranchLoopAndGlobals() {
     auto Zero = Program->AddNumber(0);
     auto One = Program->AddNumber(1);
     auto Three = Program->AddNumber(3);
+    Program->DeclareBinding("total", BindingKind::Var);
     auto Name = Program->AddString("total");
     Builder Code;
     Code.ABx(Op::LoadConst, 0, Three);
@@ -160,6 +161,7 @@ void JumpIntoCompareBranch() {
 }
 void GlobalCallWindow() {
     auto P = std::make_shared<Module>();
+    P->DeclareBinding("combine", BindingKind::Var);
     auto Name = P->AddString("combine");
     Builder Sum;
     Sum.ABC(Op::Sub, 2, 0, 1);

@@ -1,4 +1,5 @@
 #include "Internal.h"
+#include "../Object/MemberTable.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -30,9 +31,9 @@ void Vm::UpdateCollectionThresholds(Collection Kind, std::size_t YoungLive) {
 }
 
 void Vm::Remember(ScriptObject* Object) noexcept {
-    // Promotion reserves one entry per old object. The mutator never allocates or takes a safepoint here.
     Object->Age = ScriptAge::Remembered;
-    RememberedSet.push_back(Object);
+    Object->RememberedNext = RememberedHead;
+    RememberedHead = Object;
 }
 
 void Vm::RegisterNativeObject(const std::shared_ptr<NativeObject>& Input) {
@@ -40,6 +41,7 @@ void Vm::RegisterNativeObject(const std::shared_ptr<NativeObject>& Input) {
     if (Input->Type && &Input->Type->GetVm() != this)
         throw std::invalid_argument("NativeObject type belongs to another VM");
     if (NativeRegistry.size() >= NextNativeRegistrySweep) {
+        std::erase_if(NativeInstanceTypes, [](const auto& E) { return E.second.first.expired(); });
         std::erase_if(NativeRegistry, [](const auto& Entry) { return Entry.expired(); });
         NextNativeRegistrySweep = NextSweepSize(NativeRegistry.size());
     }
@@ -128,6 +130,10 @@ std::size_t Vm::CollectGarbageImpl(Collection Kind) {
     }
     for (const auto& [_, Entry] : HostRoots) MarkPublic(Entry);
     if (ActiveExecution) {
+#if FEATHER_ENABLE_CODEGEN
+        for (auto R = ActiveExecution->NativeRoots; R; R = R->Parent)
+            for (auto Bits : R->Bits) MarkValue(VmValue{Bits});
+#endif
         const auto& Frames = ActiveExecution->Frames;
         for (const auto& Entry : ActiveExecution->CallArguments) MarkValue(Entry);
         // A call consumes its caller's temporary suffix. Only the prefix below
@@ -184,8 +190,8 @@ std::size_t Vm::CollectGarbageImpl(Collection Kind) {
     }
     auto VisitChildren = [](const ScriptObject& Object, auto Visit) {
         for (auto Entry : Object.Slots.Values()) Visit(Entry);
-        if (Object.Members) for (const auto& [_, Entry] : *Object.Members) Visit(Entry);
-        if (Object.Elements) for (auto Entry : *Object.Elements) Visit(Entry);
+        if (Object.Members) Object.Members->ForEach([&](VmValue Key, VmValue Entry) { Visit(Key); Visit(Entry); });
+        if (Object.IsArray()) for (auto Entry : Object.Elements.BoxedValues()) Visit(Entry);
     };
     std::pmr::vector<ScriptObject*> NextRemembered(&Scratch);
     auto TraceChildren = [&](ScriptObject* Object) {
@@ -207,7 +213,7 @@ std::size_t Vm::CollectGarbageImpl(Collection Kind) {
             if ((Box.Object->HasFlag(Object::Flag::Closure) || !Box.Object->GcVisibleMembers.empty() || (Box.Script && !Box.Script->MethodCache.empty())) &&
                 SeenNative.insert(Box.Object.get()).second)
                 NativeWork.push_back(Box.Object);
-        for (auto* Object : RememberedSet) TraceChildren(Object);
+        for (auto* Object = RememberedHead; Object; Object = Object->RememberedNext) TraceChildren(Object);
     }
     while (!ScriptWork.empty() || !NativeWork.empty()) {
         while (!ScriptWork.empty()) {
@@ -239,7 +245,6 @@ std::size_t Vm::Sweep(Collection Kind, std::size_t Promotions, std::span<ScriptO
         const auto Capacity = std::max(Required, NextSweepSize(OldScriptHeap.size()));
         OldScriptHeap.reserve(Capacity);
     }
-    RememberedSet.reserve(OldScriptHeap.capacity());
     const auto Before = GetScriptObjectCount();
     if (Major) {
         std::erase_if(OldScriptHeap, [](auto& Object) {
@@ -254,9 +259,9 @@ std::size_t Vm::Sweep(Collection Kind, std::size_t Promotions, std::span<ScriptO
         for (auto& [_, Box] : NativeHeap) Box.Marked = false;
         std::erase_if(NativeRegistry, [](const auto& Entry) { return Entry.expired(); });
     } else {
-        for (auto* Object : RememberedSet) Object->Age = ScriptAge::Old;
+        for (auto* Object = RememberedHead; Object; Object = Object->RememberedNext) Object->Age = ScriptAge::Old;
     }
-    RememberedSet.clear();
+    RememberedHead = nullptr;
     for (auto& Object : YoungScriptHeap) {
         if (!std::exchange(Object->Marked, false)) {
             Object.reset();
@@ -281,19 +286,17 @@ GcStatistics Vm::GetGcStatistics() const {
     GcStatistics Result;
     Result.ScriptObjectCount = GetScriptObjectCount();
     Result.OldScriptObjectCount = OldScriptHeap.size();
-    Result.RememberedObjectCount = RememberedSet.size();
+    for (auto* Object = RememberedHead; Object; Object = Object->RememberedNext) ++Result.RememberedObjectCount;
     Result.EstimatedScriptBytes = Result.ScriptObjectCount * sizeof(ScriptObject);
     auto CountObject = [&](const auto& Script) {
-        if (Script->Elements)
-            Result.EstimatedScriptBytes += sizeof(*Script->Elements) + Script->Elements->capacity() * sizeof(VmValue);
+        if (Script->IsArray()) Result.EstimatedScriptBytes += Script->Elements.Capacity * Script->Elements.Stride();
         if (Script->Shape) {
             Result.ScriptMemberCount += Script->Slots.Count;
             if (Script->ExtraSlots) Result.EstimatedScriptBytes += Script->SlotCapacity * sizeof(VmValue);
         } else if (Script->Members) {
-            Result.ScriptMemberCount += Script->Members->size();
-            Result.EstimatedScriptBytes += sizeof(*Script->Members) + Script->Members->bucket_count() * sizeof(void*);
-            for (const auto& [Key, _] : *Script->Members)
-                Result.EstimatedScriptBytes += sizeof(Key) + sizeof(VmValue) + 2 * sizeof(void*) + Key.Text.capacity();
+            Result.ScriptMemberCount += Script->Members->Count;
+            Result.EstimatedScriptBytes += sizeof(*Script->Members) +
+                Script->Members->Buckets.capacity() * sizeof(ScriptObject::MemberTable::Bucket);
         }
     };
     std::ranges::for_each(YoungScriptHeap, CountObject);

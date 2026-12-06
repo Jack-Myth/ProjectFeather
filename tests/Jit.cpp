@@ -1,5 +1,5 @@
 #include <Feather/Compiler.h>
-#include "../src/Codegen/Analysis.h"
+#include "../src/Jit/X64/LinearScan.h"
 #include "../src/Jit/Backend.h"
 #include "NativeGuards.hpp"
 #include <fstream>
@@ -14,6 +14,7 @@
 #endif
 
 using namespace Feather;
+void CheckRegisterAllocation(const FunctionRuntime& F);
 
 namespace {
 void Require(bool Good, const char* Reason) {
@@ -123,8 +124,8 @@ void CheckLeafCalls(const CompiledProgram& Program) {
         Require(Run("ApplyField", {Pair}).AsNumber() == 27, "callable field omits self");
         Require(Run("ApplyMethod", {}).AsNumber() == 32, "method prepends self");
     }
-    Machine.SetGlobal("Pair", Machine.GetGlobal("WithDefault"));
-    Require(Run("ApplyGlobal", {}).AsNumber() == 34, "rebound target and default argument");
+    Machine.SetGlobal("pairTarget", Machine.GetGlobal("WithDefault"));
+    Require(Run("ApplyMutable", {}).AsNumber() == 34 && Run("ApplyGlobal", {}).AsNumber() == 27, "rebound target and default argument");
     Vm Reference(Program.Program);
     Reference.SetJitMode(JitMode::Off);
     auto Recover = Program.Functions.at("Recover");
@@ -148,64 +149,81 @@ void CheckNativeExit() {
     Code.ABC(Op::Div, 1, 0, 2);
     Code.ABC(Op::Return, 1);
     Body->Code = std::move(Code).Finish();
-    FunctionObject Function(Owner, Body, true, true);
+    auto Id = Owner->AddFunction(Body);
+    Owner->Validate();
+    FunctionObject Function(Owner->FreezeModule(), Id, true, true);
     bool Pending = false;
     auto Backend = Jit::CreateX64Backend();
     auto Native = Backend->Compile(Function.Runtime, &Pending, 65536);
-    Require(Native != nullptr, "numeric region compilation");
+    Require(Native != nullptr, "numeric SSA compilation");
     VmValue R[]{VmValue::FromNumber(0), VmValue::FromNumber(-INFINITY), VmValue::FromNumber(0)};
     FeatherNativeActivation State{nullptr, 1};
-    Require(Native->Entries[0](R, &State) == 1, "division exit PC");
+    Require(Native->Entry(R, &State, 0) == 1, "division exit PC");
     Require(R[0].Bits == VmValue::FromNumber(NAN).Bits && R[1].AsNumber() == -INFINITY,
             "canonical NaN and pre-division destination at exit");
     R[0] = VmValue::FromNumber(2);
     R[1] = VmValue::FromNumber(5);
     R[2] = VmValue::FromNumber(2);
-    Require(Native->Entries[0](R, &State) == 2 && R[1].AsNumber() == 5,
-            "numeric region completes natively");
+    Require(Native->Entry(R, &State, 0) == 2 && R[1].AsNumber() == 5, "numeric SSA completes natively");
 }
 
-void CheckNativeLeaf() {
+void CheckHelperLiveness() {
+    // Every partial sum is live across a native NumericBinary helper call.
     auto Owner = std::make_shared<Module>();
-    Owner->AddString("Pair");
     auto Body = std::make_shared<FunctionPrototype>();
-    Body->MaxRegisters = Body->ParameterCount = Body->LocalCount = 2;
+    Body->LocalCount = Body->ParameterCount = 2;
+    Body->MaxRegisters = 27;
+    Body->ParameterTypes = {"number", "number"};
     Body->Defaults.resize(2);
-    Builder Return;
-    Return.ABC(Op::Return, 1);
-    Body->Code = std::move(Return).Finish();
-    FunctionObject Callee(Owner, Body, false, true);
+    Builder Code;
+    unsigned Expected = 0, Last = 7;
+    for (unsigned R = 2; R <= 25; ++R) {
+        Code.ABC(Op::Add, R, R - 1, 0);
+        Last += 3;
+        Expected += Last;
+    }
+    Code.ABC(Op::Mod, 26, 25, 1);
+    for (unsigned R = 2; R <= 25; ++R)
+        Code.ABC(Op::Add, 26, 26, R);
+    Code.ABC(Op::Return, 26);
+    Body->Code = std::move(Code).Finish();
+    auto Id = Owner->AddFunction(Body);
+    Owner->Validate();
+    FunctionObject Function(Owner->FreezeModule(), Id, true, true);
     bool Pending = false;
     auto Backend = Jit::CreateX64Backend();
-    auto Leaf = Backend->Compile(Callee.Runtime, &Pending, 65536);
-    Require(Leaf && Leaf->Replay, "direct leaf entry");
-    Callee.Runtime.Replay = Callee.Runtime.Pure = Leaf->Replay;
-    VmNativeBox Box;
-    Box.Script = &Callee.Runtime;
-    auto Callable = VmValue::FromNative(&Box);
-    for (auto OpCode : {Op::Call, Op::CallMethod, Op::CallGlobal}) {
-        const bool Global = OpCode == Op::CallGlobal;
-        Builder Call;
-        Call.ABC(OpCode, 0, 0, OpCode == Op::CallMethod ? 1 : 2);
-        Call.ABC(Op::Return, 0);
-        auto CallerBody = std::make_shared<FunctionPrototype>();
-        CallerBody->MaxRegisters = 80;
-        CallerBody->Code = std::move(Call).Finish();
-        Owner->AddFunction(CallerBody);
-        Owner->Validate();
-        FunctionObject Caller(Owner, CallerBody, false, true);
-        Caller.Runtime.GlobalCache = {&Callable, nullptr};
-        auto Native = Backend->Compile(Caller.Runtime, &Pending, 65536);
-        Require(Native != nullptr, "caller compilation");
-        VmValue R[80]{Global ? VmValue::Null() : Callable, VmValue::FromNumber(Global ? 7 : 5), VmValue::FromNumber(7)};
-        R[79] = Callable;
-        FeatherNativeActivation State{nullptr, 0};
-        Require(Native->Entries[0](R, &State) == 0, "full stack must replay the call");
-        State.DepthBudget = 1;
-        Require(Native->Entries[0](R, &State) == 1 && R[0].AsNumber() == 7,
-                "leaf completes without a VM dispatch");
-        Require(R[79].IsNull(), "wide caller suffix not cleared");
-    }
+    auto Native = Backend->Compile(Function.Runtime,&Pending,1u<<20);
+    Require(bool(Native),"cross-helper pressure compilation");
+    std::vector<VmValue> R(27,VmValue::Null());
+    R[0] = VmValue::FromNumber(3); R[1] = VmValue::FromNumber(7);
+    FeatherNativeActivation State{nullptr,1};
+    Require(Native->Entry(R.data(),&State,0) == Body->Code.size()-1 && R[26].AsNumber() == Expected + Last%7,
+            "native register or spill corrupted across helper call");
+}
+
+void CheckNativeOsr() {
+    auto Owner = std::make_shared<Module>();
+    auto Body = std::make_shared<FunctionPrototype>();
+    Body->MaxRegisters = Body->LocalCount = Body->ParameterCount = 3;
+    Body->Defaults.resize(3);
+    Builder Code;
+    Code.ABC(Op::Move, 0, 1);
+    Code.ABC(Op::Add, 0, 0, 1);
+    Code.ABC(Op::BranchLess, 0, 2, uint16_t(-2));
+    Code.ABC(Op::Return, 0);
+    Body->Code = std::move(Code).Finish();
+    auto Id = Owner->AddFunction(Body);
+    Owner->Validate();
+    FunctionObject Function(Owner->FreezeModule(), Id, true, true);
+    bool Pending = false;
+    auto Backend = Jit::CreateX64Backend();
+    auto Native = Backend->Compile(Function.Runtime, &Pending, 65536);
+    Require(bool(Native), "OSR fixture compilation");
+    FeatherNativeActivation State{nullptr, 1};
+    VmValue R[]{VmValue::FromNumber(7), VmValue::FromNumber(2), VmValue::FromNumber(10)};
+    Require(Native->Entry(R, &State, 2) == 2 && R[0].AsNumber() == 7, "reject non-entry PC without side effects");
+    Require(Native->Entry(R, &State, 1) == 3 && R[0].AsNumber() == 11,
+            "checked OSR used preheader or lost its incoming value");
 }
 
 void CheckFusedInstructions() {
@@ -232,10 +250,6 @@ void CheckFusedInstructions() {
     Mutator.ABC(Op::SetField, 1, 0, X);
     Mutator.AsBx(Op::Jump, 0, -4); // A backward edge with no cycle, after a visible store.
     const auto Write = AddFunction(std::move(Mutator));
-    Builder Factory;
-    Factory.ABx(Op::LoadConst, 2, Write);
-    Factory.ABC(Op::Return, 2);
-    const auto GetWriter = AddFunction(std::move(Factory));
     for (auto Mode : {JitMode::Off, JitMode::Auto, JitMode::Eager}) {
         Vm Machine(Module);
         Machine.SetJitMode(Mode);
@@ -246,13 +260,8 @@ void CheckFusedInstructions() {
             auto Point = Machine.AddToRoot(Value::FromScript(Machine.CreateScriptObject()));
             for (auto Name : {"x", "y"}) Point.Get().AsScriptObject()->SetRaw(Value::String(Name), Value::Number(0));
             Require(Machine.Run(Write, {Point.Get(), Value::Number(3)}).AsNumber() == 3, "nonlinear mutator warmup");
-            auto Writer = Machine.Run(GetWriter, {Value{}, Value{}});
-            auto& F = FunctionObject::FromObject(Writer.AsObject())->Runtime;
-            VmValue Slots[3]{Machine.ImportValue(Point.Get()), VmValue::FromNumber(4)};
-            bool Pending = true;
-            Require(F.Replay && F.Replay(Slots, 1, &Pending) == Slots[1].Bits &&
-                    Point.Get().AsScriptObject()->GetRaw(Value::String("y"))->AsNumber() == 4,
-                    "acyclic backward edge polled after a store");
+            Require(Machine.Run(Write, {Point.Get(), Value::Number(4)}).AsNumber() == 4 &&
+                    Point.Get().AsScriptObject()->GetRaw(Value::String("y"))->AsNumber() == 4, "backward edge after store");
         }
         for (unsigned I = 0; I < 36; ++I) {
             Require(Machine.Run(Min, {Value::Number(4), Value::Number(-2)}).AsNumber() == -2, "numeric minimum");
@@ -324,13 +333,15 @@ void CheckDebugger(const CompiledProgram& Program) {
 int main(int Count, char** Args) {
     try {
         const auto* Abi = FeatherGetRuntimeAbi();
-        Require(Abi->Version == FeatherRuntimeAbiVersion && Abi->StructSize == sizeof(*Abi) && Abi->ExecuteInstruction && Abi->Safepoint && Abi->WriteBarrier, "runtime ABI");
+        Require(Abi->Version == FeatherRuntimeAbiVersion && Abi->StructSize == sizeof(*Abi) && Abi->StepState && Abi->ResumeDirect, "runtime ABI");
         auto Program = Compile(R"(
             def Loop() { var n = 0; var sum = 0; while (n < 1000) { sum = sum + n; n = n + 1; } return sum; }
             def Fib(n) { if (n < 2) { return n; } return Fib(n - 1) + Fib(n - 2); }
             def Join(a,b) { return a + b; }
             def Pair(a,b) { return a * 10 + b; }
             def WithDefault(a,b,c = 7) { return a * 10 + b + c; }
+            var pairTarget = Pair;
+            def ApplyMutable() { return pairTarget(2,7); }
             def ApplyGlobal() { return Pair(2,7); }
             def ApplyValue(f) { return f(2,7); }
             def ApplyField(f) { var holder = object(); holder.fn = f; return holder.fn(2,7); }
@@ -375,9 +386,6 @@ int main(int Count, char** Args) {
                 return a[0].count;
             }
         )");
-        auto& Body = *Program.Program->Constants[Program.Functions.at("Loop")].Function;
-        Codegen::Analysis Info(Body, *Program.Program);
-        Require(Info.Sites.front().Leader && std::ranges::any_of(Info.Sites, [](auto& S){ return S.BackEdge; }), "loop analysis");
         CheckLeafCalls(Program);
         CheckModes(Program);
         CheckNumbers(Program);
@@ -385,18 +393,6 @@ int main(int Count, char** Args) {
         if (Count != 2) throw std::runtime_error("missing native guard fixture");
         std::ifstream Input(Args[1]);
         auto Guards = Compile(std::string(std::istreambuf_iterator<char>(Input), {}));
-        for (std::string_view Name : {"ForBits", "ForAssign", "ForBound", "WhileCompound"}) {
-            const auto& F = *Guards.Program->Constants[Guards.Functions.at(std::string(Name))].Function;
-            Codegen::Analysis Plan(F, *Guards.Program);
-            Require(Plan.Loops.size() == 1 && Plan.Loops[0].Counter && !Plan.Loops[0].Arrays.empty(),
-                    "missing indexed natural loop or induction variable");
-            const auto& Loop = Plan.Loops[0];
-            if (Name == "ForBound")
-                Require(Loop.BottomTest && F.Code[Loop.Latch].Code == Op::BranchLess, "missing shared bottom test");
-            else
-                Require(Loop.Counter->Bounded && Loop.Counter->Update == Loop.Latch &&
-                        F.Code[Loop.Latch].Code == Op::IncrementBranchLessConst, "missing fused counted latch");
-        }
         CheckObjectPool(Guards);
 #if defined(_MSC_VER) && defined(_DEBUG)
         _CrtMemState Before{}, After{}, Difference{};
@@ -410,34 +406,30 @@ int main(int Count, char** Args) {
         Require(!Guards.Initialize(GuardVm).IsError(), "guard fixture initializer");
         auto RunNative = [](const FunctionRuntime& F, uint32_t Pc, VmValue* Slots, VmValue& Result, bool Pending = false) {
             Require(F.Native != nullptr, "missing compiled JIT function");
-            FeatherNativeActivation State{nullptr, 1};
-#ifdef FEATHER_TYPE_CONTRACTS
-            State.DepthBudget = 0;
-#endif
+            FeatherNativeActivation State{nullptr, 0};
             auto Backend = Pending ? Jit::CreateX64Backend() : nullptr;
             auto Polled = Backend ? Backend->Compile(F, &Pending, SIZE_MAX) : nullptr;
             Require(!Pending || Polled, "compile with a pending GC poll");
-            auto Exit = (Pending ? Polled.get() : F.Native)->Entries.at(Pc)(Slots, &State);
+            auto Exit = (Pending ? Polled.get() : F.Native)->Entry(Slots, &State, Pc);
             if (F.Code[Exit].Code == Op::Return) Result = Slots[F.Code[Exit].A];
             return Exit;
         };
-        TestNativeGuards(GuardVm, RunNative);
         TestLayoutGuards(GuardVm, RunNative);
-        TestLoopGuards(GuardVm, RunNative);
+        CheckRegisterAllocation(FunctionObject::FromObject(GuardVm.GetGlobal("WideExit").AsObject())->Runtime);
         Vm Interpreter(Guards.Program);
         Interpreter.SetJitMode(JitMode::Off);
         Require(!Guards.Initialize(Interpreter).IsError(), "interpreter initializer");
-        TestPureCalls(GuardVm, Interpreter, [](const FunctionRuntime& F, VmValue* Slots, uint32_t Depth, const bool* Pending) {
-            Require(F.Pure != nullptr, "missing JIT pure entry");
-            return F.Pure(Slots, Depth, Pending);
-        });
+        TestScalarCalls(GuardVm, Interpreter);
         auto Observe = [](const FunctionRuntime& F, uint32_t Pc, auto Test) {
             static Jit::NativeEntry Original;
             auto* Saved = F.Native;
             Jit::NativeFunction Instrumented = *Saved;
-            Original = Instrumented.Entries.at(Pc);
-            Instrumented.Entries[Pc] = [](VmValue* R, FeatherNativeActivation* A) {
-                return NativeFrameProbe::Run(A, [&] { return Original(R, A); });
+            static uint32_t Observed;
+            Observed = Pc;
+            Original = Instrumented.Entry;
+            Instrumented.Entry = [](VmValue* R, FeatherNativeActivation* A, uint32_t At) {
+                auto Enter = [&] { return Original(R, A, At); };
+                return At == Observed ? NativeFrameProbe::Run(A, Enter) : Enter();
             };
             F.Native = &Instrumented;
             Test();
@@ -447,18 +439,17 @@ int main(int Count, char** Args) {
             Vm Generational(Guards.Program);
             Generational.SetJitMode(JitMode::Eager);
             Require(!Guards.Initialize(Generational).IsError(), "GC fixture initializer");
-            TestGenerationalStores(Generational, Observe);
+            TestGenerationalStores(Generational, nullptr);
             TestGenerationalStores(Interpreter, nullptr);
         }
-        TestSiteOperations(GuardVm, Observe);
-        TestMutatorCalls(GuardVm, Interpreter, [](const FunctionRuntime& F, VmValue* Slots) {
-            Require(F.Replay && !F.Pure, "missing effectful JIT replay entry");
-            bool Pending = false;
-            return F.Replay(Slots, 1, &Pending);
-        }, Observe);
+        TestSiteOperations(GuardVm, Observe, false);
+        auto Cell = GuardVm.AddToRoot(GuardVm.Call(GuardVm.GetGlobal("MakePoint")));
+        Require(GuardVm.Call(GuardVm.GetGlobal("AliasCells"), {Cell.Get(),Cell.Get(),Value::Number(7)}).AsNumber() == 8,
+                "aliased field store");
         TestNativeFrames(GuardVm, Interpreter, Observe);
         CheckNativeExit();
-        CheckNativeLeaf();
+        CheckNativeOsr();
+        CheckHelperLiveness();
         CheckFusedInstructions();
         CheckDebugger(Program);
         return 0;

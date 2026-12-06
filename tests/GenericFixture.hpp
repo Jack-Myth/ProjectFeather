@@ -32,7 +32,7 @@ inline void RegisterGenericFixture(Feather::NativeRegistry& Registry) {
         [Key = Box.Key](NativeCallFrame& F) { return Key.In(F.Machine()).New(); });
     Box.Property("Value", V, [](Slot& S) { return S.Item; });
     Box.Method("Keys", {Box.Type("Array<K>"), {}}, [](NativeCallFrame& F) {
-        return Value::FromScript(F.Machine().CreateArray());
+        return Value::FromScript(F.CreateArrayOfParameter(0));
     });
     Box.Method("meta:index", {V, {{"key", K}}}, [Key = Box.Key](NativeCallFrame& F) {
         return Key.In(F.Machine()).Get(F.Receiver()).Item;

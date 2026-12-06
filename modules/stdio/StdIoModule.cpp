@@ -10,11 +10,11 @@ Feather::Value Create(const Feather::NativeModuleContext& Context) {
 }
 }
 
-extern "C" FEATHER_NATIVE_EXPORT const Feather::NativeModuleDescriptor* FeatherNativeModuleV2() {
+extern "C" FEATHER_NATIVE_EXPORT const Feather::NativeModuleDescriptor* FeatherNativeModuleV3() {
     static const Feather::NativeModuleDescriptor Descriptor{
         Feather::StdIoModuleGuid,
         "stdio", &Create};
     return &Descriptor;
 }
 
-extern "C" FEATHER_NATIVE_EXPORT void FeatherExportTypesV2(Feather::NativeRegistry& Registry) { Feather::ExportStdIo(Registry); }
+extern "C" FEATHER_NATIVE_EXPORT void FeatherExportTypesV3(Feather::NativeRegistry& Registry) { Feather::ExportStdIo(Registry); }

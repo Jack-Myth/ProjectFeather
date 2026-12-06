@@ -43,6 +43,12 @@ int main(int Count, char** Args) {
             Check(Rejected, Source);
         }
         auto Os = Modules.Resolve(Machine, "os", Paths).value();
+        auto Process = Modules.Resolve(Machine, "process", Paths).value();
+        auto* BadArgs = Machine.CreateArray();
+        BadArgs->AppendArray(Value::Bool(false));
+        auto BadArgument = Call(Process, "Run", {Value::String("unused"), Value::FromScript(BadArgs)});
+        Check(BadArgument.IsError() && static_cast<ErrorObject*>(BadArgument.AsObject())->GetMessage().find("string") != std::string::npos,
+              "host call did not reject the non-string process argument");
         auto Json = Modules.Resolve(Machine, "json", Paths).value();
 #ifdef _WIN32
         Check(Call(Os, "Platform").AsString() == "windows", "Windows platform identifier");

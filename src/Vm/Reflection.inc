@@ -56,9 +56,9 @@ public:
     std::map<std::string, std::function<Value()>> Properties;
 };
 
-class TypeDescriptor final : public ReflectionRecord {
+class ReflectedType final : public ReflectionRecord {
 public:
-    explicit TypeDescriptor(NativeObjectType& Type) : ReflectionRecord(Type, "descriptor:Descriptor") {}
+    explicit ReflectedType(NativeObjectType& Type) : ReflectionRecord(Type, "descriptor:Descriptor") {}
     std::string Name, Kind;
     std::shared_ptr<const Module> Owner;
     std::uint32_t Index = 0;
@@ -88,20 +88,22 @@ private:
     std::map<std::tuple<const Module*, bool, std::uint32_t>, Value> ScriptTypes;
     std::map<NativeClassBase*, Value> NativeTypes;
 
-    static TypeDescriptor& Descriptor(const Value& V) {
-        return *static_cast<TypeDescriptor*>(V.AsNativeObject().get());
+    static ReflectedType& Descriptor(const Value& V) {
+        return *static_cast<ReflectedType*>(V.AsNativeObject().get());
     }
 
-    Value Array(const std::vector<Value>& Values) {
+    Value Array(const std::vector<Value>& Values, std::string_view Element) {
         // Copy the container so callers can edit the array while sharing its cached records.
-        auto* A = Machine.CreateArray();
+        Module Types;
+        auto Id = Types.AddType(Element);
+        auto* A = Machine.CreateArray(Machine.BindType(Types, Id));
         for (const auto& V : Values) {
             A->AppendArray(V);
         }
         return Value::FromScript(A);
     }
 
-    static void AddParser(TypeDescriptor& D, std::string Name, Value Default,
+    static void AddParser(ReflectedType& D, std::string Name, Value Default,
                           bool TakesRadix, auto Parse) {
         for (bool ByRef : {false, true}) {
             unsigned Required = ByRef ? 2 : 1;
@@ -187,7 +189,7 @@ private:
         // Follow LinkedTypes / LinkedEnums to the defining module before interning the descriptor.
         for (unsigned Depth = 0; Depth < 256; ++Depth) {
             const auto& Name = Enum ? Owner->Enums[Index].Name : Owner->Classes[Index].Name;
-            const auto& Links = Enum ? Owner->LinkedEnums : Owner->LinkedTypes;
+            const auto& Links = Owner->GetTypeLinks(Enum);
             auto Link = Links.find(Name);
             if (Link == Links.end()) {
                 if (!(Enum ? Owner->Enums[Index].ImportAlias : Owner->Classes[Index].ImportAlias).empty()) {
@@ -243,7 +245,7 @@ private:
     Value From(const Value& V) {
         if (V.GetType() == ValueType::Object && V.GetObjectType() == ObjectType::Host) {
             auto* N = V.AsNativeObject().get();
-            if (dynamic_cast<TypeDescriptor*>(N)) {
+            if (dynamic_cast<ReflectedType*>(N)) {
                 return V;
             }
             if (auto* C = dynamic_cast<ScriptClassValue*>(N)) {
@@ -298,7 +300,7 @@ private:
         return Value::Error("unknown value type");
     }
 
-    bool Assignable(TypeDescriptor& Source, TypeDescriptor& Target) {
+    bool Assignable(ReflectedType& Source, ReflectedType& Target) {
         if (&Source == &Target) {
             return true;
         }
@@ -316,7 +318,7 @@ private:
         return false;
     }
 
-    bool Matches(const Value& V, TypeDescriptor& T) {
+    bool Matches(const Value& V, ReflectedType& T) {
         if (V.GetType() == ValueType::Null) {
             return &T == &Descriptor(Builtin("null"));
         }
@@ -328,7 +330,7 @@ private:
 
     Value Make(const std::string& Name, const std::string& Kind, std::shared_ptr<const Module> Owner,
                unsigned Index, NativeClassBase* Native) {
-        auto D = std::make_shared<TypeDescriptor>(*GetNativeObjectType());
+        auto D = std::make_shared<ReflectedType>(*GetNativeObjectType());
         auto& T = *D;
         T.Name = Name;
         T.Kind = Kind;
@@ -371,7 +373,7 @@ private:
                     }
                 }
             }
-            return Array(List);
+            return Array(List, "descriptor:Descriptor");
         });
         T.Method("CreateInstance", 0, [this, &T](ReflectionArgs) {
             if (T.Kind != "class") {
@@ -385,7 +387,8 @@ private:
                 for (auto& [_, Info] : Metadata(T, Category)) {
                     List.push_back(Info);
                 }
-                return Array(List);
+                return Array(List, Category == "Fields" ? "reflection:Field" :
+                                   Category == "EnumEntries" ? "reflection:EnumEntry" : "reflection:Method");
             });
         }
         for (std::string Item : {"Field", "Method"}) {
@@ -419,7 +422,7 @@ private:
         return Value::FromObject(D);
     }
 
-    Value Field(TypeDescriptor& T, const std::string& Name, const std::string& Type,
+    Value Field(ReflectedType& T, const std::string& Name, const std::string& Type,
                 const NativeValueType* Native) {
         auto F = std::make_shared<ReflectionRecord>(*GetNativeObjectType(), "reflection:Field");
         F->Members = {{"Name", Value::String(Name)}, {"TypeName", Value::String(Type)}};
@@ -438,7 +441,7 @@ private:
                     return Value::Error("invalid field receiver");
                 }
                 auto Key = Value::String(Name);
-                if (Write && !(Native ? Native->Accepts(A[1], Machine) : T.Owner->Accepts(Type, A[1]))) {
+                if (Write && Native && !Native->Accepts(A[1], Machine)) {
                     return Value::Error("expected " + Type);
                 }
                 if (Native) {
@@ -452,7 +455,7 @@ private:
         return Value::FromObject(F);
     }
 
-    Value MethodInfo(TypeDescriptor& T, const std::string& Name, bool Static, std::vector<std::string> Params,
+    Value MethodInfo(ReflectedType& T, const std::string& Name, bool Static, std::vector<std::string> Params,
                      const std::string& Result, unsigned Index) {
         auto M = std::make_shared<ReflectionRecord>(*GetNativeObjectType(), "reflection:Method");
         M->Members = {{"Name", Value::String(Name)},
@@ -464,7 +467,7 @@ private:
             for (const auto& P : Params) {
                 Names.push_back(Value::String(P));
             }
-            return Array(Names);
+            return Array(Names, "string");
         };
         M->Method("Invoke", 2, [this, &T, Name, Index, Static](ReflectionArgs A) {
             if (!A[1].IsScriptObject() || !A[1].AsScriptObject()->IsArray()) {
@@ -488,23 +491,17 @@ private:
                 (Args.size() < F.ParameterCount && !F.Defaults[Args.size()])) {
                 return Value::Error("wrong reflected method argument count");
             }
-            for (std::size_t I = 0; I < Args.size(); ++I) {
-                const auto& Expected = I < F.ParameterTypes.size() ? F.ParameterTypes[I] : F.RestType;
-                if (!T.Owner->Accepts(Expected, Args[I])) {
-                    return Value::Error("expected " + Expected);
-                }
-            }
             return Machine.Call(Machine.GetFunctionConstant(*T.Owner, Index), std::move(Args));
         });
         return Value::FromObject(M);
     }
 
-    const TypeDescriptor::Entries& Metadata(TypeDescriptor& T, const std::string& Category) {
+    const ReflectedType::Entries& Metadata(ReflectedType& T, const std::string& Category) {
         // Materialize each category on first access. Named and bulk lookups share the same records.
         if (auto It = T.Metadata.find(Category); It != T.Metadata.end()) {
             return It->second;
         }
-        TypeDescriptor::Entries Entries;
+        ReflectedType::Entries Entries;
         if (Category == "EnumEntries") {
             if (T.Kind == "enum") {
                 for (const auto& E : T.Owner->Enums[T.Index].Entries) {

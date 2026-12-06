@@ -6,13 +6,10 @@ namespace Feather::Codegen { struct SiteView; }
 // Fixed-width C ABI. The loader owns the mapped image for every live binding.
 using FeatherAotEntry = uint32_t (*)(const FeatherRuntimeAbi*, const Feather::Codegen::SiteView*, void* Registers,
                                     const bool* CollectFlag, FeatherNativeActivation* Activation, const void* Constants, uint32_t Pc);
-using FeatherAotReplay = uint64_t (*)(const FeatherRuntimeAbi*, const Feather::Codegen::SiteView*, void* Arguments,
-                                      const bool* CollectionPending, uint32_t DepthBudget);
 struct FeatherAotFunction {
     uint32_t Constant;
     uint32_t Instructions;
     FeatherAotEntry Entry;
-    FeatherAotReplay Replay;
 };
 struct FeatherAotModule {
     const char* Path;
@@ -28,7 +25,7 @@ struct FeatherAotHeader {
 };
 namespace Feather::Aot {
 inline constexpr uint32_t Magic = 0x31434e46;
-inline constexpr uint32_t FormatVersion = 8;
+inline constexpr uint32_t FormatVersion = 10;
 inline constexpr uint32_t WindowsX64 = 1;
 inline constexpr uint32_t LinuxX64 = 2;
 inline constexpr uint32_t CurrentTarget() {

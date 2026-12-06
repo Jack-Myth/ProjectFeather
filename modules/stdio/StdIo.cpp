@@ -480,7 +480,7 @@ void ExportStdIo(NativeRegistry& Registry) {
     });
     IOType.StaticMethod("Stat", {Info.Key.Id, {Path}}, [Key = Info.Key](NativeCallFrame& F) { return Stat(F, Key); });
     IOType.StaticMethod("ListDir", {IOType.Type("Array<string>"), {Path}}, [](NativeCallFrame& Frame) {
-        auto* Names = Frame.Machine().CreateArray();
+        auto* Names = Frame.Machine().CreateArray(Frame.Machine().PrimitiveDescriptor(ValueType::String));
         for (const auto& Entry : fs::directory_iterator(FilePath(Frame.Argument(0).AsString())))
             Names->AppendArray(Value::String(PathText(Entry.path().filename())));
         return Value::FromScript(Names);

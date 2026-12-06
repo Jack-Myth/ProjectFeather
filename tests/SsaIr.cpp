@@ -1,0 +1,363 @@
+#include "../src/Codegen/Ir.h"
+#include <Feather/Compiler.h>
+#include <algorithm>
+#include <fstream>
+#include <iostream>
+
+using namespace Feather;
+using namespace Feather::Codegen;
+namespace {
+using K = IrOp;
+void Check(bool Ok, const char* Why) {
+    if (!Ok) throw std::runtime_error(Why);
+}
+unsigned Count(const FunctionIR& IR, K Op) {
+    return static_cast<unsigned>(std::ranges::count(IR.Nodes, Op, &IrNode::Op));
+}
+struct Counts {
+    size_t Nodes;
+    unsigned Guards, Loads, Boxes, Floats;
+    explicit Counts(const FunctionIR& IR)
+        : Nodes(IR.Nodes.size()), Guards(Count(IR, K::GuardNonNull)),
+          Loads(Count(IR, K::LoadSlot) + Count(IR, K::LoadDynField)), Boxes(Count(IR, K::Box) + Count(IR, K::Unbox)),
+          Floats(Count(IR, K::F64Bin) + Count(IR, K::F64Neg)) {}
+};
+IrProfile MonomorphicSites(const Module& M) {
+    IrProfile P;
+    for (unsigned F = 0; F < M.Constants.size(); ++F) {
+        auto Body = M.Constants[F].Function;
+        if (!Body) continue;
+        for (unsigned Pc = 0; Pc < Body->Code.size(); ++Pc) {
+            auto I = Body->Code[Pc];
+            if (I.Code == Op::GetField || I.Code == Op::SetField) P[{F, Pc}] = {IrSite::Kind::Field, I.BC.C};
+            if (I.Code != Op::CallMethod && I.Code != Op::CallVirtual) continue;
+            std::string Name;
+            if (I.Code == Op::CallVirtual)
+                Name = M.MethodRefs[I.BC.B].Name;
+            else
+                for (unsigned J = Pc; J-- > 0;) {
+                    auto R = Body->Code[J];
+                    if (R.Code == Op::ResolveMethod && R.A == I.BC.B) {
+                        Name = M.Constants[R.BC.C].Text;
+                        break;
+                    }
+                }
+            // A mock snapshot for a possible method dispatch. The guard must still
+            // compare the actual callable and validate the receiver convention.
+            for (auto& Class : M.Classes)
+                if (auto T = Class.Methods.find(Name); T != Class.Methods.end()) {
+                    P[{F, Pc}] = {IrSite::Kind::Callable, T->second, T->second};
+                    break;
+                }
+        }
+    }
+    return P;
+}
+const FrameSlot& Slot(const FrameState& S, unsigned R) {
+    auto I = std::ranges::find(S.Slots, R, &FrameSlot::Register);
+    Check(I != S.Slots.end(), "missing live frame slot");
+    return *I;
+}
+bool Inlined(const FunctionIR& IR, std::string_view Target) {
+    for (auto& N : IR.Nodes)
+        if (N.Op == K::InlineEnter && IR.Owner->Constants[N.Target].Function->DebugName == Target) return true;
+    return false;
+}
+void Structure(const FunctionIR& IR, const Counts& Before, const IrOptimizationStats& Stats, bool Profiled) {
+    const auto& F = *IR.Owner->Constants[IR.Function].Function;
+    auto& Name = F.DebugName;
+    if (Name == "BumpDictionary" || Name == "AcrossDictionaryCall") {
+        if (Count(IR, K::LookupStringSlot) != (Name == "BumpDictionary" ? 1 : 2))
+            throw std::runtime_error("dictionary probe reuse or call invalidation\n" + FormatIr(IR));
+        Check(Count(IR, K::LoadDictionaryValue) == 2 && Count(IR, K::StoreDictionaryValue) == 1,
+              "dictionary read/write lowering");
+    }
+    if (Name == "StringDict") {
+        bool Shared = false;
+        for (const auto& Store : IR.Nodes) {
+            if (Store.Op != K::StoreDictionaryValue) continue;
+            Shared |= std::ranges::any_of(IR.Nodes, [&](const IrNode& Load) {
+                return Load.Op == K::LoadDictionaryValue && Load.Inputs[0] == Store.Inputs[0];
+            });
+        }
+        Check(Shared, "hot dictionary read and write did not share a probe");
+    }
+    if (Name == "Nbody") {
+        Check(Inlined(IR, "Sqrt"), "Newton loop was not inlined");
+        Check(Stats.LoadsHoisted > 0 && Stats.GuardsHoisted > 0, "missing loop-invariant loads or non-null proof");
+        Check(Count(IR, K::F64Bin) > 30 && Count(IR, K::Box) + Count(IR, K::Unbox) < Before.Boxes,
+              "boxed numeric loop");
+    }
+    if (Name == "ParticleMethods" && Profiled)
+        Check(Inlined(IR, "Particle.Advance") && Count(IR, K::GuardCallable) > 0, "unguarded or missing method inline");
+    if (Name == "Particles") Check(Inlined(IR, "Advance"), "missing direct particle update inline");
+    if (Name == "Particle.Advance" || (Name == "Advance" && Profiled)) {
+        Check(Counts(IR).Loads <= Before.Loads / 2 && Counts(IR).Boxes < Before.Boxes,
+              "field forwarding or box folding regressed");
+    }
+    if (!Profiled && (Name == "AliasCells" || Name == "AcrossIndex"))
+        Check(
+            Count(IR, K::LoadDynField) == 2 &&
+                std::ranges::any_of(IR.Nodes, [](auto& N) { return N.Op == K::LoadDynField && (N.Effects & MayCall); }),
+            "unguarded access lost helper effects");
+    if (Profiled && (Name == "AliasCells" || Name == "AcrossIndex" || Name == "AcrossCall")) {
+        const auto Clobber = Name == "AliasCells" ? Op::SetField : Name == "AcrossIndex" ? Op::SetIndex : Op::CallDirect;
+        auto Load = std::ranges::find_if(IR.Nodes, [&](auto& N) {
+            return N.Op == K::LoadDynField && N.Function == IR.Function && N.Pc > 0 &&
+                   std::ranges::any_of(std::span(F.Code).first(N.Pc), [&](auto I) { return I.Code == Clobber; });
+        });
+        Check(Load != IR.Nodes.end(), "read reused across aliasing write or call");
+    }
+    if (Name == "ForwardCell" && Profiled) Check(Count(IR, K::LoadDynField) == 0, "store-to-load forwarding");
+    if (Name == "CommitThenDivide") {
+        bool Found = false;
+        for (auto& B : IR.Blocks) {
+            bool Stored = false;
+            for (auto V : B.Code) {
+                auto& N = IR.Nodes[V];
+                Stored |= N.Op == K::StoreDynField;
+                if (N.Op != K::F64Bin || N.Key != unsigned(Op::Div)) continue;
+                auto& S = IR.States.at(N.State);
+                auto& I = F.Code.at(S.Pc);
+                Check(Stored && S.Function == IR.Function && N.Pc == S.Pc && I.Code == Op::Div &&
+                          S.Stage == Phase::BeforeOp,
+                      "lost committed prefix or fault PC");
+                auto Numerator = Slot(S, I.BC.B).Value;
+                Check(Numerator == N.Inputs.front() && IR.Nodes[Numerator].Op == K::F64Bin &&
+                          IR.Nodes[Numerator].Key == unsigned(Op::Add),
+                      "incorrect deopt numerator");
+                Found = true;
+            }
+        }
+        Check(Found, "missing division");
+    }
+    if (Name == "FrameThrowOuter") {
+        bool Found = false;
+        for (auto& B : IR.Blocks)
+            if (B.End.Kind == Exit::Throw) {
+                auto S = B.End.State;
+                for (auto Expected : {"FrameThrowLeaf", "FrameThrowMiddle", "FrameThrowOuter"}) {
+                    auto& State = IR.States.at(S);
+                    auto& Body = *IR.Owner->Constants[State.Function].Function;
+                    Check(Body.DebugName == Expected &&
+                              Body.Code[State.Pc].Code == (S == B.End.State ? Op::Throw : Op::CallDirect),
+                          "incorrect inlined fault location");
+                    S = State.Caller;
+                }
+                Check(S == NoId, "unexpected inlined caller");
+                Found = true;
+            }
+        Check(Found, "missing inline throw terminator");
+    }
+}
+template <class Edit> void Reject(FunctionIR IR, Edit Mutate) {
+    Mutate(IR);
+    try {
+        VerifyIr(IR);
+    } catch (const std::exception&) {
+        return;
+    }
+    throw std::runtime_error("verifier accepted damaged IR");
+}
+#if FEATHER_ENABLE_COMPILER
+void Adversarial() {
+    auto P = Compile(R"(
+        class Cell { var x:number; }
+        def fault(c:Cell,n:number):number { c.x=n; return c.x/n; }
+        def write(byref v:number) { v=7; }
+        def homes():number { var n=1; write(byref n); return n; }
+        def protectedLoop(c:Cell):number {
+            var i=0;
+            while(i<4) { try { i=i+c.x; } catch(err) { return i; } }
+            return i;
+        }
+        def bounded(a:Array<number>):number {
+            var i=0; var sum=0;
+            while(i<32) { if(i<a.Length) { sum=sum+a[i]; } i=i+1; }
+            return sum;
+        }
+        def afterCall(p, callback) { var old=p.x; callback(); return old+p.x; }
+        def compactArray():bool { var flags:Array<bool>=[]; flags.Add(true); return flags[0]; }
+        def mutableArray(a:Array<number>, i:number) {
+            var old=a[i]; a.Add(9); return old+a[i];
+        }
+        def dynamicIndex(a,i) { return a[i]; }
+        def signedZero() { var i=-0.0; while(i<3) { i=i+1; } return i; }
+        def oversized() { var i=0; while(i<9007199254740994) { i=i+1; } return i; }
+        def fp(n:number,d:number):number { return -n/d; }
+    )");
+    // The source compiler already drops adjacent checks. A valid unspecialized
+    // bytecode producer may retain them, and both inputs go through the same IR.
+    auto& Body = P.Program->Constants[P.Functions.at("fault")].EditFunction();
+    auto Guard = std::ranges::find(Body.Code, Op::CheckNonNull, &Instruction::Code);
+    Check(Guard != Body.Code.end(), "missing non-null fixture");
+    auto Copy = *Guard;
+    Body.Code.insert(Guard, Copy);
+    Body.Locations.clear();
+    Body.LocalVariables.clear();
+    auto M = P.Program->FreezeModule();
+    auto Build = [&](const char* Name) {
+        auto F = P.Functions.at(Name);
+        return BuildIr(M, F, M->Verification(*M->Constants[F].Function), MonomorphicSites(*M));
+    };
+    auto IR = Build("fault");
+    auto Div = [](auto& F) -> IrNode& {
+        return *std::ranges::find_if(F.Nodes, [](auto& N) { return N.Op == K::F64Bin && N.Key == unsigned(Op::Div); });
+    };
+    Reject(IR, [&](auto& F) {
+        auto& N = Div(F);
+        F.States.at(N.State).Slots[0].Value = static_cast<ValueId>(&N - F.Nodes.data());
+    });
+    Reject(IR, [&](auto& F) { Div(F).Effects = 0; });
+    Reject(IR, [&](auto& F) {
+        auto& N = Div(F);
+        N.Inputs[0] = F.Blocks[1].Params.front();
+    });
+    Reject(IR, [&](auto& F) { F.Blocks[0].End.Edges[0].Args.pop_back(); });
+    Reject(IR, [&](auto& F) { F.Blocks[1].Pred.clear(); });
+    Reject(IR, [&](auto& F) { std::ranges::find(F.Nodes, K::WriteBarrier, &IrNode::Op)->Previous = NoId; });
+    auto NonNull = Count(IR, K::GuardNonNull);
+    OptimizeIr(IR);
+    Check(Count(IR, K::GuardNonNull) < NonNull, "redundant non-null checks survived");
+    auto Homes = Build("homes");
+    OptimizeIr(Homes);
+    Check(Count(Homes, K::HomeLoad) > 0 &&
+              std::ranges::any_of(Homes.States,
+                                  [](auto& S) {
+                                      return !S.Byrefs.empty() &&
+                                             std::ranges::any_of(S.Slots, [](auto& X) { return X.Home; });
+                                  }),
+          "lost live byref or address-taken home");
+    auto Protected = Build("protectedLoop");
+    OptimizeIr(Protected);
+    Check(Count(Protected, K::Phi) > 0 &&
+              std::ranges::any_of(Protected.States,
+                                  [](auto& S) { return S.Stage == Phase::Unwind && S.CatchPc != NoId; }),
+          "handler or loop phi lost");
+    Reject(Protected, [](auto& F) {
+        auto I = std::ranges::find_if(F.Nodes, [](auto& N) { return !N.Roots.empty(); });
+        Check(I != F.Nodes.end(), "expected live object at loop poll");
+        I->Roots.clear();
+    });
+    auto Bounds = Build("bounded");
+    auto Checks = Count(Bounds, K::GuardBounds);
+    auto Stats = OptimizeIr(Bounds);
+    Check(Stats.IntegerCounters > 0 && Count(Bounds, K::GuardBounds) < Checks, "counted range not discharged");
+    auto Unknown = Build("afterCall");
+    OptimizeIr(Unknown);
+    Check(Count(Unknown, K::CallDynamic) > 0 && Count(Unknown, K::LoadDynField) == 2,
+          "unknown call failed to kill field facts");
+    auto Compact = Build("compactArray");
+    OptimizeIr(Compact);
+    auto LoadBool = std::ranges::find(Compact.Nodes, K::LoadArrayElem, &IrNode::Op);
+    auto AppendBool = std::ranges::find(Compact.Nodes, K::ArrayAppend, &IrNode::Op);
+    Check(LoadBool != Compact.Nodes.end() && LoadBool->Type == Repr::Bool &&
+          AppendBool != Compact.Nodes.end() && AppendBool->Elements == ArrayLayout::Bool8 &&
+          Compact.Nodes.at(AppendBool->Inputs.at(1)).Op == K::GuardAppendCapacity, "compact append and bool load");
+    auto Mutable = Build("mutableArray");
+    OptimizeIr(Mutable);
+    Check(Count(Mutable, K::LoadArrayData) == 2 && Count(Mutable, K::GuardBounds) == 2,
+          "array append failed to kill metadata");
+    Reject(Mutable, [](auto& IR) {
+        auto A = std::ranges::find(IR.Nodes, K::LoadArrayElem, &IrNode::Op);
+        auto B = std::find_if(std::next(A), IR.Nodes.end(), [](auto& N) { return N.Op == K::LoadArrayElem; });
+        B->Inputs[1] = A->Inputs[1];
+    });
+    auto Dyn = P.Functions.at("dynamicIndex");
+    auto& DynBody = *M->Constants[Dyn].Function;
+    auto At = std::ranges::find(DynBody.Code, Op::GetIndex, &Instruction::Code) - DynBody.Code.begin();
+    IrProfile ArraySite{{{Dyn, static_cast<unsigned>(At)}, {IrSite::Kind::Array, 21}}};
+    auto Array = BuildIr(M, Dyn, M->Verification(DynBody), ArraySite);
+    OptimizeIr(Array, ArraySite);
+    Check(Count(Array, K::GuardShape) == 1 && Count(Array, K::LoadArrayElem) == 1, "monomorphic array guard");
+    for (auto Name : {"signedZero", "oversized"}) {
+        auto Loop = Build(Name);
+        Check(OptimizeIr(Loop).IntegerCounters == 0, "unsafe induction conversion");
+    }
+    auto Float = Build("fp");
+    OptimizeIr(Float);
+    Check(Count(Float, K::F64Neg) == 1 && Count(Float, K::F64Bin) == 1 &&
+              std::ranges::any_of(Float.Nodes, [](auto& N) { return N.Op == K::Box && N.CanonicalNaN; }),
+          "float sign or NaN boundary");
+    Check(!FormatIr(Float).empty(), "missing IR dump");
+}
+#endif
+void BytecodeInput() {
+    Module M;
+    auto F = std::make_shared<FunctionPrototype>();
+    F->ParameterCount = F->LocalCount = 1;
+    F->MaxRegisters = 2;
+    F->ParameterTypes = {"number"};
+    F->Defaults.resize(1);
+    Builder Code;
+    Code.ABC(Op::NumNeg, 1, 0);
+    Code.ABC(Op::NumBin, 1, 1, 0, unsigned(Op::Div));
+    Code.ABC(Op::Return, 1);
+    F->Code = std::move(Code).Finish();
+    auto Id = M.AddFunction(F);
+    auto Owner = M.FreezeModule();
+    auto IR = BuildIr(Owner, Id, Owner->Verification(*Owner->Constants[Id].Function));
+    OptimizeIr(IR);
+    Check(Count(IR, K::F64Bin) == 1 && Count(IR, K::F64Neg) == 1 && Count(IR, K::GuardNumber) == 0,
+          "verified numeric bytecode lowering");
+}
+void Suite(const char* File) {
+    std::ifstream Input(File, std::ios::binary);
+    Check(Input.good(), "cannot open workload");
+#if FEATHER_ENABLE_COMPILER
+    auto Program = Compile(std::string(std::istreambuf_iterator<char>(Input), {}));
+#else
+    std::vector<uint8_t> Bytes(std::istreambuf_iterator<char>(Input), {});
+    auto Program = DeserializeProgram(Bytes);
+#endif
+    auto Owner = Program.Program->FreezeModule();
+    auto Profile = MonomorphicSites(*Owner);
+    const IrProfile Empty;
+    unsigned Functions = 0;
+    for (unsigned F = 0; F < Owner->Constants.size(); ++F) {
+        auto& Body = Owner->Constants[F].Function;
+        if (!Body) continue;
+        try {
+            for (bool Profiled : {false, true}) {
+                const auto& Sites = Profiled ? Profile : Empty;
+                auto IR = BuildIr(Owner, F, Owner->Verification(*Body), Sites);
+                Counts Before(IR);
+                auto Stats = OptimizeIr(IR, Sites);
+                VerifyIr(IR);
+                Counts After(IR);
+                Structure(IR, Before, Stats, Profiled);
+                if (Profiled && (Body->DebugName == "Nbody" || Body->DebugName.find("Advance") != std::string::npos ||
+                                 Body->DebugName == "ParticleMethods" || Body->DebugName == "Particles" ||
+                                 Body->DebugName == "ForwardCell" || Body->DebugName == "CommitThenDivide" ||
+                                 Body->DebugName == "AliasCells" || Body->DebugName == "AcrossIndex" ||
+                                 Body->DebugName == "AcrossCall" || Body->DebugName == "Loop")) {
+                    std::cout << Body->DebugName << " nodes " << Before.Nodes << "->" << After.Nodes << " nonnull "
+                              << Before.Guards << "->" << After.Guards << " field-load " << Before.Loads << "->"
+                              << After.Loads << " box/unbox " << Before.Boxes << "->" << After.Boxes << " f64 "
+                              << After.Floats << " inline " << Stats.CallsInlined << " hoist " << Stats.LoadsHoisted
+                              << " hoisted-nonnull " << Stats.GuardsHoisted << " counters " << Stats.IntegerCounters
+                              << '\n';
+                }
+            }
+        } catch (const std::exception& E) {
+            throw std::runtime_error(Body->DebugName + " " + E.what());
+        }
+        ++Functions;
+    }
+    std::cout << File << " functions=" << Functions << '\n';
+}
+} // namespace
+int main(int argc, char** argv) {
+    try {
+        BytecodeInput();
+#if FEATHER_ENABLE_COMPILER
+        Check(argc == 4, "expected three workload paths");
+        Adversarial();
+#endif
+        for (int I = 1; I < argc; ++I)
+            Suite(argv[I]);
+    } catch (const std::exception& E) {
+        std::cerr << E.what() << '\n';
+        return 1;
+    }
+}

@@ -1,0 +1,197 @@
+#include "Verifier.h"
+#include <algorithm>
+#include <set>
+#include <ranges>
+
+namespace Feather::Bytecode {
+namespace {
+[[noreturn]] void Invalid(const std::string& Reason) { throw std::invalid_argument(Reason); }
+Visibility Access(const ClassLayout& C, const std::string& Name) {
+    auto I = C.Access.find(Name);
+    return I == C.Access.end() ? Visibility::Public : I->second.Level;
+}
+// Compare the inherited declaration in the environment of the derived class.
+bool SameContract(const Module& M, const ClassLayout& C, const ClassLayout& Base, TypeId Actual, TypeId Required) {
+    const TypeExpression* Projection = nullptr;
+    for (auto Id : C.BaseContracts) {
+        const auto& E = M.Types.at(Id);
+        if (E.Kind == TypeKind::Apply && M.Types.at(E.Children.front()).Name == Base.Name) Projection = &E;
+    }
+    auto Equal = [&](auto&& Self, TypeId A, TypeId B) -> bool {
+        const auto& L = M.Types.at(A);
+        const auto& R = M.Types.at(B);
+        if (R.Kind == TypeKind::TypeParam && R.Name == Base.Name)
+            return Projection ? A == Projection->Children.at(1u + R.Parameter) : L.Kind == TypeKind::Dynamic;
+        if (!Projection && A == B) return true;
+        if (L.Kind != R.Kind || L.Name != R.Name || L.Parameter != R.Parameter || L.Children.size() != R.Children.size()) return false;
+        for (size_t I = 0; I < L.Children.size(); ++I)
+            if (!Self(Self, L.Children[I], R.Children[I])) return false;
+        return true;
+    };
+    return Equal(Equal, Actual, Required);
+}
+bool SameMethod(const Module& M, const ClassLayout& C, const ClassLayout& Base, const std::string& Name) {
+    auto It = C.MemberContracts.find(Name), Parent = Base.MemberContracts.find(Name);
+    if (It == C.MemberContracts.end() || Parent == Base.MemberContracts.end() ||
+        !SameContract(M, C, Base, It->second, Parent->second)) return false;
+    if (!C.MethodReferences.contains(Name) || !Base.MethodReferences.contains(Name)) return false;
+    const auto& L = *M.Constants.at(C.MethodReferences.at(Name)).Function;
+    const auto& R = *M.Constants.at(Base.MethodReferences.at(Name)).Function;
+    if (L.Defaults.size() != R.Defaults.size() || L.RestType != R.RestType) return false;
+    for (size_t I = 0; I < L.Defaults.size(); ++I) {
+        if (L.Defaults[I].has_value() != R.Defaults[I].has_value() ||
+            (L.Defaults[I] && !L.Defaults[I]->Equals(*R.Defaults[I]))) return false;
+    }
+    return true;
+}
+}
+
+BoundLayouts BindLayouts(const Module& M) {
+    BoundLayouts Result;
+    Result.Classes.resize(M.Classes.size());
+    std::map<std::string_view, unsigned> Names;
+    for (unsigned I = 0; I < M.Classes.size(); ++I) Names.emplace(M.Classes[I].Name, I);
+    std::vector<std::vector<unsigned>> Children(M.Classes.size());
+    std::vector<unsigned> Order;
+    for (unsigned I = 0; I < M.Classes.size(); ++I) {
+        const auto& C = M.Classes[I];
+        if (C.DirectParent.empty()) Order.push_back(I);
+        else {
+            auto P = Names.find(C.DirectParent);
+            if (P == Names.end() || C.Interface || M.Classes[P->second].Interface ||
+                C.NativeModule != M.Classes[P->second].NativeModule) Invalid("invalid direct parent of " + C.Name);
+            Children[P->second].push_back(I);
+        }
+    }
+    size_t TotalSlots = 0;
+    for (size_t Next = 0; Next < Order.size(); ++Next) {
+        auto I = Order[Next];
+        Order.insert(Order.end(), Children[I].begin(), Children[I].end());
+        const auto& C = M.Classes[I];
+        auto& Layout = Result.Classes[I];
+        const ClassLayout* Parent = nullptr;
+        if (!C.DirectParent.empty()) {
+            auto P = Names.at(C.DirectParent);
+            Parent = &M.Classes[P];
+            TotalSlots += Result.Classes[P].Targets.size() + Result.Classes[P].FieldSlots.size();
+            if (TotalSlots > (2u << 20)) Invalid("inherited layout size limit exceeded");
+            Layout.FieldSlots = Result.Classes[P].FieldSlots;
+            Layout.MethodSlots = Result.Classes[P].MethodSlots;
+            Layout.Targets = Result.Classes[P].Targets;
+        }
+        if (C.InheritedFields != (Parent ? Parent->Fields.size() : 0) || C.InheritedFields > C.Fields.size())
+            Invalid("invalid field prefix for " + C.Name);
+        for (unsigned F = 0; F < C.InheritedFields; ++F) {
+            const auto& Field = C.Fields[F];
+            if (Field.Contract.has_value() != Parent->Fields[F].Contract.has_value() ||
+                Field.Name != Parent->Fields[F].Name || Field.Type != Parent->Fields[F].Type ||
+                (Field.Contract && !SameContract(M, C, *Parent, *Field.Contract, *Parent->Fields[F].Contract))) Invalid("invalid inherited field " + C.Name + "." + Field.Name);
+        }
+        TotalSlots += C.Fields.size() - C.InheritedFields;
+        if (TotalSlots > (2u << 20)) Invalid("class layout size limit exceeded");
+        for (unsigned F = C.InheritedFields; F < C.Fields.size(); ++F)
+            Layout.FieldSlots.emplace(C.Fields[F].Name, F);
+        for (auto Id : C.BaseContracts) {
+            const auto& E = M.Types[Id];
+            auto& Super = E.Kind == TypeKind::Apply ? M.Types[E.Children.front()].Name : E.Name;
+            if (std::ranges::find(C.Supertypes, Super) == C.Supertypes.end())
+                Invalid("invalid type projection for " + C.Name);
+        }
+        for (const auto& Base : C.Supertypes) {
+            auto It = Names.find(Base);
+            if (It != Names.end() && !M.Classes[It->second].Interface && !C.NativeModule &&
+                (!Parent || (Base != Parent->Name && std::ranges::find(Parent->Supertypes, Base) == Parent->Supertypes.end())))
+                Invalid("invalid class ancestry for " + C.Name);
+        }
+        std::set<std::string_view> Declared;
+        for (const auto& D : C.DeclaredMethods) {
+            if (!Declared.insert(D.Name).second) Invalid("duplicate method declaration " + D.Name);
+            if ((D.Name == "#ctor" && C.Constructor) || C.StaticMethods.contains(D.Name) ||
+                (C.MethodReferences.contains(D.Name) && Access(C, D.Name) == Visibility::Private) || C.NativeModule) {
+                if (D.Override || Layout.MethodSlots.contains(D.Name)) Invalid("invalid direct method override " + D.Name);
+                continue;
+            }
+            if (!C.MethodReferences.contains(D.Name) || (!C.Interface && !C.Methods.contains(D.Name)))
+                Invalid("invalid virtual declaration " + C.Name + "." + D.Name);
+            auto [Slot, Added] = Layout.MethodSlots.emplace(D.Name, static_cast<unsigned>(Layout.Targets.size()));
+            if (D.Override == Added || (!Added && (Access(C, D.Name) > Access(*Parent, D.Name) ||
+                !SameMethod(M, C, *Parent, D.Name)))) Invalid("invalid override " + C.Name + "." + D.Name);
+            auto Target = C.Interface ? C.MethodReferences.at(D.Name) : C.Methods.at(D.Name);
+            if (!C.Interface) {
+                const auto& Body = *M.Constants.at(Target).Function;
+                const auto& Reference = *M.Constants.at(C.MethodReferences.at(D.Name)).Function;
+                if (!Body.ParameterCount || Body.ParameterCount != Reference.ParameterCount ||
+                    Body.ParameterTypes != Reference.ParameterTypes || Body.RestType != Reference.RestType ||
+                    Body.ReturnType != Reference.ReturnType)
+                    Invalid("inconsistent method target " + C.Name + "." + D.Name);
+                if (Body.DeclaredType) {
+                    if (*Body.DeclaredType >= M.Types.size()) Invalid("invalid method signature");
+                    const auto& BodyType = M.Types[*Body.DeclaredType];
+                    auto Member = C.MemberContracts.find(D.Name);
+                    if (Member == C.MemberContracts.end() || BodyType.Children.empty() ||
+                        M.Types.at(Member->second).Kind != TypeKind::FunctionSignature ||
+                        !std::ranges::equal(BodyType.Children | std::views::drop(1), M.Types.at(Member->second).Children))
+                        Invalid("inconsistent declared method signature " + C.Name + "." + D.Name);
+                }
+            }
+            if (Added && ++TotalSlots > (2u << 20)) Invalid("class layout size limit exceeded");
+            if (Added) Layout.Targets.push_back(Target);
+            else Layout.Targets[Slot->second] = Target;
+        }
+        if (!C.NativeModule) for (auto& [Name, Target] : C.MethodReferences) {
+            if (Access(C, Name) != Visibility::Private && !Layout.MethodSlots.contains(Name))
+                Invalid("missing virtual declaration " + C.Name + "." + Name);
+        }
+        if (Parent && !C.NativeModule) {
+            for (auto& [Name, Slot] : Result.Classes[Names.at(C.DirectParent)].MethodSlots) {
+                if (!Declared.contains(Name) && C.ImportAlias.empty() &&
+                    (!C.Methods.contains(Name) || C.Methods.at(Name) != Layout.Targets[Slot]))
+                    Invalid("inconsistent inherited method " + C.Name + "." + Name);
+            }
+        }
+        // Imported prototypes have forwarding functions local to this image.
+        if (!C.Interface && !C.ImportAlias.empty())
+            for (auto& [Name, Slot] : Layout.MethodSlots) {
+                if (!C.Methods.contains(Name)) Invalid("missing imported method " + Name);
+                Layout.Targets[Slot] = C.Methods.at(Name);
+            }
+    }
+    if (Order.size() != M.Classes.size()) Invalid("cyclic direct parent");
+    for (unsigned I = 0; I < M.Classes.size(); ++I) {
+        const auto& C = M.Classes[I];
+        if (C.NativeModule || C.Interface) continue;
+        auto& Layout = Result.Classes[I];
+        for (auto& Super : C.Supertypes) {
+            auto S = Names.find(Super);
+            if (S == Names.end() || !M.Classes[S->second].Interface) continue;
+            const auto& Interface = Result.Classes[S->second];
+            auto& Mapping = Layout.Interfaces[S->second];
+            TotalSlots += Interface.Targets.size();
+            if (TotalSlots > (2u << 20)) Invalid("interface layout size limit exceeded");
+            Mapping.resize(Interface.Targets.size());
+            for (const auto& [Name, Slot] : Interface.MethodSlots) {
+                if (!Layout.MethodSlots.contains(Name) || Access(C, Name) != Visibility::Public ||
+                    !SameMethod(M, C, M.Classes[S->second], Name)) Invalid("invalid interface method " + C.Name + "." + Name);
+                Mapping[Slot] = Layout.MethodSlots.at(Name);
+            }
+        }
+    }
+    for (const auto* Refs : {&M.FieldRefs, &M.MethodRefs}) {
+        if (Refs->size() > 65536) Invalid("too many member references");
+        for (const auto& R : *Refs) {
+            if (R.Owner >= M.Classes.size() || M.Classes[R.Owner].NativeModule) Invalid("invalid member reference owner");
+            if (Refs == &M.FieldRefs) {
+                const auto& Slots = Result.Classes[R.Owner].FieldSlots;
+                auto It = Slots.find(R.Name);
+                if (It == Slots.end() || M.Classes[R.Owner].Interface) Invalid("invalid field reference " + R.Name);
+                Result.FieldSlots.push_back(It->second);
+            } else {
+                const auto& Slots = Result.Classes[R.Owner].MethodSlots;
+                if (!Slots.contains(R.Name)) Invalid("invalid virtual reference " + R.Name);
+                Result.MethodSlots.push_back(Slots.at(R.Name));
+            }
+        }
+    }
+    return Result;
+}
+}

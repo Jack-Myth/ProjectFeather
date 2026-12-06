@@ -290,14 +290,14 @@ int main() {
               SecondOrigin && SecondOrigin->Line == 4 && SecondOrigin->Column == 14,
               "shared native Error origins leaked across VMs");
 
-        auto& Body = *Source.Program->Constants.at(Source.Functions.at("helper")).Function;
+        auto& Body = Source.Program->Constants.at(Source.Functions.at("helper")).EditFunction();
         Body.Locations.front().Pc += 1;
         try { Source.Program->Validate(); throw std::runtime_error("bad debug PC accepted"); }
         catch (const std::invalid_argument&) {}
 
         auto InvalidLocals = Compile("def bad(arg) { return arg; }");
-        auto& BadBody = *InvalidLocals.Program->Constants.at(
-            InvalidLocals.Functions.at("bad")).Function;
+        auto& BadBody = InvalidLocals.Program->Constants.at(
+            InvalidLocals.Functions.at("bad")).EditFunction();
         BadBody.LocalVariables.front().EndPc = 0;
         try { InvalidLocals.Program->Validate();
               throw std::runtime_error("bad debug local range accepted"); }

@@ -163,7 +163,7 @@ Value Attributes(Frame& F) {
     return Value::FromScript(A);
 }
 template <size_t K> Value Numbers(Frame& F, const std::array<float, K>& V) {
-    auto A = F.Machine().CreateArray();
+    auto A = F.Machine().CreateArray(F.Machine().PrimitiveDescriptor(ValueType::Number));
     for (auto X : V)
         A->AppendArray(N(X));
     return Value::FromScript(A);
@@ -233,13 +233,13 @@ void ExportMesh(NativeRegistry& R) {
         return ByteBufferLibrary(F.Machine()).Create(std::move(Data));
     });
     Method(C, "GetSubMeshes", {C.Type("Array<SubMesh>"), {}}, [Key = Part.Key](Mesh& P, Frame& F) {
-        auto A = F.Machine().CreateArray();
+        auto A = F.Machine().CreateArray(F.Machine().NativeDescriptor(Key.Id));
         for (auto& S : P.Parts)
             A->AppendArray(Key.In(F.Machine()).New(S));
         return Value::FromScript(A);
     });
     Method(C, "GetMaterials", {C.Type("Array<MaterialInfo>"), {}}, [Key = Info.Key](Mesh& P, Frame& F) {
-        auto A = F.Machine().CreateArray();
+        auto A = F.Machine().CreateArray(F.Machine().NativeDescriptor(Key.Id));
         for (auto& M : P.Materials) {
             auto Color = Numbers(F, M.Color);
             auto Item = Key.In(F.Machine()).New(MaterialInfo{M, Color});

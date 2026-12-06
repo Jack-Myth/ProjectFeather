@@ -253,7 +253,7 @@ constexpr NativeModuleGuid AudioGuid{{0x47, 0xf1, 0x5c, 0xe1, 0xa3, 0x72, 0x45, 
                                      0xa1, 0xe7, 0xd8, 0x68, 0xd4, 0xfb, 0x93, 0x24}};
 }
 
-extern "C" FEATHER_NATIVE_EXPORT void FeatherExportTypesV2(Feather::NativeRegistry& Module) {
+extern "C" FEATHER_NATIVE_EXPORT void FeatherExportTypesV3(Feather::NativeRegistry& Module) {
     using Type = Feather::NativeValueType;
     auto Sounds = Module.Class<Sound>("Sound");
     auto Key = Sounds.Key;
@@ -290,7 +290,7 @@ extern "C" FEATHER_NATIVE_EXPORT void FeatherExportTypesV2(Feather::NativeRegist
     });
 }
 
-extern "C" FEATHER_NATIVE_EXPORT const Feather::NativeModuleDescriptor* FeatherNativeModuleV2() {
+extern "C" FEATHER_NATIVE_EXPORT const Feather::NativeModuleDescriptor* FeatherNativeModuleV3() {
     static const Feather::NativeModuleDescriptor Descriptor{AudioGuid, "audio", nullptr};
     return &Descriptor;
 }

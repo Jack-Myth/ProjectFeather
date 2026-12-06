@@ -41,6 +41,16 @@ try {
         if ($Runtime) { Copy-Item $Runtime $Run }
         Invoke-Checked $IsolatedCompiler @('a.fe', '-o', 'isolated.fbc', '--symbols', 'isolated.fbs')
         Invoke-Checked $IsolatedCompiler @('--aot', 'isolated.fbc', '-o', 'isolated.fnc')
+        # Keep 160 values live across allocation to exercise large SSA frames in a freestanding FNC.
+        $Params = (0..159 | ForEach-Object { "p$_" }) -join ','
+        $Values = (0..159 | ForEach-Object { '"v' + $_ + '"' }) -join ','
+        @"
+import io from "stdio";
+def Wide($Params) { var o = object(); o.value = [$Params]; return o.value[159]; }
+def main() { io.Console.PrintLine(Wide($Values)); }
+"@ | Set-Content wide.fe -Encoding ascii
+        Invoke-Checked $Compiler @('--aot', 'wide.fe', '-o', 'wide.fnc')
+        Invoke-Checked $Vm @('--jit=off', 'wide.fnc') 'v159'
         'import a from "./a"; export def Four(n) { return a.Twice(a.Twice(n)); }' | Set-Content b.fe -Encoding ascii
         'import stdio; import a from "./a"; import b from "./b"; def main() { stdio.Console.PrintLine(a.Twice(3) + b.Four(9)); }' | Set-Content entry.fe -Encoding ascii
         Invoke-Checked $Feather @('run', '--jit=off', 'entry.fe') '42'
@@ -69,7 +79,7 @@ try {
         foreach ($Bad in @('invalid.fnc','mismatch.fnc')) {
             $Failed = Invoke-Process $Vm @($Bad)
             if ($Failed.ExitCode -ne 1) { throw "$Bad returned $($Failed.ExitCode)" }
-            if ($Bad -eq 'mismatch.fnc' -and $Failed.StdErr -notmatch 'incompatible') {
+            if ($Bad -eq 'mismatch.fnc' -and $Failed.StdErr -notmatch 'incompatible .fnc format, target or runtime ABI') {
                 throw 'missing ABI mismatch diagnostic'
             }
         }

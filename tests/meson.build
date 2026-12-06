@@ -13,6 +13,11 @@ if get_option('debugger')
   test('debug-socket-transport', SocketTests)
 endif
 
+SsaTests = executable('ssa-ir-tests', 'SsaIr.cpp', dependencies : FeatherDependency)
+SsaInputs = CompilerEnabled ? files('../benchmarks/mixed/workloads.fe',
+  '../benchmarks/extended/workloads.fe', 'fixtures/aot.fe') : []
+test('ssa-ir', SsaTests, args : SsaInputs, timeout : 120)
+
 if not CompilerEnabled
   subdir_done()
 endif
@@ -47,6 +52,8 @@ test('compiler-rejects-input-as-output', FeatherCompilerCli,
 
 ArtifactTests = executable('artifact-tests', 'Artifact.cpp', dependencies : FeatherDependency)
 test('artifact', ArtifactTests)
+TypedTests = executable('typed-bytecode-tests', 'TypedBytecode.cpp', dependencies : FeatherDependency)
+test('typed-bytecode', TypedTests)
 
 ImportTests = executable('import-tests', 'Import.cpp', dependencies : FeatherDependency)
 test('import', ImportTests)
@@ -232,7 +239,8 @@ ExceptionBytecode = custom_target('exception-bytecode', input : ExceptionSource,
 test('exception-bytecode', FeatherVmCli, args : [ExceptionBytecode])
 
 if JitEnabled
-  JitTests = executable('jit-tests', 'Jit.cpp', dependencies : FeatherDependency)
+  JitTests = executable('jit-tests', 'Jit.cpp', 'JitRegisters.cpp', dependencies : FeatherDependency,
+    include_directories : JitIncludes, link_with : JitLibraries, cpp_args : JitArguments)
   test('jit-equivalence', JitTests, args : files('fixtures/aot.fe'))
   foreach Mode : ['off', 'auto', 'eager']
     test('jit-source-' + Mode, FeatherCli, args : ['run', '--jit=' + Mode, ExceptionSource])

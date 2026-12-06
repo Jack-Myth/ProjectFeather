@@ -142,14 +142,14 @@ int main() {
             Check(vm.Run(empty).AsObject() == vm.Run(empty).AsObject(), "empty capture allocated a closure");
         }
         auto malformed = Compile("def f(x){ return @[x]{ return x; }; }");
-        auto& maker = *malformed.Program->Constants[malformed.Functions.at("f")].Function;
+        auto& maker = malformed.Program->Constants[malformed.Functions.at("f")].EditFunction();
         for (auto& instruction : maker.Code) {
             if (instruction.Code != Op::MakeClosure) continue;
             auto base = instruction.BC.C;
             instruction.BC.C = static_cast<uint16_t>(maker.MaxRegisters);
             Reject([&]{ malformed.Program->Validate(); });
             instruction.BC.C = base;
-            auto& body = *malformed.Program->Constants[instruction.BC.B].Function;
+            auto& body = malformed.Program->Constants[instruction.BC.B].EditFunction();
             body.CaptureCount = UINT32_MAX;
             Reject([&]{ malformed.Program->Validate(); });
             break;

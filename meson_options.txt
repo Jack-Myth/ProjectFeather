@@ -16,7 +16,7 @@ option('ffi', type : 'feature', value : 'auto',
   description : 'Enable foreign function declarations and buffer pointer interop on Windows x64')
 
 option('type_contracts', type : 'feature', value : 'auto',
-  description : 'Check script call contracts in the VM (auto enables checks in debug builds)')
+  description : 'Check script return contracts in the VM (auto enables checks in debug builds)')
 option('jit', type : 'feature', value : 'disabled', description : 'Enable the AsmJit native JIT backend')
 option('aot', type : 'feature', value : 'disabled', description : 'Enable the .fnc loader and, with compiler enabled, LLVM backend')
 option('llvm_prefix', type : 'string', value : '', description : 'Install prefix of LLVM used by the AOT backend')

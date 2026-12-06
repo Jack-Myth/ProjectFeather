@@ -8,10 +8,7 @@ inline uint32_t IntegerBits(double Value) {
     double Reduced = std::fmod(std::trunc(Value), 4294967296.0);
     return static_cast<uint32_t>(Reduced < 0 ? Reduced + 4294967296.0 : Reduced);
 }
-inline uint64_t NumericBinary(uint64_t Left, uint64_t Right, uint32_t Opcode) {
-    VmValue A{Left}, B{Right};
-    if (!A.IsNumeric() || !B.IsNumeric()) return UINT64_MAX;
-    double X = A.NumericValue(), Y = B.NumericValue();
+inline uint64_t IntegerOrModulo(double X, double Y, Op Opcode) {
     if (static_cast<Op>(Opcode) == Op::Mod) {
         double Result = Y == 0 || !std::isfinite(X) ? std::numeric_limits<double>::quiet_NaN() : std::fmod(X, Y);
         return VmValue::FromNumber(Result).Bits;
@@ -26,5 +23,10 @@ inline uint64_t NumericBinary(uint64_t Left, uint64_t Right, uint32_t Opcode) {
     default: return UINT64_MAX;
     }
     return VmValue::FromNumber(std::bit_cast<int32_t>(Bits)).Bits;
+}
+inline uint64_t NumericBinary(uint64_t Left, uint64_t Right, uint32_t Opcode) {
+    VmValue A{Left}, B{Right};
+    if (!A.IsNumeric() || !B.IsNumeric()) return UINT64_MAX;
+    return IntegerOrModulo(A.NumericValue(), B.NumericValue(), static_cast<Op>(Opcode));
 }
 } // namespace Feather

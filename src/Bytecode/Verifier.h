@@ -1,0 +1,43 @@
+#pragma once
+#include <Feather/Runtime.h>
+
+namespace Feather::Bytecode {
+enum class Kind { Uninit, Null, Bool, Byte, Number, String, Class, NonNullClass, Contract, Ref, ImportHead, ImportSelf, Dynamic };
+struct Fact {
+    Kind Tag = Kind::Uninit;
+    unsigned Id = 0;
+    unsigned Application = UINT32_MAX;
+    bool operator==(const Fact&) const = default;
+};
+// Keys start runs of equal facts. The implicit initial run is Uninit.
+using RegisterState = std::map<unsigned, Fact>;
+struct VerifiedBlock {
+    unsigned Begin, End;
+    std::vector<unsigned> Successors;
+    std::optional<unsigned> Handler;
+    std::vector<unsigned> ThrowSites; // Pre-commit edges to this handler.
+    std::optional<RegisterState> Entry; // Absent for unreachable blocks.
+};
+struct CallWindow { unsigned Pc, Base, End; };
+struct VerifiedFunction {
+    std::vector<VerifiedBlock> Blocks;
+    std::vector<CallWindow> Calls;
+    std::set<unsigned> AddressTaken;
+    bool HasTypedInstructions = false;
+};
+FEATHER_API VerifiedFunction VerifyFunction(const Module& Owner, const FunctionPrototype& Body);
+// Specialization uses the converged entry facts. It does not change instruction addresses.
+// Reconstruct the pre-instruction state from a reachable block on the frozen image.
+FEATHER_API RegisterState StateAt(const Module& Owner, const FunctionPrototype& Body, unsigned Pc);
+Fact RegisterAt(const Module& Owner, const FunctionPrototype& Body, unsigned Pc, unsigned Reg);
+// Replay one converged block once, including the facts on its outgoing edge.
+std::vector<RegisterState> BlockStates(const Module&, const FunctionPrototype&, const VerifiedBlock&);
+void RemoveInstructions(FunctionPrototype& Body, const std::vector<bool>& Removed);
+void SpecializeNumeric(const Module& Owner, FunctionPrototype& Body);
+
+struct BoundLayouts {
+    std::vector<BoundClassLayout> Classes;
+    std::vector<unsigned> FieldSlots, MethodSlots;
+};
+BoundLayouts BindLayouts(const Module& Owner);
+}

@@ -1,4 +1,7 @@
 #include <Feather/Compiler.h>
+#include <Feather/Import.h>
+#include <algorithm>
+#include <array>
 #include <iostream>
 #include <stdexcept>
 
@@ -6,6 +9,8 @@ using namespace Feather;
 
 static void CheckClassStores() {
     auto Program = Compile(R"(
+        import vm;
+        import type;
         class Numeric { var x: number = 0; var y: number = 0; }
         class Flag { var x: bool = false; }
         class Text { var x: string = ""; }
@@ -18,8 +23,13 @@ static void CheckClassStores() {
         def Store(obj, value) { obj.x = value; return obj.x; }
         def Chain(obj, value) { var a: dynamic = null; a = obj.x = value; return a; }
         def Indexed(obj, key, value) { obj[key] = value; }
+        def Raw(obj, key, value) { return vm.RawSet(obj, key, value); }
+        def Reflected(obj, key: string, value) { return type.From(Numeric).GetField(key).Set(obj, value); }
     )");
     Vm Machine(Program.Program);
+    RegisterModuleImport(Machine, [&](auto, auto Name) {
+        return Name == "type" ? Machine.GetTypeModule() : Machine.GetVmModule();
+    });
     if (Program.Initialize(Machine).IsError()) throw std::runtime_error("class store initialization failed");
     const auto X = Value::String("x");
     const auto Num = Machine.GetGlobal("num");
@@ -67,6 +77,24 @@ static void CheckClassStores() {
         Reject(Link, Box, "expected Numeric");
         Reject(Machine.GetGlobal("empty"), Value::Number(1), "undeclared class field");
     }
+    auto* Box = Machine.GetGlobal("box").AsScriptObject();
+    auto Raised = Value::Error("host failure");
+    if (!Box->SetRaw(X, Raised).Equals(Raised) || !Box->GetRaw(X)->Equals(OrdinaryError))
+        throw std::runtime_error("host stored a raised error in a dynamic class field");
+    auto Missing = Value::String("missing");
+    for (auto Path : {"SetRaw", "Indexed", "Raw", "Reflected"}) {
+        auto Write = [&](const Value& Key, const Value& Input) {
+            if (std::string_view(Path) == "SetRaw") return Num.AsScriptObject()->SetRaw(Key, Input);
+            return Machine.Run(Program.Functions.at(Path), {Num, Key, Input});
+        };
+        if (Write(X, Value::Number(17)).IsError()) throw std::runtime_error(Path);
+        for (auto Bad : {Value::Byte(17), Value{}, Value::String("bad")}) {
+            if (!Write(X, Bad).IsError() || Num.AsScriptObject()->GetRaw(X)->AsNumber() != 17)
+                throw std::runtime_error(Path);
+        }
+        if (!Write(Missing, Value::Number(1)).IsError() || Num.AsScriptObject()->GetRaw(Missing))
+            throw std::runtime_error(Path);
+    }
     auto Indexed = Program.Functions.at("Indexed");
     auto Y = Value::String("y");
     if (Machine.Run(Indexed, {Num, X, Value::Number(3)}).IsError() ||
@@ -75,6 +103,86 @@ static void CheckClassStores() {
         !Machine.Run(Indexed, {Num, Value::Number(0), Value::Number(5)}).IsError() ||
         Num.AsScriptObject()->GetRaw(X)->AsNumber() != 3 || Num.AsScriptObject()->GetRaw(Y)->AsNumber() != 4)
         throw std::runtime_error("computed class key reused a different field's slot");
+}
+
+static void CheckFieldImages() {
+    auto Program = Compile("class Packet { var payload: number = 11; } def make() { return Packet(); }");
+    Vm Receiver(Program.Program);
+    auto& Field = Program.Program->Classes.front().Fields.front();
+    auto Make = Program.Functions.at("make");
+    auto Payload = Value::String("payload");
+    auto Before = Receiver.AddToRoot(Receiver.Run(Make));
+
+    auto Reject = [](auto Action, std::string_view Diagnostic) {
+        try { Action(); }
+        catch (const std::invalid_argument& Error) {
+            if (std::string_view(Error.what()).find(Diagnostic) != std::string_view::npos) return;
+            throw;
+        }
+        throw std::runtime_error("accepted invalid field image");
+    };
+    for (auto Bad : {Value::Byte(1), Value{}, Value::String("wrong"), Value::Bool(true)}) {
+        Field.Default = Bad;
+        Reject([&] { Program.Program->Validate(); }, "Packet.payload");
+        Reject([&] { Vm Invalid(Program.Program); }, "Packet.payload");
+    }
+    Field.Type = "string";
+    Field.Contract = Program.Program->AddType(Field.Type);
+    Field.Default = Value::String("wrong");
+    auto Wire = SerializeProgram(Program);
+    constexpr std::string_view OldType = "string", NewType = "number";
+    auto At = std::ranges::search(Wire, OldType);
+    if (At.empty()) throw std::runtime_error("missing serialized field declaration");
+    std::ranges::copy(NewType, At.begin());
+    Reject([&] { DeserializeProgram(Wire); }, "Packet.payload");
+
+    // A sender with the same archive identity supplies well-formed values of the wrong type.
+    Field.Type = "dynamic";
+    Field.Contract = Program.Program->AddType(Field.Type);
+    Vm Sender(Program.Program);
+    auto Item = Sender.AddToRoot(Sender.Run(Make));
+    auto Archive = [&] { return Sender.SerializeArguments(std::array{Item.Get()}); };
+    Item.Get().AsScriptObject()->SetRaw(Payload, Value::Number(23));
+    if (Receiver.DeserializeArguments(Archive()).front().AsScriptObject()->GetRaw(Payload)->AsNumber() != 23)
+        throw std::runtime_error("lost valid message field");
+    for (auto Bad : {Value::Byte(23), Value{}, Value::String("bad")}) {
+        Item.Get().AsScriptObject()->SetRaw(Payload, Bad);
+        Reject([&] { Receiver.DeserializeArguments(Archive()); }, "expected number");
+    }
+    Field.Name = "extra";
+    Vm Renamed(Program.Program);
+    auto Extra = Renamed.AddToRoot(Renamed.Run(Make));
+    Reject([&] { Receiver.DeserializeArguments(Renamed.SerializeArguments(std::array{Extra.Get()})); }, "undeclared class field");
+    if (Before.Get().AsScriptObject()->GetRaw(Payload)->AsNumber() != 11 ||
+        Receiver.Run(Make).AsScriptObject()->GetRaw(Payload)->AsNumber() != 11)
+        throw std::runtime_error("builder changed the published field layout");
+
+    // Declaration validation can run before an imported enum has a runtime identity.
+    auto& State = Program.Program->Enums.emplace_back();
+    State.Name = "external.State";
+    State.Entries = {{"Ready", 7}};
+    State.ImportAlias = "external";
+    State.ImportName = "State";
+    Field.Type = State.Name;
+    Field.Contract = Program.Program->AddType(Field.Type);
+    Field.Default = Value::Number(9);
+    Reject([&] { Program.Program->Validate(); }, "Packet.extra");
+    Field.Default = Value::Number(7);
+    Vm Unlinked(Program.Program);
+    const auto Count = Unlinked.GetScriptObjectCount();
+    Reject([&] { Unlinked.Run(Make); }, "Packet.extra");
+    if (Unlinked.GetScriptObjectCount() != Count) throw std::runtime_error("allocated before binding field defaults");
+}
+
+static void CheckRestArguments() {
+    auto Program = Compile("def rest(n: number = 7) { return n; }");
+    auto Index = Program.Functions.at("rest");
+    Program.Program->Constants[Index].EditFunction().RestType = "number";
+    Vm Machine(Program.Program);
+    if (Machine.Run(Index).AsNumber() != 7 ||
+        Machine.Run(Index, {Value::Number(3), Value::Number(4)}).AsNumber() != 3 ||
+        !Machine.Run(Index, {Value::Number(3), Value::Byte(4)}).IsError())
+        throw std::runtime_error("default or rest argument contract");
 }
 
 static void CheckMethodCache() {
@@ -115,9 +223,9 @@ static void CheckMethodCache() {
         Indexed(Machine.GetGlobal("childItem")).AsNumber() != 22)
         throw std::runtime_error("method cache lost callable field or receiver");
     auto Error = Value::Error("receiver");
-    auto Result = Indexed(Error);
-    if (!Result.IsError() || !Result.Equals(Error) || !Machine.GetErrorLocation(Result))
-        throw std::runtime_error("indexed method call swallowed raised receiver");
+    auto Result = Array->SetRaw(Value::Number(0), Error);
+    if (!Result.Equals(Error) || !Array->GetArrayElement(0).Equals(Machine.GetGlobal("childItem")))
+        throw std::runtime_error("array store swallowed a raised value or changed the receiver");
     auto Other = Compile(R"(
         interface Reader { def Read(): number; }
         class Base implement Reader { def Read(): number { return 44; } }
@@ -166,10 +274,15 @@ static void CheckClassDefaultsAfterGc() {
 
 int main() {
     try {
+        CheckFieldImages();
+        CheckRestArguments();
         CheckClassDefaultsAfterGc();
         CheckClassStores();
         CheckMethodCache();
         auto Source = Compile(R"(
+            import vm;
+            def Indirect(f, v) { return f(v); }
+            def Invoke(f, v) { return vm.Invoke(f, [v]); }
             class Map { var next: Map; def Size(): number { return 7; } }
             interface Damageable { def Hit(n: number): number; }
             class Enemy implement Damageable {
@@ -208,10 +321,12 @@ int main() {
         )");
         for (auto Program : {Source, DeserializeProgram(SerializeProgram(Source))}) {
             Vm Machine(Program.Program);
+            RegisterModuleImport(Machine, [&](auto, auto) { return Machine.GetVmModule(); });
             if (Program.Initialize(Machine).IsError() ||
                 Machine.Run(Program.Functions.at("main")).AsNumber() != 42)
                 throw std::runtime_error("incorrect virtual dispatch or field state");
             Vm Worker(Program.Program);
+            RegisterModuleImport(Worker, [&](auto, auto) { return Worker.GetVmModule(); });
             Program.Initialize(Worker);
             auto Boss = Machine.Run(Program.Functions.at("Make"));
             auto Map = Machine.Run(Program.Functions.at("MapRoundtrip"));
@@ -221,12 +336,14 @@ int main() {
                 Worker.Run(Program.Functions.at("Apply"), {Copy[0]}).AsNumber() != 14 ||
                 Copy[2].AsScriptObject()->GetRaw(Value::String("next"))->AsObject() != Copy[2].AsObject())
                 throw std::runtime_error("class or map lost identity during message transfer");
-            auto Ignored = Worker.Run(Program.Functions.at("Ignore"), {Value::String("bad host argument")});
-#ifdef FEATHER_TYPE_CONTRACTS
-            if (!Ignored.IsError()) throw std::runtime_error("unchecked host argument in contract build");
-#else
-            if (Ignored.AsNumber() != 42) throw std::runtime_error("unexpected host argument check");
-#endif
+            const auto Ignore = Worker.GetGlobal("Ignore");
+            for (auto Bad : {Value::Byte(1), Value{}, Value::String("bad host argument")}) {
+                if (!Worker.Run(Program.Functions.at("Ignore"), {Bad}).IsError() ||
+                    !Worker.Call(Ignore, {Bad}).IsError() ||
+                    !Worker.Call(Worker.GetGlobal("Indirect"), {Ignore, Bad}).IsError() ||
+                    !Worker.Call(Worker.GetGlobal("Invoke"), {Ignore, Bad}).IsError())
+                    throw std::runtime_error("unchecked argument to Ignore");
+            }
             if (!Copy[0].AsScriptObject()->SetRaw(Value::String("health"), Value::Bool(true)).IsError())
                 throw std::runtime_error("missing runtime type check");
         }
@@ -269,7 +386,7 @@ int main() {
             typedef Apply = (transform: Transform, number) -> number;
             typedef Transform = (number) -> number;
             typedef Write = (byref output: number) -> void;
-            class Slot { var fn: Transform; }
+            class Slot { var fn: dynamic; }
             def Twice(x: number) { return x + x; }
             def Run(f: Transform, x: number): number { return f(x); }
             def Make(): Transform { return Twice; }
@@ -282,7 +399,7 @@ int main() {
                 var n = apply(f, 3);
                 var write: Write = Increment;
                 write(byref n);
-                return holder.fn(n);
+                return (holder.fn as Transform)(n);
             }
         )");
         for (auto Program : {Callables, DeserializeProgram(SerializeProgram(Callables))}) {
@@ -398,6 +515,11 @@ int main() {
             "class A { def F() {} } var a = A(); var f = a.F;",
             "def Bad(x: dynamic) { x.F(); }",
             "class A { def F() {} } class B {} var f = A.F; f.Invoke(B());",
+            "class Bad { var x: number = \"wrong\"; }",
+            "class Bad { var x: number = byte(1); }",
+            "class Bad { var x: number = null; }",
+            "class Bad { var x: Array; }",
+            "class Bad { var cb: (number)->number; }",
             "def Bad(x: Map) {}",
             "class Map {} var m = Map(); m[0] = 1;",
             "def Bad(x: Typo) {}",

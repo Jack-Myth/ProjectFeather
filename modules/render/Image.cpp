@@ -127,7 +127,7 @@ void ExportImage(NativeRegistry& R) {
     std::vector<NativeParameter> XY{{"x",T::Number},{"y",T::Number}};
     Method(C,"GetPixel",{C.Type("Array<number>"),XY},[](Image& P,Frame& F){
         auto Start=PixelIndex(P,F);
-        auto A=F.Machine().CreateArray();
+        auto A=F.Machine().CreateArray(F.Machine().PrimitiveDescriptor(ValueType::Number));
         for(int I=0;I<P.Channels;++I) A->AppendArray(N(static_cast<unsigned char>(P.Pixels[Start+I])));
         return Value::FromScript(A);
     });

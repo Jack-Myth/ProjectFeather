@@ -7,8 +7,9 @@ class LocalReference final : public NativeObject {
 public:
     LocalReference(std::weak_ptr<bool> Lifetime, std::vector<Value>& Values, std::size_t Slot)
         : Lifetime(std::move(Lifetime)), Host(&Values), Slot(Slot) {}
-    LocalReference(std::weak_ptr<bool> Lifetime, Vm& Owner, std::vector<VmValue>& Values, std::size_t Slot)
-        : Lifetime(std::move(Lifetime)), Owner(&Owner), Registers(&Values), Slot(Slot) {}
+    LocalReference(std::weak_ptr<bool> Lifetime, Vm& Owner, std::vector<VmValue>& Values, std::size_t Slot,
+                   const TypeDescriptor* Contract = nullptr)
+        : Lifetime(std::move(Lifetime)), Owner(&Owner), Registers(&Values), Slot(Slot), Contract(Contract) {}
     ObjectType GetObjectType() const override { return ObjectType::Host; }
     static LocalReference* Resolve(const Value& V) {
         return V.GetType() == ValueType::Object ? Live(V.AsObject()) : nullptr;
@@ -22,6 +23,7 @@ public:
     }
     Value Get() const { return Host ? (*Host)[Slot] : Vm::ExportValue((*Registers)[Slot]); }
     void Set(const Value& V) {
+        if (Contract && !Owner->Accepts(*Contract, V)) throw std::invalid_argument("expected " + Contract->Text());
         if (Host) (*Host)[Slot] = V;
         else (*Registers)[Slot] = Owner->ImportValue(V);
     }
@@ -29,10 +31,13 @@ public:
         CheckOwner(Machine);
         return Host ? Machine.ImportValue((*Host)[Slot]) : (*Registers)[Slot];
     }
-    void Store(Vm& Machine, VmValue V) {
+    VmValue Store(Vm& Machine, VmValue V) {
         CheckOwner(Machine);
+        if (Contract && !Machine.Accepts(*Contract, Vm::ExportValue(V)))
+            return Machine.ImportValue(Value::Error("expected " + Contract->Text()));
         if (Host) (*Host)[Slot] = Vm::ExportValue(V);
         else (*Registers)[Slot] = V;
+        return V;
     }
     using CellId = std::pair<std::uintptr_t, std::size_t>;
     CellId Identity() const {
@@ -52,5 +57,6 @@ private:
     std::vector<Value>* Host = nullptr;
     std::vector<VmValue>* Registers = nullptr;
     std::size_t Slot;
+    const TypeDescriptor* Contract = nullptr;
 };
 }

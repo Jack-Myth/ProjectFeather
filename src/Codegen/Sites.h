@@ -28,11 +28,10 @@ struct MethodSite {
 using LocalCastCache = std::array<const ObjectShape*, PicEntries>;
 
 struct SiteView {
-    VmValue Self; // Rooted, VM-local callable identity.
-    const void* Replay = nullptr;
     const SiteView* const* Functions = nullptr; // VM-local AOT function bindings for this module.
-    uint32_t Arity = 0;
-    bool Pure = false;
+    bool SimpleArity = false;
+    bool CheckReturn = false;
+    const uint64_t* Initialized = nullptr;
     VmValue* const* Globals = nullptr;
     const ShapeSite* Shapes = nullptr;
     const MethodSite* Methods = nullptr;

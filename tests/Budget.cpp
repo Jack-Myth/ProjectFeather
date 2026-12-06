@@ -186,13 +186,12 @@ void CheckLocalIndices() {
           Run("concat", Zero).AsString() == "x1" && Run("plus", Zero).IsError(),
           "chained assignment and string addition must preserve public semantics");
     const auto Raised = Value::Error("array element error");
-    Array->AppendArray(Raised);
-    const auto ErrorIndex = Value::Number(2);
-    for (auto Result : {Run("load", ErrorIndex), Run("plus", ErrorIndex),
-                        Call("copy", {Target, One, Target, ErrorIndex}),
-                        Call("store", {Target, One, Raised})})
-        Check(Result.IsError() && Result.AsObject() == Raised.AsObject() &&
-              Machine.GetErrorLocation(Result).has_value(), "array consumer swallowed a raised error");
+    bool Rejected = false;
+    try { Array->AppendArray(Raised); } catch (const std::invalid_argument&) { Rejected = true; }
+    Check(Rejected && Array->GetArrayLength() == 2, "failed append changed the array");
+    const auto Result = Call("store", {Target, One, Raised});
+    Check(Result.IsError() && Result.AsObject() == Raised.AsObject() &&
+          Machine.GetErrorLocation(Result).has_value(), "array store swallowed a raised error");
     Check(Run("load", One).AsNumber() == 9, "failed array stores changed the destination");
     Call("store", {Target, Zero, One});
     for (auto Key : {Value::Number(-1), Value::Number(0.5), Value::Number(3),
@@ -249,10 +248,31 @@ void CheckFieldUpdates() {
     Check(Run().AsNumber() == 13, "dictionary-backed field update");
     for (auto Bad : {Value{}, Value::Bool(false)})
         Check(Machine.Run(Add, {Bad}).IsError(), "invalid field receiver");
-    auto Debug = std::make_shared<CountSteps>();
+    struct EditField final : VmDebugController {
+        Value Target;
+        bool Edited = false;
+        void OnSafePoint(const VmDebugContext& Context) override {
+            if (Edited) return;
+            Edited = true;
+            auto X = Value::String("x"), Extra = Value::String("extra");
+            Context.SetProperty(Target, X, Value::Number(20));
+            auto Reject = [&](const Value& Key, Value Input) {
+                try { Context.SetProperty(Target, Key, Input); }
+                catch (const std::invalid_argument&) { return; }
+                throw std::runtime_error("debugger accepted invalid class field write");
+            };
+            for (auto Bad : {Value::Byte(20), Value{}, Value::String("bad")}) Reject(X, Bad);
+            Reject(Extra, Value::Number(1));
+            Check(Target.AsScriptObject()->GetRaw(X)->AsNumber() == 20 && !Target.AsScriptObject()->GetRaw(Extra),
+                  "debugger changed a field on rejection");
+        }
+        void OnError(const VmDebugContext&, const Value&, DebugErrorOrigin) override {}
+        void OnExecutionFinished(bool) override {}
+    };
+    auto Debug = std::make_shared<EditField>();
+    Debug->Target = Target;
     Machine.SetDebugController(Debug);
-    Check(Machine.Run(Add, {Target}).AsNumber() == 12 && Debug->Count > 0,
-          "debugger skipped public field update instructions");
+    Check(Machine.Run(Add, {Target}).AsNumber() == 22 && Debug->Edited, "debugger field edit");
 }
 
 void CheckFieldBranches() {
@@ -309,13 +329,14 @@ public:
 void CheckIndexedCalls() {
     auto Program = Compile(R"(
         def work(x) { return x; }
+        var target = work;
         def alternate(x) { return 19; }
-        def read(a,i) { return work(a[i]); }
-        def offset(a,i) { return work(a[i-1]); }
-        def fixed(a) { return work(a[0]); }
+        def read(a,i) { return target(a[i]); }
+        def offset(a,i) { return target(a[i-1]); }
+        def fixed(a) { return target(a[0]); }
         class Item {}
         def item() { return Item(); }
-        def checked(a) { return work(a[0] as Item); }
+        def checked(a) { return target(a[0] as Item); }
     )");
     const auto Entry = Program.Functions.at("read");
     auto Zero = Value::Number(0), Answer = Value::Number(42);
@@ -326,11 +347,11 @@ void CheckIndexedCalls() {
     auto Run = [&] { return Machine.Run(Entry, {Array, Zero}); };
     Check(Run().Equals(Answer) && Machine.Run(Program.Functions.at("fixed"), {Array}).Equals(Answer) &&
           Machine.Run(Program.Functions.at("offset"), {Array, Value::Number(1)}).Equals(Answer), "indexed arguments");
-    Machine.SetGlobal("work", Machine.GetGlobal("alternate"));
+    Machine.SetGlobal("target", Machine.GetGlobal("alternate"));
     Check(Run().AsNumber() == 19, "stale indexed callee after rebinding");
-    Machine.SetGlobal("work", Value::FromObject(std::make_shared<EchoArgument>()));
+    Machine.SetGlobal("target", Value::FromObject(std::make_shared<EchoArgument>()));
     Check(Run().Equals(Answer), "native indexed call fallback");
-    Machine.SetGlobal("work", Zero);
+    Machine.SetGlobal("target", Zero);
     Check(Run().IsError(), "non-callable indexed call");
     Program.Initialize(Machine);
     auto Object = Value::FromScript(Machine.CreateScriptObject());
@@ -348,9 +369,9 @@ void CheckIndexedCalls() {
     auto Oob = Machine.Run(Entry, {Array, Value::Number(1)});
     Check(Oob.IsError() && Machine.GetErrorLocation(Oob).has_value(), "out-of-bounds indexed argument");
     auto Raised = Value::Error("element");
-    Array.AsScriptObject()->SetRaw(Zero, Raised);
-    auto Error = Run();
-    Check(Error.IsError() && Error.Equals(Raised) && Machine.GetErrorLocation(Error).has_value(), "raised array element");
+    auto Previous = Run();
+    Check(Array.AsScriptObject()->SetRaw(Zero, Raised).Equals(Raised) && Run().Equals(Previous),
+          "failed host write changed indexed call argument");
     Array.AsScriptObject()->SetRaw(Zero, Answer);
     auto Debug = std::make_shared<CountSteps>();
     Machine.SetDebugController(Debug);
@@ -363,7 +384,7 @@ public:
     ObjectType GetObjectType() const override { return ObjectType::Host; }
     bool IsCallable() const override { return true; }
     Value Call(const std::vector<Value>&) override {
-        Machine.SetGlobal("work", {});
+        Machine.SetGlobal("target", {});
         Check(Active.use_count() == 1, "active function has unexpected owners after unbinding");
         auto Result = Machine.Call(Machine.GetGlobal("answer"), {});
         Check(!Active.expired(), "function released across reentrant host call");
@@ -378,7 +399,7 @@ private:
 
 void CheckFrameLifetimes() {
     auto Program = Compile("def answer() { return 42; } def work() { return probe(); } "
-                           "def run() { return work(); }", {}, {{"probe", "()->number"}});
+                           "var target = work; def run() { return target(); }", {}, {{"probe", "()->number"}});
     Vm Machine(Program.Program);
     auto Probe = std::make_shared<FrameLifetimeProbe>(Machine);
     Machine.RegisterNativeFunction("probe", Probe);
@@ -390,9 +411,9 @@ void CheckFrameLifetimes() {
         if (!Borrowed) {
             // Same module and prototype, but this function has no constant-table root.
             auto Temporary = std::make_shared<FunctionObject>(Owner,
-                Program.Program->Constants[Program.Functions.at("work")].Function, false);
+                Program.Functions.at("work"), false);
             Work = Value::FromObject(std::move(Temporary));
-            Machine.SetGlobal("work", Work);
+            Machine.SetGlobal("target", Work);
         }
         Work.AsNativeObject()->SetGcVisibleMember("held", Value::FromScript(Machine.CreateScriptObject()));
         Probe->Active = Work.AsNativeObject();
@@ -719,7 +740,7 @@ void CheckPreparedArrayAdd() {
 
 void CheckProtectedCall() {
     auto Source = Compile(R"(
-        def fault() {} var seen = 0;
+        def empty() {} var fault = empty; var seen = 0;
         def nested(x: number) {
             try {
                 try { fault(); }
@@ -732,6 +753,7 @@ void CheckProtectedCall() {
     F->LocalCount = 1; F->MaxRegisters = 2;
     Builder Code;
     Code.ABC(Op::LocalRef, 1, 0);
+    Source.Program->DeclareBinding("escaped", BindingKind::Var);
     Code.ABx(Op::SetGlobal, 1, Source.Program->AddString("escaped"));
     Code.ABx(Op::LoadConst, 1, Source.Program->AddString("original"));
     Code.ABC(Op::MakeError, 1, 1);
@@ -760,15 +782,27 @@ void CheckProtectedCall() {
 }
 
 void CheckGlobalAndTailCalls() {
+    for (auto Source : {"def f() {} f = f;", "def f() {} f += 1;"}) {
+        try { Compile(Source); }
+        catch (const std::exception& E) {
+            if (std::string_view(E.what()).find("top-level def") != std::string_view::npos) continue;
+            throw;
+        }
+        throw std::runtime_error("accepted assignment to def");
+    }
     auto Source = Compile(R"(
         def first(x = 0) { return 1; }
         def second(x = 0) { return 2; }
         var target = first;
-        def marker() { return 1; }
+        def fixedMarker() { return 1; }
+        var marker = fixedMarker;
         def replacement() { return 2; }
         def swap() { target = second; marker = replacement; return 0; }
         def apply() { return target(swap()); }
-        def direct() { return marker(); }
+        def direct() { return fixedMarker(); }
+        def shadow() { var fixedMarker = replacement; return fixedMarker(); }
+        def invokeValue(fn) { return fn(); }
+        def mutableCall() { return marker(); }
         def fail() { throw Error("caught"); }
         def protect() { try { return fail(); } catch (e) { return 7; } }
         def read(byref x: number): number { return x; }
@@ -782,19 +816,47 @@ void CheckGlobalAndTailCalls() {
         auto Body = [&](const char* Name) -> const auto& {
             return P.Program->Constants[P.Functions.at(Name)].Function->Code;
         };
-        Check(Body("direct").front().Code == Op::CallGlobal &&
-              Body("direct").front().Flags == Instruction::Tail, "missing fused global tail call");
+        Check(std::ranges::any_of(Body("direct"), [](const auto& I) {
+            return I.Code == Op::CallDirect && (I.Flags & Instruction::Tail);
+        }), "missing direct tail call");
         Check(std::ranges::none_of(Body("protect"), [](const auto& I) {
-            return I.Code == Op::CallGlobal && (I.Flags & Instruction::Tail);
+            return (I.Code == Op::CallDirect || I.Code == Op::CallGlobal) && (I.Flags & Instruction::Tail);
         }), "tail reuse in try");
         Vm Machine(P.Program);
         P.Initialize(Machine);
         auto Run = [&](const char* Name) { return Machine.Run(P.Functions.at(Name)); };
+        auto Fixed = Machine.GetGlobal("fixedMarker");
+        try { Machine.SetGlobal("fixedMarker", {}); throw std::runtime_error("overwrote def"); }
+        catch (const std::invalid_argument&) {}
+        try {
+            Machine.RegisterNativeFunction("fixedMarker", std::make_shared<EchoArgument>());
+            throw std::runtime_error("registered native over def");
+        } catch (const std::invalid_argument&) {}
+        P.LoadInto(Machine, "bound");
+        try { Machine.SetModuleGlobal("bound", "fixedMarker", {}); throw std::runtime_error("overwrote module def"); }
+        catch (const std::invalid_argument&) {}
+        struct DebugWrite final : VmDebugController {
+            void OnError(const VmDebugContext&, const Value&, DebugErrorOrigin) override {}
+            void OnExecutionFinished(bool) override {}
+            bool Rejected = false;
+            void OnSafePoint(const VmDebugContext& Context) override {
+                try { Context.SetGlobal(0, "fixedMarker", {}); }
+                catch (const std::invalid_argument&) { Rejected = true; }
+            }
+        };
+        auto Probe = std::make_shared<DebugWrite>();
+        Machine.SetDebugController(Probe);
+        Check(Run("direct").AsNumber() == 1 && Probe->Rejected, "debugger overwrote def");
+        Machine.SetDebugController({});
+        Check(Run("shadow").AsNumber() == 2 &&
+              Machine.Run(P.Functions.at("invokeValue"), {Fixed}).AsNumber() == 1, "function binding as value");
+        P.Initialize(Machine);
+        Check(Fixed.Equals(Machine.GetGlobal("fixedMarker")), "initializer changed def identity");
         auto Original = Machine.GetGlobal("marker");
         Check(Run("direct").AsNumber() == 1 && Run("apply").AsNumber() == 1 &&
-              Run("direct").AsNumber() == 2, "global call lost its captured or rebound target");
+              Run("mutableCall").AsNumber() == 2 && Run("direct").AsNumber() == 1, "global call lost its captured or rebound target");
         Machine.SetGlobal("marker", Original);
-        Check(Run("direct").AsNumber() == 1, "global call cached the host's previous binding");
+        Check(Run("mutableCall").AsNumber() == 1, "global call cached the host's previous binding");
         Check(Run("reference").AsNumber() == 9, "tail call invalidated a live reference");
         Check(Run("protect").AsNumber() == 7, "tail call bypassed an exception handler");
 #ifndef FEATHER_TYPE_CONTRACTS

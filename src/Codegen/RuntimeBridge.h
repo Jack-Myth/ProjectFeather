@@ -3,12 +3,16 @@
 #include <Feather/Runtime.h>
 namespace Feather {
 struct RuntimeBridge {
-    template<FeatherSiteOperation Operation>
-    static void* Site(FeatherNativeActivation*, uint32_t) noexcept;
-    template<FeatherStringOperation Operation>
-    static uint64_t String(FeatherNativeActivation*, uint64_t, uint64_t, uint64_t) noexcept;
-    static void WriteBarrier(Vm* Machine, ScriptObject* Owner) noexcept;
-    static uint32_t Safepoint(Vm&, ExecutionState&, Frame&, uint32_t);
-    static void Step(Vm&, ExecutionState&, Frame&, uint32_t, FeatherStepResult&);
+    static uint32_t AcceptsArrayElement(ScriptObject*, uint64_t) noexcept;
+    static uint64_t TryConcat(FeatherNativeActivation*, uint64_t, uint64_t) noexcept;
+    static uint64_t* LookupStringSlot(FeatherNativeActivation*, uint64_t, uint64_t) noexcept;
+    static uint64_t TryNewInstance(FeatherNativeActivation*, uint32_t, uint32_t) noexcept;
+    static uint64_t* BeginDirectExit(FeatherNativeActivation*, uint32_t, uint32_t, uint32_t, uint32_t) noexcept;
+    static uint32_t ResumeDirect(FeatherNativeActivation*, uint32_t) noexcept;
+    static void* RestoreInline(FeatherNativeActivation*, uint32_t, uint32_t, const uint64_t*, uint32_t) noexcept;
+    static void* ReleaseInline(FeatherNativeActivation*, uint32_t) noexcept;
+    static uint32_t UnwindAt(FeatherNativeActivation*, uint32_t) noexcept;
+    static uint32_t ResumeAt(FeatherNativeActivation*, uint32_t) noexcept;
+    static void* StepState(FeatherNativeActivation*, uint32_t, const uint64_t*, uint32_t, uint32_t, uint32_t*) noexcept;
 };
 }

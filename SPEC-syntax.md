@@ -37,7 +37,9 @@ var score = Apply(transform, 21);
 
 参数名可逐项省略，只用于说明。函数类型按顺序匹配参数类型、`byref` 和返回类型。通过函数类型调用时须提供签名中的全部参数。`() -> void` 表示无参且无返回值，`(byref number) -> void` 表示通过引用接收一个数值。别名只在声明模块的类型位置可见。
 
-## 擦除泛型
+顶层 `def` 创建不可变的模块绑定。给该名称赋值或复合赋值会产生编译错误。函数可以作为参数或返回值，也可以用 `var callback = MyDef` 创建可重绑的变量。函数内的同名局部变量按词法作用域解析。
+
+## 泛型与实例类型契约
 
 类和接口可以声明有序、无约束的类型参数。类的字段、实例方法、静态方法和元方法共用类声明的类型参数。目前顶层函数和方法不能声明独立的类型参数。普通函数可以接收或返回实例化类型。
 
@@ -63,9 +65,9 @@ var first: number = xs[0];
 - 在类型位置可以嵌套类型实参，也可以限定模块名，如 `m.Map<string, Array<number>>`。连续的 `>` 分别结束各层实参。表达式中，名称或成员后的尖括号只有在组成完整类型列表且后接 `(` 或 `.` 时才作为实参解析。因此 `Box<number>()` 和 `m.Set<string>.Create()` 可以和 `f(a < b, c > d)` 共用同一语法。布尔表达式 `a < b && c > d` 从左向右短路求值。
 - 类型实参按位置替换。不变的可写容器要求实参一致。`Box<number>` 可以赋给其声明实现的 `Reader<number>`。继承可写作 `extend Base<T> implement I<T>`，也可在冒号后列出一个基类和若干接口。编译器在替换实参后检查接口实现及 `override`。
 - 省略类或接口的实参时，各类型参数取 `dynamic`。`Array` 保留既有渐进类型行为。显式的 `Array<T>` 在索引读取时产生 `T`，在索引写入以及 `Add`、`Remove`、`Insert`、`Contains` 和 `IndexOf` 调用时检查元素类型。`array()` 可在期望数组类型的位置创建相应的空数组。
-- 每个泛型类在运行时只有一个类布局和一套方法。泛型字段的默认值沿用擦除后字段的默认值，裸类型参数字段初始为 `null`。例如应先写入 `Box<number>.Value`，再将它读作 `number`。从擦除字段、方法或数组读取具体类型时，调用处执行相应的运行时类型契约检查。
-- `x is Box` 检查基础类。`x is Box<number>` 是编译错误。`x as Box<number>` 运行时检查 `Box`，并为结果赋予静态类型 `Box<number>`。该转换不会遍历容器，也不会验证已存储的全部元素。
-- 编译依赖模块时，编译器可从 `.fe` 或原生模块的 `.fdecl` 读取泛型声明，也可从 `.fbc v18` 的类记录读取泛型类签名。编译后的调用方可直接运行字节码。
+- 同一泛型声明的各实例共享字段槽序、字节码和方法代码。实例保存类型实参。隐式字段默认值按实际类型生成，例如 `Box<number>.Value` 为 `0`，`Box<bool>.Value` 为 `false`，`Box<string>.Value` 为空字符串，可空类引用为 `null`。具体类型没有合法默认值时，实例化失败。普通赋值、索引写、反射及原始写入均在修改字段前检查实例契约。
+- `x is Box` 检查声明身份。`x is Box<number>` 检查实参，`x as Box<number>` 在不匹配时当场失败。`IntBox : Box<number>` 保留基类投影，若基类实现 `Reader<T>`，该实例也满足 `Reader<number>`。嵌套应用逐层匹配。静态工厂和构造器使用隐藏的类型环境，脚本实参数量遵循原调用。
+- 编译依赖模块时，编译器可从 `.fe` 或原生模块的 `.fdecl` 读取泛型声明，也可从 `.fbc v21` 的类记录读取泛型类签名。编译后的调用方可直接运行字节码。
 - C++ 注册示例为 `auto map = registry.Class<MapStorage>("Map", {"K", "V"});`。注册方法、静态方法和属性时可以用 `map.Type("K")`、`map.Type("Array<K>")` 或 `map.Type("Map<K, V>")` 构造类型。使用 `map.Method("meta:index", ...)` 和 `map.Method("meta:index_set", ...)` 注册索引操作。`feather export-native` 会将类型参数和签名写入声明文件。
 
 ## 类、接口和类型标注
@@ -272,7 +274,7 @@ var result = answer();
 
 ## Arrays
 
-Array literals evaluate elements from left to right. `[]`, `[1, 2, 3]`, and `[1, 2,]` each allocate a fresh array. In an `Array<T>` context the compiler checks every element against `T`, including nested literals. Otherwise a non-empty literal with a common concrete element type infers `Array<T>`. Empty and mixed literals infer `Array`.
+Array literals evaluate elements from left to right. `[]`, `[1, 2, 3]`, and `[1, 2,]` each allocate a fresh array. In an `Array<T>` context the compiler checks every element against `T`, including nested literals. Otherwise a non-empty literal with a common concrete element type infers `Array<T>`. Empty and mixed literals infer `Array`. Each array retains its element descriptor for its lifetime. An unannotated empty array uses `dynamic`. Mutable applications are invariant. A raw `Array` accepts any application and reads dynamically. Every write checks the actual object’s contract. Slicing preserves the descriptor, including on empty slices.
 
 Object literals allocate an ordinary `object()` and evaluate field values from left to right. Keys can be identifiers or strings, as in `{ Width: 1280, "Content-Type": "json", }`. Empty objects and trailing commas are valid. Repeating a key is a compile error. A leading brace at statement start opens a block. Parentheses put a literal in expression position.
 

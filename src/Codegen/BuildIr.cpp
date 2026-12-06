@@ -1,0 +1,625 @@
+#include "IrInternal.h"
+#include "../Bytecode/Instruction.h"
+#include <algorithm>
+#include <bit>
+
+namespace Feather::Codegen {
+namespace {
+using namespace Bytecode;
+using K = IrOp;
+
+Fact At(const RegisterState& S, unsigned R) {
+    auto I = S.upper_bound(R);
+    return I == S.begin() ? Fact{} : std::prev(I)->second;
+}
+
+struct Builder {
+    FunctionIR IR;
+    const FunctionPrototype& F;
+    const VerifiedFunction& Verified;
+    const IrProfile& Profile;
+    std::vector<BlockId> Blocks, Landings;
+    std::vector<ValueId> Regs;
+    BlockId Block = 0;
+    unsigned Pc = 0;
+    StateId Before = NoId;
+    const RegisterState* Facts = nullptr;
+    const RegisterState* After = nullptr;
+    ValueId Null, Absent;
+    const IrSite* Site = nullptr;
+    std::optional<unsigned> Handler;
+    std::map<std::string_view, unsigned> Names;
+    std::set<std::pair<ValueId,unsigned>> InitialFields;
+    const Instruction& I() const { return F.Code[Pc]; }
+
+    ValueId Emit(K Op, Repr Type, std::vector<ValueId> Inputs = {}, uint64_t Key = 0, Fact Result = {Kind::Dynamic},
+                 bool Guarded = false) {
+        auto Id = static_cast<ValueId>(IR.Nodes.size());
+        IrNode N{Op, Type, IR.Function, Pc, std::move(Inputs), Key, Result};
+        N.Guarded = Guarded;
+        if (Guarded) N.Binding = Site->Identity;
+        N.Effects = RequiredEffects(N, I());
+        N.Memory = AddressOf(Op);
+        if (N.Effects & (MayThrow | MayGC | MayDeopt | MayCall)) N.State = Snapshot();
+        IR.Nodes.push_back(std::move(N));
+        IR.Blocks[Block].Code.push_back(Id);
+        if (Handler && (IR.Nodes[Id].Effects & MayThrow)) Unwind(Id);
+        return Id;
+    }
+
+    StateId Save(Phase Stage, unsigned Resume, const RegisterState& Types) {
+        FrameState S{IR.Function, Resume, Stage};
+        for (unsigned R = 0; R < Regs.size(); ++R) {
+            bool Home = Verified.AddressTaken.contains(R);
+            if (!Home && Regs[R] == Absent) continue;
+            S.Slots.push_back({R, Home ? NoId : Regs[R], Home});
+            if (At(Types, R).Tag == Kind::Ref) S.Byrefs.push_back(R);
+        }
+        auto Id = static_cast<StateId>(IR.States.size());
+        IR.States.push_back(std::move(S));
+        return Id;
+    }
+    StateId Snapshot() {
+        if (Before == NoId) Before = Save(Phase::BeforeOp, Pc, *Facts);
+        return Before;
+    }
+    void Unwind(ValueId SiteId) {
+        auto H = *Handler;
+        if (Landings[H] == NoId) {
+            Landings[H] = static_cast<BlockId>(IR.Blocks.size());
+            IR.Blocks.emplace_back();
+        }
+        // The VM catch protocol consumes the failed call window, clears the
+        // suffix and installs the raised value in CatchLocal on landing.
+        auto S = IR.States[Snapshot()];
+        S.Stage = Phase::Unwind;
+        const auto& Region = F.Handlers[H];
+        S.CatchPc = Region.CatchPc;
+        S.CatchRegister = Region.CatchLocal;
+        unsigned Live = F.LocalCount + Region.LiveTemporaries;
+        const auto& D = Describe(I().Code);
+        if (D.A == Role::Window || D.B == Role::Window)
+            Live = std::min<unsigned>(Live, D.A == Role::Window ? I().A : I().BC.B);
+        std::erase_if(S.Slots, [&](auto& Slot) { return Slot.Register >= Live || Slot.Register == Region.CatchLocal; });
+        std::erase_if(S.Byrefs, [&](auto R) { return R >= Live || R == Region.CatchLocal; });
+        auto Id = static_cast<StateId>(IR.States.size());
+        IR.States.push_back(std::move(S));
+        IR.Blocks[Block].Exceptions.push_back({SiteId, Landings[H], Id});
+    }
+    ValueId Read(unsigned R) {
+        return Verified.AddressTaken.contains(R) ? Emit(K::HomeLoad, Repr::Boxed, {}, R) : Regs.at(R);
+    }
+    void Write(unsigned R, ValueId V) {
+        Regs[R] = V;
+        if (Verified.AddressTaken.contains(R)) Emit(K::HomeStore, Repr::Void, {V}, R);
+    }
+    ValueId Box(ValueId V) {
+        auto T = IR.Nodes[V].Type;
+        if (T == Repr::Boxed) return V;
+        auto Id = Emit(K::Box, Repr::Boxed, {V}, static_cast<unsigned>(T), IR.Nodes[V].Fact);
+        IR.Nodes[Id].CanonicalNaN = T == Repr::F64;
+        return Id;
+    }
+    ValueId Number(ValueId V, Fact Proof) {
+        if (Proof.Tag == Kind::Byte) {
+            auto Byte = Emit(K::Unbox, Repr::I64, {V}, 0, {Kind::Byte});
+            return Emit(K::ByteToF64, Repr::F64, {Byte}, 0, {Kind::Number});
+        }
+        if (Proof.Tag != Kind::Number) V = Emit(K::GuardNumber, Repr::Boxed, {V}, 0, {Kind::Number});
+        return Emit(K::Unbox, Repr::F64, {V}, 0, {Kind::Number});
+    }
+    ArrayLayout LayoutOf(Fact Receiver) const {
+        if (Receiver.Tag != Kind::Contract) return ArrayLayout::Runtime;
+        const auto& T = IR.Owner->Types.at(Receiver.Id);
+        if (T.Kind != TypeKind::Apply) return ArrayLayout::Runtime;
+        const auto& E = IR.Owner->Types.at(T.Children.at(1));
+        if (E.Kind == TypeKind::TypeParam) return ArrayLayout::Runtime;
+        return E.Kind == TypeKind::Primitive && E.Name == "bool" ? ArrayLayout::Bool8 : ArrayLayout::Boxed;
+    }
+    ValueId Literal(unsigned Index) {
+        const auto& C = IR.Owner->Constants[Index];
+        if (C.Type == Constant::Kind::Number)
+            return Box(Emit(K::Constant, Repr::F64, {}, std::bit_cast<uint64_t>(C.Numeric), {Kind::Number}));
+        if (C.Type == Constant::Kind::Byte) return Box(Emit(K::Constant, Repr::I64, {}, C.ByteValue, {Kind::Byte}));
+        return Emit(K::Constant, Repr::Boxed, {}, Index,
+                    {C.Type == Constant::Kind::String ? Kind::String : Kind::Dynamic});
+    }
+    ValueId Numeric(Op Operation, ValueId L, ValueId R) {
+        bool Cmp = IsNumericCompare(Operation);
+        return Emit(Cmp ? K::F64Cmp : K::F64Bin, Cmp ? Repr::Bool : Repr::F64, {L, R}, static_cast<unsigned>(Operation),
+                    {Cmp ? Kind::Bool : Kind::Number});
+    }
+    ValueId Generic(std::vector<ValueId> Args, Repr Type = Repr::Boxed) {
+        return Emit(K::RuntimeOp, Type, std::move(Args), static_cast<unsigned>(I().Code), At(*After, I().A));
+    }
+    void Call() {
+        const auto& Inst = I();
+        auto O = Inst.Code;
+        auto W = std::ranges::lower_bound(Verified.Calls, Pc, {}, &CallWindow::Pc);
+        std::vector<ValueId> Args;
+        for (unsigned R = W->Base; R < W->End; ++R)
+            Args.push_back(Read(R));
+        bool Direct = O == Op::CallDirect && !(Inst.Flags & Instruction::ImportTarget);
+        bool Guarded =
+            Site && Site->Tag == IrSite::Kind::Callable && !Direct && !(Inst.Flags & Instruction::ImportTarget);
+        if (Guarded) {
+            auto Check = Emit(K::GuardCallable, Repr::Void, Args, Site->Identity);
+            IR.Nodes[Check].Target = Site->Target;
+        }
+        auto Id = Emit(Direct || Guarded      ? K::CallDirect
+                       : O == Op::CallVirtual ? K::CallVirtual
+                                              : K::CallDynamic,
+                       Repr::Boxed, std::move(Args), Inst.BC.B, {Kind::Dynamic}, Guarded);
+        IR.Nodes[Id].Target = Direct ? Inst.BC.B : Guarded ? Site->Target : NoId;
+        auto& S = IR.States[IR.Nodes[Id].State];
+        S.ReturnDest = Inst.A;
+        S.Discard = Inst.Flags & Instruction::Discard;
+        std::fill(Regs.begin() + W->Base, Regs.end(), Absent);
+        if (!S.Discard) Write(Inst.A, Id);
+        IR.Nodes[Id].Committed = Save(Phase::AfterCommit, Pc + 1, *After);
+        if (!(Inst.Flags & Instruction::Discard) && Verified.AddressTaken.contains(Inst.A)) {
+            // The logical return has committed even before HomeStore publishes
+            // that result into the address-taken destination.
+            auto& Slots = IR.States[IR.Nodes[Id].Committed].Slots;
+            *std::ranges::find(Slots, Inst.A, &FrameSlot::Register) = {Inst.A, Id, false};
+        }
+    }
+    void Lower() {
+        const auto Inst = I();
+        const auto O = Inst.Code;
+        const unsigned A = Inst.A, B = Inst.BC.B, C = Inst.BC.C;
+        const auto Out = At(*After, A);
+        auto Num = [&](unsigned R) { return Number(Read(R), At(*Facts, R)); };
+        auto NumConst = [&](unsigned Index) {
+            auto V = Literal(Index);
+            return Number(V, IR.Nodes[V].Fact);
+        };
+        if (O == Op::Add && (At(*Facts,B).Tag == Kind::String || At(*Facts,C).Tag == Kind::String)) {
+            Write(A, Emit(K::TryConcat, Repr::Boxed, {Read(B), Read(C)}, 0, Out));
+            return;
+        }
+        if (IsNumericBinary(O) || (IsNumericCompare(O) && Site && Site->Tag == IrSite::Kind::Number) ||
+            O == Op::NumBin || O == Op::NumCmp || O == Op::AddConst || O == Op::SubConst || O == Op::MulConst) {
+            // Dynamic numeric specialization exits before the operation on a byte,
+            // string or overloaded operand. The interpreter executes that operation once.
+            auto L = Num(B);
+            auto R = Describe(O).C == Role::Numeric ? NumConst(C) : Num(C);
+            auto Operation = O == Op::NumBin || O == Op::NumCmp ? static_cast<Op>(Inst.Flags)
+                             : O == Op::AddConst                ? Op::Add
+                             : O == Op::SubConst                ? Op::Sub
+                             : O == Op::MulConst                ? Op::Mul
+                                                                : O;
+            Write(A, Box(Numeric(Operation, L, R)));
+            return;
+        }
+        switch (O) {
+        case Op::Move: {
+            auto V = Read(B);
+            if (At(*Facts, B).Tag == Kind::Dynamic || At(*Facts, B).Tag == Kind::Uninit)
+                V = Emit(K::CheckValue, Repr::Boxed, {V}, 0, Out);
+            Write(A, V);
+            break;
+        }
+        case Op::LoadConst:
+            Write(A, Literal(Inst.Bx));
+            break;
+        case Op::LoadBool:
+            Write(A, Box(Emit(K::Constant, Repr::Bool, {}, B, {Kind::Bool})));
+            break;
+        case Op::LoadNull:
+            Write(A, Null);
+            break;
+        case Op::Clear:
+            for (auto R = A; R <= B; ++R)
+                Write(R, Null);
+            break;
+        case Op::NumNeg:
+        case Op::Negate:
+            Write(A, Box(Emit(K::F64Neg, Repr::F64, {Num(B)}, 0, {Kind::Number})));
+            break;
+        case Op::ByteToNum:
+            Write(A, Box(Num(B)));
+            break;
+        case Op::CheckType:
+        case Op::CheckNonNull:
+            Write(A, Emit(O == Op::CheckType ? K::GuardType : K::GuardNonNull, Repr::Boxed, {Read(A)},
+                          O == Op::CheckType ? Inst.Bx : 0, Out));
+            break;
+        case Op::LoadSlot:
+        case Op::StoreSlot:
+        case Op::GetField:
+        case Op::SetField: {
+            bool Fixed = O == Op::LoadSlot || O == Op::StoreSlot;
+            bool Load = O == Op::LoadSlot || O == Op::GetField;
+            bool Fast = !Fixed && Site && Site->Tag == IrSite::Kind::Field;
+            auto Self = Read(B);
+            // A first write on a fresh open object creates a shape. A slot
+            // overwrite guard can only match the post-transition layout.
+            if (O == Op::SetField && IR.Nodes[Self].Op == K::RuntimeOp &&
+                IR.Nodes[Self].Key == unsigned(Op::NewObject) && InitialFields.emplace(Self,C).second) {
+                auto Stored = Generic({Read(A), Self});
+                if (!(Inst.Flags & Instruction::Discard)) Write(A, Stored);
+                break;
+            }
+            if (Fast) Self = Emit(K::GuardShape, Repr::Boxed, {Self}, Site->Identity);
+            auto Key = Fixed ? IR.Owner->FieldSlot(C) : Names.at(IR.Owner->Constants[C].Text);
+            if (Load) {
+                Write(A, Emit(Fixed ? K::LoadSlot : K::LoadDynField, Repr::Boxed, {Self}, Key, Out, Fast));
+            } else {
+                auto V = Read(A);
+                bool PreBarrier = Fixed && !(Inst.Flags & Instruction::Proven);
+                if (PreBarrier || Fast) Emit(K::CheckStore, Repr::Void, {Self, V}, Key, {}, Fast);
+                if (PreBarrier) Emit(K::WriteBarrier, Repr::Void, {Self, V});
+                auto Store = Emit(Fixed ? K::StoreSlot : K::StoreDynField, Repr::Boxed, {Self, V}, Key, {}, Fast);
+                if ((Fixed || Fast) && !PreBarrier) Emit(K::WriteBarrier, Repr::Void, {Self, V});
+                if (!Fixed && !(Inst.Flags & Instruction::Discard)) Write(A, Store);
+            }
+            break;
+        }
+        case Op::NewArray:
+        case Op::NewInstance:
+        case Op::NewTypedInstance:
+            Write(A, Emit(O == Op::NewArray ? K::NewArray : K::NewInstance, Repr::Boxed, {}, Inst.Bx, Out));
+            break;
+        case Op::ArrayAppend: {
+            auto Self = Read(A), Value = Read(B);
+            auto Index = Emit(K::GuardAppendCapacity, Repr::I64, {Self});
+            Emit(K::CheckStore, Repr::Void, {Self, Value});
+            Emit(K::WriteBarrier, Repr::Void, {Self, Value});
+            auto Append = Emit(K::ArrayAppend, Repr::Void, {Self, Index, Value});
+            IR.Nodes[Append].Elements = LayoutOf(At(*Facts, A));
+            break;
+        }
+        case Op::ArrayLength: {
+            auto Len = Emit(K::LoadArrayLen, Repr::I64, {Read(B)});
+            Write(A, Box(Emit(K::I64ToF64, Repr::F64, {Len}, 0, {Kind::Number})));
+            break;
+        }
+        case Op::GetIndexOffset:
+        case Op::GetIndex:
+        case Op::SetIndex:
+            if (O != Op::GetIndexOffset && At(*Facts, C).Tag == Kind::String) {
+                auto Self = Read(B);
+                auto Slot = Emit(K::LookupStringSlot, Repr::Ptr, {Self, Read(C)});
+                if (O == Op::SetIndex) {
+                    auto Value = Read(A);
+                    Emit(K::StoreDictionaryValue, Repr::Void, {Slot, Value});
+                    Emit(K::WriteBarrier, Repr::Void, {Self, Value});
+                    if (!(Inst.Flags & Instruction::Discard)) Write(A, Value);
+                } else {
+                    Write(A, Emit(K::LoadDictionaryValue, Repr::Boxed, {Slot}, 0, Out));
+                }
+                break;
+            }
+            if (!Site || Site->Tag != IrSite::Kind::Array) {
+                auto Self = Read(B), Index = Read(C);
+                if (O != Op::SetIndex)
+                    Write(A, Generic({Self, Index}));
+                else {
+                    auto Result = Generic({Read(A), Self, Index});
+                    if (!(Inst.Flags & Instruction::Discard)) Write(A, Result);
+                }
+                break;
+            }
+            [[fallthrough]];
+        case Op::ArrayGet:
+        case Op::ArraySet: {
+            auto Self = Read(B);
+            if (O == Op::GetIndex || O == Op::GetIndexOffset || O == Op::SetIndex) Self = Emit(K::GuardShape, Repr::Boxed, {Self}, Site->Identity);
+            auto NumberIndex = Num(C);
+            if (O == Op::GetIndexOffset) {
+                double Offset = std::bit_cast<int8_t>(Inst.Flags);
+                auto Delta = Emit(K::Constant,Repr::F64,{},std::bit_cast<uint64_t>(Offset),{Kind::Number});
+                NumberIndex = Numeric(Op::Add,NumberIndex,Delta);
+            }
+            auto Index = Emit(K::F64ToI64Checked, Repr::I64, {NumberIndex});
+            auto Len = Emit(K::LoadArrayLen, Repr::I64, {Self});
+            Emit(K::GuardBounds, Repr::Void, {Index, Len});
+            auto Data = Emit(K::LoadArrayData, Repr::Ptr, {Self});
+            auto Layout = (O == Op::ArrayGet || O == Op::ArraySet) ? LayoutOf(At(*Facts, B)) : ArrayLayout::Runtime;
+            if (O != Op::ArraySet && O != Op::SetIndex) {
+                auto Value = Emit(K::LoadArrayElem, Layout == ArrayLayout::Bool8 ? Repr::Bool : Repr::Boxed,
+                                  {Self, Data, Index}, 0, Out);
+                IR.Nodes[Value].Elements = Layout;
+                Write(A, Box(Value));
+            } else {
+                auto V = Read(A);
+                Emit(K::CheckStore, Repr::Void, {Self, V});
+                Emit(K::WriteBarrier, Repr::Void, {Self, V});
+                auto Store = Emit(K::StoreArrayElem, Repr::Void, {Self, Data, Index, V});
+                IR.Nodes[Store].Elements = Layout;
+                if (O == Op::SetIndex && !(Inst.Flags & Instruction::Discard)) Write(A, V);
+            }
+            break;
+        }
+        case Op::Call:
+        case Op::CallMethod:
+        case Op::CallGlobal:
+        case Op::CallVirtual:
+        case Op::CallDirect:
+            Call();
+            break;
+        case Op::Return:
+        case Op::ReturnNull:
+        case Op::Throw: {
+            auto V = O == Op::ReturnNull ? Null : Read(A);
+            auto State = Snapshot();
+            IR.Blocks[Block].End = {O == Op::Throw ? Exit::Throw : Exit::Return, V, State};
+            if (Handler) Unwind(NoId);
+            break;
+        }
+        case Op::Jump:
+            break;
+        case Op::MinAssign: {
+            auto UnboxNumber = [&](unsigned R) {
+                auto V = Read(R);
+                if (At(*Facts,R).Tag != Kind::Number)
+                    V = Emit(K::GuardNumber,Repr::Boxed,{V},0,{Kind::Number});
+                return Emit(K::Unbox,Repr::F64,{V},0,{Kind::Number});
+            };
+            auto Best = UnboxNumber(A);
+            auto Candidate = UnboxNumber(B);
+            Write(A,Box(Emit(K::F64MinAssign,Repr::F64,{Best,Candidate},0,{Kind::Number})));
+            break;
+        }
+        case Op::IncrementBranchLessConst: {
+            auto One = Emit(K::Constant, Repr::F64, {}, std::bit_cast<uint64_t>(1.0), {Kind::Number});
+            auto Next = Numeric(Op::Add, Num(A), One);
+            Write(A, Box(Next));
+            IR.Blocks[Block].End.Input = Numeric(Op::Less, Next, NumConst(B));
+            break;
+        }
+        default: {
+            const auto& D = Describe(O);
+            std::vector<ValueId> Args;
+            if (D.A == Role::Register || O == Op::MinAssign || O == Op::IsType || O == Op::SetIndex)
+                Args.push_back(Read(A));
+            if (D.B == Role::Register) Args.push_back(Read(B));
+            if (D.C == Role::Register) Args.push_back(Read(C));
+            if (O == Op::MakeClosure)
+                for (unsigned R = 0; R < IR.Owner->Constants[B].Function->CaptureCount; ++R)
+                    Args.push_back(Read(C + R));
+            if (D.Control == Flow::Branch) {
+                ValueId Test;
+                if ((O == Op::BranchLess || O == Op::BranchLessConst) &&
+                    ((Site && Site->Tag == IrSite::Kind::Number) || (At(*Facts, A).Tag == Kind::Number &&
+                    (O == Op::BranchLessConst || At(*Facts, B).Tag == Kind::Number)))) {
+                    auto L = Num(A);
+                    Test = Numeric(Op::Less, L, O == Op::BranchLessConst ? NumConst(B) : Num(B));
+                    // Numeric comparison yields the native predicate; edge order handles invert.
+                } else {
+                    Test = Generic(std::move(Args), Repr::Bool); // helper yields taken, including flags
+                    if (Inst.Flags & Instruction::ReleaseA) Write(A, Emit(K::Projection, Repr::Boxed, {Test}, A, Out));
+                    if (Inst.Flags & Instruction::ReleaseB)
+                        Write(B, Emit(K::Projection, Repr::Boxed, {Test}, B, At(*After, B)));
+                }
+                IR.Blocks[Block].End.Input = Test;
+            } else {
+                auto Result = Generic(std::move(Args));
+                if ((D.A == Role::Destination && !(O == Op::SetIndex && (Inst.Flags & Instruction::Discard))) ||
+                    D.A == Role::PairDestination || O == Op::BindFactory)
+                    Write(A, Result);
+                if (D.A == Role::PairDestination)
+                    Write(A + 1, Emit(K::Projection, Repr::Boxed, {Result}, A + 1, At(*After, A + 1)));
+            }
+        }
+        }
+    }
+
+    FunctionIR Run(bool ResumeBlocks) {
+        for (unsigned C = 0; C < IR.Owner->Constants.size(); ++C) {
+            auto& Item = IR.Owner->Constants[C];
+            if (Item.Type == Constant::Kind::String) Names.try_emplace(Item.Text, C);
+        }
+        IR.Blocks.emplace_back(); // Entry prologue also handles a backedge to bytecode PC zero.
+        Blocks.resize(Verified.Blocks.size(), NoId);
+        Landings.resize(F.Handlers.size(), NoId);
+        std::vector<bool> LoopHead(Blocks.size());
+        for (unsigned B = 0; B < Blocks.size(); ++B)
+            if (Verified.Blocks[B].Entry)
+                for (auto Next : Verified.Blocks[B].Successors)
+                    if (Next <= B) LoopHead[Next] = true;
+        for (unsigned B = 0; B < Blocks.size(); ++B)
+            if (Verified.Blocks[B].Entry) {
+                Blocks[B] = static_cast<BlockId>(IR.Blocks.size());
+                IR.Blocks.emplace_back();
+            }
+        Null = Emit(K::Null, Repr::Boxed, {}, 0, {Kind::Null});
+        Absent = Emit(K::Absent, Repr::Boxed);
+        Regs.resize(F.MaxRegisters, Absent);
+        for (unsigned R = 0; R < F.LocalCount; ++R)
+            Regs[R] = R < F.ParameterCount + F.CaptureCount
+                          ? Emit(K::Parameter, Repr::Boxed, {}, R, At(*Verified.Blocks[0].Entry, R))
+                          : Null;
+        IR.Blocks[0].End = {Exit::Jump, NoId, NoId, {{Blocks[0], Regs}}};
+        // A VM resume can enter a verified loop or handler without executing its
+        // preheader. Model that predecessor before value numbering and LICM.
+        if (ResumeBlocks) {
+            for (unsigned B = 1; B < Blocks.size(); ++B) {
+                auto& V = Verified.Blocks[B];
+                if (!V.Entry || (!LoopHead[B] && !std::ranges::any_of(F.Handlers,
+                    [&](auto& H) { return H.CatchPc == V.Begin; }))) continue;
+                Pc = V.Begin;
+                auto Test = Emit(K::EntryAt, Repr::Bool, {}, Pc, {Kind::Bool});
+                auto Next = static_cast<BlockId>(IR.Blocks.size());
+                IR.Blocks.emplace_back();
+                IR.Blocks.emplace_back();
+                IR.Blocks[Block].End = {Exit::CondBranch, Test, NoId, {{Next,{}},{Next+1,{}}}};
+                Block = Next+1;
+                std::vector<ValueId> Args;
+                for (unsigned R = 0; R < Regs.size(); ++R) {
+                    auto Fact = At(*V.Entry,R);
+                    Args.push_back(Emit(K::EntrySlot,Repr::Boxed,{},R,Fact));
+                }
+                Regs.swap(Args);
+                auto Resume = Save(Phase::AfterCommit,Pc,*V.Entry);
+                Regs.swap(Args);
+                IR.Blocks[Block].End = {Exit::Jump,NoId,NoId,{{Blocks[B],std::move(Args),Resume}}};
+                Block = Next;
+                IR.Blocks[Next].End = {Exit::Jump,NoId,NoId,{{Blocks[0],Regs}}};
+            }
+        }
+        for (unsigned B = 0; B < Blocks.size(); ++B) {
+            if (Blocks[B] == NoId) continue;
+            auto& V = Verified.Blocks[B];
+            Block = Blocks[B];
+            Pc = V.Begin;
+            auto States = BlockStates(*IR.Owner, F, V);
+            for (unsigned R = 0; R < Regs.size(); ++R) {
+                auto Id = Emit(K::Phi, Repr::Boxed, {}, R, At(States.front(), R));
+                IR.Blocks[Block].Code.pop_back();
+                IR.Blocks[Block].Params.push_back(Id);
+                Regs[R] = Id;
+            }
+            for (Pc = V.Begin; Pc < V.End; ++Pc) {
+                Before = NoId;
+                Facts = &States[Pc - V.Begin];
+                After = Facts + 1;
+                Handler = V.Handler;
+                auto It = Profile.find({IR.Function, Pc});
+                Site = It == Profile.end() ? nullptr : &It->second;
+                if (Pc == V.Begin && LoopHead[B]) Emit(K::SafepointPoll, Repr::Void);
+                Lower();
+            }
+            Handler.reset();
+            auto& End = IR.Blocks[Block].End;
+            if (!V.Successors.empty()) {
+                End.Kind = V.Successors.size() == 2 ? Exit::CondBranch : Exit::Jump;
+                for (auto Next : V.Successors) {
+                    auto Resume = Verified.Blocks[Next].Begin;
+                    End.Edges.push_back({Blocks.at(Next), Regs, Save(Phase::AfterCommit, Resume, States.back())});
+                }
+                if (End.Input != NoId && IR.Nodes[End.Input].Op == K::F64Cmp &&
+                    F.Code[V.End - 1].Flags & Instruction::Invert)
+                    std::swap(End.Edges[0], End.Edges[1]);
+            }
+        }
+        for (unsigned H = 0; H < Landings.size(); ++H)
+            if (Landings[H] != NoId) {
+                Block = Landings[H];
+                Pc = F.Handlers[H].CatchPc;
+                IR.Blocks[Block].CatchFunction = IR.Function;
+                IR.Blocks[Block].CatchPc = Pc;
+                auto B =
+                    std::ranges::lower_bound(Verified.Blocks, Pc, {}, &VerifiedBlock::Begin) - Verified.Blocks.begin();
+                for (unsigned R = 0; R < Regs.size(); ++R)
+                    Regs[R] = Emit(K::CatchSlot, Repr::Boxed, {}, R, At(*Verified.Blocks[B].Entry, R));
+                IR.Blocks[Block].End = {Exit::Jump, NoId, NoId, {{Blocks[B], Regs}}};
+            }
+        auto Count = IR.Blocks.size();
+        PruneBlocks(IR);
+        if (IR.Blocks.size() != Count) PackIr(IR, false);
+        ComputeRoots(IR);
+        VerifyIr(IR);
+        return std::move(IR);
+    }
+};
+} // namespace
+bool ProvenScalarReturn(const FunctionIR& F, unsigned Function, ValueId V) {
+    const auto& Type = F.Owner->Constants[Function].Function->ReturnType;
+    const auto& N = F.Nodes[V];
+    // The verifier supplies parameter facts. InlineArgument is dominated by the
+    // callee's entry contract, and Box constructs a valid tagged scalar.
+    if (N.Op != IrOp::Parameter && N.Op != IrOp::InlineArgument && N.Op != IrOp::Box && N.Op != IrOp::GuardNumber)
+        return false;
+    switch (N.Fact.Tag) {
+    case Bytecode::Kind::Number:
+        return Type == "number";
+    case Bytecode::Kind::Byte:
+        return Type == "byte";
+    case Bytecode::Kind::Bool:
+        return Type == "bool";
+    default:
+        return false;
+    }
+}
+// Direct entries start with a clear VM-local flag. A returning direct call also
+// guarantees it is clear. Cold exits transfer control without returning a value.
+bool MayCollectOnDirectPath(const FunctionIR& F) {
+    return std::ranges::any_of(F.Nodes, [](const IrNode& N) {
+        if (!(N.Effects & (MayGC | MayCall))) return false;
+        if (N.Op == IrOp::InlineEnter || N.Op == IrOp::SafepointPoll || N.Op == IrOp::CallDirect) return false;
+        // A bound global load reads the cell. Its miss leaves the direct entry.
+        return N.Op != IrOp::RuntimeOp || N.Key != unsigned(Op::GetGlobal);
+    });
+}
+unsigned CallDepth(const FunctionIR& F, StateId S) {
+    unsigned Depth = 0;
+    for (; S != NoId; S = F.States[S].Caller)
+        ++Depth;
+    return Depth;
+}
+bool HasDirectEntry(const Module& Owner, unsigned Id) {
+    if (Id >= Owner.Constants.size() || !Owner.Constants[Id].Function) return false;
+    const auto& Body = *Owner.Constants[Id].Function;
+    return !Body.CaptureCount && Body.Handlers.empty() && Body.RestType.empty() &&
+           Owner.Verification(Body).AddressTaken.empty();
+}
+bool InlineReceiverProven(const FunctionIR& F, const IrNode& N) {
+    const auto& I = F.Owner->Constants[N.Function].Function->Code[N.Pc];
+    if (!N.Guarded || I.Code != Op::CallMethod || N.Inputs.size() < 2) return false;
+    const auto& Self = F.Nodes[N.Inputs[1]];
+    const auto& Method = F.Nodes[N.Inputs[0]];
+    auto& Params = F.Owner->Constants[N.Target].Function->ParameterTypes;
+    return !Params.empty() && Self.Op == IrOp::Projection && Self.Inputs[0] == N.Inputs[0] &&
+           Method.Op == IrOp::RuntimeOp && Method.Key == unsigned(Op::ResolveMethod) &&
+           std::ranges::all_of(F.Owner->Classes, [&](auto& C) {
+               return C.Name == Params[0] ||
+                      std::ranges::none_of(C.Methods, [&](auto& M) { return M.second == N.Target; });
+           });
+}
+bool CanCallDirect(const FunctionIR& F, const IrNode& N) {
+    if (N.Op != IrOp::CallDirect || N.Guarded || !HasDirectEntry(*F.Owner, N.Target)) return false;
+    auto& I = F.Owner->Constants[N.Function].Function->Code[N.Pc];
+    auto& Target = *F.Owner->Constants[N.Target].Function;
+    return I.Code == Op::CallDirect && !(I.Flags & (Instruction::ImportTarget | Instruction::Tail)) &&
+           Target.ParameterCount == N.Inputs.size() &&
+           (!Target.NeedsParameterCheck() || (I.Flags & Instruction::ArgumentsProven));
+}
+IrProfile PredictIrSites(const Module& Owner) {
+    IrProfile Profile;
+    std::map<std::string, unsigned, std::less<>> Methods;
+    for (const auto& Class : Owner.Classes)
+        for (const auto& [Name, Target] : Class.Methods) {
+            auto [It, Inserted] = Methods.emplace(Name, Target);
+            if (!Inserted && It->second != Target) It->second = NoId;
+        }
+    for (unsigned F = 0; F < Owner.Constants.size(); ++F) {
+        const auto& Body = Owner.Constants[F].Function;
+        if (!Body) continue;
+        std::map<unsigned,unsigned> MethodNames;
+        for (unsigned Pc = 0; Pc < Body->Code.size(); ++Pc) {
+            const auto& I = Body->Code[Pc];
+            const auto Site = std::pair{F,Pc};
+            const uint64_t Identity = (uint64_t(F) << 32) | Pc;
+            if (I.Code == Op::GetField || I.Code == Op::SetField)
+                Profile[Site] = {IrSite::Kind::Field,(uint64_t(F) << 32) | (uint64_t(I.BC.C) << 1) | unsigned(I.Code == Op::SetField)};
+            if (I.Code == Op::GetIndex || I.Code == Op::GetIndexOffset || I.Code == Op::SetIndex)
+                Profile[Site] = {IrSite::Kind::Array,UINT64_MAX};
+            if (I.Code == Op::Less || I.Code == Op::LessEqual || I.Code == Op::BranchLess || I.Code == Op::BranchLessConst)
+                Profile[Site] = {IrSite::Kind::Number,Identity};
+            if (I.Code == Op::CallVirtual) {
+                auto It = Methods.find(Owner.MethodRefs[I.BC.B].Name);
+                if (It != Methods.end() && It->second != NoId)
+                    Profile[Site] = {IrSite::Kind::Callable,Identity,It->second};
+            }
+            if (I.Code == Op::ResolveMethod) MethodNames[I.A] = I.BC.C;
+            if (I.Code == Op::CallMethod && MethodNames.contains(I.BC.B)) {
+                // This is a prediction even when the window is reused on another path.
+                auto It = Methods.find(Owner.Constants[MethodNames.at(I.BC.B)].Text);
+                if (It != Methods.end() && It->second != NoId)
+                    Profile[Site] = {IrSite::Kind::Callable,Identity,It->second};
+            }
+        }
+    }
+    return Profile;
+}
+FunctionIR BuildIr(std::shared_ptr<const Module> Owner, unsigned F, const Bytecode::VerifiedFunction& V,
+                   const IrProfile& Profile, bool ResumeBlocks) {
+    if (!Owner || !Owner->Constants.at(F).Function) throw std::invalid_argument("invalid SSA module or function");
+    const auto& Body = *Owner->Constants[F].Function;
+    if (&Owner->Verification(Body) != &V)
+        throw std::invalid_argument("SSA verification belongs to a different snapshot");
+    return Builder{{std::move(Owner), F}, Body, V, Profile}.Run(ResumeBlocks);
+}
+} // namespace Feather::Codegen

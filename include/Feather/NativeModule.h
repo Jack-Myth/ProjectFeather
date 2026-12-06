@@ -42,9 +42,10 @@ public:
     void AddValue(std::string Name, Value Member);
     void AddClass(NativeClassBase& Type);
     void AddEnum(const std::string& Name, const NativeEnumEntries& Entries);
-    static void LinkEnums(const NativeObject& Object, Feather::Module& Consumer, const std::string& Alias);
     Value Build() const;
 private:
+    friend class Vm;
+    static void LinkEnums(const NativeObject& Object, const Feather::Module& Consumer, const std::string& Alias);
     class Namespace;
     Vm& Machine;
     NativeModuleGuid Id;
@@ -52,7 +53,6 @@ private:
     const NativeModuleDeclaration* Declaration = nullptr;
 };
 
-// Keep the V2 declaration and installer vector at their original offsets.
 struct RegisteredNativeModule : NativeModuleDeclaration {
     std::string Describe() const { return NativeModuleDeclaration::Describe(Enums); }
 private:
@@ -296,8 +296,8 @@ struct NativeModuleDescriptor {
     Value (*Create)(const NativeModuleContext&);
 };
 
-inline constexpr const char* NativeModuleEntryName = "FeatherNativeModuleV2";
-inline constexpr const char* NativeExportEntryName = "FeatherExportTypesV2";
+inline constexpr const char* NativeModuleEntryName = "FeatherNativeModuleV3";
+inline constexpr const char* NativeExportEntryName = "FeatherExportTypesV3";
 using NativeExportEntry = void (*)(NativeRegistry&);
 using NativeModuleEntry = const NativeModuleDescriptor* (*)();
 
@@ -305,4 +305,4 @@ using NativeModuleEntry = const NativeModuleDescriptor* (*)();
 
 // A native module defines this function with FEATHER_NATIVE_EXPORT. Its C linkage
 // fixes the symbol name; the descriptor and Feather values still use the C++ ABI.
-extern "C" FEATHER_NATIVE_EXPORT const Feather::NativeModuleDescriptor* FeatherNativeModuleV2();
+extern "C" FEATHER_NATIVE_EXPORT const Feather::NativeModuleDescriptor* FeatherNativeModuleV3();

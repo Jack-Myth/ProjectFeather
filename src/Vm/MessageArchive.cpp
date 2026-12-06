@@ -3,11 +3,12 @@
 #include <Feather/BinaryArchive.h>
 #include <Feather/ByteBuffer.h>
 #include "Internal.h"
+#include "../Object/MemberTable.hpp"
 
 namespace Feather {
 namespace {
 
-constexpr std::uint32_t MessageFormat = 0x324d5446; // FTM2
+constexpr std::uint32_t MessageFormat = 0x344d5446; // FTM4
 
 enum class Tag : std::uint8_t {
     Null = 0, Bool = 1, Byte = 2, Number = 3, String = 4,
@@ -27,8 +28,8 @@ public:
             const auto* Object = Objects[I].AsScriptObject();
             for (const auto& Data : Object->Slots.Values()) Track(Source, Vm::ExportValue(Data));
             if (Object->Members)
-                for (const auto& [_, Data] : *Object->Members) Track(Source, Vm::ExportValue(Data));
-            if (Object->Elements) for (auto Element : *Object->Elements) Track(Source, Vm::ExportValue(Element));
+                Object->Members->ForEach([&](VmValue, VmValue Data) { Track(Source, Vm::ExportValue(Data)); });
+            if (Object->IsArray()) for (auto Element : Object->Elements.BoxedValues()) Track(Source, Vm::ExportValue(Element));
         }
 
         auto Format = MessageFormat;
@@ -41,9 +42,8 @@ public:
             if (!Item.IsScriptObject()) continue;
             const auto* Object = Item.AsScriptObject();
             if (Object->IsArray()) {
-                const auto& Elements = *Object->Elements;
-                WriteCount(Elements.size());
-                for (const auto& Element : Elements) WriteValue(Source, Vm::ExportValue(Element));
+                WriteCount(Object->Elements.Size);
+                for (size_t I = 0; I < Object->Elements.Size; ++I) WriteValue(Source, Vm::ExportValue(Object->Elements.Get(I)));
             } else if (Object->Shape) {
                 WriteCount(Object->Shape->FieldSlots.size());
                 for (const auto& [Key, Slot] : Object->Shape->FieldSlots) {
@@ -52,12 +52,11 @@ public:
                     WriteValue(Source, Vm::ExportValue(Object->Slots.Data[Slot]));
                 }
             } else {
-                WriteCount(Object->Members->size());
-                for (const auto& [Key, Data] : *Object->Members) {
-                    WriteValue(Source, Key.Type == ValueType::String ? Value::String(Key.Text)
-                                                                   : Value::Number(Key.Number));
+                WriteCount(Object->Members->Count);
+                Object->Members->ForEach([&](VmValue Key, VmValue Data) {
+                    WriteValue(Source, Vm::ExportValue(Key));
                     WriteValue(Source, Vm::ExportValue(Data));
-                }
+                });
             }
         }
     }
@@ -97,8 +96,10 @@ public:
                     bool Duplicate = Object->GetClassModule()
                         ? Key.GetType() != ValueType::String || !ClassFields.insert(Key.AsString()).second
                         : Object->GetRaw(Key).has_value();
-                    if (Duplicate || Object->SetRaw(Key, ReadValue(Target)).IsError())
-                        throw std::invalid_argument("invalid or duplicate message object key");
+                    if (Duplicate) throw std::invalid_argument("invalid or duplicate message object key");
+                    auto Stored = Object->SetRaw(Key, ReadValue(Target));
+                    if (Stored.IsError())
+                        throw std::invalid_argument("invalid message field: " + static_cast<ErrorObject*>(Stored.AsObject())->GetMessage());
                 }
             }
         }
@@ -120,24 +121,13 @@ private:
             auto* Object = Input.AsScriptObject();
             if (auto Owner = Object->GetClassModule()) {
                 WriteTag(Tag::Instance);
-                std::string ModuleId;
-                std::string_view Identity;
-                if (Owner != Source.Program.get()) {
-                    const auto& Module = *Source.ModuleByProgram.at(Owner);
-                    if (!Module.Identity) throw std::invalid_argument("missing class module identity");
-                    ModuleId = Module.Id;
-                    Identity = {reinterpret_cast<const char*>(Module.Identity->data()), Module.Identity->size()};
-                }
-                if (ModuleId.empty()) {
-                    if (!Owner->SourceIdentity) throw std::invalid_argument("missing entry class identity");
-                    auto Id = *Owner->SourceIdentity; Archive.Access(Id);
-                } else { std::uint64_t Empty = 0; Archive.Access(Empty); }
-                Archive.WriteBytes(ModuleId);
-                Archive.WriteBytes(Identity);
-                Archive.WriteBytes(Owner->Classes[Object->GetClassIndex()].Name);
+                WriteType(Source, *Object->InstanceType, 0);
                 return;
             }
-            WriteTag(Input.AsScriptObject()->IsArray() ? Tag::Array : Tag::Object);
+            if (Object->IsArray()) {
+                WriteTag(Tag::Array);
+                WriteType(Source, *Object->Elements.ElementType, 0);
+            } else WriteTag(Tag::Object);
             return;
         }
         const auto* Buffer = ByteBufferData(Input);
@@ -151,29 +141,95 @@ private:
         Archive.WriteBytes(*Buffer);
     }
 
+    void WriteType(const Vm& Source, const TypeDescriptor& T, unsigned Depth) {
+        if (Depth >= 64) throw std::invalid_argument("message type too deep");
+        auto Kind = static_cast<std::uint8_t>(T.Kind);
+        Archive.Access(Kind);
+        Archive.WriteBytes(T.Name);
+        std::uint8_t Origin = T.Native ? 2 : T.Owner ? 1 : 0;
+        Archive.Access(Origin);
+        if (T.Native) {
+            for (auto B : T.Native->GetId().Module.Bytes) Archive.Access(B);
+        } else if (T.Owner) {
+            std::string Id;
+            std::string_view Identity;
+            auto Fingerprint = T.Owner->SourceIdentity.value_or(0);
+            if (T.Owner != Source.Program.get()) {
+                const auto& M = *Source.ModuleByProgram.at(T.Owner);
+                if (!M.Identity) throw std::invalid_argument("missing class module identity");
+                Id = M.Id;
+                Identity = {reinterpret_cast<const char*>(M.Identity->data()), M.Identity->size()};
+            } else if (!T.Owner->SourceIdentity) throw std::invalid_argument("missing entry class identity");
+            Archive.WriteBytes(Id); Archive.Access(Fingerprint); Archive.WriteBytes(Identity);
+        }
+        WriteCount(T.Children.size());
+        for (auto* Child : T.Children) WriteType(Source, *Child, Depth + 1);
+    }
+
+    const TypeDescriptor* ReadType(Vm& Target, unsigned Depth) {
+        if (Depth >= 64) throw std::invalid_argument("message type too deep");
+        std::uint8_t Kind = 0, Origin = 0;
+        Archive.Access(Kind);
+        TypeDescriptor T{static_cast<TypeKind>(Kind)};
+        Archive.Access(T.Name); Archive.Access(Origin);
+        if (T.Kind > TypeKind::Qualified || T.Kind == TypeKind::TypeParam ||
+            Origin > 2 || (Origin && T.Kind != TypeKind::DeclRef))
+            throw std::invalid_argument("invalid message type");
+        if (Origin == 2) {
+            NativeTypeId Id{{}, T.Name};
+            for (auto& B : Id.Module.Bytes) Archive.Access(B);
+            T.Native = Target.FindNativeObjectType(Id);
+            if (!T.Native) throw std::invalid_argument("missing native type in message");
+        } else if (Origin == 1) {
+            std::string Id, Identity;
+            std::uint64_t Fingerprint = 0;
+            Archive.Access(Id); Archive.Access(Fingerprint); Archive.Access(Identity);
+            auto Owner = Target.Program;
+            if (!Id.empty()) {
+                auto M = Target.LoadedModules.find(Id);
+                if (M == Target.LoadedModules.end() || !M->second->Identity ||
+                    !std::ranges::equal(Identity, *M->second->Identity, {}, [](char B) { return static_cast<std::uint8_t>(B); }))
+                    throw std::invalid_argument("class module identity mismatch");
+                Owner = M->second->Program;
+            } else if (!Identity.empty()) throw std::invalid_argument("invalid entry class identity");
+            if (Owner->SourceIdentity != Fingerprint) throw std::invalid_argument("entry class identity mismatch");
+            T.Owner = Owner.get();
+            if (std::ranges::find(Owner->Classes, T.Name, &ClassLayout::Name) == Owner->Classes.end() &&
+                std::ranges::find(Owner->Enums, T.Name, &EnumLayout::Name) == Owner->Enums.end())
+                throw std::invalid_argument("unknown message type declaration");
+        }
+        auto Count = ReadCount();
+        if (Count > UINT16_MAX || (T.Kind == TypeKind::Apply ? Count < 2 :
+            T.Kind == TypeKind::FunctionSignature ? !Count : T.Kind == TypeKind::Qualified ? Count != 1 : Count != 0))
+            throw std::invalid_argument("invalid message type arguments");
+        while (Count--) T.Children.push_back(ReadType(Target, Depth + 1));
+        if (T.Kind == TypeKind::Apply) {
+            const auto& Base = *T.Children.front();
+            if (Base.Kind != TypeKind::DeclRef) throw std::invalid_argument("invalid message applied type");
+            if (Base.Owner) {
+                auto C = std::ranges::find(Base.Owner->Classes, Base.Name, &ClassLayout::Name);
+                if (C == Base.Owner->Classes.end() || !C->Signature ||
+                    C->Signature->Parameters.size() != T.Children.size()-1) throw std::invalid_argument("invalid message type arity");
+            }
+        }
+        return &*Target.Descriptors.insert(std::move(T)).first;
+    }
+
     Value ReadDeclaration(Vm& Target) {
         switch (ReadTag()) {
         case Tag::Instance: {
-            std::string ModuleId, Identity, Name;
-            std::uint64_t EntryIdentity = 0; Archive.Access(EntryIdentity);
-            Archive.Access(ModuleId); Archive.Access(Identity); Archive.Access(Name);
-            auto Owner = Target.Program;
-            if (!ModuleId.empty()) {
-                auto It = Target.LoadedModules.find(ModuleId);
-                if (It == Target.LoadedModules.end() || !It->second->Identity ||
-                    Identity.size() != It->second->Identity->size() ||
-                    !std::equal(Identity.begin(), Identity.end(), It->second->Identity->begin(),
-                        [](char A, std::uint8_t B) { return static_cast<std::uint8_t>(A) == B; }))
-                    throw std::invalid_argument("class module identity mismatch");
-                Owner = It->second->Program;
-            } else if (!Identity.empty() || Owner->SourceIdentity != EntryIdentity) throw std::invalid_argument("entry class identity mismatch");
-            auto It = std::find_if(Owner->Classes.begin(), Owner->Classes.end(),
-                [&](const auto& C) { return C.Name == Name && !C.Interface; });
+            auto* Type = ReadType(Target, 0);
+            auto* Definition = Type->Base().Owner;
+            if (!Definition) throw std::invalid_argument("invalid message class");
+            auto Owner = Definition == Target.Program.get() ? Target.Program : Target.ModuleByProgram.at(Definition)->Program;
+            auto It = std::ranges::find(Owner->Classes, Type->Base().Name, &ClassLayout::Name);
             if (It == Owner->Classes.end()) throw std::invalid_argument("unknown message class");
-            return Value::FromScript(Target.CreateInstance(Owner, static_cast<std::uint32_t>(It - Owner->Classes.begin())));
+            return Value::FromScript(Target.CreateInstance(Owner, static_cast<std::uint32_t>(It - Owner->Classes.begin()), Type));
         }
         case Tag::Object: return Value::FromScript(Target.CreateScriptObject());
-        case Tag::Array: return Value::FromScript(Target.CreateArray());
+        case Tag::Array: {
+            return Value::FromScript(Target.CreateArray(ReadType(Target, 0)));
+        }
         case Tag::Native: {
             NativeTypeId Id;
             for (auto& Byte : Id.Module.Bytes) Archive.Access(Byte);

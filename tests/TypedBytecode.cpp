@@ -1,0 +1,237 @@
+#include <Feather/Compiler.h>
+#include <Feather/Import.h>
+#include "../src/Bytecode/Verifier.h"
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <iostream>
+
+using namespace Feather;
+namespace {
+void Check(bool Good, const char* Message) {
+    if (!Good) throw std::runtime_error(Message);
+}
+template<class F> void Reject(F Test) {
+    try { Test(); } catch (const std::invalid_argument&) { return; }
+    throw std::runtime_error("unverified module accepted");
+}
+const FunctionPrototype& Function(const CompiledProgram& P, const char* Name) {
+    return *P.Program->Constants[P.Functions.at(Name)].Function;
+}
+Instruction& Site(FunctionPrototype& F, Op Code) {
+    auto It = std::ranges::find(F.Code, Code, &Instruction::Code);
+    if (It == F.Code.end()) throw std::runtime_error("missing expected opcode " + std::to_string(unsigned(Code)));
+    return *It;
+}
+void InvalidPrograms() {
+    auto Source = Compile(R"(
+        class Box { var x: number; def Hit(y: number): number { return this.x + y; } }
+        def read(b: Box): number { return b.x; }
+        def hit(b: Box): number { return b.Hit(3); }
+        def square(n: number): number { return n*n; }
+        def append() { var flags:Array<bool>=[]; flags.Add(true); }
+        def call(): number { return square(4); }
+        def write(byref n: number) { n = 1; }
+    )");
+    auto Change = [&](const char* Name, auto Edit) {
+        auto M = std::make_shared<Module>(*Source.Program);
+        auto& F = M->Constants[Source.Functions.at(Name)].EditFunction();
+        Edit(F);
+        Reject([&] { M->Validate(); });
+        Reject([&] { Vm Machine(M); });
+    };
+    Change("append", [](auto& F) {
+        auto& Append = Site(F, Op::ArrayAppend);
+        Check(Append.Flags == Instruction::Proven, "missing append element proof");
+        Append.BC.B = Append.A;
+    });
+    Change("square", [](auto& F) { F.ParameterTypes[0] = "dynamic"; });
+    Change("square", [](auto& F) { Site(F,Op::NumBin).Flags = 255; });
+    Change("read", [](auto& F) { Site(F,Op::LoadSlot).BC.C = UINT16_MAX; });
+    Change("read", [](auto& F) { auto& I = Site(F,Op::CheckNonNull); I = {Op::Move,0,I.A,{{I.A,0}}}; });
+    Change("read", [](auto& F) { F.ParameterTypes[0] = "dynamic"; });
+    Change("square", [](auto& F) { Site(F,Op::NumBin).Code = Op::NumCmp; });
+    Change("hit", [](auto& F) { Site(F,Op::CallVirtual).BC.B = UINT16_MAX; });
+    Change("call", [](auto& F) { Site(F,Op::CallDirect).BC.B = UINT16_MAX; });
+    Change("call", [](auto& F) { Site(F,Op::LoadConst) = {Op::LoadBool,0,Site(F,Op::LoadConst).A,{{1,0}}}; });
+    Change("write", [](auto& F) { auto& I = Site(F,Op::LoadConst); I = {Op::LoadBool,0,I.A,{}}; });
+    auto Bytes = SerializeProgram(Source);
+    auto Encoded = std::bit_cast<std::array<std::uint8_t,8>>(*std::ranges::find(Function(Source,"square").Code,
+                                                     Op::NumBin, &Instruction::Code));
+    auto Found = std::search(Bytes.begin(), Bytes.end(), Encoded.begin(), Encoded.end());
+    Check(Found != Bytes.end(), "missing numeric instruction on wire");
+    Found[1] = 255;
+    Reject([&] { DeserializeProgram(Bytes); });
+
+    Module M;
+    auto N = M.AddNumber(3);
+    auto F = std::make_shared<FunctionPrototype>();
+    F->MaxRegisters = 65536;
+    F->LocalCount = 2;
+    Builder B;
+    B.ABx(Op::LoadConst,0,N);
+    B.ABC(Op::LoadBool,1,1);
+    B.AsBx(Op::JumpIfTrue,1,1);
+    B.ABC(Op::LoadNull,0);
+    B.ABC(Op::Throw,1);
+    B.ABC(Op::NumNeg,2,0);
+    B.ABC(Op::Return,2);
+    F->Code = std::move(B).Finish();
+    F->Handlers.push_back({4,5,5,1,0});
+    M.AddFunction(F);
+    Reject([&] { M.Validate(); });
+    F->Code[3] = F->Code.front();
+    M.Validate();
+    auto V = Bytecode::VerifyFunction(M,*F);
+    Check(V.Blocks.back().Entry->at(0).Tag == Bytecode::Kind::Number &&
+          V.Blocks.back().Entry->size() <= 4, "incorrect sparse catch state");
+    F->Handlers[0].CatchLocal = 0;
+    Reject([&] { M.Validate(); });
+}
+
+void Imports() {
+    auto Library = Compile(R"(
+        export class Base { var z:number; def Z():number{return 1;} def A():number{return this.z;} }
+        export def update(b:Base,n:number=3):number { b.z=n; return b.A(); }
+    )");
+    auto Root = Compile(R"(
+        import lib from "./lib";
+        class Derived : lib.Base { var a:number; override def A():number { return this.z + 2; } }
+        def work():number { var d=Derived(); d.a=99; return lib.update(d); }
+        def proxy():number { return lib.update(null); }
+        def replacement(b):number { return 41; }
+    )",[&](std::string_view){ return Library; });
+    auto Loaded = DeserializeProgram(SerializeProgram(Root));
+    Vm M(Loaded.Program);
+    Library.LoadInto(M,"lib");
+    RegisterModuleImport(M,[&](auto,auto){return M.GetModuleNamespace("lib");});
+    Check(!Library.InitializeModule(M,"lib").IsError() && !Loaded.Initialize(M).IsError(),"import binding failed");
+    Check(M.Run(Loaded.Functions.at("work")).AsNumber()==5,"cross-module field and method prefixes");
+    const auto& Code = Function(Loaded,"work").Code;
+    Check(std::ranges::any_of(Code,[](auto& I){ return I.Code==Op::CallDirect && (I.Flags & Instruction::ImportTarget); }),
+          "missing imported direct call");
+    Vm Proxy(Loaded.Program);
+    auto Object = Proxy.AddToRoot(Value::FromScript(Proxy.CreateScriptObject()));
+    RegisterModuleImport(Proxy,[&](auto,auto){return Object.Get();});
+    Loaded.Initialize(Proxy);
+    Object.Get().AsScriptObject()->SetRaw(Value::String("update"),Proxy.GetGlobal("replacement"));
+    Check(Proxy.Run(Loaded.Functions.at("proxy")).AsNumber()==41,"dynamic import proxy call");
+}
+void Execution() {
+    auto P = Compile(R"(
+        interface I { def Hit(n:number):number; }
+        class Base : I {
+            var z:number;
+            def Z():number {return 1;}
+            def Hit(n:number):number {this.z = this.z + n; return this.z;}
+        }
+        class Derived : Base {
+            var a:number;
+            override def Hit(n:number):number {this.a = n; return super.Hit(n+1);}
+        }
+        class PrivateTarget {
+            private def Hidden(n:number):number {return n;}
+            static def Call(p:PrivateTarget):number {return p.Hidden(side());}
+        }
+        var effects = 0;
+        def side():number {effects=effects+1;return 1;}
+        def nullPrivate():number {
+            try {PrivateTarget.Call(null);} catch(e) {return effects;}
+            return -1;
+        }
+        class Box<T> {var item:T;}
+        class Numbers : Box<number> {}
+        def make():Base { return Derived(); }
+        def replace(items:Array<Base>):number { items[0] = Derived(); return 5; }
+        def order():number {
+            var old = Base();
+            var items:Array<Base> = [old];
+            var result = items[0].Hit(replace(items));
+            var target:I = items[0];
+            return result * 100 + old.z * 10 + target.Hit(1);
+        }
+        def project():number { var n=Numbers(); n.item = 7; return n.item; }
+        def flags():bool { var a:Array<bool>=[]; a.Add(true); a[0]=false; return a[0]; }
+        def count(a:Array<Base>):number { return a.Length + a[0].z; }
+        def negate(n:number):number { return -n; }
+        def bytes(n:byte,m:number):number {return n+m;}
+        def less(n:number,m:number):bool {return n<m;}
+        def debug(n:number):number {var v=n; return v*n;}
+    )");
+    auto Loaded = DeserializeProgram(SerializeProgram(P));
+    AttachSymbols(Loaded, SerializeSymbols(P));
+    Vm M(Loaded.Program);
+    Loaded.Initialize(M);
+    auto Run = [&](const char* Name, std::vector<Value> Args = {}) { return M.Run(Loaded.Functions.at(Name), Args); };
+    Check(!Run("flags").AsBool(), "typed array writes");
+    const auto& Flags = Function(Loaded,"flags").Code;
+    for (auto O : {Op::NewArray, Op::ArrayAppend, Op::ArraySet, Op::ArrayGet})
+        Check(std::ranges::find(Flags,O,&Instruction::Code) != Flags.end(), "missing typed array operation");
+    const auto& Count = Function(Loaded,"count").Code;
+    Check(std::ranges::find(Count,Op::ArrayLength,&Instruction::Code) != Count.end(), "missing array length");
+    const auto Read = std::ranges::find(Count,Op::ArrayGet,&Instruction::Code);
+    Check(Read != Count.end() && std::none_of(Read,Count.end(),[](auto I){return I.Code==Op::CheckType;}),
+          "array read lost its verified class");
+    auto& Replace = Function(Loaded, "replace");
+    Check(std::ranges::any_of(Replace.Code, [](auto I) { return I.Code == Op::ArraySet && (I.Flags & Instruction::Proven); }),
+          "derived array element store lost its static proof");
+    auto ArrayEntry = Bytecode::VerifyFunction(*Loaded.Program, Replace).Blocks.front().Entry->at(0);
+    Check(ArrayEntry.Tag == Bytecode::Kind::Contract && Loaded.Program->TypeName(ArrayEntry.Id) == "Array",
+          "erased generic parameter lost its raw declaration");
+    Vm Other(Loaded.Program);
+    Loaded.Initialize(Other);
+    auto Local = M.AddToRoot(Run("make"));
+    auto Foreign = Other.AddToRoot(Other.Run(Loaded.Functions.at("make")));
+    const auto* LocalOwner = Local.Get().AsScriptObject()->GetClassModule();
+    Check(LocalOwner->Accepts("Base", Local.Get()) && !LocalOwner->Accepts("Base", Foreign.Get()),
+          "same-named class was accepted across VM instances");
+    Check(Run("nullPrivate").AsNumber() == 0, "private null receiver evaluated arguments");
+    Check(Run("order").AsNumber() == 552, "receiver evaluation or virtual dispatch");
+    auto& Interface = *std::ranges::find(Loaded.Program->Classes, "I", &ClassLayout::Name);
+    const auto& InterfaceCall = Loaded.Program->Constants.at(Interface.MethodReferences.at("Hit")).Function->Code;
+    auto Tail = std::ranges::find(InterfaceCall, Op::CallVirtual, &Instruction::Code);
+    Check(Tail != InterfaceCall.end() && (Tail->Flags & Instruction::Tail), "interface wrapper lost virtual tail call");
+    Check(Run("project").AsNumber() == 7, "generic field projection");
+    Check(std::signbit(Run("negate",{Value::Number(0)}).AsNumber()), "negative zero");
+    Check(std::isnan(Run("negate",{Value::Number(NAN)}).AsNumber()), "canonical NaN");
+    Check(Run("bytes",{Value::Byte(255),Value::Number(1)}).AsNumber()==256, "byte promotion");
+    Check(!Run("less",{Value::Number(NAN),Value::Number(INFINITY)}).AsBool(), "unordered comparison");
+    for (auto [Name,O] : {std::pair{"negate",Op::NumNeg},{"bytes",Op::ByteToNum},{"less",Op::NumCmp}}) {
+        const auto& Code = Function(Loaded,Name).Code;
+        Check(std::ranges::find(Code,O,&Instruction::Code) != Code.end(),"typed instruction was not emitted");
+    }
+#if FEATHER_ENABLE_DEBUGGER
+    struct Debug final : VmDebugController {
+        unsigned Pc;
+        bool Rejected = false;
+        void OnError(const VmDebugContext&,const Value&,DebugErrorOrigin) override {}
+        void OnExecutionFinished(bool) override {}
+        void OnSafePoint(const VmDebugContext& C) override {
+            if (C.GetFrame(0).Pc != Pc) return;
+            try { C.SetLocal(0,1,Value::String("wrong")); }
+            catch (const std::invalid_argument&) { Rejected = true; }
+        }
+    };
+    auto Hook = std::make_shared<Debug>();
+    auto& Code = Function(Loaded,"debug").Code;
+    Hook->Pc = static_cast<unsigned>(std::ranges::find(Code,Op::NumBin,&Instruction::Code)-Code.begin());
+    M.SetDebugController(Hook);
+    Check(Run("debug",{Value::Number(3)}).AsNumber()==9 && Hook->Rejected,"debugger invalidated numeric proof");
+#endif
+    auto Invalid = *P.Program;
+    auto& Derived = *std::ranges::find(Invalid.Classes,"Derived",&ClassLayout::Name);
+    auto Target = Derived.Methods.at("Hit");
+    Derived.Methods.at("Hit") = P.Functions.at("negate");
+    Reject([&] { Invalid.Validate(); });
+    Derived.Methods.at("Hit") = Target;
+    Derived.InheritedFields = 0;
+    Reject([&] { Invalid.Validate(); });
+    Derived.InheritedFields = 1;
+    Derived.DeclaredMethods.front().Override = false;
+    Reject([&] { Invalid.Validate(); });
+}
+}
+int main() {
+    try { InvalidPrograms(); Execution(); Imports(); }
+    catch (const std::exception& E) { std::cerr << E.what() << '\n'; return 1; }
+}

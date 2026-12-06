@@ -16,6 +16,15 @@ NativeClassBase* NativeObject::GetInstanceClass() const noexcept {
 bool NativeValueType::Accepts(const Value& V) const {
     switch (Tag) {
     case Unspecified: case Dynamic: return true;
+    case Expression: {
+        auto Open = Class->Name.find('<');
+        if (Open == std::string::npos) return true;
+        auto Base = Class->Name.substr(0, Open);
+        static const Module Builtins;
+        if (Builtins.Accepts(Base, V)) return true;
+        auto* Actual = V.GetType() == ValueType::Object && !V.IsScriptObject() ? V.AsNativeObject()->GetInstanceClass() : nullptr;
+        return Actual && Actual->IsA({Class->Module, Base});
+    }
     case Void: return V.GetType() == ValueType::Null;
     case Number: return V.GetType() == ValueType::Number;
     case Enumeration:
@@ -65,7 +74,7 @@ void NativeSignature::Validate() const {
         Check(P);
         if (P.Default) {
             bool OptionalValue = P.Default->GetType() == ValueType::Null &&
-                (P.Type.Tag == NativeValueType::Array || P.Type.Tag == NativeValueType::Number);
+                (P.Type.Tag == NativeValueType::Array || P.Type.Tag == NativeValueType::Expression || P.Type.Tag == NativeValueType::Number);
             if (P.Default->GetType() == ValueType::Object || (!OptionalValue && !P.Type.Accepts(*P.Default)))
                 throw std::invalid_argument("invalid native parameter default: " + P.Name);
             Optional = true;
@@ -82,6 +91,11 @@ NativeBinding::NativeBinding(NativeSignature Signature, Callback Action)
     if (!Body) throw std::invalid_argument("missing native implementation");
 }
 Value NativeBinding::Call(Vm& Machine, const Value& Self, std::span<const Value> Args) const {
+    return CallMember(Machine, Self, Args, {});
+}
+Value NativeBinding::CallMember(Vm& Machine, const Value& Self, std::span<const Value> Args, std::string_view Name) const {
+    auto* Env = Self.GetType() == ValueType::Null ? Machine.GetNativeTypeEnvironment() : Machine.TypeOfInstance(Self);
+    auto* Contract = Env && !Name.empty() ? Machine.NativeMemberType(*Env, Name) : nullptr;
     const auto& Params = Declaration.Parameters;
     if ((Args.size() < Params.size() && !Params[Args.size()].Default) || (Args.size() > Params.size() && !Declaration.Rest))
         return Value::Error("wrong native argument count");
@@ -89,11 +103,15 @@ Value NativeBinding::Call(Vm& Machine, const Value& Self, std::span<const Value>
         const auto& P = I < Params.size() ? Params[I] : *Declaration.Rest;
         bool Numeric = P.Type.Tag == NativeValueType::Number && Args[I].IsNumeric();
         bool NullDefault = Args[I].GetType() == ValueType::Null && P.Default && P.Default->GetType() == ValueType::Null;
+        if (!NullDefault && Contract && I < Params.size() && P.Type.Tag == NativeValueType::Expression &&
+            !Machine.Accepts(*Contract->Children.at(I), Args[I])) return Value::Error(P.Name + " expects " + Contract->Children.at(I)->Text());
         if (!NullDefault && !Numeric && !P.Type.Accepts(Args[I], Machine)) return Value::Error(P.Name + " expects " + P.Type.Name());
     }
     NativeCallFrame Frame(Machine, Self, Args, Declaration);
     try {
         auto Result = Body(Frame);
+        if (!Result.IsError() && Contract && Declaration.Result.Tag == NativeValueType::Expression &&
+            !Machine.Accepts(*Contract->Children.back(), Result)) return Value::Error("invalid generic native result");
         if (!Result.IsError() && !Declaration.Result.Accepts(Result, Machine))
             return Value::Error("native return value expects " + Declaration.Result.Name());
         return Result;
@@ -104,19 +122,20 @@ Value NativeBinding::Call(Vm& Machine, const Value& Self, std::span<const Value>
 namespace {
 class MethodTarget final : public NativeObject {
 public:
-    MethodTarget(std::shared_ptr<NativeClassBase> Owner, const NativeBinding& Binding)
-        : NativeObject(*Owner), Owner(std::move(Owner)), Binding(Binding) {}
+    MethodTarget(std::shared_ptr<NativeClassBase> Owner, const NativeBinding& Binding, std::string Name)
+        : NativeObject(*Owner), Owner(std::move(Owner)), Binding(Binding), Name(std::move(Name)) {}
     ObjectType GetObjectType() const override { return ObjectType::Host; }
     bool IsCallable() const override { return true; }
     Value Call(const std::vector<Value>& Args) override {
         if (Args.empty() || Args[0].GetType() != ValueType::Object || Args[0].IsScriptObject() ||
             !Args[0].AsNativeObject()->GetInstanceClass() || !Args[0].AsNativeObject()->GetInstanceClass()->IsA(Owner->GetId()))
             return Value::Error("expected receiver of type " + Owner->GetId().Name);
-        return Binding.Call(Owner->GetVm(), Args.front(), std::span(Args).subspan(1));
+        return Binding.CallMember(Owner->GetVm(), Args.front(), std::span(Args).subspan(1), Name);
     }
 private:
     std::shared_ptr<NativeClassBase> Owner;
     const NativeBinding& Binding;
+    std::string Name;
 };
 
 class ClassMemberReference final : public NativeObject {
@@ -142,7 +161,7 @@ public:
     }
     Value Call(const std::vector<Value>& Args) override {
         if (!IsCallable()) return Value::Error("native class has no constructor");
-        return Owner->FindStaticMethod("New")->Call(Owner->GetVm(), {}, Args);
+        return Owner->FindStaticMethod("New")->CallMember(Owner->GetVm(), {}, Args, "New");
     }
     NativeClassBase* GetRepresentedClass() const override { return Owner.get(); }
     explicit ClassObject(std::shared_ptr<NativeClassBase> Owner) : NativeObject(*Owner), Owner(std::move(Owner)) {}
@@ -153,16 +172,17 @@ public:
         if (auto* Static = Owner->FindStaticMethod(Key.AsString())) {
             class Function final : public NativeObject {
             public:
-                Function(std::shared_ptr<NativeClassBase> Type, const NativeBinding& Binding)
-                    : NativeObject(*Type), Type(std::move(Type)), Binding(Binding) {}
+                Function(std::shared_ptr<NativeClassBase> Type, const NativeBinding& Binding, std::string Name)
+                    : NativeObject(*Type), Type(std::move(Type)), Binding(Binding), Name(std::move(Name)) {}
                 ObjectType GetObjectType() const override { return ObjectType::Host; }
                 bool IsCallable() const override { return true; }
-                Value Call(const std::vector<Value>& Args) override { return Binding.Call(Type->GetVm(), {}, Args); }
+                Value Call(const std::vector<Value>& Args) override { return Binding.CallMember(Type->GetVm(), {}, Args, Name); }
             private:
                 std::shared_ptr<NativeClassBase> Type;
                 const NativeBinding& Binding;
+                std::string Name;
             };
-            return Value::FromObject(std::make_shared<Function>(Owner, *Static));
+            return Value::FromObject(std::make_shared<Function>(Owner, *Static, Key.AsString()));
         }
         auto Target = Owner->FindMethod(Key.AsString());
         if (Target.IsError()) return Target;
@@ -193,6 +213,6 @@ Value NativeClassBase::FindMethod(std::string_view Name) {
     auto It = Methods.find(std::string(Name));
     if (It == Methods.end() && Parent) return Parent->FindMethod(Name);
     if (It == Methods.end()) return Value::Error("unknown method " + std::string(Name));
-    return Value::FromObject(std::make_shared<MethodTarget>(std::static_pointer_cast<NativeClassBase>(shared_from_this()), It->second));
+    return Value::FromObject(std::make_shared<MethodTarget>(std::static_pointer_cast<NativeClassBase>(shared_from_this()), It->second, std::string(Name)));
 }
 } // namespace Feather

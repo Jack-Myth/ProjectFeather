@@ -12,12 +12,6 @@
 
 namespace Feather {
 bool AcceptsReflectionType(std::string_view Type, const Value& Input);
-namespace Codegen { struct ReplayPlan; }
-
-inline VmValue* ScriptObject::FindDictionarySlot(const VmString& Key) noexcept {
-    auto Found = Members->find(Key);
-    return Found == Members->end() ? nullptr : &Found->second;
-}
 
 inline bool ScriptObject::NeedsWriteBarrier(VmValue Input) const noexcept {
     return Input.IsScriptObject() && Age == ScriptAge::Old;
@@ -27,18 +21,29 @@ inline void ScriptObject::WriteBarrier(VmValue Input) noexcept {
     if (NeedsWriteBarrier(Input)) [[unlikely]] Owner->Remember(this);
 }
 
-inline void ScriptObject::AppendArrayValue(VmValue Input) {
-    WriteBarrier(Input);
-    Elements->push_back(Input);
-#if FEATHER_ENABLE_CODEGEN
-    // ArrayAdd changes the count and may relocate data. Publish both for the next native guard.
-    ArrayView = {Elements->data(), Elements->size()};
-#endif
+inline bool ScriptObject::AcceptsElement(VmValue Input) const {
+    if (Input.IsRaised()) return false;
+    if (ElementMask) return ElementMask == UINT8_MAX || (ElementMask & TypeBit(Input.ValueTypeTag()));
+    return Owner->Accepts(*Elements.ElementType, Vm::ExportValue(Input));
+}
+
+inline VmValue ScriptObject::SetArrayValue(std::size_t Index, VmValue Input) {
+    if (!AcceptsElement(Input)) return Input.IsRaised() ? Input : Owner->ImportValue(Value::Error("invalid array element"));
+    if (Elements.StorageKind == ArrayStorage::Kind::Boxed) WriteBarrier(Input);
+    Elements.Set(Index, Input);
+    return Input;
+}
+
+inline bool ScriptObject::AppendArrayValue(VmValue Input) {
+    if (!AcceptsElement(Input)) return false;
+    Elements.Append(Input);
+    if (Elements.StorageKind == ArrayStorage::Kind::Boxed) WriteBarrier(Input);
+    return true;
 }
 
 inline std::optional<std::size_t> ScriptObject::GetArrayIndex(double Key) const {
     // Ordered range checks reject NaN and infinity before the integer conversion.
-    if (!(Key >= 0 && Key < static_cast<double>(static_cast<std::ptrdiff_t>(Elements->size())))) return {};
+    if (!(Key >= 0 && Key < static_cast<double>(static_cast<std::ptrdiff_t>(Elements.Size)))) return {};
     const auto Index = static_cast<std::ptrdiff_t>(Key);
     if (static_cast<double>(Index) != Key) return {};
     return Index;
@@ -58,7 +63,12 @@ struct ScriptCallWindow {
     unsigned Base, First, Count;
 
     static ScriptCallWindow Decode(const Instruction& I, const VmValue* Registers) {
-        if (I.Code == Op::CallGlobal) return {I.A, I.A, I.BC.C};
+        if (I.Code == Op::CallDirect && (I.Flags & Instruction::ImportTarget)) {
+            bool Field = Registers[I.A].IsNull();
+            return {I.A, I.A + 1u + Field, I.BC.C + unsigned(!Field)};
+        }
+        if (I.Code == Op::CallGlobal || I.Code == Op::CallDirect || I.Code == Op::CallVirtual)
+            return {I.A, I.A, I.BC.C + unsigned(I.Code == Op::CallVirtual)};
         const unsigned Base = I.BC.B;
         const bool Method = I.Code == Op::CallMethod;
         const bool Field = Method && Registers[Base].IsNull();
@@ -68,8 +78,7 @@ struct ScriptCallWindow {
 
 namespace Jit {
 struct NativeFunction;
-using ReplayEntry = uint64_t (*)(VmValue* Window, uint32_t DepthBudget, const bool* CollectFlag);
-using NativeEntry = uint32_t (*)(VmValue* Registers, FeatherNativeActivation* State);
+using NativeEntry = uint32_t (*)(VmValue* Registers, FeatherNativeActivation* State, uint32_t Pc);
 }
 class FunctionObject;
 struct FunctionRuntime {
@@ -86,17 +95,18 @@ struct FunctionRuntime {
     FunctionRuntime(const FunctionObject* Function, const FunctionPrototype& Body, bool Writes, bool Rooted)
         : Function(Function), Body(&Body), Code(Body.Code.data()), RegisterCount(Body.MaxRegisters),
           SimpleArity(Rooted && !Writes && !Body.CaptureCount ? Body.ParameterCount : SIZE_MAX),
-          WritesParameters(Writes), Rooted(Rooted), Initialized(AnalyzeRegisters(Body)) {}
-    const FunctionObject* Function;
-    const FunctionPrototype* Body;
-    const Instruction* Code;
-    const VmValue* Constants = nullptr;
+          WritesParameters(Writes), CheckParameters(Body.NeedsParameterCheck()), Rooted(Rooted), Initialized(AnalyzeRegisters(Body)) {}
+    const FunctionObject* const Function;
+    const FunctionPrototype* const Body;
+    const Instruction* const Code;
+    VmValue* Constants = nullptr;
     std::unordered_map<std::string, VmValue>* Globals = nullptr;
     ModuleInstance* Instance = nullptr;
     std::uint32_t RegisterCount;
     // Exact arity for calls that can borrow their arguments without further setup.
     std::size_t SimpleArity;
     bool WritesParameters;
+    const bool CheckParameters;
     bool Rooted;
     // Indexed by reachable instruction PC. All paths to that PC agree on the materialized slots.
     // A null table selects eager clearing, including for hand-written code that reads an unwritten slot.
@@ -108,25 +118,15 @@ struct FunctionRuntime {
     mutable std::vector<VmValue*> GlobalCache;
 #if FEATHER_ENABLE_CODEGEN
     mutable Codegen::SiteView Sites;
-    mutable std::vector<uint32_t> FieldBindings;
-    Codegen::ReplayPlan BindNativeSites() const;
-#endif
-    uint32_t FieldBinding(uint32_t Pc) const {
-#if FEATHER_ENABLE_CODEGEN
-        if (!FieldBindings.empty()) return FieldBindings[Pc];
-#endif
-        return Pc;
-    }
-#if FEATHER_ENABLE_JIT
-    mutable Jit::ReplayEntry Replay = nullptr;
-    mutable Jit::ReplayEntry Pure = nullptr;
+    mutable std::vector<const Vm::InstanceBinding*> Allocations;
+    void BindSsaSites() const;
 #endif
 };
 
 class FunctionObject : public NativeObject {
 public:
-    FunctionObject(std::shared_ptr<Module> Owner, std::shared_ptr<FunctionPrototype> Body, bool WritesParameters, bool Rooted = false)
-        : Runtime(this, *Body, WritesParameters, Rooted), Owner(std::move(Owner)), Body(std::move(Body)) {
+    FunctionObject(std::shared_ptr<const Module> Owner, std::uint32_t Constant, bool WritesParameters, bool Rooted = false)
+        : Runtime(this, *Owner->Constants.at(Constant).Function, WritesParameters, Rooted), Owner(std::move(Owner)) {
         Flags |= static_cast<std::uint8_t>(Flag::ScriptFunction);
     }
     FunctionRuntime Runtime;
@@ -138,16 +138,16 @@ public:
     }
     ObjectType GetObjectType() const override { return ObjectType::Function; }
     bool IsCallable() const override { return true; }
-    const FunctionPrototype& GetBody() const { return *Body; }
-    const std::shared_ptr<Module>& GetOwner() const { return Owner; }
+    const FunctionPrototype& GetBody() const { return *Runtime.Body; }
+    const std::shared_ptr<const Module>& GetOwner() const { return Owner; }
 private:
-    std::shared_ptr<Module> Owner;
-    std::shared_ptr<FunctionPrototype> Body;
+    std::shared_ptr<const Module> Owner;
 };
 
 class ClosureObject final : public NativeObject {
 public:
-    ClosureObject(std::shared_ptr<FunctionObject> Function, std::span<const VmValue> Values);
+    ClosureObject(std::shared_ptr<FunctionObject> Function, std::span<const VmValue> Values,
+                  const TypeDescriptor* Environment = nullptr);
     ObjectType GetObjectType() const override { return ObjectType::Function; }
     bool IsCallable() const override { return true; }
     static const ClosureObject* FromObject(const Object* Object) noexcept {
@@ -155,6 +155,7 @@ public:
     }
     const std::shared_ptr<FunctionObject> Function;
     const std::vector<VmValue> Captures;
+    const TypeDescriptor* const Environment;
 };
 
 inline FunctionObject* CallablePrototype(Object* Input) {
@@ -167,7 +168,7 @@ struct ModuleInstance {
     std::string Id;
     std::shared_ptr<Module> Source;
     std::shared_ptr<const std::vector<std::uint8_t>> Identity;
-    std::shared_ptr<Module> Program;
+    std::shared_ptr<const Module> Program;
     std::vector<VmValue> ConstantValues;
     std::unordered_map<std::string, VmValue> Globals;
     std::unordered_set<std::string> Exports;
@@ -190,14 +191,15 @@ private:
 struct Frame {
     enum Flag : std::uint8_t {
         DiscardResult = 1, HasContinuation = 2, HasSetterInput = 4,
-        HasOwnedFunction = 8, HasLifetime = 16, HasArguments = 32
+        HasOwnedFunction = 8, HasLifetime = 16, HasArguments = 32, HasTypeEnvironment = 64
     };
     static constexpr unsigned SlowReturnMask = HasContinuation | HasSetterInput |
-        HasOwnedFunction | HasLifetime | HasArguments;
+        HasOwnedFunction | HasLifetime | HasArguments | HasTypeEnvironment;
     enum class Continuation : std::uint8_t {
         Result = 0, Discard = DiscardResult, MethodField = HasContinuation, IndexSetter = HasSetterInput
     };
     struct Extras {
+        const TypeDescriptor* Environment = nullptr;
         std::vector<VmValue> Arguments;
         std::shared_ptr<bool> ReferenceLifetime;
         std::shared_ptr<NativeObject> OwnedFunction;
@@ -275,6 +277,16 @@ struct NativeContext {
 
 struct ExecutionState {
 #if FEATHER_ENABLE_CODEGEN
+    struct RootSpan {
+        const RootSpan* Parent;
+        std::span<const uint64_t> Bits;
+    };
+    const RootSpan* NativeRoots = nullptr;
+    struct DirectFrame {
+        uint32_t Function, Pc, Arguments;
+        std::vector<uint64_t> Buffer;
+    };
+    std::vector<DirectFrame> DirectFrames;
     std::exception_ptr NativeException;
 #endif
     ExecutionState() { Values.reserve(512); }

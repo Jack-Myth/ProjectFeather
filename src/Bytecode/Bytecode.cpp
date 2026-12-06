@@ -1,4 +1,5 @@
 #include "../FunctionType.hpp"
+#include "../TypeParameters.hpp"
 #include "../Vm/Internal.h"
 #ifdef FEATHER_ENABLE_FFI
 #include "../ForeignAbi.hpp"
@@ -11,159 +12,28 @@
 #include <Feather/Runtime.h>
 #include <Feather/Utf8.hpp>
 #include "Instruction.h"
+#include "Verifier.h"
 
 #include <algorithm>
 #include <unordered_set>
 #include <bit>
 #include <limits>
+#include <set>
 #include <utility>
 
 namespace Feather {
 namespace {
-constexpr std::size_t MaxCode = 1'048'576;
 constexpr std::size_t MaxConstants = 65'536;
-constexpr std::size_t MaxRegisters = 65'536;
 
 [[noreturn]] void Invalid(const char* Message) { throw std::invalid_argument(Message); }
 
-void VerifyFunction(const Module& Program, const FunctionPrototype& Function) {
-    if (Function.Code.empty() || Function.Code.size() > MaxCode / sizeof(Instruction)) Invalid("invalid function code size");
-    if (uint64_t(Function.ParameterCount) + Function.CaptureCount > Function.LocalCount || Function.LocalCount > Function.MaxRegisters ||
-        Function.MaxRegisters > MaxRegisters || Function.Defaults.size() != Function.ParameterCount)
-        Invalid("invalid function register counts or defaults");
-    for (const auto& Type : Function.ParameterTypes) ValidateUtf8(Type);
-    ValidateUtf8(Function.ReturnType);
-    ValidateUtf8(Function.RestType);
-    if (!Function.ParameterTypes.empty() && Function.ParameterTypes.size() != Function.ParameterCount)
-        Invalid("invalid parameter type count");
-    for (const auto& Default : Function.Defaults) {
-        if (!Default) continue;
-        if (Default->GetType() == ValueType::Object)
-            Invalid("default must be a primitive constant");
-    }
-    const auto& Code = Function.Code;
-    using namespace Bytecode;
-    for (std::size_t Pc = 0; Pc < Code.size(); ++Pc) {
-        const auto& I = Code[Pc];
-        const auto& D = Describe(I.Code);
-        if (I.Flags & ~D.Flags) Invalid("reserved instruction flags");
-        auto Operand = [&](Role Kind, std::uint32_t Index) {
-            auto Is = [&](Constant::Kind Type) {
-                return Index < Program.Constants.size() && Program.Constants[Index].Type == Type;
-            };
-            switch (Kind) {
-            case Role::Zero: if (Index) Invalid("reserved operand"); break;
-            case Role::Boolean: if (Index > 1) Invalid("invalid boolean"); break;
-            case Role::Local: if (Index >= Function.LocalCount) Invalid("invalid local"); break;
-            case Role::Temporary: case Role::Window: case Role::PairDestination:
-                if (Index < Function.LocalCount) Invalid("expected temporary register");
-                if (Kind == Role::PairDestination && Index + 1 >= Function.MaxRegisters) Invalid("invalid method pair");
-                [[fallthrough]];
-            case Role::Destination: case Role::Register:
-                if (Index >= Function.MaxRegisters) Invalid("invalid register");
-                break;
-            case Role::Constant: if (Index >= Program.Constants.size()) Invalid("invalid constant"); break;
-            case Role::String: if (!Is(Constant::Kind::String)) Invalid("expected string constant"); break;
-            case Role::Numeric: if (!Is(Constant::Kind::Number) && !Is(Constant::Kind::Byte)) Invalid("expected numeric constant"); break;
-            case Role::Function: if (!Is(Constant::Kind::Function)) Invalid("expected function constant"); break;
-            case Role::Class: case Role::ConcreteClass: case Role::ImportedClass:
-                if (Index >= Program.Classes.size() ||
-                    (Kind == Role::ConcreteClass && (Program.Classes[Index].Interface || Program.Classes[Index].NativeModule)) ||
-                    (Kind == Role::ImportedClass && Program.Classes[Index].ImportAlias.empty()))
-                    Invalid("invalid class operand");
-                break;
-            case Role::Jump: case Role::ShortJump: {
-                auto Delta = Kind == Role::Jump ? I.sBx : std::bit_cast<std::int16_t>(I.BC.C);
-                auto Target = static_cast<std::int64_t>(Pc) + 1 + Delta;
-                if (Target < 0 || Target >= static_cast<std::int64_t>(Code.size())) Invalid("invalid jump target");
-                break;
-            }
-            case Role::Enum:
-                if (Index >= Program.Enums.size() || !Program.Enums[Index].ImportAlias.empty()) Invalid("invalid enum operand");
-                break;
-            case Role::Immediate: break;
-            }
-        };
-        Operand(D.A, I.A);
-        if (D.Layout == Form::ABC) {
-            Operand(D.B, I.BC.B);
-            Operand(D.C, I.BC.C);
-        } else Operand(D.B, D.Layout == Form::ABx ? I.Bx : 0);
-        if ((I.Code == Op::BranchEqual || I.Code == Op::BranchNotEqual) &&
-            (((I.Flags & Instruction::ReleaseA) && I.A < Function.LocalCount) ||
-             ((I.Flags & Instruction::ReleaseB) && I.BC.B < Function.LocalCount)))
-            Invalid("cannot release a local comparison operand");
-        if ((I.Code == Op::LoadConst || I.Code == Op::MethodRef) &&
-            Program.Constants[I.Bx].Type == Constant::Kind::Function &&
-            Program.Constants[I.Bx].Function && Program.Constants[I.Bx].Function->CaptureCount)
-            Invalid("capturing function requires MakeClosure");
-        if (I.Code == Op::MakeClosure) {
-            const auto& Target = Program.Constants[I.BC.B].Function;
-            if (!Target) Invalid("null closure prototype");
-            auto Count = Target->CaptureCount;
-            if (!Count || Count > Function.MaxRegisters - I.BC.C) Invalid("invalid closure capture window");
-        }
-        if (I.Code == Op::Clear && I.A > I.BC.B) Invalid("reversed clear range");
-        if (D.B == Role::Window &&
-            (I.BC.B + 1u + (I.Code == Op::CallMethod) + I.BC.C > Function.MaxRegisters ||
-             I.A > I.BC.B || ((I.Flags & Instruction::Discard) && I.A))) Invalid("invalid call window");
-        if (I.Code == Op::CallGlobal && I.A + unsigned(I.BC.C) > Function.MaxRegisters)
-            Invalid("invalid global call window");
-        if ((I.Code == Op::Call || I.Code == Op::CallGlobal) && (I.Flags & Instruction::Tail) &&
-            ((I.Flags & Instruction::Discard) || Pc + 1 == Code.size() ||
-             Code[Pc + 1].Code != Op::Return || Code[Pc + 1].A != I.A))
-            Invalid("tail call must return its result");
-    }
-    const auto Last = Describe(Code.back().Code).Control;
-    if (Last != Flow::Jump && Last != Flow::Exit)
-        Invalid("fallthrough outside function");
-    std::vector<HandlerRegion> Active;
-    std::uint32_t PreviousStart = 0;
-    std::size_t CheckedEnd = 0;
-    for (const auto& H : Function.Handlers) {
-        if (H.Start < PreviousStart || H.Start >= H.End || H.End > Code.size() ||
-            H.CatchPc >= Code.size() || (H.Start <= H.CatchPc && H.CatchPc < H.End) ||
-            H.CatchLocal >= Function.LocalCount || H.LiveTemporaries > Function.MaxRegisters - Function.LocalCount) Invalid("invalid handler region");
-        while (!Active.empty() && Active.back().End <= H.Start) Active.pop_back();
-        if (!Active.empty() && (Active.back().End < H.End ||
-            (Active.back().Start == H.Start && Active.back().End == H.End))) Invalid("overlapping handlers");
-        for (auto Pc = std::max<std::size_t>(H.Start, CheckedEnd); Pc < H.End; ++Pc) {
-            const auto& I = Code[Pc];
-            if ((I.Code == Op::Call || I.Code == Op::CallGlobal) && (I.Flags & Instruction::Tail))
-                Invalid("tail call in protected region");
-        }
-        CheckedEnd = std::max<std::size_t>(CheckedEnd, H.End);
-        Active.push_back(H);
-        PreviousStart = H.Start;
-    }
-    if (!Function.Locations.empty()) {
-        if (Function.Locations.size() != Code.size())
-            Invalid("debug location count does not match instructions");
-        for (std::size_t I = 0; I < Code.size(); ++I) {
-            const auto& Location = Function.Locations[I];
-            if (Location.Pc != I ||
-                Location.Source.Line == 0 || Location.Source.Column == 0)
-                Invalid("invalid debug instruction location");
-        }
-    }
-    if (!Function.DebugName.empty()) ValidateUtf8(Function.DebugName);
-    if (Function.LocalVariables.size() > Function.LocalCount)
-        Invalid("too many debug local variables");
-    std::vector<bool> SeenLocalSlots(Function.LocalCount, false);
-    for (const auto& Variable : Function.LocalVariables) {
-        if (Variable.Name.empty()) Invalid("empty debug local variable name");
-        ValidateUtf8(Variable.Name);
-        if (Variable.Slot >= Function.LocalCount || SeenLocalSlots[Variable.Slot])
-            Invalid("invalid or duplicate debug local variable slot");
-        SeenLocalSlots[Variable.Slot] = true;
-        if (Variable.StartPc > Variable.EndPc || Variable.EndPc > Code.size())
-            Invalid("invalid debug local variable range");
-        if (Variable.Slot < Function.CaptureCount + Function.ParameterCount &&
-            (Variable.StartPc != 0 || Variable.EndPc != Code.size()))
-            Invalid("debug parameter range must cover the function");
-    }
-}
+
 } // namespace
+
+bool FunctionPrototype::NeedsParameterCheck() const {
+    return PrimitiveTypeMask(RestType) != UINT8_MAX ||
+        std::ranges::any_of(ParameterTypes, [](const auto& Type) { return PrimitiveTypeMask(Type) != UINT8_MAX; });
+}
 
 Constant Constant::Number(double Input) { Constant Result{Kind::Number}; Result.Numeric = Input; return Result; }
 Constant Constant::Byte(double Input) {
@@ -173,6 +43,24 @@ Constant Constant::String(std::string Input) { Constant Result{Kind::String}; Re
 Constant Constant::FunctionRef(std::shared_ptr<FunctionPrototype> Input) {
     Constant Result{Kind::Function}; Result.Function = std::move(Input); return Result;
 }
+FunctionPrototype& Constant::EditFunction() {
+    if (!Function) throw std::logic_error("expected function prototype");
+    auto Copy = std::make_shared<FunctionPrototype>(*Function);
+    Function = Copy;
+    return *Copy;
+}
+
+std::shared_ptr<const Module> Module::FreezeModule() const {
+    Module Snapshot = *this;
+    Snapshot.Verified.clear();
+    Snapshot.LinkedTypes.clear();
+    Snapshot.LinkedEnums.clear();
+    for (auto& Item : Snapshot.Constants)
+        if (Item.Function) Item.Function = std::make_shared<const FunctionPrototype>(*Item.Function);
+    Snapshot.Validate(&Snapshot);
+    return std::make_shared<const Module>(std::move(Snapshot));
+}
+
 std::uint32_t Module::AddNumber(double Input) {
     Constants.push_back(Constant::Number(Input)); return static_cast<std::uint32_t>(Constants.size() - 1);
 }
@@ -192,6 +80,10 @@ std::uint64_t Module::Fingerprint(std::span<const std::uint8_t> Bytes) {
 }
 
 bool Module::Accepts(std::string_view Type, const Value& Input) const {
+    return Accepts(Type, Input, true);
+}
+
+bool Module::Accepts(std::string_view Type, const Value& Input, bool ResolveImports) const {
 #ifdef FEATHER_ENABLE_FFI
     if (Foreign::IsCallback(Type)) {
         return Foreign::MatchesCallback(Input, Type) || Accepts(Foreign::CallbackScript(Type), Input);
@@ -214,8 +106,8 @@ bool Module::Accepts(std::string_view Type, const Value& Input) const {
         if (E.Name == Type) {
             const auto* Definition = &E;
             const Module* Owner = this;
-            std::shared_ptr<Module> Dependency;
-            for (unsigned Depth = 0; !Definition->ImportAlias.empty(); ++Depth) {
+            std::shared_ptr<const Module> Dependency;
+            for (unsigned Depth = 0; ResolveImports && !Definition->ImportAlias.empty(); ++Depth) {
                 auto It = Owner->LinkedEnums.find(Definition->Name);
                 if (Depth >= 256 || It == Owner->LinkedEnums.end() || !(Dependency = It->second.first.lock())) {
                     return false;
@@ -369,7 +261,141 @@ bool Module::Accepts(std::string_view Type, const Value& Input) const {
                        [&](const auto& Name) { return Identity(ActualOwner, Name) == Expected; });
 }
 
-void Module::Validate() const {
+namespace {
+constexpr unsigned MaxTypeDepth = 64;
+constexpr unsigned MaxTypeText = 65536;
+
+std::string FormatType(const TypeExpression& T, const Module& M) {
+    if (T.Kind == TypeKind::TypeParam) {
+        auto C = std::ranges::find(M.Classes, T.Name, &ClassLayout::Name);
+        return C->Signature->Parameters.at(T.Parameter);
+    }
+    if (T.Children.empty()) return T.Name;
+    if (T.Kind == TypeKind::Qualified) {
+        auto S = M.TypeName(T.Children.front());
+        return T.Name == "?" ? S + "?" : T.Name + S;
+    }
+    bool Apply = T.Kind == TypeKind::Apply;
+    std::string S = Apply ? M.TypeName(T.Children.front()) + "<" : "(";
+    for (size_t I = Apply; I < T.Children.size() - !Apply; ++I) {
+        if (I > size_t(Apply)) S += ",";
+        S += M.TypeName(T.Children[I]);
+    }
+    return Apply ? S + ">" : S + ")->" + M.TypeName(T.Children.back());
+}
+}
+
+std::string Module::TypeName(TypeId Id) const { return FormatType(Types.at(Id), *this); }
+
+TypeId Module::AddType(std::string_view Text, std::string_view Scope) {
+    if (Text.size() > MaxTypeText) Invalid("type expression too long");
+    auto C = std::ranges::find(Classes, Scope, &ClassLayout::Name);
+    auto Parse = [&](auto&& Self, std::string_view S, unsigned Depth) -> TypeId {
+        if (Depth > MaxTypeDepth) Invalid("type expression too deep");
+        TypeExpression T{TypeKind::DeclRef, std::string(S)};
+        auto Child = [&](std::string_view Part) { T.Children.push_back(Self(Self, Part, Depth + 1)); };
+        if (S.empty() || S == "dynamic") T = {TypeKind::Dynamic, "dynamic"};
+        else if (S.starts_with("byref ") || S.starts_with("ffi ") || S.ends_with('?')) {
+            T.Kind = TypeKind::Qualified;
+            if (S.ends_with('?')) { T.Name = "?"; Child(S.substr(0, S.size()-1)); }
+            else { auto N = S.find(' ') + 1; T.Name = S.substr(0, N); Child(S.substr(N)); }
+        } else if (S.starts_with("(")) {
+            auto F = FunctionType::Parse(S);
+            if (F.Result.empty() || F.Text() != S) Invalid("invalid function type expression");
+            T = {TypeKind::FunctionSignature, {}};
+            for (const auto& P : F.Parameters) Child(P);
+            Child(F.Result);
+        } else if (auto Open = S.find('<'); Open != S.npos) {
+            if (!Open || !S.ends_with('>')) Invalid("invalid applied type");
+            T = {TypeKind::Apply, {}};
+            Child(S.substr(0, Open));
+            auto List = "(" + std::string(S.substr(Open+1, S.size()-Open-2)) + ")->void";
+            auto F = FunctionType::Parse(List);
+            if (F.Parameters.empty() || F.Text() != List) Invalid("invalid type argument list");
+            for (const auto& P : F.Parameters) Child(P);
+        } else if (C != Classes.end() && C->Signature &&
+                   std::ranges::find(C->Signature->Parameters, S) != C->Signature->Parameters.end()) {
+            auto Index = std::ranges::find(C->Signature->Parameters, S) - C->Signature->Parameters.begin();
+            if (Index > UINT16_MAX) Invalid("too many type parameters");
+            T = {TypeKind::TypeParam, C->Name, {}, static_cast<TypeId>(Index)};
+        } else if (S == "number" || S == "bool" || S == "byte" || S == "string" || S == "null" || S == "void") {
+            T.Kind = TypeKind::Primitive;
+        }
+        auto It = std::ranges::find(Types, T);
+        if (It != Types.end()) return static_cast<TypeId>(It - Types.begin());
+        if (Types.size() >= MaxConstants) Invalid("too many type expressions");
+        auto Id = static_cast<TypeId>(Types.size());
+        Types.push_back(std::move(T));
+        return Id;
+    };
+    return Parse(Parse, Text, 1);
+}
+
+void Module::DeclareBinding(std::string Name, BindingKind Kind, std::uint32_t Target) {
+    if (Target == UINT32_MAX && Kind == BindingKind::Var) Target = AddType("dynamic");
+    if (Target == UINT32_MAX && Kind == BindingKind::Import) Target = 0;
+    if (Target > UINT16_MAX || (Kind == BindingKind::Import && Target)) Invalid("invalid declaration target");
+    if (!Bindings.emplace(std::move(Name), DeclarationBinding{Kind, static_cast<TypeId>(Target)}).second)
+        Invalid("duplicate declaration binding");
+}
+
+void Module::RequireWritable(std::string_view Name) const {
+    auto It = Bindings.find(Name);
+    if (It != Bindings.end() && It->second.Kind == BindingKind::Def)
+        throw std::invalid_argument("cannot assign to top-level def " + std::string(Name));
+}
+
+void Module::Validate() const { Validate(nullptr); }
+
+void Module::Validate(Module* Snapshot) const {
+    if (Types.size() > MaxConstants) Invalid("too many type expressions");
+    std::vector<unsigned> Depths, Sizes;
+    std::set<TypeExpression> Unique;
+    for (const auto& T : Types) {
+        ValidateUtf8(T.Name);
+        if (T.Kind > TypeKind::Qualified || T.Children.size() > UINT16_MAX ||
+            !Unique.insert(T).second) Invalid("invalid or duplicate type expression");
+        unsigned Depth = 1;
+        size_t Size = T.Name.size() + T.Children.size() + 4;
+        for (auto Id : T.Children) {
+            if (Id >= Depths.size()) Invalid("invalid recursive type index");
+            Depth = std::max(Depth, 1 + Depths[Id]);
+            Size += Sizes[Id];
+            if (Size > MaxTypeText) Invalid("type expression too large");
+        }
+        if (Depth > MaxTypeDepth || Size > MaxTypeText) Invalid("type expression limit exceeded");
+        Depths.push_back(Depth); Sizes.push_back(static_cast<unsigned>(Size));
+        if ((T.Kind == TypeKind::Dynamic && T.Name != "dynamic") ||
+            (T.Kind == TypeKind::Primitive && (PrimitiveTypeMask(T.Name) == 0 || T.Name.empty() || T.Name == "dynamic")))
+            Invalid("invalid primitive type expression");
+        if (T.Kind == TypeKind::Apply) {
+            if (!T.Name.empty() || T.Children.size() < 2 || Types[T.Children[0]].Kind != TypeKind::DeclRef)
+                Invalid("invalid applied type expression");
+            if (TypeParametersOf(*this, Types[T.Children[0]].Name).size() != T.Children.size() - 1)
+                Invalid("type argument count mismatch");
+        } else if (T.Kind == TypeKind::FunctionSignature) {
+            if (!T.Name.empty() || T.Children.empty()) Invalid("invalid signature expression");
+        } else if (T.Kind == TypeKind::Qualified) {
+            if (T.Children.size() != 1 || (T.Name != "byref " && T.Name != "ffi " && T.Name != "?"))
+                Invalid("invalid type qualifier");
+        } else if (!T.Children.empty() || T.Name.empty()) Invalid("invalid type atom");
+        if (T.Kind == TypeKind::TypeParam) {
+            auto It = std::ranges::find(Classes, T.Name, &ClassLayout::Name);
+            if (It == Classes.end() || !It->Signature || T.Parameter >= It->Signature->Parameters.size())
+                Invalid("invalid type parameter");
+        } else if (T.Parameter) Invalid("unexpected type parameter");
+    }
+    if (Bindings.size() > MaxConstants) Invalid("too many declaration bindings");
+    for (const auto& [Name, Binding] : Bindings) {
+        ValidateUtf8(Name);
+        if (Name.empty() || Binding.Kind > BindingKind::Type) Invalid("invalid declaration binding");
+        if (Binding.Kind == BindingKind::Def) {
+            if (Binding.Target >= Constants.size() || !Constants[Binding.Target].Function ||
+                Constants[Binding.Target].Function->CaptureCount) Invalid("invalid def target");
+        } else if (Binding.Kind == BindingKind::Import) {
+            if (Binding.Target) Invalid("unexpected import target");
+        } else if (Binding.Target >= Types.size()) Invalid("invalid binding type");
+    }
     const auto& Program = *this;
     const auto& Classes = Program.Classes;
     const auto& Constants = Program.Constants;
@@ -389,8 +415,23 @@ void Module::Validate() const {
     for (const auto& Type : Classes) {
         for (const auto* Text : {&Type.Name, &Type.ImportAlias, &Type.ImportName, &Type.DefinitionPath, &Type.DefinitionName})
             ValidateUtf8(*Text);
+        if (Type.MemberContracts.size() > MaxConstants || Type.BaseContracts.size() > MaxConstants)
+            Invalid("oversized type declaration");
+        for (const auto& [Name, Id] : Type.MemberContracts) {
+            ValidateUtf8(Name);
+            if (Name.empty() || Id >= Types.size()) Invalid("invalid member contract");
+        }
+        for (auto Id : Type.BaseContracts) {
+            if (Id >= Types.size() || (Types[Id].Kind != TypeKind::DeclRef && Types[Id].Kind != TypeKind::Apply))
+                Invalid("invalid supertype reference");
+        }
+        for (const auto& F : Type.Fields)
+            if (F.Contract && *F.Contract >= Types.size()) Invalid("invalid field type reference");
+        ValidateUtf8(Type.DirectParent);
+        if (Type.DeclaredMethods.size() > MaxConstants) Invalid("too many method declarations");
+        for (const auto& D : Type.DeclaredMethods) ValidateUtf8(D.Name);
         for (const auto& Base : Type.Supertypes) ValidateUtf8(Base);
-        if (Type.Name.empty() || !Names.insert(Type.Name).second || Type.ImportName.empty() != Type.ImportAlias.empty()) Invalid("invalid class declaration");
+        if (FindBuiltinGeneric(Type.Name) || PrimitiveTypeMask(Type.Name) || !Names.insert(Type.Name).second || Type.ImportName.empty() != Type.ImportAlias.empty()) Invalid("invalid class declaration");
         if (Type.Fields.size() > MaxConstants || Type.Supertypes.size() > MaxConstants) Invalid("oversized class declaration");
         if (Type.Constructor && (Type.Interface || *Type.Constructor >= Constants.size() ||
             Constants[*Type.Constructor].Type != Constant::Kind::Function ||
@@ -409,7 +450,29 @@ void Module::Validate() const {
             ValidateUtf8(F.Type);
             if (F.Default.GetType() == ValueType::Object || !Fields.insert(F.Name).second ||
                 Type.Methods.contains(F.Name)) Invalid("invalid field");
+            // Imported enum declarations carry their member table before runtime linking.
+            if (F.Contract && !(F.ImplicitDefault && F.Default.GetType() == ValueType::Null)) {
+                const auto& E = Types[*F.Contract];
+                const auto& Base = E.Kind == TypeKind::Apply ? Types[E.Children.front()] : E;
+                if (Base.Kind != TypeKind::TypeParam && !Accepts(E.Kind == TypeKind::Apply ? Base.Name : TypeName(*F.Contract), F.Default, false))
+                    throw std::invalid_argument("invalid default for " + Type.Name + "." + F.Name);
+            }
+            if (!Accepts(F.Type, F.Default, false))
+                throw std::invalid_argument("invalid default for " + Type.Name + "." + F.Name + ": expected " + F.Type);
         }
+    }
+    if (ImportedFunctions.size() > MaxConstants) Invalid("too many imported functions");
+    for (auto& R : ImportedFunctions) {
+        auto B = Bindings.find(R.Alias);
+        if (B == Bindings.end() || B->second.Kind != BindingKind::Import || R.Name >= Constants.size() ||
+            Constants[R.Name].Type != Constant::Kind::String) Invalid("invalid imported function reference");
+    }
+    auto Layouts = Bytecode::BindLayouts(*this);
+    if (Snapshot) {
+        Snapshot->FunctionImports.assign(ImportedFunctions.size(), {});
+        Snapshot->BoundClasses = std::move(Layouts.Classes);
+        Snapshot->MethodSlots = std::move(Layouts.MethodSlots);
+        Snapshot->FieldSlots = std::move(Layouts.FieldSlots);
     }
     if (Constants.size() > MaxConstants) Invalid("too many constants");
     for (const auto& Item : Constants) {
@@ -417,7 +480,9 @@ void Module::Validate() const {
         if (Item.Type == Constant::Kind::String) ValidateUtf8(Item.Text);
         if (Item.Type == Constant::Kind::Function) {
             if (!Item.Function) Invalid("null function prototype");
-            VerifyFunction(Program, *Item.Function);
+            auto Verified = Bytecode::VerifyFunction(Program, *Item.Function);
+            if (Snapshot) Snapshot->Verified.emplace(Item.Function.get(),
+                std::make_shared<const Bytecode::VerifiedFunction>(std::move(Verified)));
         }
     }
 }

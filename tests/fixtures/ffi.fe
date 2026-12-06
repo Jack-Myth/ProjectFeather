@@ -1,4 +1,5 @@
 import type;
+import vm;
 declare def CurrentProcessId(): uint32 from "@FFI_FIXTURE@" as GetCurrentPID;
 declare def Update(byref first: uint32, byref second: uint32): int32 from "@FFI_FIXTURE@";
 declare def CurrentProcess(): pointer from "@FFI_FIXTURE@" as GetCurrentProcess;
@@ -155,6 +156,11 @@ def main() {
     if (checked != null) { return checked; }
     if (Mixed(-8, 0.5, -20, 1.25, 32) != 5.75) { throw Error("badMixed"); }
     var caught = false;
+    try { vm.Invoke(Mixed, [byte(1), 0, 0, 0, 0]); } catch (err) {
+        caught = err.message == "expected argument 1 of type number";
+    }
+    if (!caught) { throw Error("unchecked indirect FFI argument"); }
+    caught = false;
     var tooLarge = 128;
     try { Mixed(tooLarge, 0, 0, 0, 0); } catch (err) { caught = true; }
     if (!caught) { throw Error("badRange"); }

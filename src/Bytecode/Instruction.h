@@ -3,7 +3,7 @@
 
 namespace Feather::Bytecode {
 enum class Form { ABC, ABx, AsBx };
-enum class Role { Zero, Destination, Register, Constant, Boolean, Temporary, String, Numeric, Jump, ShortJump, ConcreteClass, PairDestination, Window, Immediate, Function, Class, Local, ImportedClass, Enum };
+enum class Role { Zero, Destination, Register, Constant, Boolean, Temporary, String, Numeric, Jump, ShortJump, ConcreteClass, PairDestination, Window, Immediate, Function, Class, Local, ImportedClass, Enum, Type, FieldRef, MethodRef, DirectRef, ImportRef };
 enum class Flow { Next, Jump, Branch, Exit };
 struct Descriptor {
     Form Layout;
@@ -51,10 +51,10 @@ inline constexpr Descriptor Instructions[] = {
     {Form::ABx, Role::Destination, Role::Function, Role::Zero, 0, Flow::Next}, // MethodRef
     {Form::ABx, Role::Destination, Role::Class, Role::Zero, 0, Flow::Next}, // ClassValue
     {Form::ABC, Role::Register, Role::Zero, Role::Zero, 0, Flow::Exit}, // Return
-    {Form::ABC, Role::Destination, Role::Local, Role::Zero, 0, Flow::Next}, // LocalRef
+    {Form::ABC, Role::Destination, Role::Local, Role::Immediate, 1, Flow::Next}, // LocalRef (optional referent type in C)
     {Form::ABC, Role::Destination, Role::Register, Role::Zero, 0, Flow::Next}, // ReadRef
     {Form::ABC, Role::Register, Role::Register, Role::Zero, 0, Flow::Next}, // WriteRef
-    {Form::ABx, Role::Register, Role::String, Role::Zero, 0, Flow::Next}, // CheckType
+    {Form::ABx, Role::Register, Role::Type, Role::Zero, 0, Flow::Next}, // CheckType
     {Form::ABx, Role::Destination, Role::String, Role::Zero, 0, Flow::Next}, // MakeCallback
     {Form::ABC, Role::Destination, Role::ImportedClass, Role::Immediate, 0, Flow::Next}, // ForeignFunction
     {Form::ABx, Role::Destination, Role::String, Role::Zero, 0, Flow::Next}, // FfiBind
@@ -64,7 +64,7 @@ inline constexpr Descriptor Instructions[] = {
     {Form::ABC, Role::Destination, Role::Register, Role::Register, UINT8_MAX, Flow::Next}, // GetIndexOffset
     {Form::ABC, Role::Destination, Role::Register, Role::Zero, 0, Flow::Next}, // MinAssign
     {Form::ABC, Role::Zero, Role::Zero, Role::Zero, 0, Flow::Exit}, // ReturnNull
-    {Form::ABx, Role::Destination, Role::String, Role::Zero, 0, Flow::Next}, // IsType
+    {Form::ABx, Role::Destination, Role::Type, Role::Zero, 0, Flow::Next}, // IsType
     {Form::ABx, Role::Destination, Role::Enum, Role::Zero, 0, Flow::Next}, // EnumValue
     {Form::ABC, Role::Destination, Role::Register, Role::Register, 0, Flow::Next}, // LessEqual
     {Form::ABC, Role::Window, Role::String, Role::Immediate, Instruction::Discard | Instruction::Tail, Flow::Next}, // CallGlobal
@@ -75,7 +75,33 @@ inline constexpr Descriptor Instructions[] = {
     {Form::ABC, Role::Destination, Role::Register, Role::Register, 0, Flow::Next}, // ShiftLeft
     {Form::ABC, Role::Destination, Role::Register, Role::Register, 0, Flow::Next}, // ShiftRight
     {Form::ABC, Role::Destination, Role::Function, Role::Temporary, 0, Flow::Next}, // MakeClosure
+    {Form::ABx, Role::Zero, Role::String, Role::Zero, 0, Flow::Next}, // PublishDef
+    {Form::ABx, Role::Destination, Role::Type, Role::Zero, 0, Flow::Next}, // NewTypedInstance
+    {Form::ABx, Role::Register, Role::Type, Role::Zero, 0, Flow::Next}, // BindFactory
+    {Form::ABx, Role::Destination, Role::Type, Role::Zero, 0, Flow::Next}, // NewArray
+    {Form::ABC, Role::Destination, Role::Register, Role::Register, UINT8_MAX, Flow::Next}, // NumBin
+    {Form::ABC, Role::Destination, Role::Register, Role::Register, UINT8_MAX, Flow::Next}, // NumCmp
+    {Form::ABC, Role::Destination, Role::Register, Role::Zero, 0, Flow::Next}, // NumNeg
+    {Form::ABC, Role::Destination, Role::Register, Role::Zero, 0, Flow::Next}, // ByteToNum
+    {Form::ABC, Role::Register, Role::Zero, Role::Zero, 0, Flow::Next}, // CheckNonNull
+    {Form::ABC, Role::Destination, Role::Register, Role::FieldRef, 0, Flow::Next}, // LoadSlot
+    {Form::ABC, Role::Register, Role::Register, Role::FieldRef, 1, Flow::Next}, // StoreSlot (value, receiver, reference)
+    {Form::ABC, Role::Window, Role::DirectRef, Role::Immediate, Instruction::Discard | Instruction::Tail | Instruction::ArgumentsProven | Instruction::ImportTarget, Flow::Next}, // CallDirect
+    {Form::ABC, Role::Window, Role::MethodRef, Role::Immediate, Instruction::Discard | Instruction::Tail | Instruction::ArgumentsProven, Flow::Next}, // CallVirtual
+    {Form::ABC, Role::Destination, Role::Register, Role::Register, 0, Flow::Next}, // ArrayGet
+    {Form::ABC, Role::Register, Role::Register, Role::Register, Instruction::Proven, Flow::Next}, // ArraySet (value, receiver, index)
+    {Form::ABC, Role::Destination, Role::Register, Role::Zero, 0, Flow::Next}, // ArrayLength
+    {Form::ABC, Role::Register, Role::Register, Role::Zero, Instruction::Proven, Flow::Next}, // ArrayAppend (receiver, value)
+    {Form::ABx, Role::Register, Role::String, Role::Zero, 0, Flow::Next}, // BindImport
+    {Form::ABC, Role::PairDestination, Role::Register, Role::ImportRef, 0, Flow::Next}, // ResolveImport
 };
+inline constexpr bool IsNumericBinary(Op OpCode) {
+    return (OpCode >= Op::Add && OpCode <= Op::Div) || (OpCode >= Op::Mod && OpCode <= Op::ShiftRight);
+}
+inline constexpr bool IsNumericCompare(Op OpCode) {
+    return OpCode == Op::Equal || OpCode == Op::NotEqual || OpCode == Op::Less || OpCode == Op::LessEqual;
+}
+inline constexpr bool IsFixedCall(Op OpCode) { return OpCode == Op::CallDirect || OpCode == Op::CallVirtual; }
 inline const Descriptor& Describe(Op Code) {
     const auto Index = static_cast<unsigned>(Code);
     if (Index >= std::size(Instructions)) throw std::invalid_argument("invalid opcode");

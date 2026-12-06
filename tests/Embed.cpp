@@ -28,7 +28,7 @@ public:
 void CheckReentrantArguments() {
     auto Program = Compile(R"(
         import host;
-        def inner(x) { array(); return x; }
+        def inner(x: number) { array(); return x; }
         def outer() { return host.reenter(3, 19, null, "retained"); }
     )");
     Vm Machine(Program.Program);
@@ -36,6 +36,7 @@ void CheckReentrantArguments() {
     NativeModuleBuilder Host(Machine, Id, "host");
     Host.AddFunction("reenter", [&](const std::vector<Value>& Args) {
         Check(Args.size() == 4 && Args[0].AsNumber() == 3, "outer native arguments");
+        Check(Machine.Call(Machine.GetGlobal("inner"), {Args[3]}).IsError(), "unchecked reentrant callback argument");
         auto Result = Machine.Run(Program.Functions.at("inner"), {Value::Number(42)});
         Check(Result.AsNumber() == 42 && Args.size() == 4 && Args[3].AsString() == "retained",
               "nested native call overwrote outer arguments");
@@ -57,11 +58,11 @@ void CheckMessageArchive() {
         auto Buffer = ByteBufferLibrary(Sender).Create(std::string("a\0b", 3));
         // Check the wire encoding independently of the reader.
         const std::vector<std::uint8_t> ExpectedPacket{
-            'F','T','M','2', 1,0,0,0, 1,0,0,0, 8,
+            'F','T','M','4', 1,0,0,0, 1,0,0,0, 8,
             0x2d,0x33,0xd7,0x69,0x4a,0x83,0x46,0xc0,0xb5,0x87,0x65,0x72,0x47,0x4f,0x1f,0xd2,
             10,0,0,0, 'B','y','t','e','B','u','f','f','e','r', 3,0,0,0, 'a',0,'b', 5,0,0,0,0};
         auto Obsolete = ExpectedPacket;
-        Obsolete[3] = '1';
+        Obsolete[3] = '3';
         bool Rejected = false;
         try { Sender.DeserializeArguments(Obsolete); } catch (const std::invalid_argument&) { Rejected = true; }
         Check(Rejected, "obsolete message format accepted");

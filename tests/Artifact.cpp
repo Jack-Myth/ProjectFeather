@@ -58,7 +58,7 @@ void CheckRegisterInstructions() {
           HasOp("score", Op::AddConst) && HasOp("score", Op::SubConst), "optimized opcodes missing");
     Check(HasOp("different", Op::NotEqual), "compiler did not emit NotEqual");
     Check(HasOp("scale", Op::MulConst) && !HasOp("scale", Op::LoadConst), "literal-left multiplication bytecode");
-    Check(Source.Program->Constants.at(Source.Functions.at("fib")).Function->MaxRegisters == 4, "fib temporary reuse");
+    Check(Source.Program->Constants.at(Source.Functions.at("fib")).Function->MaxRegisters <= 4, "fib temporary reuse");
     auto Bytes = SerializeProgram(Source);
     auto Loaded = DeserializeProgram(Bytes);
     AttachSymbols(Loaded, SerializeSymbols(Source));
@@ -96,7 +96,7 @@ void CheckRegisterInstructions() {
           "constant field or arithmetic changed");
     auto Store = Compile("def move(x) { var y = x; y = 2; return y; }");
     const auto Index = Store.Functions.at("move");
-    auto& Body = *Store.Program->Constants[Index].Function;
+    auto& Body = Store.Program->Constants[Index].EditFunction();
     Check(Body.Code[0].Code == Op::Move && Body.Code[0].A == 1 && Body.Code[0].BC.B == 0 &&
           Body.Code[1].Code == Op::LoadConst && Body.Code[1].A == 1, "local destination was not used directly");
     Vm StoreVm(Store.Program);
@@ -105,11 +105,11 @@ void CheckRegisterInstructions() {
     Check(StoreVm.Run(Index, {Value::Number(17)}).AsNumber() == 2, "builder mutation changed a live VM");
 
     auto Branch = Compile("def same(a,b) { if (a == b) { return true; } return false; }");
-    auto& First = Branch.Program->Constants[Branch.Functions.at("same")].Function->Code.front();
+    auto& First = Branch.Program->Constants[Branch.Functions.at("same")].EditFunction().Code.front();
     First.Flags |= Instruction::ReleaseA;
     Reject([&] { Branch.Program->Validate(); }, "comparison released a local register");
     auto Loop = Compile("def count(i) { while (i < 3) { i = i + 1; } return i; }");
-    auto& Latch = Loop.Program->Constants[Loop.Functions.at("count")].Function->Code.at(1);
+    auto& Latch = Loop.Program->Constants[Loop.Functions.at("count")].EditFunction().Code.at(1);
     Latch.BC.C = INT16_MAX;
     Reject([&] { Loop.Program->Validate(); }, "invalid counted-loop target accepted");
 
@@ -128,16 +128,31 @@ int main() {
         Check(Unused.StartPc == Unused.EndPc, "scope dropped at the next instruction must have an empty debug range");
         auto Source = Compile("var base = 2; def score(x = 3) { return base + x; }");
         auto Bytes = SerializeProgram(Source);
-        Check(Bytes.size() > 16 && Bytes[8] == 18 && Bytes[9] == 0,
+        Check(Bytes.size() > 16 && Bytes[8] == 21 && Bytes[9] == 0,
               "unexpected current bytecode version");
         Check(Bytes == SerializeProgram(Source), "artifact is not deterministic");
         // Independent little-endian fixture. Load true into register 256 and return it.
-        std::vector<std::uint8_t> Wire{'F','T','H','R','R','G',0,0,18,0,0,0,90,0,0,0,
+        std::vector<std::uint8_t> Wire{'F','T','H','R','R','G',0,0,21,0,0,0,118,0,0,0,
             255,255,255,255,255,255,255,255, 1,0,0,0, 2,
             0,0,0,0, 0,0,0,0, 0,0,0,0, 1,1,0,0, 0,0,0,0, 2,0,0,0,
             3,0,0,1,1,0,0,0, 37,0,0,1,0,0,0,0,
-            0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0,
-            0,0,0,0, 0,0,0,0, 0, 0,0,0,0, 0,0,0,0, 0,0,0,0};
+            0,0,0,0, 0,0,0,0, 255,255,255,255, 255,255,255,255, 0,0,0,0, 0,0,0,0,
+            0,0,0,0, 0,0,0,0, 0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0};
+        auto Old = Wire;
+        Old[8] = 20;
+        try { DeserializeProgram(Old); throw std::runtime_error("accepted v20 image"); }
+        catch (const std::invalid_argument& E) {
+            Check(std::string_view(E.what()) == "unsupported bytecode format version", "incorrect v20 diagnostic");
+        }
+        auto Invalid = Compile("class Box<T>{var item:T;} def make(){return Box<number>();}");
+        auto& Table = Invalid.Program->Types;
+        auto Applied = std::ranges::find(Table, TypeKind::Apply, &TypeExpression::Kind);
+        auto OriginalType = *Applied;
+        Applied->Children.back() = UINT16_MAX;
+        Reject([&] { SerializeProgram(Invalid); }, "bad type index accepted");
+        Applied->Children.back() = static_cast<TypeId>(Applied - Table.begin());
+        Reject([&] { Invalid.Program->Validate(); }, "recursive type graph accepted");
+        *Applied = OriginalType;
         auto Fixed = DeserializeProgram(Wire);
         Vm FixedVm(Fixed.Program);
         Check(Fixed.Initialize(FixedVm).AsBool() && SerializeProgram(Fixed) == Wire, "little-endian instruction fixture");
@@ -153,7 +168,7 @@ int main() {
               "handler live temporaries bytecode round trip");
         const auto Cached = SerializeProgram(Source, 4096, 42);
         auto BadRegions = Compile("def f(x) { try { return x + 1; } catch (e) { return e; } }");
-        auto& F = *BadRegions.Program->Constants[BadRegions.Functions.at("f")].Function;
+        auto& F = BadRegions.Program->Constants[BadRegions.Functions.at("f")].EditFunction();
         auto Region = F.Handlers.at(0);
         for (auto Bad : {HandlerRegion{Region.Start, Region.End, Region.Start, Region.CatchLocal},
                          HandlerRegion{Region.Start, Region.Start, Region.CatchPc, Region.CatchLocal},

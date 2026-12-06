@@ -7,8 +7,8 @@ namespace Feather {
 // imported bytecode and reflection, including imports through distinct aliases.
 class NativeEnumType final : public NativeObjectType {
 public:
-    NativeEnumType(Vm& Machine, NativeModuleGuid Id, const std::string& Name, std::shared_ptr<Module> Owner)
+    NativeEnumType(Vm& Machine, NativeModuleGuid Id, const std::string& Name, std::shared_ptr<const Module> Owner)
         : NativeObjectType(Machine, Id, Name), Owner(std::move(Owner)) {}
-    const std::shared_ptr<Module> Owner;
+    const std::shared_ptr<const Module> Owner;
 };
 }

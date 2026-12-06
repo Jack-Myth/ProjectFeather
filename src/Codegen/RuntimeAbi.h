@@ -17,12 +17,13 @@ typedef struct FeatherNativeContext FeatherNativeContext;
 typedef struct FeatherFrame FeatherFrame;
 #endif
 
-enum { FeatherRuntimeAbiVersion = 10 };
+enum { FeatherRuntimeAbiVersion = 16 };
 #define FEATHER_NATIVE_TRANSFER UINT32_MAX
 // Nested native calls consume DepthBudget. On transfer, the host resumes the active VM frame.
 typedef struct FeatherNativeActivation {
     FeatherNativeContext* Context;
     uint32_t DepthBudget;
+    uint32_t TailReusable;
 } FeatherNativeActivation;
 enum FeatherStepStatus { FeatherContinue, FeatherReturned, FeatherFault };
 typedef struct FeatherStepResult {
@@ -31,51 +32,56 @@ typedef struct FeatherStepResult {
     uint64_t Value;
 } FeatherStepResult;
 
-typedef void (*FeatherInstructionHelper)(FeatherVm*, FeatherExecution*, FeatherFrame*, uint32_t, FeatherStepResult*);
-typedef struct FeatherFrameView {
-    FeatherFrame* Frame;
-    const void* Function; // Bound function identity, including after a tail call.
-    void* Registers;
-    const void* Constants;
-    uint32_t RegisterCount;
-} FeatherFrameView;
-
 // Byte offsets supplied by the host. The artifact never embeds a C++ object layout.
 typedef struct FeatherObjectOffsets {
-    uint32_t Shape, Fields, FieldCount, Indexed, Data, Count;
-    uint32_t BoxScript, RuntimeSites, Age, OwnerVm;
+    uint32_t Shape, Fields, Indexed, Data, Count;
+    uint32_t Age, OwnerVm, ElementMask, Capacity, Kind, RememberedNext, RememberedHead;
 } FeatherObjectOffsets;
-// Both backends index the same helper table. Each operation reads its operands at the verified Pc.
-typedef void* (*FeatherSiteHelper)(FeatherNativeActivation*, uint32_t Pc);
-enum FeatherSiteOperation {
-    FeatherCall, FeatherNewInstance, FeatherArrayAdd, FeatherStringSlow, FeatherSiteCount
-};
-// Leaf operations consume boxed operands directly. UINT64_MAX requests VM execution at the same PC.
-typedef uint64_t (*FeatherStringHelper)(FeatherNativeActivation*, uint64_t Left, uint64_t Right, uint64_t Input);
-enum FeatherStringOperation { FeatherConcat, FeatherStringIndexGet, FeatherStringIndexSet, FeatherStringCount };
+// Passed through native direct calls. Bindings and constants belong to the
+// physical caller's frozen module. Each direct entry receives the remaining
+// depth and one uint64_t argument per verified parameter after this pointer.
+typedef struct FeatherDirectContext {
+    struct FeatherRuntimeAbi const* Abi;
+    const void* const* Functions;
+    const uint64_t* Constants;
+    const uint8_t* CollectFlag;
+    FeatherNativeActivation* Activation;
+} FeatherDirectContext;
 typedef struct FeatherRuntimeAbi {
     uint32_t Version;
     uint32_t StructSize;
-    // Return the refreshed caller window on completion. A null result transfers
-    // control to the host at the active frame and PC published by the helper.
-    FeatherSiteHelper Sites[FeatherSiteCount];
-    FeatherStringHelper Strings[FeatherStringCount];
-    // Publish the pre-instruction root map and service a pending collection.
-    uint32_t (*Safepoint)(FeatherVm*, FeatherExecution*, FeatherFrame*, uint32_t);
-    // Operands and site caches belong to the verified image. Reacquire all
-    // frame/register pointers after a call. Faults stay in the host execution.
-    FeatherInstructionHelper ExecuteInstruction;
-    // Reacquire storage after any operation that can enter/leave a frame.
-    void (*ActiveFrame)(FeatherVm*, FeatherExecution*, FeatherFrameView*);
-    // Store a new array in a verified destination. Caller owns window cleanup.
-    uint32_t (*NewArray)(FeatherVm*, FeatherExecution*, FeatherFrame*, uint32_t Pc, uint32_t Destination);
-#if FEATHER_ENABLE_AOT
+    // Allocation-free leaves. A miss resumes the original instruction in the VM.
+    uint64_t (*TryConcat)(FeatherNativeActivation*, uint64_t Left, uint64_t Right); // UINT64_MAX on miss.
+    // Interior pointer expires on any structural change. Never publish it in a VM frame.
+    uint64_t* (*LookupStringSlot)(FeatherNativeActivation*, uint64_t Receiver, uint64_t Key);
     const FeatherObjectOffsets* ObjectOffsets;
-#endif
-    // Called only for an unremembered old owner. Cannot allocate or collect.
-    void (*WriteBarrier)(FeatherVm* Vm, FeatherScriptObject* Owner);
+    // Check a module-dependent element descriptor before a native store. Cannot enter script or collect.
+    uint32_t (*AcceptsArrayElement)(FeatherScriptObject* Owner, uint64_t Value);
     // Pure boxed numeric operation. UINT64_MAX delegates operand errors to the VM.
     uint64_t (*NumericBinary)(uint64_t Left, uint64_t Right, uint32_t Opcode);
+    // Enter a virtual callee while rebuilding an outer-to-inner FrameState chain.
+    // Arguments are boxed original actuals. No VM collection occurs during reconstruction.
+    void* (*RestoreInline)(FeatherNativeActivation*, uint32_t CallPc, uint32_t Function,
+                           const uint64_t* Arguments, uint32_t Count);
+    void* (*ReleaseInline)(FeatherNativeActivation*, uint32_t Count);
+    // Publish a reconstructed PC and transfer to the VM, which owns exception unwinding.
+    uint32_t (*ResumeAt)(FeatherNativeActivation*, uint32_t Pc);
+    // Execute an explicit throw in the reconstructed frame. The VM records its
+    // source, clears consumed windows and selects the enclosing handler.
+    uint32_t (*UnwindAt)(FeatherNativeActivation*, uint32_t FaultPc);
+    // Execute one original instruction, or service a loop poll. The root span
+    // is live until return, including across nested calls. Null transfers control.
+    void* (*StepState)(FeatherNativeActivation*, uint32_t Pc, const uint64_t* Roots,
+                       uint32_t RootCount, uint32_t PollOnly, uint32_t* NextPc);
+    // Reserve a large publication buffer outside the native stack. Count zero
+    // releases Buffer. This operation cannot collect or enter script code.
+    uint64_t* (*StateBuffer)(FeatherNativeActivation*, uint64_t* Buffer, uint32_t Count);
+    // A warmed class allocation can proceed while collection is clear.
+    uint64_t (*TryNewInstance)(FeatherNativeActivation*, uint32_t Function, uint32_t Pc);
+    // Reserve the original actuals followed by the register window on a cold return.
+    uint64_t* (*BeginDirectExit)(FeatherNativeActivation*, uint32_t Function, uint32_t Pc,
+                                 uint32_t Arguments, uint32_t Registers);
+    uint32_t (*ResumeDirect)(FeatherNativeActivation*, uint32_t CallPc);
 } FeatherRuntimeAbi;
 
 FEATHER_API const FeatherRuntimeAbi* FeatherGetRuntimeAbi(void);

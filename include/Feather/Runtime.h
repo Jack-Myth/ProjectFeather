@@ -1,5 +1,6 @@
 #pragma once
 #include <map>
+#include <set>
 #include <any>
 #include <Feather/Export.h>
 #include <Feather/Detail/VmValue.hpp>
@@ -24,6 +25,7 @@
 #include <vector>
 
 namespace Feather {
+namespace Bytecode { struct VerifiedFunction; }
 
 class Object;
 class Module;
@@ -37,6 +39,7 @@ struct Frame;
 struct ExecutionState;
 struct ModuleInstance;
 struct ObjectShape;
+struct TypeDescriptor;
 
 struct NativeModuleGuid {
     std::array<std::uint8_t, 16> Bytes{};
@@ -213,6 +216,7 @@ private:
 
 class FEATHER_API ScriptObject final : public Object {
 public:
+    ~ScriptObject() override;
     ObjectType GetObjectType() const override { return ObjectType::Script; }
     std::optional<Value> GetRaw(const Value& Key) const;
     Value SetRaw(const Value& Key, const Value& Input);
@@ -220,13 +224,14 @@ public:
     bool RemoveArrayAt(std::size_t Index);
     void SwapArrayElements(std::size_t First, std::size_t Second);
     std::size_t GetArrayLength() const;
-    bool IsArray() const noexcept { return static_cast<bool>(Elements); }
+    bool IsArray() const noexcept { return Indexed; }
     Value GetArrayElement(std::size_t Index) const;
     std::vector<Value> ExportArrayElements() const;
     // Unordered shallow snapshot of stored fields. Script references follow Value::FromScript
     // lifetime rules. Use ExportArrayElements() for arrays.
     std::vector<std::pair<Value, Value>> GetOwnEntries() const;
     const std::shared_ptr<const Module>& GetClassOwner() const { return ClassModule; }
+    const TypeDescriptor* GetTypeDescriptor() const { return InstanceType; }
     const Module* GetClassModule() const { return ClassModule.get(); }
     std::uint32_t GetClassIndex() const { return ClassIndex; }
 private:
@@ -255,7 +260,7 @@ private:
         std::size_t operator()(std::string_view Text) const;
         std::size_t operator()(const VmString& Input) const;
     };
-    // Lookup borrows the key's text. Only dictionary and shape entries own a copy.
+    // Borrows host or VM text for the duration of one lookup.
     struct LookupKey {
         explicit LookupKey(const Value& Input);
         explicit LookupKey(VmValue Input);
@@ -263,28 +268,70 @@ private:
         ValueType Type;
         std::string_view Text;
         double Number;
+        VmString* Box = nullptr;
+        const Value* Public = nullptr;
     };
     class ArrayMethod;
     friend struct RuntimeBridge;
-    VmValue* FindDictionarySlot(const VmString& Key) noexcept;
+    void SetDictionaryField(const LookupKey& Key, VmValue Input);
     bool NeedsWriteBarrier(VmValue Input) const noexcept;
     void WriteBarrier(VmValue Input) noexcept;
     void ClearArray();
-    void AppendArrayValue(VmValue Input);
+    bool AppendArrayValue(VmValue Input);
+    bool InsertArrayValue(std::size_t Index, VmValue Input);
+    bool AcceptsElement(VmValue Input) const;
+    VmValue SetArrayValue(std::size_t Index, VmValue Input);
     std::optional<std::size_t> GetArrayIndex(double Key) const;
     std::optional<Value> GetArrayMethod(std::string_view Name) const;
     std::optional<VmValue> GetFieldValue(const LookupKey& Key) const;
+    VmValue StoreClassSlot(unsigned Slot, VmValue Input);
     VmValue SetFieldValue(const LookupKey& Key, VmValue Input);
     Vm* Owner;
     std::size_t AllocationId;
     std::shared_ptr<const Module> ClassModule;
     std::uint32_t ClassIndex = 0;
+    const TypeDescriptor* InstanceType = nullptr;
+    const std::vector<const TypeDescriptor*>* FieldContracts = nullptr;
     ObjectShape* Shape = nullptr;
     bool Marked = false;
     bool Indexed = false;
     ScriptAge Age = ScriptAge::New;
-    // Arrays have no shaped fields. Their unused inline storage can expose a
-    // vector-independent data/length pair to native code.
+    struct ArrayStorage {
+        enum class Kind : std::uint8_t { Boxed, Bool8 };
+        explicit ArrayStorage(const TypeDescriptor& Element) noexcept;
+        ~ArrayStorage();
+        ArrayStorage(const ArrayStorage&) = delete;
+        ArrayStorage& operator=(const ArrayStorage&) = delete;
+
+        void* Data = nullptr;
+        std::size_t Size = 0, Capacity = 0;
+        const TypeDescriptor* const ElementType;
+        const Kind StorageKind;
+
+        std::size_t Stride() const { return StorageKind == Kind::Bool8 ? 1 : sizeof(VmValue); }
+        std::span<const VmValue> BoxedValues() const {
+            if (StorageKind == Kind::Bool8) return {};
+            return {static_cast<const VmValue*>(Data), Size};
+        }
+        VmValue Get(std::size_t Index) const {
+            if (StorageKind == Kind::Bool8) return VmValue::FromBool(static_cast<const std::uint8_t*>(Data)[Index]);
+            return static_cast<const VmValue*>(Data)[Index];
+        }
+        void Set(std::size_t Index, VmValue Input) {
+            if (StorageKind == Kind::Bool8) static_cast<std::uint8_t*>(Data)[Index] = Input.AsBool();
+            else static_cast<VmValue*>(Data)[Index] = Input;
+        }
+        void Append(VmValue Input) {
+            if (Size == Capacity) Grow();
+            Set(Size, Input);
+            ++Size;
+        }
+        void Insert(std::size_t Index, VmValue Input);
+        void Erase(std::size_t Index);
+    private:
+        void Grow();
+        void Release() noexcept;
+    };
     struct StorageView {
         VmValue* Data;
         size_t Count;
@@ -292,14 +339,16 @@ private:
     };
     union {
         VmValue InlineSlots[7]{};
-        StorageView ArrayView;
+        ArrayStorage Elements;
     };
     StorageView Slots{InlineSlots, 0};
     std::unique_ptr<VmValue[]> ExtraSlots;
     std::size_t SlotCapacity = std::size(InlineSlots);
-    using MemberMap = std::unordered_map<Key, VmValue, KeyHash, std::equal_to<>>;
-    std::unique_ptr<MemberMap> Members;
-    std::unique_ptr<std::vector<VmValue>> Elements;
+    struct MemberTable;
+    std::unique_ptr<MemberTable> Members;
+    ScriptObject* RememberedNext = nullptr;
+    std::uint8_t ElementMask = 0;
+    const std::map<const TypeDescriptor*, std::vector<unsigned>>* InterfaceSlots = nullptr;
 };
 
 class FEATHER_API RootHandle final {
@@ -435,7 +484,8 @@ enum class Op : std::uint8_t {
     NewObject, NewInstance, GetField, SetField, GetIndex, SetIndex, ResolveMethod, Call,
     CallMethod, MethodRef, ClassValue, Return, LocalRef, ReadRef, WriteRef, CheckType,
     MakeCallback, ForeignFunction, FfiBind, Throw, MakeError, IncrementBranchLessConst, GetIndexOffset, MinAssign, ReturnNull, IsType, EnumValue, LessEqual, CallGlobal,
-    Mod, BitAnd, BitOr, BitXor, ShiftLeft, ShiftRight, MakeClosure
+    Mod, BitAnd, BitOr, BitXor, ShiftLeft, ShiftRight, MakeClosure, PublishDef, NewTypedInstance, BindFactory, NewArray,
+    NumBin, NumCmp, NumNeg, ByteToNum, CheckNonNull, LoadSlot, StoreSlot, CallDirect, CallVirtual, ArrayGet, ArraySet, ArrayLength, ArrayAppend, BindImport, ResolveImport
 };
 
 struct Instruction {
@@ -444,7 +494,7 @@ struct Instruction {
     std::uint16_t A;
     struct Pair { std::uint16_t B, C; };
     union { Pair BC; std::uint32_t Bx; std::int32_t sBx; };
-    enum Flag : std::uint8_t { Invert = 1, Discard = 1, Tail = 2, VirtualOnly = 1, ReleaseA = 2, ReleaseB = 4 };
+    enum Flag : std::uint8_t { ArgumentsProven = 16, ImportTarget = 8, Proven = 1, Invert = 1, Discard = 1, Tail = 2, VirtualOnly = 1, ReleaseA = 2, ReleaseB = 4 };
 };
 static_assert(sizeof(Op) == 1 && sizeof(Instruction) == 8);
 static_assert(offsetof(Instruction, A) == 2 && offsetof(Instruction, BC) == 4);
@@ -456,7 +506,30 @@ struct HandlerRegion {
     std::uint16_t LiveTemporaries = 0;
 };
 
+enum class TypeKind : std::uint8_t { Dynamic, Primitive, DeclRef, Apply, TypeParam, FunctionSignature, Qualified };
+using TypeId = std::uint16_t;
+struct TypeExpression {
+    TypeKind Kind;
+    std::string Name; // Declaration name, qualifier or type parameter owner.
+    std::vector<TypeId> Children; // Apply base first, function result last.
+    std::uint16_t Parameter = 0;
+    bool IsScalarContract() const { return Kind == TypeKind::Primitive || Kind == TypeKind::Dynamic; }
+    auto operator<=>(const TypeExpression&) const = default;
+};
+struct TypeDescriptor {
+    TypeKind Kind;
+    std::string Name;
+    const Module* Owner = nullptr;
+    const NativeObjectType* Native = nullptr;
+    std::vector<const TypeDescriptor*> Children;
+    auto operator<=>(const TypeDescriptor&) const = default;
+    FEATHER_API std::string Text() const;
+    const TypeDescriptor& Base() const { return Kind == TypeKind::Apply ? *Children.front() : *this; }
+};
+
 struct FunctionPrototype {
+    std::optional<TypeId> DeclaredType, DeclaredRest;
+    FEATHER_API bool NeedsParameterCheck() const;
     std::vector<Instruction> Code;
     std::uint32_t MaxRegisters = 0;
     std::vector<HandlerRegion> Handlers;
@@ -478,7 +551,8 @@ struct FEATHER_API Constant {
     double Numeric = 0;
     std::uint8_t ByteValue = 0;
     std::string Text;
-    std::shared_ptr<FunctionPrototype> Function;
+    std::shared_ptr<const FunctionPrototype> Function;
+    FunctionPrototype& EditFunction();
     static Constant Number(double Input);
     static Constant Byte(double Input);
     static Constant String(std::string Input);
@@ -489,6 +563,8 @@ struct ClassField {
     std::string Name;
     std::string Type;
     Value Default;
+    std::optional<TypeId> Contract;
+    bool ImplicitDefault = false;
 };
 struct EnumEntry {
     std::string Name;
@@ -514,6 +590,10 @@ struct ClassSignature {
     std::map<std::string, std::string> Fields;
     std::map<std::string, Method> Methods;
 };
+struct MethodDeclaration {
+    std::string Name;
+    bool Override = false;
+};
 struct ClassLayout {
     std::string Name;
     bool Interface = false;
@@ -527,26 +607,73 @@ struct ClassLayout {
     std::map<std::string, std::uint32_t> StaticMethods, MethodReferences;
     std::optional<std::uint32_t> Constructor;
     std::optional<ClassSignature> Signature;
+    std::vector<TypeId> BaseContracts;
+    std::map<std::string, TypeId, std::less<>> MemberContracts; // Field type or method signature.
     std::map<std::string, MemberAccess> Access;
+    std::string DirectParent;
+    std::vector<MethodDeclaration> DeclaredMethods;
+    std::uint32_t InheritedFields = 0; // Fields after the prefix are in declaration order.
+};
+
+struct MemberReference {
+    std::uint16_t Owner;
+    std::string Name;
+    bool operator==(const MemberReference&) const = default;
+};
+struct ImportedFunctionRef {
+    std::string Alias;
+    std::uint16_t Name, Target;
+    std::uint64_t Fingerprint;
+};
+struct BoundClassLayout {
+    std::map<std::string, std::uint32_t, std::less<>> FieldSlots, MethodSlots;
+    std::vector<std::uint32_t> Targets;
+    std::map<unsigned, std::vector<unsigned>> Interfaces;
+};
+
+enum class BindingKind : std::uint8_t { Def, Var, Import, Type };
+struct DeclarationBinding {
+    BindingKind Kind;
+    std::uint16_t Target = 0; // Def: function constant. Var and Type: type expression. Import: zero.
 };
 
 class FEATHER_API Module final {
 public:
+    std::map<std::string, DeclarationBinding, std::less<>> Bindings;
+    std::vector<TypeExpression> Types;
+    const Bytecode::VerifiedFunction& Verification(const FunctionPrototype& Body) const { return *Verified.at(&Body); }
+    TypeId AddType(std::string_view Text, std::string_view Scope = {});
+    std::string TypeName(TypeId Id) const;
+    std::optional<std::uint32_t> DeclarationInitializer;
+    void DeclareBinding(std::string Name, BindingKind Kind, std::uint32_t Target = UINT32_MAX);
+    void RequireWritable(std::string_view Name) const;
+    std::vector<MemberReference> FieldRefs, MethodRefs;
+    std::vector<ImportedFunctionRef> ImportedFunctions;
     std::vector<EnumLayout> Enums;
     std::vector<ClassLayout> Classes;
     std::optional<std::uint64_t> SourceIdentity;
-    // VM-local links are installed when the corresponding import is initialized.
-    std::unordered_map<std::string, std::pair<std::weak_ptr<Module>, std::uint32_t>> LinkedTypes, LinkedEnums;
+    const auto& GetTypeLinks(bool Enum) const { return Enum ? LinkedEnums : LinkedTypes; }
     std::vector<Constant> Constants;
     std::uint32_t AddNumber(double Input);
     std::uint32_t AddByte(double Input);
     std::uint32_t AddString(std::string Input);
     std::uint32_t AddFunction(std::shared_ptr<FunctionPrototype> Input);
     void Validate() const;
+    std::shared_ptr<const Module> FreezeModule() const;
+    unsigned FieldSlot(unsigned Ref) const { return FieldSlots.at(Ref); }
     static std::uint64_t Fingerprint(std::span<const std::uint8_t> Bytes);
     bool Accepts(std::string_view Type, const Value& Input) const;
 private:
     friend class Vm;
+    friend class NativeModuleBuilder;
+    std::map<const FunctionPrototype*, std::shared_ptr<const Bytecode::VerifiedFunction>> Verified;
+    mutable std::vector<std::weak_ptr<ModuleInstance>> FunctionImports;
+    std::vector<BoundClassLayout> BoundClasses;
+    std::vector<std::uint32_t> FieldSlots, MethodSlots;
+    void Validate(Module* Snapshot) const;
+    bool Accepts(std::string_view Type, const Value& Input, bool ResolveImports) const;
+    // Import initialization binds identities without changing published declarations.
+    mutable std::unordered_map<std::string, std::pair<std::weak_ptr<const Module>, std::uint32_t>> LinkedTypes, LinkedEnums;
 };
 
 class FEATHER_API Builder final {
@@ -625,7 +752,7 @@ public:
     Value RunModule(std::string_view Id, std::uint32_t FunctionConstant,
                     const std::vector<Value>& Arguments = {});
     Value InitializeModule(std::string_view Id, std::uint32_t Initializer);
-    Value CreateEnumNamespace(std::shared_ptr<Module> Owner, std::uint32_t Index);
+    Value CreateEnumNamespace(std::shared_ptr<const Module> Owner, std::uint32_t Index);
     Value GetModuleGlobal(std::string_view Id, const std::string& Name) const;
     void SetModuleGlobal(std::string_view Id, std::string Name, Value Input);
     Value GetModuleNamespace(std::string_view Id) const;
@@ -642,8 +769,18 @@ public:
     }
     bool IsBuiltFrom(const std::shared_ptr<Module>& Source) const { return SourceProgram == Source; }
     ScriptObject* CreateScriptObject();
-    ScriptObject* CreateInstance(const std::shared_ptr<const Module>& Owner, std::uint32_t Index);
-    ScriptObject* CreateArray();
+    ScriptObject* CreateInstance(const std::shared_ptr<const Module>& Owner, std::uint32_t Index,
+                                 const TypeDescriptor* InstanceType = nullptr);
+    const TypeDescriptor* BindType(const Module& Owner, TypeId Id, const TypeDescriptor* Environment = nullptr);
+    bool Accepts(const TypeDescriptor& Type, const Value& Input);
+    const TypeDescriptor* NativeInstanceEnvironment(const NativeObject& Input) const;
+    const TypeDescriptor* TypeOfInstance(const Value& Input) const;
+    const TypeDescriptor* NativeMemberType(const TypeDescriptor& Environment, std::string_view Member);
+    const TypeDescriptor* GetNativeTypeEnvironment() const { return NativeEnvironment; }
+    Value CallFactory(Value Target, std::vector<Value> Arguments, const TypeDescriptor& Environment);
+    ScriptObject* CreateArray(const TypeDescriptor* Element = nullptr);
+    const TypeDescriptor* PrimitiveDescriptor(ValueType Type);
+    const TypeDescriptor* NativeDescriptor(const NativeTypeId& Type);
     VmValue ImportValue(const Value& Input);
     static Value ExportValue(VmValue Input);
     Value GetGlobal(const std::string& Name) const;
@@ -670,8 +807,10 @@ public:
     std::uint32_t GetNativeCallDepth() const { return ActiveNativeCalls; }
 private:
     friend struct RuntimeBridge;
+    friend struct FunctionRuntime;
     friend class RootHandle;
     friend class ByteBufferLibrary;
+    friend class NativeObjectType;
     friend class ScriptObject;
     friend class VmDebugContext;
     friend class MessageValueArchive;
@@ -682,7 +821,8 @@ private:
     VmValue FindShortString(std::string_view Text) const;
     template<bool Allocate> VmValue ConcatStrings(const std::string& Left, const std::string& Right);
     VmNativeBox* BoxNative(const std::shared_ptr<NativeObject>& Native, ModuleInstance* Instance = nullptr);
-    void BindConstants(const std::shared_ptr<Module>& Owner, bool Rooted, ModuleInstance* Instance = nullptr);
+    void BindImport(const Module& Importer, const std::string& Alias, VmValue Value);
+    void BindConstants(const std::shared_ptr<const Module>& Owner, bool Rooted, ModuleInstance* Instance = nullptr);
     void MaybeCollectGarbage() {
         if (CollectionPending)
             CollectGarbageIfSafe();
@@ -715,7 +855,7 @@ private:
     std::map<std::array<std::uint8_t, 16>, std::any> NativeStates;
     std::vector<std::shared_ptr<NativeObjectType>> OwnedNativeTypes;
     std::unordered_map<NativeTypeId, NativeObjectType*, NativeTypeIdHash> NativeTypes;
-    std::shared_ptr<Module> Program;
+    std::shared_ptr<const Module> Program;
     std::shared_ptr<Module> SourceProgram;
 #if FEATHER_ENABLE_AOT
     friend struct Aot::NativeImage;
@@ -726,8 +866,22 @@ private:
     struct ClassLayout {
         std::unique_ptr<ObjectShape> Shape;
         std::vector<VmValue> Defaults;
+        std::vector<const TypeDescriptor*> Fields;
+        std::map<const TypeDescriptor*, std::vector<unsigned>> Interfaces;
     };
-    std::map<std::pair<std::shared_ptr<const Module>, std::uint32_t>, ClassLayout> ClassLayouts;
+    using LayoutKey = std::tuple<std::shared_ptr<const Module>, std::uint32_t, const TypeDescriptor*>;
+    using InstanceBinding = std::pair<const LayoutKey, ClassLayout>;
+    ScriptObject* AllocateInstance(const InstanceBinding& Binding);
+    std::map<LayoutKey, ClassLayout> ClassLayouts;
+    std::set<TypeDescriptor> Descriptors;
+    std::unordered_map<const Module*, std::shared_ptr<const Module>> TypeOwners;
+    using NativeTypeEntry = std::pair<std::weak_ptr<NativeObject>, const TypeDescriptor*>;
+    std::unordered_map<const NativeObject*, NativeTypeEntry> NativeInstanceTypes;
+    const TypeDescriptor* DeclarationType(const Module& Owner, std::string_view Name);
+    Value CallInEnvironment(Value Target, std::vector<Value> Arguments, const TypeDescriptor* Environment);
+    std::unordered_map<const NativeObjectType*, std::pair<const Module*, std::uint32_t>> NativeDeclarations;
+    const TypeDescriptor* NativeEnvironment = nullptr;
+    const TypeDescriptor* ProjectType(const TypeDescriptor& Actual, const TypeDescriptor& Base);
     ObjectShape* RootShape = nullptr;
     struct ObjectPool {
         union Slot;
@@ -742,7 +896,8 @@ private:
     };
     using GenerationHeap = std::vector<std::unique_ptr<ScriptObject, RecycleObject>>;
     GenerationHeap YoungScriptHeap, OldScriptHeap;
-    std::vector<ScriptObject*> RememberedSet;
+    friend struct NativeObjectLayout;
+    ScriptObject* RememberedHead = nullptr;
     std::vector<std::unique_ptr<VmString>> StringHeap;
     std::unordered_map<std::string_view, VmString*> ShortStrings;
     std::unordered_map<const NativeObject*, VmNativeBox> NativeHeap;

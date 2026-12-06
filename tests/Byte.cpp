@@ -233,7 +233,7 @@ int main(int Argc, char** Argv) {
         auto Old = Bytes; Old[8] = 3;
         Reject([&] { (void)DeserializeProgram(Old); }, "old bytecode version accepted");
         auto Broken = Compile("def main() { return byte(1); }");
-        auto& Body = *Broken.Program->Constants[Broken.Functions.at("main")].Function;
+        auto& Body = Broken.Program->Constants[Broken.Functions.at("main")].EditFunction();
         Body.Code[0] = {Op::ToByte, 0, 0, {{static_cast<std::uint16_t>(Body.MaxRegisters), 0}}};
         Reject([&] { Broken.Program->Validate(); }, "invalid ToByte source accepted");
 

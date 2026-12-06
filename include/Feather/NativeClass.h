@@ -6,20 +6,15 @@
 namespace Feather {
 
 struct NativeValueType {
-    enum Kind { Void, Bool, Number, Byte, String, Dynamic, Buffer, Instance, Unspecified, Array, Enumeration, Pointer } Tag;
+    enum Kind { Void, Bool, Number, Byte, String, Dynamic, Buffer, Instance, Unspecified, Array, Enumeration, Pointer, Expression } Tag;
     std::optional<NativeTypeId> Class;
     NativeValueType(Kind Tag) : Tag(Tag) {
         if (Tag == Instance || Tag == Enumeration) throw std::invalid_argument("native class ID required");
     }
     NativeValueType(NativeTypeId Id) : Tag(Instance), Class(std::move(Id)) {}
-    // The existing optional name carries the declaration spelling. The tag selects
-    // the erased runtime contract and keeps the V2 parameter layout intact.
     static NativeValueType Generic(NativeModuleGuid Module, std::string Spelling) {
-        const auto Open = Spelling.find('<');
-        NativeTypeId Id{Module, std::move(Spelling)};
-        if (Open != std::string::npos && Id.Name.substr(0, Open) != "Array") return Id;
-        NativeValueType Type(Open == std::string::npos ? Dynamic : Array);
-        Type.Class = std::move(Id);
+        NativeValueType Type(Expression);
+        Type.Class = NativeTypeId{Module, std::move(Spelling)};
         return Type;
     }
     bool operator==(const NativeValueType&) const = default;
@@ -50,6 +45,13 @@ public:
     NativeCallFrame(const NativeCallFrame&) = delete;
     Vm& Machine() const { return Owner; }
     const Value& Receiver() const { return Self; }
+    const TypeDescriptor* GetTypeEnvironment() const {
+        return Self.GetType() == ValueType::Null ? Owner.GetNativeTypeEnvironment() : Owner.TypeOfInstance(Self);
+    }
+    ScriptObject* CreateArrayOfParameter(std::size_t Index) const {
+        auto* Env = GetTypeEnvironment();
+        return Owner.CreateArray(Env && Env->Kind == TypeKind::Apply ? Env->Children.at(Index + 1) : nullptr);
+    }
     std::span<const Value> Arguments() const { return Args; }
     const Value& Argument(std::size_t Index) const {
         if (Index >= Args.size()) throw std::out_of_range("missing native argument");
@@ -75,6 +77,7 @@ public:
     NativeBinding(NativeSignature Signature, Callback Body);
     const NativeSignature& GetSignature() const { return Declaration; }
     Value Call(Vm& Machine, const Value& Self, std::span<const Value> Args) const;
+    Value CallMember(Vm& Machine, const Value& Self, std::span<const Value> Args, std::string_view Name) const;
 private:
     NativeSignature Declaration;
     Callback Body;
@@ -187,7 +190,12 @@ template<class T> class NativeClass final : public NativeClassBase {
             if (Key.GetType() != ValueType::String) return Value::Error("expected property name");
             auto* Property = Class.FindProperty(Key.AsString());
             if (!Property || !Property->Write) return Value::Error("property is not writable");
-            if (!Property->Type.Accepts(V, Class.GetVm())) return Value::Error("invalid native property type");
+            auto& Machine = Class.GetVm();
+            if (!Property->Type.Accepts(V, Machine)) return Value::Error("invalid native property type");
+            if (auto* Env = Machine.NativeInstanceEnvironment(*this)) {
+                auto* Contract = Machine.NativeMemberType(*Env, Key.AsString());
+                if (Contract && !Machine.Accepts(*Contract, V)) return Value::Error("expected " + Contract->Text());
+            }
             return Property->Write(Data, V);
         }
         T Data;

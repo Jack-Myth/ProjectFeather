@@ -103,7 +103,7 @@ void NativeModuleBuilder::AddEnum(const std::string& Name, const NativeEnumEntri
     Module->AddNested(Name, Machine.CreateEnumNamespace(std::move(Owner), 0));
 }
 
-void NativeModuleBuilder::LinkEnums(const NativeObject& Object, Feather::Module& Consumer, const std::string& Alias) {
+void NativeModuleBuilder::LinkEnums(const NativeObject& Object, const Feather::Module& Consumer, const std::string& Alias) {
     auto* Native = dynamic_cast<const Namespace*>(&Object);
     if (!Native) return;
     for (const auto& E : Consumer.Enums) {

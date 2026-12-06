@@ -61,12 +61,14 @@ def main() {
     var args = array();
     args.Add(0);
     args.Add(byte(17));
+    var flags: Array<bool> = [true];
+    args.Add(flags);
     if (threads.Post(first, messages.Step, args) != true) { return byte(-1); }
     if (threads.Post(second, messages.Step, args) != true) { return byte(-1); }
-    args.RemoveAt(0);
-    args.RemoveAt(0);
+    args.Clear();
     args.Add(1);
     args.Add(byte(17));
+    args.Add(flags);
     if (threads.Post(first, messages.Step, args) != true) { return byte(-1); }
     if (threads.Post(second, messages.Step, args) != true) { return byte(-1); }
     if (threads.Join(first) != true) { return byte(-1); }

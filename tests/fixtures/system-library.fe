@@ -21,7 +21,7 @@ def Reject(which, executable: string) {
         if (which == 5) { json.Parse("[1,]"); }
         if (which == 6) { json.Stringify(o, -1); }
         if (which == 7) { stdio.Paths.RealPath("missing/absent.json"); }
-        if (which == 8) { var invalid: dynamic = a; a.Add(true); process.Run(executable, invalid as Array<string>); }
+        if (which == 8) { var invalid: dynamic = a; var strings = invalid as Array<string>; }
         if (which == 9) { process.Run("feather-missing-executable-7a93c7"); }
         if (which == 11) { o.Cwd = 3; process.Run(executable, null, o); }
         if (which == 12) { o.Env = o; o.bad = 7; process.Run(executable, null, o); }

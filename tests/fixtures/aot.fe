@@ -39,6 +39,8 @@ def WhileCompound(a) {
     return sum;
 }
 def Triple(n) { return n * 3; }
+var twiceTarget = Twice;
+def ApplyMutable(n) { return twiceTarget(n); }
 def Apply(n) { return Twice(n); }
 def Divide(a, b) { return a / b; }
 def Fail() { throw Error("fault"); }
@@ -87,6 +89,22 @@ def CastNull(x) { return x as null; }
 def CastByte(x) { return x as byte; }
 def CastString(x) { return x as string; }
 def StoreAndRead(dict, key, value) { dict[key] = value; return dict[key]; }
+def StoreDictionary(dict, key: string, value) { dict[key] = value; return dict[key]; }
+def BumpDictionary(dict, key: string): number {
+    var next = (dict[key] as number) + 1;
+    dict[key] = next;
+    return dict[key] as number;
+}
+def GrowDictionary(dict) {
+    var i = 0;
+    while (i < 512) { dict[i] = i; i = i + 1; }
+}
+def AcrossDictionaryCall(dict, key: string, grow) {
+    var before = dict[key] as number;
+    grow(dict);
+    dict[key] = before + 1;
+    return dict[key];
+}
 def EqualValues(a, b) { return a == b; }
 def UnequalValues(a, b) { return a != b; }
 def EqualBranch(a, b) {
@@ -132,16 +150,16 @@ def FrameDeep(n,a,b,c,d,e,f,g,h,i,j,k) {
     if (n < 1) {
         var count = 0;
         while (count < 192) {
-            var item = Box();
-            item.n = count;
+            a = Box();
+            a.n = count;
             count = count + 1;
         }
         return count + k;
     }
     return 1 + FrameDeep(n - 1,a,b,c,d,e,f,g,h,i,j,k);
 }
-def FrameOwner(n) {
-    var keep = Box();
+def FrameOwner(n, keep = null) {
+    keep = Box();
     keep.n = 23;
     var result = FrameDeep(n,1,2,3,4,5,6,7,8,9,10,11);
     return keep.n + result;
@@ -177,6 +195,8 @@ def FrameTail(box,n) {
 class Holder { var child: Base; }
 def MakeHolder() { return Holder(); }
 def StoreChild(holder, value) { holder.child = value; return holder.child; }
+def RequireBase(value): Base { return value as Base; }
+def StoreFixedChild(holder: Holder, value) { holder.child = RequireBase(value); return holder.child; }
 
 def FieldFacts(a, alias, other) {
     a.x = 2;
@@ -225,6 +245,23 @@ def MakeOtherAdd() { return OtherAdd(); }
 def SquareValue(x) { return x * x; }
 // Exercise the framed straight-line binding proof even when guarded mutators are available.
 def UpdateField(a) { a.x = a.x + 1; return a.x / 1; }
+
+class NumericCell { var x: number; }
+class DynamicCell { var x: dynamic; }
+class ImportedCell { var x: number; }
+def MakeImportedCell() { return ImportedCell(); }
+def MakeNumericCell() { return NumericCell(); }
+def MakeDynamicCell() { return DynamicCell(); }
+def IgnoreNumber(n: number) { return 42; }
+def IndirectIgnore(f, value) { return f(value); }
+def WriteCell(p, value) { p.x = value; return p.x; }
+def ReadCell(p) { return (p.x as number) * 2; }
+def ForwardCell(p,n,scale) { p.x = n * scale; return p.x + p.x; }
+def AliasCells(a,b,n) { var old = b.x; a.x = n; return old + b.x; }
+def ReplaceCell(p) { p.x = 11; }
+def AcrossIndex(p,key,n) { var old = p.x; p[key] = n; return old + p.x; }
+def AcrossCall(p) { p.x = 3; var old = p.x; ReplaceCell(p); return old + p.x; }
+def CommitThenDivide(p,n) { p.x = p.x + 1; var old = p.x; return (old + p.x) / n; }
 
 def MakePoint() { var p = object(); p.x = 1; p.y = 2; return p; }
 class OtherPoint {
@@ -290,10 +327,16 @@ def LoopGrow(a, grow) {
     return a[126];
 }
 def LoopLeaf(p) { p.x = p.x + 1; }
+var leafTarget = LoopLeaf;
 def LoopReplacement(p) { p.x = p.x + 2; }
 def LoopGlobal(p) {
     var i = 0;
     while (i < 16) { LoopLeaf(p); i = i + 1; }
+    return p.x;
+}
+def LoopMutable(p) {
+    var i = 0;
+    while (i < 16) { leafTarget(p); i = i + 1; }
     return p.x;
 }
 def LoopMethod(p) {
@@ -304,11 +347,21 @@ def LoopMethod(p) {
 class DoubleStep { var x: number = 0; def Step(d: number) { this.x = this.x + d + d; } }
 def MakeDoubleStep() { return DoubleStep(); }
 def LoopTouch(a,i) { a[i] = i; }
+var touchTarget = LoopTouch;
 def LoopTouchGrow(a,i) { a.Add(i); }
 def LoopTouchCaller(a) {
     var i = 0;
     while (i < 16) {
         LoopTouch(a,i);
+        a[i] = a[i] + 1;
+        i = i + 1;
+    }
+    return a[15];
+}
+def LoopMutableTouch(a) {
+    var i = 0;
+    while (i < 16) {
+        touchTarget(a,i);
         a[i] = a[i] + 1;
         i = i + 1;
     }
@@ -323,3 +376,22 @@ def LoopToLimit(a,i,limit) {
     while (i < limit) { var v = -i; a[i] = v; i = i + 1; }
     return i;
 }
+
+def BoolCells():Array<bool> {
+    var flags:Array<bool> = [];
+    var i = 0;
+    while (i < 129) { flags.Add(i < 64); i = i + 1; }
+    flags[128] = flags[0];
+    flags.Insert(1, false);
+    flags.RemoveAt(2);
+    if (!flags.Pop() || flags.Length != 128) { throw Error("bool growth"); }
+    var part = flags.Slice(0, 3);
+    flags.Clear();
+    flags.Add(false);
+    if (flags.Length != 1 || flags[0]) { throw Error("clear"); }
+    return part;
+}
+def BoolIndex(flags:Array<bool>, index:number):bool { return flags[index]; }
+def BoolBounds(index:number):bool { var empty:Array<bool> = []; return empty[index]; }
+def BoxedAppend(items:Array<Base>, child:Base) { items.Add(child); }
+def BoxedOwner():Array<Base> { var items:Array<Base> = [null]; return items; }

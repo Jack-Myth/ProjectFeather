@@ -1,0 +1,723 @@
+#include "Verifier.h"
+#include "Instruction.h"
+#include "../TypeParameters.hpp"
+#include <Feather/Utf8.hpp>
+#include <algorithm>
+#include <bit>
+#include <deque>
+#include <set>
+
+namespace Feather::Bytecode {
+namespace {
+constexpr std::size_t MaxCode = 1'048'576, MaxRegisters = 65'536;
+[[noreturn]] void Invalid(const char* Message) { throw std::invalid_argument(Message); }
+}
+static void VerifyStructure(const Module& Program, const FunctionPrototype& Function) {
+    if (Function.Code.empty() || Function.Code.size() > MaxCode / sizeof(Instruction)) Invalid("invalid function code size");
+    if (uint64_t(Function.ParameterCount) + Function.CaptureCount > Function.LocalCount || Function.LocalCount > Function.MaxRegisters ||
+        Function.MaxRegisters > MaxRegisters || Function.Defaults.size() != Function.ParameterCount)
+        Invalid("invalid function register counts or defaults");
+    for (const auto& Type : Function.ParameterTypes) ValidateUtf8(Type);
+    ValidateUtf8(Function.ReturnType);
+    ValidateUtf8(Function.RestType);
+    if (!Function.ParameterTypes.empty() && Function.ParameterTypes.size() != Function.ParameterCount)
+        Invalid("invalid parameter type count");
+    for (const auto& Default : Function.Defaults) {
+        if (!Default) continue;
+        if (Default->GetType() == ValueType::Object)
+            Invalid("default must be a primitive constant");
+    }
+    if (Function.DeclaredRest && *Function.DeclaredRest >= Program.Types.size()) Invalid("invalid rest type");
+    if (Function.DeclaredType && (*Function.DeclaredType >= Program.Types.size() ||
+        Program.Types[*Function.DeclaredType].Kind != TypeKind::FunctionSignature ||
+        Program.Types[*Function.DeclaredType].Children.size() != size_t(Function.ParameterCount) + 1)) Invalid("invalid function declaration type");
+    const auto& Code = Function.Code;
+
+    for (std::size_t Pc = 0; Pc < Code.size(); ++Pc) {
+        const auto& I = Code[Pc];
+        const auto& D = Describe(I.Code);
+        if (I.Flags & ~D.Flags) Invalid("reserved instruction flags");
+        auto Operand = [&](Role Kind, std::uint32_t Index) {
+            auto Is = [&](Constant::Kind Type) {
+                return Index < Program.Constants.size() && Program.Constants[Index].Type == Type;
+            };
+            switch (Kind) {
+            case Role::Zero: if (Index) Invalid("reserved operand"); break;
+            case Role::Boolean: if (Index > 1) Invalid("invalid boolean"); break;
+            case Role::Local: if (Index >= Function.LocalCount) Invalid("invalid local"); break;
+            case Role::Temporary: case Role::Window: case Role::PairDestination:
+                if (Index < Function.LocalCount) Invalid("expected temporary register");
+                if (Kind == Role::PairDestination && Index + 1 >= Function.MaxRegisters) Invalid("invalid method pair");
+                [[fallthrough]];
+            case Role::Destination: case Role::Register:
+                if (Index >= Function.MaxRegisters) Invalid("invalid register");
+                break;
+            case Role::Constant: if (Index >= Program.Constants.size()) Invalid("invalid constant"); break;
+            case Role::String: if (!Is(Constant::Kind::String)) Invalid("expected string constant"); break;
+            case Role::Numeric: if (!Is(Constant::Kind::Number) && !Is(Constant::Kind::Byte)) Invalid("expected numeric constant"); break;
+            case Role::Function: if (!Is(Constant::Kind::Function)) Invalid("expected function constant"); break;
+            case Role::Class: case Role::ConcreteClass: case Role::ImportedClass:
+                if (Index >= Program.Classes.size() ||
+                    (Kind == Role::ConcreteClass && (Program.Classes[Index].Interface || Program.Classes[Index].NativeModule)) ||
+                    (Kind == Role::ImportedClass && Program.Classes[Index].ImportAlias.empty()))
+                    Invalid("invalid class operand");
+                break;
+            case Role::Jump: case Role::ShortJump: {
+                auto Delta = Kind == Role::Jump ? I.sBx : std::bit_cast<std::int16_t>(I.BC.C);
+                auto Target = static_cast<std::int64_t>(Pc) + 1 + Delta;
+                if (Target < 0 || Target >= static_cast<std::int64_t>(Code.size())) Invalid("invalid jump target");
+                break;
+            }
+            case Role::Enum:
+                if (Index >= Program.Enums.size() || !Program.Enums[Index].ImportAlias.empty()) Invalid("invalid enum operand");
+                break;
+            case Role::Type: if (Index >= Program.Types.size()) Invalid("invalid type index"); break;
+            case Role::DirectRef:
+                if (!(I.Flags & Instruction::ImportTarget)) {
+                    if (!Is(Constant::Kind::Function)) Invalid("invalid direct function reference");
+                    break;
+                }
+                [[fallthrough]];
+            case Role::ImportRef: if (Index >= Program.ImportedFunctions.size()) Invalid("invalid imported function reference"); break;
+            case Role::FieldRef: if (Index >= Program.FieldRefs.size()) Invalid("invalid field reference"); break;
+            case Role::MethodRef: if (Index >= Program.MethodRefs.size()) Invalid("invalid method reference"); break;
+            case Role::Immediate: break;
+            }
+        };
+        Operand(D.A, I.A);
+        if (D.Layout == Form::ABC) {
+            Operand(D.B, I.BC.B);
+            Operand(D.C, I.BC.C);
+        } else Operand(D.B, D.Layout == Form::ABx ? I.Bx : 0);
+        if ((I.Code == Op::BranchEqual || I.Code == Op::BranchNotEqual) &&
+            (((I.Flags & Instruction::ReleaseA) && I.A < Function.LocalCount) ||
+             ((I.Flags & Instruction::ReleaseB) && I.BC.B < Function.LocalCount)))
+            Invalid("cannot release a local comparison operand");
+        if ((I.Code == Op::LoadConst || I.Code == Op::MethodRef) &&
+            Program.Constants[I.Bx].Type == Constant::Kind::Function &&
+            Program.Constants[I.Bx].Function && Program.Constants[I.Bx].Function->CaptureCount)
+            Invalid("capturing function requires MakeClosure");
+        if (I.Code == Op::NewTypedInstance || I.Code == Op::BindFactory) {
+            const auto& E = Program.Types[I.Bx];
+            const auto& Base = E.Kind == TypeKind::Apply ? Program.Types[E.Children[0]] : E;
+            if (Base.Kind != TypeKind::DeclRef) Invalid("expected declaration type operand");
+            auto C = std::ranges::find(Program.Classes, Base.Name, &ClassLayout::Name);
+            if (C == Program.Classes.end() || C->Interface || (I.Code == Op::NewTypedInstance && C->NativeModule)) {
+                Invalid("invalid class type operand");
+            }
+        }
+        if ((I.Code == Op::NumBin && !IsNumericBinary(static_cast<Op>(I.Flags))) ||
+            (I.Code == Op::NumCmp && !IsNumericCompare(static_cast<Op>(I.Flags)))) Invalid("invalid numeric operation");
+        if (I.Code == Op::CallDirect && !(I.Flags & Instruction::ImportTarget) && (!Program.Constants[I.BC.B].Function ||
+            Program.Constants[I.BC.B].Function->CaptureCount)) Invalid("invalid direct target");
+        if (I.Code == Op::BindImport) {
+            auto It = Program.Bindings.find(Program.Constants[I.Bx].Text);
+            if (It == Program.Bindings.end() || It->second.Kind != BindingKind::Import) Invalid("invalid import binding");
+        }
+        if (I.Code == Op::SetGlobal) {
+            const auto& Name = Program.Constants[I.Bx].Text;
+            if (!Program.Bindings.contains(Name)) Invalid("store to undeclared module binding");
+            Program.RequireWritable(Name);
+        }
+        if (I.Code == Op::PublishDef) {
+            auto It = Program.Bindings.find(Program.Constants[I.Bx].Text);
+            if (!Program.DeclarationInitializer || *Program.DeclarationInitializer >= Program.Constants.size() ||
+                Program.Constants[*Program.DeclarationInitializer].Function.get() != &Function) Invalid("def publication outside initializer");
+            if (It == Program.Bindings.end() || It->second.Kind != BindingKind::Def)
+                Invalid("expected def binding");
+        }
+        if (I.Code == Op::MakeClosure) {
+            const auto& Target = Program.Constants[I.BC.B].Function;
+            if (!Target) Invalid("null closure prototype");
+            auto Count = Target->CaptureCount;
+            if (!Count || Count > Function.MaxRegisters - I.BC.C) Invalid("invalid closure capture window");
+        }
+        if (I.Code == Op::LocalRef && (I.Flags ? I.BC.C >= Program.Types.size() : I.BC.C != 0))
+            Invalid("invalid local reference contract");
+        if (I.Code == Op::Clear && I.A > I.BC.B) Invalid("reversed clear range");
+        if (D.B == Role::Window &&
+            (I.BC.B + 1u + (I.Code == Op::CallMethod) + I.BC.C > Function.MaxRegisters ||
+             I.A > I.BC.B || ((I.Flags & Instruction::Discard) && I.A))) Invalid("invalid call window");
+        if ((I.Code == Op::CallGlobal || IsFixedCall(I.Code)) && I.A + unsigned(I.BC.C) + (I.Code == Op::CallVirtual) + 2u * (I.Code == Op::CallDirect && (I.Flags & Instruction::ImportTarget)) > Function.MaxRegisters)
+            Invalid("invalid global call window");
+        if ((I.Code == Op::Call || I.Code == Op::CallGlobal || IsFixedCall(I.Code)) && (I.Flags & Instruction::Tail) &&
+            ((I.Flags & Instruction::Discard) || Pc + 1 == Code.size() ||
+             Code[Pc + 1].Code != Op::Return || Code[Pc + 1].A != I.A))
+            Invalid("tail call must return its result");
+    }
+    const auto Last = Describe(Code.back().Code).Control;
+    if (Last != Flow::Jump && Last != Flow::Exit)
+        Invalid("fallthrough outside function");
+    std::vector<HandlerRegion> Active;
+    std::uint32_t PreviousStart = 0;
+    std::size_t CheckedEnd = 0;
+    for (const auto& H : Function.Handlers) {
+        if (H.Start < PreviousStart || H.Start >= H.End || H.End > Code.size() ||
+            H.CatchPc >= Code.size() || (H.Start <= H.CatchPc && H.CatchPc < H.End) ||
+            H.CatchLocal >= Function.LocalCount || H.LiveTemporaries > Function.MaxRegisters - Function.LocalCount) Invalid("invalid handler region");
+        while (!Active.empty() && Active.back().End <= H.Start) Active.pop_back();
+        if (!Active.empty() && (Active.back().End < H.End ||
+            (Active.back().Start == H.Start && Active.back().End == H.End))) Invalid("overlapping handlers");
+        for (auto Pc = std::max<std::size_t>(H.Start, CheckedEnd); Pc < H.End; ++Pc) {
+            const auto& I = Code[Pc];
+            if ((I.Code == Op::Call || I.Code == Op::CallGlobal || IsFixedCall(I.Code)) && (I.Flags & Instruction::Tail))
+                Invalid("tail call in protected region");
+        }
+        CheckedEnd = std::max<std::size_t>(CheckedEnd, H.End);
+        Active.push_back(H);
+        PreviousStart = H.Start;
+    }
+    if (!Function.Locations.empty()) {
+        if (Function.Locations.size() != Code.size())
+            Invalid("debug location count does not match instructions");
+        for (std::size_t I = 0; I < Code.size(); ++I) {
+            const auto& Location = Function.Locations[I];
+            if (Location.Pc != I ||
+                Location.Source.Line == 0 || Location.Source.Column == 0)
+                Invalid("invalid debug instruction location");
+        }
+    }
+    if (!Function.DebugName.empty()) ValidateUtf8(Function.DebugName);
+    if (Function.LocalVariables.size() > Function.LocalCount)
+        Invalid("too many debug local variables");
+    std::vector<bool> SeenLocalSlots(Function.LocalCount, false);
+    for (const auto& Variable : Function.LocalVariables) {
+        if (Variable.Name.empty()) Invalid("empty debug local variable name");
+        ValidateUtf8(Variable.Name);
+        if (Variable.Slot >= Function.LocalCount || SeenLocalSlots[Variable.Slot])
+            Invalid("invalid or duplicate debug local variable slot");
+        SeenLocalSlots[Variable.Slot] = true;
+        if (Variable.StartPc > Variable.EndPc || Variable.EndPc > Code.size())
+            Invalid("invalid debug local variable range");
+        if (Variable.Slot < Function.CaptureCount + Function.ParameterCount &&
+            (Variable.StartPc != 0 || Variable.EndPc != Code.size()))
+            Invalid("debug parameter range must cover the function");
+    }
+}
+
+namespace {
+Fact Named(const Module& M, std::string_view Name) {
+    if (Name == "number") return {Kind::Number};
+    if (Name == "byte") return {Kind::Byte};
+    if (Name == "bool") return {Kind::Bool};
+    if (Name == "string") return {Kind::String};
+    if (Name == "null") return {Kind::Null};
+    if (Name.empty() || Name == "dynamic" || Name == "void" ||
+        Name == "ByteBuffer" || Name == "Error" || Name == "Function" ||
+        Name == "pointer" || Name.starts_with("descriptor:") || Name.starts_with("reflection:") ||
+        Name.starts_with("(") || Name.starts_with("callback(")) return {Kind::Dynamic};
+    auto C = std::ranges::find(M.Classes, Name, &ClassLayout::Name);
+    if (C != M.Classes.end() && !C->NativeModule) return {Kind::Class, static_cast<unsigned>(C - M.Classes.begin())};
+    return {Kind::Dynamic};
+}
+Fact Contract(const Module& M, TypeId Id) {
+    const auto& T = M.Types[Id];
+    if (T.Kind == TypeKind::Primitive || T.Kind == TypeKind::DeclRef ||
+        T.Kind == TypeKind::Apply) {
+        auto F = Named(M, T.Kind == TypeKind::Apply ? M.Types[T.Children[0]].Name : T.Name);
+        if (F.Tag == Kind::Class && T.Kind == TypeKind::Apply) F.Application = Id;
+        if (F.Tag != Kind::Dynamic) return F;
+    }
+    return T.Kind == TypeKind::Dynamic ? Fact{Kind::Dynamic} : Fact{Kind::Contract, Id};
+}
+Fact Read(const RegisterState& State, unsigned N) {
+    auto It = State.upper_bound(N);
+    return It == State.begin() ? Fact{} : std::prev(It)->second;
+}
+// Runs are half-open. A wide Clear or a consumed call suffix adds at most two boundaries.
+void Assign(RegisterState& S, unsigned First, unsigned End, Fact V) {
+    if (First == End) return;
+    auto After = Read(S, End);
+    auto Before = First ? Read(S, First-1) : Fact{};
+    S.erase(S.lower_bound(First), S.upper_bound(End));
+    if (Before != V) S.emplace(First,V);
+    if (After != V) S.emplace(End,After);
+}
+void Put(RegisterState& S, unsigned N, Fact V) { Assign(S,N,N+1,V); }
+
+Fact Join(const Module& M, Fact A, Fact B) {
+    if (A == B) return A;
+    if (A.Tag == Kind::Uninit || B.Tag == Kind::Uninit) return {};
+    auto Nominal = [](Fact F) { return F.Tag == Kind::Class || F.Tag == Kind::NonNullClass; };
+    if (Nominal(A) && B.Tag == Kind::Null) return {Kind::Class, A.Id, A.Application};
+    if (Nominal(B) && A.Tag == Kind::Null) return {Kind::Class, B.Id, B.Application};
+    if (Nominal(A) && Nominal(B)) {
+        auto Tag = A.Tag == B.Tag ? A.Tag : Kind::Class;
+        // The single parent chain is validated independently of interface conformance.
+        auto& Right = M.Classes[B.Id];
+        auto Id = A.Id;
+        for (size_t Depth = 0; Depth < M.Classes.size(); ++Depth) {
+            auto& C = M.Classes[Id];
+            if (Id == B.Id || std::ranges::find(Right.Supertypes,C.Name) != Right.Supertypes.end())
+                return {Tag,Id,A.Id == B.Id && A.Application == B.Application ? A.Application : UINT32_MAX};
+            if (C.DirectParent.empty()) break;
+            auto Parent = std::ranges::find(M.Classes,C.DirectParent,&ClassLayout::Name);
+            if (Parent == M.Classes.end()) break;
+            Id = static_cast<unsigned>(Parent-M.Classes.begin());
+        }
+    }
+    if (A.Tag == Kind::Contract && B.Tag == Kind::Contract) {
+        auto Base = [&](unsigned Id) { return M.Types[Id].Kind == TypeKind::Apply ? unsigned(M.Types[Id].Children.front()) : Id; };
+        if (Base(A.Id) == Base(B.Id)) return {Kind::Contract,Base(A.Id)};
+    }
+    return {Kind::Dynamic};
+}
+
+bool MergeState(const Module& M, RegisterState& Entry, const RegisterState& Incoming) {
+    RegisterState Merged;
+    auto L = Entry.begin();
+    auto R = Incoming.begin();
+    Fact Left, Right, Last;
+    while (L != Entry.end() || R != Incoming.end()) {
+        auto N = std::min(L == Entry.end() ? UINT_MAX : L->first, R == Incoming.end() ? UINT_MAX : R->first);
+        if (L != Entry.end() && L->first == N) Left = (L++)->second;
+        if (R != Incoming.end() && R->first == N) Right = (R++)->second;
+        auto Value = Join(M,Left,Right);
+        if (Value != Last) Merged.emplace_hint(Merged.end(),N,Value);
+        Last = Value;
+    }
+    if (Merged == Entry) return false;
+    Entry = std::move(Merged);
+    return true;
+}
+
+bool MayThrow(Op O) {
+    switch (O) {
+    case Op::LoadConst: case Op::LoadNull: case Op::LoadBool: case Op::Clear: case Op::Jump:
+    case Op::NewObject: case Op::MethodRef:
+    case Op::NumBin: case Op::NumCmp: case Op::NumNeg: case Op::ByteToNum:
+        return false;
+    default: return true;
+    }
+}
+unsigned WindowBase(const Instruction& I) {
+    return Describe(I.Code).A == Role::Window ? I.A : I.BC.B;
+}
+
+struct Analysis {
+    const Module& M;
+    const FunctionPrototype& F;
+    VerifiedFunction Result;
+    std::vector<unsigned> Leaders;
+    std::vector<bool> Redundant;
+    std::size_t Budget = 16u << 20;
+
+    void Charge(size_t N) {
+        if (N > Budget) Invalid("bytecode dataflow limit exceeded");
+        Budget -= N;
+    }
+    std::vector<bool> Closed;
+    std::map<Op, TypeId> BuiltinDeclarations;
+    std::map<std::pair<TypeId, TypeId>, TypeId> UnaryApplications;
+    Analysis(const Module& M, const FunctionPrototype& F) : M(M), F(F) {
+        for (unsigned Id = 0; Id < M.Types.size(); ++Id) {
+            const auto& Type = M.Types[Id];
+            Closed.push_back(Type.Kind != TypeKind::TypeParam &&
+                std::ranges::all_of(Type.Children, [&](TypeId Child) { return Closed.at(Child); }));
+            if (Type.Kind == TypeKind::DeclRef) {
+                if (auto* Decl = FindBuiltinGeneric(Type.Name))
+                    BuiltinDeclarations.emplace(Decl->Allocation, static_cast<TypeId>(Id));
+            } else if (Type.Kind == TypeKind::Apply && Type.Children.size() == 2) {
+                UnaryApplications.emplace(std::pair{Type.Children[0], Type.Children[1]}, static_cast<TypeId>(Id));
+            }
+        }
+    }
+    bool HasBuiltinReceiver(Fact Receiver, Op Allocation) const {
+        if (Receiver.Tag != Kind::Contract) return false;
+        const auto& Type = M.Types[Receiver.Id];
+        auto Base = Type.Kind == TypeKind::Apply ? Type.Children.front() : Receiver.Id;
+        auto Decl = BuiltinDeclarations.find(Allocation);
+        return Decl != BuiltinDeclarations.end() && Decl->second == Base;
+    }
+    void Build() {
+        const auto Count = static_cast<unsigned>(F.Code.size());
+        std::vector<bool> Start(Count + 1);
+        Start[0] = Start[Count] = true;
+        for (auto& H : F.Handlers) Start[H.Start] = Start[H.End] = Start[H.CatchPc] = true;
+        auto Target = [&](unsigned Pc) {
+            const auto& I = F.Code[Pc];
+            auto Delta = Describe(I.Code).Layout == Form::AsBx ? I.sBx : std::bit_cast<std::int16_t>(I.BC.C);
+            return static_cast<unsigned>(Pc + 1 + Delta);
+        };
+        for (unsigned P = 0; P < Count; ++P) {
+            const auto& I = F.Code[P];
+            const auto& D = Describe(I.Code);
+            if (D.Control != Flow::Next) Start[P+1] = true;
+            if (D.Control == Flow::Branch || D.Control == Flow::Jump) Start[Target(P)] = true;
+            if (I.Code == Op::LocalRef) Result.AddressTaken.insert(I.BC.B);
+            Result.HasTypedInstructions |= I.Code >= Op::NumBin && I.Code <= Op::ArrayAppend;
+            if (D.A == Role::Window || D.B == Role::Window) {
+                auto B = WindowBase(I);
+                Result.Calls.push_back({P, B, B + I.BC.C + (I.Code == Op::CallVirtual) +
+                    (I.Code == Op::Call) + 2u * (I.Code == Op::CallMethod || (I.Code == Op::CallDirect && (I.Flags & Instruction::ImportTarget)))});
+            }
+        }
+        for (unsigned P = 0; P <= Count; ++P) if (Start[P]) Leaders.push_back(P);
+        auto Block = [&](unsigned P) { return static_cast<unsigned>(std::lower_bound(Leaders.begin(), Leaders.end(), P) - Leaders.begin()); };
+        size_t H = 0;
+        std::vector<unsigned> Active;
+        for (unsigned B = 0; B + 1 < Leaders.size(); ++B) {
+            auto& Out = Result.Blocks.emplace_back(VerifiedBlock{Leaders[B], Leaders[B+1]});
+            while (!Active.empty() && F.Handlers[Active.back()].End <= Out.Begin) Active.pop_back();
+            while (H < F.Handlers.size() && F.Handlers[H].Start == Out.Begin) Active.push_back(static_cast<unsigned>(H++));
+            if (!Active.empty()) {
+                Out.Handler = Active.back();
+                for (unsigned P = Out.Begin; P < Out.End; ++P)
+                    if (MayThrow(F.Code[P].Code)) Out.ThrowSites.push_back(P);
+            }
+            auto Pc = Out.End - 1;
+            auto Flow = Describe(F.Code[Pc].Code).Control;
+            if (Flow == Flow::Branch || Flow == Flow::Next) Out.Successors.push_back(B + 1);
+            if (Flow == Flow::Branch || Flow == Flow::Jump) Out.Successors.push_back(Block(Target(Pc)));
+        }
+    }
+
+    static constexpr unsigned RefParameter = 65536;
+    std::string Referent(Fact Ref) const {
+        if (Ref.Id == UINT32_MAX) return "dynamic";
+        if (Ref.Id >= RefParameter) return F.ParameterTypes.at(Ref.Id - RefParameter).substr(6);
+        return M.TypeName(static_cast<TypeId>(Ref.Id));
+    }
+    bool ProvesStore(TypeId Id, Fact Value) const {
+        if (!Closed[Id]) return false;
+        auto Expected = Contract(M, Id);
+        if (Expected.Tag == Kind::Dynamic) return false;
+        if (Value == Expected) return true;
+        if (Expected.Tag != Kind::Class) return false;
+        if (Value.Tag == Kind::Null) return true;
+        if (Value.Tag != Kind::NonNullClass && Value.Tag != Kind::Class) return false;
+        if (Expected.Application != UINT32_MAX)
+            return Expected.Id == Value.Id && Expected.Application == Value.Application;
+        const auto& Bases = M.Classes[Value.Id].Supertypes;
+        return Expected.Id == Value.Id || std::ranges::find(Bases, M.Classes[Expected.Id].Name) != Bases.end();
+    }
+    void Transfer(RegisterState& S, unsigned Pc, Instruction* Rewrite) {
+        const auto& I = F.Code[Pc];
+        Op O = I.Code;
+        const unsigned A = I.A, B = I.BC.B, C = I.BC.C;
+        auto Require = [&](bool Ok) {
+            if (!Ok) throw std::invalid_argument("unproven typed operand in " + F.DebugName + " at pc " + std::to_string(Pc));
+        };
+        auto L = Read(S, B), R = Read(S, C), V = Read(S, A);
+        Fact Out{Kind::Dynamic};
+        if ((O == Op::GetIndex || O == Op::SetIndex) && (R.Tag == Kind::Byte || R.Tag == Kind::Number) &&
+            HasBuiltinReceiver(L, Op::NewArray)) {
+            O = O == Op::GetIndex ? Op::ArrayGet : Op::ArraySet;
+            if (Rewrite) { Rewrite->Code = O; Rewrite->Flags = 0; }
+        }
+        if (Rewrite && L.Tag == Kind::Number) {
+            if (R.Tag == Kind::Number && (IsNumericBinary(O) || IsNumericCompare(O))) {
+                Rewrite->Code = IsNumericBinary(O) ? Op::NumBin : Op::NumCmp;
+                Rewrite->Flags = static_cast<std::uint8_t>(O);
+            } else if (O == Op::Negate) Rewrite->Code = Op::NumNeg;
+        }
+        auto Receiver = [&](Fact Value, const MemberReference& Ref) {
+            Require(Value.Tag == Kind::NonNullClass);
+            if (Value.Id != Ref.Owner) {
+                const auto& Bases = M.Classes[Value.Id].Supertypes;
+                Require(std::ranges::find(Bases, M.Classes[Ref.Owner].Name) != Bases.end());
+            }
+        };
+        switch (O) {
+        case Op::NumBin: case Op::NumCmp:
+            Require(L.Tag == Kind::Number && R.Tag == Kind::Number);
+            Out = {O == Op::NumCmp ? Kind::Bool : Kind::Number}; break;
+        case Op::NumNeg: case Op::ByteToNum:
+            Require(L.Tag == (O == Op::NumNeg ? Kind::Number : Kind::Byte)); Out = {Kind::Number}; break;
+        case Op::CheckNonNull:
+            if (Rewrite && V.Tag == Kind::NonNullClass) Redundant[Pc] = true;
+            Require(V.Tag == Kind::Class || V.Tag == Kind::NonNullClass);
+            Put(S,A,{Kind::NonNullClass, V.Id, V.Application}); return;
+        case Op::LoadSlot: case Op::StoreSlot: {
+            const auto& Ref = M.FieldRefs[C];
+            Receiver(L, Ref);
+
+            const auto& Owner = M.Classes[Ref.Owner];
+            auto Field = std::ranges::find(Owner.Fields, Ref.Name, &ClassField::Name);
+            if (Field == Owner.Fields.end()) Invalid("unknown field");
+            // Only the instance contract governs a load. A type parameter cannot prove a scalar.
+            if (Field->Contract && M.Types[*Field->Contract].Kind == TypeKind::Primitive)
+                Out = Contract(M, *Field->Contract);
+            if (O == Op::StoreSlot) {
+                bool Proven = Field->Contract && ProvesStore(*Field->Contract, V);
+                Require(!I.Flags || Proven);
+                if (Rewrite && Proven) Rewrite->Flags = Instruction::Proven;
+                return;
+            }
+            break;
+        }
+        case Op::CallVirtual: case Op::CallDirect: {
+            if (O == Op::CallDirect && (I.Flags & Instruction::ImportTarget)) {
+                Require(!(I.Flags & Instruction::ArgumentsProven));
+                Require(V == Fact{Kind::ImportHead,B} && Read(S,A+1) == Fact{Kind::ImportSelf,B});
+                Assign(S,A,F.MaxRegisters,{});
+                if (!(I.Flags & Instruction::Discard)) Put(S,A,Out);
+                return;
+            }
+            const FunctionPrototype* Target;
+            if (O == Op::CallVirtual) {
+                const auto& Ref = M.MethodRefs[B];
+                Receiver(V, Ref);
+                const auto& Owner = M.Classes[Ref.Owner];
+                auto It = Owner.MethodReferences.find(Ref.Name);
+                Require(It != Owner.MethodReferences.end() && It->second < M.Constants.size());
+                Target = M.Constants[It->second].Function.get();
+            } else Target = M.Constants[B].Function.get();
+            Require(Target != nullptr);
+            bool Proven = C + unsigned(O == Op::CallVirtual) == Target->ParameterCount;
+            for (unsigned N = (O == Op::CallVirtual); N < C + unsigned(O == Op::CallVirtual); ++N) {
+                std::string_view Name = N < Target->ParameterTypes.size() ? Target->ParameterTypes[N] : Target->RestType;
+                const auto Actual = Read(S, A + N);
+                if (Name.starts_with("byref ")) {
+                    Proven = false;
+                    Require(Actual.Tag == Kind::Ref);
+                    auto Type = Referent(Actual);
+                    Require(Type == Name.substr(6) || Name == "byref dynamic");
+                    continue;
+                }
+                auto Expected = Named(M, Name);
+                if (Expected.Tag == Kind::Class) {
+                    bool Fits = Actual.Tag == Kind::Null;
+                    if (Actual.Tag == Kind::Class || Actual.Tag == Kind::NonNullClass) {
+                        const auto& Supers = M.Classes[Actual.Id].Supertypes;
+                        Fits = Actual.Id == Expected.Id || std::ranges::find(Supers, Name) != Supers.end();
+                    }
+                    Require(Fits);
+                } else if (Expected.Tag != Kind::Dynamic) Require(Expected == Actual);
+                else if (!Name.empty() && Name != "dynamic") Proven = false;
+            }
+            Require(!(I.Flags & Instruction::ArgumentsProven) || Proven);
+            if (Rewrite && Proven) Rewrite->Flags |= Instruction::ArgumentsProven;
+            [[fallthrough]];
+        }
+        case Op::CallGlobal: case Op::Call: case Op::CallMethod:
+            Assign(S,WindowBase(I),F.MaxRegisters,{});
+            if (!(I.Flags & Instruction::Discard)) Put(S,A,Out);
+            return;
+        case Op::Move: Out = L; break;
+        case Op::LoadNull: Out = {Kind::Null}; break;
+        case Op::LoadBool: case Op::Equal: case Op::NotEqual: case Op::Less: case Op::LessEqual: case Op::IsType:
+            Out = {Kind::Bool}; break;
+        case Op::ToByte: Out = {Kind::Byte}; break;
+        case Op::Negate: case Op::Div: case Op::Sub: case Op::Mul: case Op::SubConst: case Op::MulConst:
+        case Op::Mod: case Op::BitAnd: case Op::BitOr: case Op::BitXor: case Op::ShiftLeft: case Op::ShiftRight:
+        case Op::IncrementBranchLessConst: Out = {Kind::Number}; break;
+        case Op::Add: case Op::AddConst:
+            if ((L.Tag == Kind::Byte || L.Tag == Kind::Number) &&
+                (O == Op::AddConst || R.Tag == Kind::Byte || R.Tag == Kind::Number)) Out = {Kind::Number};
+            else if (O == Op::Add && (L.Tag == Kind::String || R.Tag == Kind::String)) Out = {Kind::String};
+            break;
+        case Op::LoadConst:
+            switch (M.Constants[I.Bx].Type) {
+            case Constant::Kind::Number: Out = {Kind::Number}; break;
+            case Constant::Kind::String: Out = {Kind::String}; break;
+            case Constant::Kind::Byte: Out = {Kind::Byte}; break;
+            default: break;
+            }
+            break;
+        case Op::Clear: Assign(S,A,B+1,{Kind::Null}); return;
+        case Op::BranchEqual: case Op::BranchNotEqual: {
+            auto Release = [&](unsigned Reg, Fact Input) {
+                switch (Input.Tag) {
+                case Kind::Number: case Kind::Byte: case Kind::Bool: case Kind::Null: break;
+                case Kind::String: case Kind::NonNullClass: case Kind::Class: case Kind::Ref:
+                    Put(S, Reg, {Kind::Null});
+                    break;
+                default: Put(S, Reg, Join(M, Input, {Kind::Null})); break;
+                }
+            };
+            if (I.Flags & Instruction::ReleaseA) Release(A, V);
+            if (I.Flags & Instruction::ReleaseB) Release(B, L);
+            return;
+        }
+        case Op::CheckType: {
+            auto Required = Contract(M, static_cast<TypeId>(I.Bx));
+            const bool Projection = Required.Tag == Kind::Contract && V.Tag == Kind::Contract &&
+                M.Types[V.Id].Kind == TypeKind::Apply && M.Types[V.Id].Children.front() == Required.Id;
+            const bool Proven = Projection || (Required.Tag == Kind::Contract || M.Types[I.Bx].Kind == TypeKind::Primitive || M.Types[I.Bx].Kind == TypeKind::DeclRef) &&
+                (Required == V || (Required.Tag == Kind::Class && V.Tag == Kind::NonNullClass && V.Id == Required.Id));
+            if (Proven && Required.Tag != Kind::Dynamic) {
+                if (Rewrite) Redundant[Pc] = true;
+            } else Put(S,A,Required);
+            return;
+        }
+        case Op::BindFactory: Put(S,A,Out); return;
+        case Op::NewInstance: Out = {Kind::NonNullClass, I.Bx}; break;
+        case Op::NewTypedInstance:
+            Out = Contract(M, static_cast<TypeId>(I.Bx));
+            if (Out.Tag == Kind::Class) Out.Tag = Kind::NonNullClass;
+            break;
+        case Op::NewArray: {
+            if (auto Decl = BuiltinDeclarations.find(O); Decl != BuiltinDeclarations.end()) {
+                auto It = UnaryApplications.find({Decl->second, static_cast<TypeId>(I.Bx)});
+                Out = Contract(M, It != UnaryApplications.end() ? It->second : Decl->second);
+            }
+            break;
+        }
+        case Op::ArrayAppend: case Op::ArrayGet: case Op::ArraySet: case Op::ArrayLength: {
+            auto Self = O == Op::ArrayAppend ? V : L;
+            Require(HasBuiltinReceiver(Self, Op::NewArray));
+            const auto& Type = M.Types[Self.Id];
+            if (Type.Kind == TypeKind::Apply) Out = Contract(M, Type.Children[1]);
+            if (O == Op::ArrayAppend || O == Op::ArraySet) {
+                bool Proven = Type.Kind == TypeKind::Apply && ProvesStore(Type.Children[1], O == Op::ArrayAppend ? L : V);
+                Require(I.Code != O || !I.Flags || Proven);
+                if (Rewrite && Proven) Rewrite->Flags = Instruction::Proven;
+                return;
+            }
+            if (O == Op::ArrayLength) Out = {Kind::Number};
+            break;
+        }
+        case Op::LocalRef: Out = {Kind::Ref, I.Flags ? C : UINT32_MAX}; break;
+        case Op::ReadRef: Require(L.Tag == Kind::Ref); break;
+        case Op::WriteRef:
+            Require(L.Tag == Kind::Ref);
+            if (L.Tag == Kind::Ref && L.Id != UINT32_MAX) {
+                auto Expected = Named(M, Referent(L));
+                if (Expected.Tag == Kind::Number || Expected.Tag == Kind::Byte || Expected.Tag == Kind::Bool ||
+                    Expected.Tag == Kind::String)
+                    Require(V.Tag == Expected.Tag);
+            }
+            return;
+        case Op::ResolveImport:
+            Put(S,A,{Kind::ImportHead,C}); Put(S,A+1,{Kind::ImportSelf,C}); return;
+        case Op::ResolveMethod: Put(S,A+1,Out); Put(S,A,Out); return;
+        default: break;
+        }
+        if (Describe(O).A == Role::Destination) Put(S,A,Out);
+    }
+
+    void Run(FunctionPrototype* Rewrite) {
+        Build();
+        RegisterState Params;
+        Assign(Params,0,F.MaxRegisters,{Kind::Null});
+        Assign(Params,0,F.ParameterCount + F.CaptureCount,{Kind::Dynamic});
+        for (unsigned I = 0; I < F.ParameterTypes.size(); ++I) {
+            const auto& Name = F.ParameterTypes[I];
+            auto Input = Named(M, Name);
+            if (Name.starts_with("byref ")) Input = {Kind::Ref, RefParameter + I};
+            else if (Input.Tag == Kind::Dynamic) {
+                // Entry argument checks use the erased declaration. An applied contract
+                // becomes available after a successful CheckType in this frame.
+                auto Decl = std::ranges::find_if(M.Types, [&](const auto& T) {
+                    return T.Kind == TypeKind::DeclRef && T.Name == Name;
+                });
+                if (Decl != M.Types.end()) Input = {Kind::Contract, static_cast<unsigned>(Decl - M.Types.begin())};
+            }
+            Put(Params, I + F.CaptureCount, Input);
+        }
+        Result.Blocks[0].Entry = std::move(Params);
+        std::deque<unsigned> Work{0};
+        std::vector<bool> Queued(Result.Blocks.size());
+        auto Merge = [&](unsigned B, const RegisterState& Incoming) {
+            auto& Entry = Result.Blocks[B].Entry;
+            bool Changed = !Entry;
+            Charge(1 + Incoming.size() + (Entry ? Entry->size() : 0));
+            if (!Entry) Entry = Incoming;
+            else Changed = MergeState(M,*Entry,Incoming);
+            if (Changed && !Queued[B]) { Work.push_back(B); Queued[B] = true; }
+        };
+        while (!Work.empty()) {
+            auto B = Work.front(); Work.pop_front(); Queued[B] = false;
+            auto& Block = Result.Blocks[B];
+            auto S = *Block.Entry;
+            for (auto P = Block.Begin; P < Block.End; ++P) {
+                Charge(1 + Result.AddressTaken.size());
+                const auto& I = F.Code[P];
+                // An escaped local may have been changed by a host callback.
+                for (auto N : Result.AddressTaken) Put(S,N,{Kind::Dynamic});
+                if (Block.Handler && MayThrow(I.Code)) {
+                    Charge(S.size());
+                    auto Catch = S;
+                    const auto& H = F.Handlers[*Block.Handler];
+                    unsigned Live = F.LocalCount + H.LiveTemporaries;
+                    if (Describe(I.Code).A == Role::Window || Describe(I.Code).B == Role::Window)
+                        Live = std::min(Live, WindowBase(I));
+                    Assign(Catch, Live, F.LocalCount + H.LiveTemporaries, {});
+                    Assign(Catch, F.LocalCount + H.LiveTemporaries, F.MaxRegisters, {Kind::Null});
+                    Put(Catch,H.CatchLocal,{Kind::Dynamic});
+                    Merge(static_cast<unsigned>(std::lower_bound(Leaders.begin(), Leaders.end(), H.CatchPc) - Leaders.begin()), Catch);
+                }
+                Transfer(S, P, nullptr);
+            }
+            for (auto Next : Block.Successors) Merge(Next, S);
+        }
+        if (Rewrite) Redundant.resize(F.Code.size());
+        if (Rewrite) for (auto& Block : Result.Blocks) if (Block.Entry) {
+            auto S = *Block.Entry;
+            for (auto P = Block.Begin; P < Block.End; ++P) {
+                for (auto N : Result.AddressTaken) Put(S,N,{Kind::Dynamic});
+                Transfer(S, P, &Rewrite->Code[P]);
+            }
+        }
+    }
+};
+}
+VerifiedFunction VerifyFunction(const Module& M, const FunctionPrototype& F) {
+    VerifyStructure(M,F);
+    Analysis A{M,F}; A.Run(nullptr);
+    return std::move(A.Result);
+}
+RegisterState StateAt(const Module& M, const FunctionPrototype& F, unsigned Pc) {
+    if (Pc >= F.Code.size()) Invalid("invalid resume PC");
+    const auto& Verified = M.Verification(F);
+    const auto* Block = &*std::prev(std::ranges::upper_bound(Verified.Blocks, Pc, {}, &VerifiedBlock::Begin));
+    if (!Block->Entry || Pc >= Block->End) Invalid("debug write to unreachable frame");
+    auto State = *Block->Entry;
+    Analysis A{M,F};
+    for (auto I = Block->Begin; I < Pc; ++I) {
+        for (auto N : Verified.AddressTaken) Put(State,N,{Kind::Dynamic});
+        A.Transfer(State, I, nullptr);
+    }
+    for (auto N : Verified.AddressTaken) Put(State, N, {Kind::Dynamic});
+    return State;
+}
+Fact RegisterAt(const Module& M, const FunctionPrototype& F, unsigned Pc, unsigned Reg) {
+    return Read(StateAt(M, F, Pc), Reg);
+}
+std::vector<RegisterState> BlockStates(const Module& M, const FunctionPrototype& F, const VerifiedBlock& Block) {
+    Analysis A{M,F};
+    auto S = Block.Entry.value();
+    std::vector<RegisterState> States;
+    for (auto Pc = Block.Begin; Pc < Block.End; ++Pc) {
+        for (auto Reg : M.Verification(F).AddressTaken) Put(S, Reg, {Kind::Dynamic});
+        States.push_back(S);
+        A.Transfer(S, Pc, nullptr);
+    }
+    States.push_back(std::move(S));
+    return States;
+}
+void RemoveInstructions(FunctionPrototype& F, const std::vector<bool>& Removed) {
+    if (std::none_of(Removed.begin(), Removed.end(), [](bool Drop) { return Drop; })) return;
+    std::vector<unsigned> Offset(F.Code.size() + 1);
+    for (unsigned I = 0; I < F.Code.size(); ++I)
+        Offset[I + 1] = Offset[I] + !Removed[I];
+    for (unsigned Pc = 0; Pc < F.Code.size(); ++Pc) {
+        if (Removed[Pc]) continue;
+        auto I = F.Code[Pc];
+        auto Remap = [&](int Delta) {
+            return int(Offset[Pc + 1 + Delta]) - int(Offset[Pc]) - 1;
+        };
+        if (I.Code >= Op::Jump && I.Code <= Op::JumpIfTrue) I.sBx = Remap(I.sBx);
+        else if ((I.Code >= Op::BranchLess && I.Code <= Op::BranchNotEqual) || I.Code == Op::IncrementBranchLessConst)
+            I.BC.C = static_cast<std::uint16_t>(Remap(std::bit_cast<std::int16_t>(I.BC.C)));
+        auto NewPc = Offset[Pc];
+        F.Code[NewPc] = I;
+        if (!F.Locations.empty()) {
+            if (NewPc != Pc) F.Locations[NewPc] = std::move(F.Locations[Pc]);
+            F.Locations[NewPc].Pc = NewPc;
+        }
+    }
+    F.Code.resize(Offset.back());
+    if (!F.Locations.empty()) F.Locations.resize(Offset.back());
+    for (auto& L : F.LocalVariables) { L.StartPc = Offset[L.StartPc]; L.EndPc = Offset[L.EndPc]; }
+    for (auto& H : F.Handlers) {
+        H.Start = Offset[H.Start]; H.End = Offset[H.End]; H.CatchPc = Offset[H.CatchPc];
+    }
+}
+void SpecializeNumeric(const Module& M, FunctionPrototype& F) {
+    VerifyStructure(M,F);
+    Analysis A{M,F}; A.Run(&F);
+    RemoveInstructions(F, A.Redundant);
+}
+}

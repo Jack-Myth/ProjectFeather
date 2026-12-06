@@ -55,7 +55,7 @@ Value ChangeEnv(NativeCallFrame& Frame) {
 
 void Export(NativeRegistry& Module) {
     Module.Function("Args", {T::Generic(Module.Declaration().Id, "Array<string>"), {}}, [](NativeCallFrame& Frame) {
-        auto* Args = Frame.Machine().CreateArray();
+        auto* Args = Frame.Machine().CreateArray(Frame.Machine().PrimitiveDescriptor(ValueType::String));
         for (const auto& Text : Frame.Machine().GetScriptArgs()) Args->AppendArray(Value::String(Text));
         return Value::FromScript(Args);
     });
@@ -111,9 +111,9 @@ void Export(NativeRegistry& Module) {
 }
 } // namespace
 
-extern "C" FEATHER_NATIVE_EXPORT const Feather::NativeModuleDescriptor* FeatherNativeModuleV2() {
+extern "C" FEATHER_NATIVE_EXPORT const Feather::NativeModuleDescriptor* FeatherNativeModuleV3() {
     static const Feather::NativeModuleDescriptor Descriptor{{{0xb2,0x75,0x2c,0x84,0xe3,0x45,0x40,0x27,0x82,0x90,0xb2,0x55,0x6d,0xa9,0x26,0xfe}}, "os", nullptr};
     return &Descriptor;
 }
 
-extern "C" FEATHER_NATIVE_EXPORT void FeatherExportTypesV2(Feather::NativeRegistry& Registry) { Export(Registry); }
+extern "C" FEATHER_NATIVE_EXPORT void FeatherExportTypesV3(Feather::NativeRegistry& Registry) { Export(Registry); }

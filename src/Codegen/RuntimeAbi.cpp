@@ -8,54 +8,50 @@
 static_assert(offsetof(FeatherRuntimeAbi, Version) == 0 && offsetof(FeatherRuntimeAbi, StructSize) == 4);
 static_assert(sizeof(FeatherStepResult) == 16);
 
-void Feather::RuntimeBridge::WriteBarrier(Vm* Machine, ScriptObject* Owner) noexcept {
-    Machine->Remember(Owner);
+uint32_t Feather::RuntimeBridge::AcceptsArrayElement(ScriptObject* Owner, uint64_t Bits) noexcept {
+    try { return Owner->AcceptsElement(VmValue{Bits}); }
+    catch (...) { return false; } // Resume the original VM operation to report the failure.
 }
 
 extern "C" {
-static uint32_t FeatherSafepoint(FeatherVm* Vm, FeatherExecution* State, FeatherFrame* Frame, uint32_t Pc) {
-    try { return Feather::RuntimeBridge::Safepoint(*Vm, *State, *Frame, Pc); }
-    catch (...) { State->NativeException = std::current_exception(); return FeatherFault; }
-}
-static void FeatherExecuteInstruction(FeatherVm* Vm, FeatherExecution* State, FeatherFrame* Frame,
-                                      uint32_t Pc, FeatherStepResult* Result) {
-    try { Feather::RuntimeBridge::Step(*Vm, *State, *Frame, Pc, *Result); }
-    catch (...) {
-        State->NativeException = std::current_exception();
-        *Result = {Pc, FeatherFault, 0};
+static uint64_t* FeatherStateBuffer(FeatherNativeActivation* A, uint64_t* Buffer, uint32_t Count) {
+    if (!Count) {
+        delete[] Buffer;
+        return nullptr;
     }
-}
-static void FeatherActiveFrame(FeatherVm*, FeatherExecution* State, FeatherFrameView* View) {
-    if (State->Frames.empty()) { *View = {}; return; }
-    auto& F = State->Frames.back();
-    *View = {&F, F.Runtime, State->Values.data() + F.LocalsBase, F.Runtime->Constants, F.Runtime->RegisterCount};
-}
-static uint32_t FeatherNewArray(FeatherVm* Vm, FeatherExecution* State, FeatherFrame* Frame,
-                               uint32_t Pc, uint32_t Destination) {
-    if (FeatherSafepoint(Vm, State, Frame, Pc) == FeatherFault) return FeatherFault;
-    try {
-        State->Values.at(Frame->LocalsBase + Destination) = Feather::VmValue::FromScript(Vm->CreateArray());
-        return FeatherContinue;
-    } catch (...) { State->NativeException = std::current_exception(); return FeatherFault; }
+    try { return new uint64_t[Count]; }
+    catch (...) {
+        A->Context->Execution.NativeException = std::current_exception();
+        return nullptr;
+    }
 }
 const FeatherRuntimeAbi* FeatherGetRuntimeAbi(void) {
 #if FEATHER_ENABLE_AOT
     using Layout = Feather::NativeObjectLayout;
-    static constexpr FeatherObjectOffsets Offsets{Layout::Shape, Layout::Fields, Layout::FieldCount,
-        Layout::Indexed, Layout::Data, Layout::Count, offsetof(Feather::VmNativeBox, Script),
-        offsetof(Feather::FunctionRuntime, Sites), Layout::Age, Layout::OwnerVm};
+    static constexpr FeatherObjectOffsets Offsets{Layout::Shape, Layout::Fields,
+        Layout::Indexed, Layout::Data, Layout::Count, Layout::Age, Layout::OwnerVm, Layout::ElementMask,
+        Layout::Capacity, Layout::Kind, Layout::RememberedNext, Layout::RememberedHead};
 #endif
-    static constexpr FeatherRuntimeAbi Abi{FeatherRuntimeAbiVersion, sizeof(FeatherRuntimeAbi),
-        {Feather::RuntimeBridge::Site<FeatherCall>, Feather::RuntimeBridge::Site<FeatherNewInstance>,
-         Feather::RuntimeBridge::Site<FeatherArrayAdd>, Feather::RuntimeBridge::Site<FeatherStringSlow>},
-        {Feather::RuntimeBridge::String<FeatherConcat>, Feather::RuntimeBridge::String<FeatherStringIndexGet>,
-         Feather::RuntimeBridge::String<FeatherStringIndexSet>},
-        FeatherSafepoint, FeatherExecuteInstruction, FeatherActiveFrame, FeatherNewArray,
+    static constexpr FeatherRuntimeAbi Abi{FeatherRuntimeAbiVersion,
+                                           sizeof(FeatherRuntimeAbi),
+                                           Feather::RuntimeBridge::TryConcat,
+                                           Feather::RuntimeBridge::LookupStringSlot,
 #if FEATHER_ENABLE_AOT
-        &Offsets,
+                                           &Offsets,
+#else
+                                           nullptr,
 #endif
-        Feather::RuntimeBridge::WriteBarrier, Feather::NumericBinary
-    };
+                                           Feather::RuntimeBridge::AcceptsArrayElement,
+                                           Feather::NumericBinary,
+                                           Feather::RuntimeBridge::RestoreInline,
+                                           Feather::RuntimeBridge::ReleaseInline,
+                                           Feather::RuntimeBridge::ResumeAt,
+                                           Feather::RuntimeBridge::UnwindAt,
+                                           Feather::RuntimeBridge::StepState,
+                                           FeatherStateBuffer,
+                                           Feather::RuntimeBridge::TryNewInstance,
+                                           Feather::RuntimeBridge::BeginDirectExit,
+                                           Feather::RuntimeBridge::ResumeDirect};
     return &Abi;
 }
 }

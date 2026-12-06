@@ -1,5 +1,4 @@
 #include "FncLoader.h"
-#include "../Codegen/Analysis.h"
 #include "../Vm/Internal.h"
 #ifdef _WIN32
 #define NOMINMAX
@@ -34,10 +33,10 @@ std::shared_ptr<const NativeImage> NativeImage::Load(const std::filesystem::path
 }
 
 std::shared_ptr<const NativeImage> ImageLoader::Open(const FeatherAotHeader* Info, std::shared_ptr<void> Owner) {
-    const auto& Abi = *FeatherGetRuntimeAbi();
     constexpr auto Target = CurrentTarget();
     if (!Info || !Target || Info->Magic != Magic || Info->Version != FormatVersion || Info->Target != Target ||
-        Info->AbiVersion != Abi.Version || Info->AbiSize > Abi.StructSize || Info->ModuleCount != 1 || !Info->Modules)
+        Info->AbiVersion != FeatherRuntimeAbiVersion || Info->AbiSize != sizeof(FeatherRuntimeAbi) ||
+        Info->ModuleCount != 1 || !Info->Modules)
         throw std::runtime_error("incompatible .fnc format, target or runtime ABI");
     const auto& M = *Info->Modules;
     if (!M.Path || !*M.Path || !M.Image || !M.ImageSize || M.ImageSize > (64u << 20) ||
@@ -65,7 +64,7 @@ void NativeImage::Bind(Vm& Machine, const std::string& Id) const {
     // The embedding API exposes mutable source modules. Match the VM's frozen
     // snapshot before installing any entry that assumes a particular window or PC.
     auto Frozen = Program;
-    Frozen.Program = Id.empty() ? Machine.Program : Machine.LoadedModules.at(Id)->Program;
+    Frozen.Program = std::make_shared<Module>(*(Id.empty() ? Machine.Program : Machine.LoadedModules.at(Id)->Program));
     auto Bytes = SerializeProgram(Frozen);
     if (Bytes.size() != Descriptor->ImageSize || !std::equal(Bytes.begin(), Bytes.end(), Descriptor->Image))
         throw std::logic_error("bytecode changed before AOT binding");
@@ -76,28 +75,18 @@ void NativeImage::Bind(Vm& Machine, const std::string& Id) const {
     };
     auto Bound = std::make_shared<BoundImage>();
     Bound->Library = Descriptor;
-    Bound->Functions.reserve(Descriptor->FunctionCount);
-    std::vector<Codegen::ReplayKind> Kinds;
-    Kinds.reserve(Descriptor->FunctionCount);
+    Bound->Functions.resize(Values.size());
     for (uint32_t I = 0; I < Descriptor->FunctionCount; ++I) {
-        auto* Callee = Values.at(Descriptor->Functions[I].Constant).NativeBox()->Script;
-        Kinds.push_back(Callee->BindNativeSites().Kind);
-        Bound->Functions.push_back(&Callee->Sites);
+        const auto Index = Descriptor->Functions[I].Constant;
+        auto& Runtime = *Values.at(Index).NativeBox()->Script;
+        Runtime.BindSsaSites();
+        Bound->Functions[Index] = &Runtime.Sites;
     }
-    // Publish only after every cache and table is ready. Rebinding replaces
-    // the entire entry pair, including an optional replay entry disappearing.
     for (uint32_t I = 0; I < Descriptor->FunctionCount; ++I) {
         const auto& F = Descriptor->Functions[I];
         auto& Runtime = *Values.at(F.Constant).NativeBox()->Script;
-        auto Entry = F.Entry;
-#ifdef FEATHER_TYPE_CONTRACTS
-        if (Codegen::NeedsParameterCheck(*Runtime.Body)) Entry = nullptr;
-#endif
-        const auto Kind = Entry && F.Replay ? Kinds[I] : Codegen::ReplayKind::None;
         Runtime.Sites.Functions = Bound->Functions.data();
-        Runtime.Sites.Replay = Kind == Codegen::ReplayKind::None ? nullptr : reinterpret_cast<const void*>(F.Replay);
-        Runtime.Sites.Pure = Kind == Codegen::ReplayKind::Pure;
-        Runtime.AotEntry = Entry;
+        Runtime.AotEntry = F.Entry;
         Runtime.AotBinding = Bound;
     }
     Machine.ActivateAot();

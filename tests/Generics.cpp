@@ -22,7 +22,6 @@ int main(int Count, char** Args) {
     try {
         Reject("class B<T>{var v:T;} var b=B<number>(); b.v=true;", "expected number");
         Reject("class B<T>{} var b=B<string,number>();", "type argument count");
-        Reject("class B<T>{} var b=B<number>(); var x=b is B<number>;", "erased generic");
         Reject("class B<T>{} var b:B<string>=B<number>();", "expected B<string>");
         Reject("interface I<T>{def F(x:T):T;} class C:I<number>{def F(x:string):string{return x;}}", "missing interface method");
         Reject("class B<T>{def F(x:T):T{return x;}} class C:B<string>{override def F(x:number):number{return x;}}", "override signature");
@@ -35,11 +34,28 @@ int main(int Count, char** Args) {
             export class Holder<U> : Reader<U> {
                 var Item: U;
                 def Read(): U { return this.Item; }
+                static def Create():Holder<U> { return Holder<U>(); }
             }
             export class Numbers : Holder<number> {}
             export def Make(): Holder<string> { return Holder<string>(); }
         )");
+        Library = DeserializeProgram(SerializeProgram(Library));
         DeclarationResolver Script = [&](std::string_view) { return Library; };
+        auto Importer = Compile(R"(
+            import lib from "./lib";
+            def verify() {
+                var b = lib.Holder<string>.Create();
+                var d = lib.Numbers();
+                return b.Item == "" && b is lib.Reader<string> && !(b is lib.Holder<number>) &&
+                    d.Item == 0 && d is lib.Holder<number> && d is lib.Reader<number>;
+            }
+        )", Script);
+        Vm Imported(Importer.Program);
+        Library.LoadInto(Imported, "lib");
+        RegisterModuleImport(Imported, [&](auto, auto) { return Imported.GetModuleNamespace("lib"); });
+        if (Library.InitializeModule(Imported, "lib").IsError() || Importer.Initialize(Imported).IsError() ||
+            !Imported.Run(Importer.Functions.at("verify")).Equals(Value::Bool(true)))
+            throw std::runtime_error("imported generic factory or supertype projection failed");
         Compile(R"(import lib from "./lib"; var x:lib.Reader<number>=lib.Numbers();
                     var b=lib.Holder<string>(); b.Item="ok"; var s:string=lib.Make().Item;)", Script);
         Reject(R"(import lib from "./lib"; var b=lib.Make(); b.Item=1;)", "expected string", Script);
@@ -59,6 +75,7 @@ int main(int Count, char** Args) {
         Reject(R"(import m from "exportonly"; var x=m.IO.Resource();)", "no constructor", Resolve);
         auto P = Compile(R"(
             import type;
+            import vm;
             import m from "exportonly";
             class Enemy { var HP: number = 17; }
             class Seed<T> {
@@ -112,21 +129,78 @@ int main(int Count, char** Args) {
                 lookup["boss"] = Enemy();
                 var enemy: Enemy = lookup["boss"];
                 var slot: m.Map<string, number> = m.Map<string, number>.Create();
+                if (!(slot is m.Map<string,number>) || slot is m.Map<string,Enemy> ||
+                    !(lookup is m.Map<string,Enemy>)) { throw Error("native generic descriptor"); }
+                if (!(slot.Keys() is Array<string>)) { throw Error("empty native array contract"); }
+                var flags = m.Map<bool,number>.Create().Keys();
+                flags.Add(true);
+                if (!(flags is Array<bool>) || !flags[0]) { throw Error("native bool array contract"); }
                 slot["key"] = enemy.HP;
                 slot["key"] += 1;
                 return slot["key"] - 1;
             }
-            class Box<T> { var Item: T; def Get(): T { return this.Item; } }
+            interface Reader<T> { def Get():T; }
+            class Box<T> : Reader<T> {
+                var Item:T;
+                def Get():T { return this.Item; }
+                static def Create():Box<T> {
+                    if (vm.GetArgumentCount() != 0) { throw Error("hidden type counted as an argument"); }
+                    return Box<T>();
+                }
+            }
+            class IntBox : Box<number> {}
+            def boxes() {
+                var a = Box<number>.Create(); var b = Box<string>();
+                var d = IntBox(); var outer = Box<Box<number>>();
+                if (a.Item != 0 || d.Item != 0 || b.Item != "" || Box<bool>().Item != false ||
+                    outer.Item != null || !(d is Reader<number>) || d is Reader<string> ||
+                    !(d is Box<number>) || a is Box<string> || !(b is Box<string>)) { throw Error("generic identity or default"); }
+                outer.Item = a;
+                if (!(outer is Box<Box<number>>) || outer is Box<Box<string>>) { throw Error("nested identity"); }
+                try { vm.RawSet(a, "Item", "wrong"); } catch (e) { return a; }
+                throw Error("accepted raw write");
+            }
+            def write(b, x) { b.Item = x; }
+            def fresh() { return Box<number>(); }
+            def invalidDefault() {
+                try { var bad = Box<Array<number>>(); } catch (e) { return true; }
+                return false;
+            }
+            def stringBox() { return Box<string>(); }
+            def indexed(b, key, x) { b[key] = x; }
+            def reflected(b) { return type.From(Box).GetField("Item").Set(b, "wrong"); }
+            def consume(make:()->Box<number>) { return make(); }
+            def boundFactory() { return consume(Box<number>.Create); }
+            def interfaceCast(x) { return x as Reader<number>; }
+            def badCast() { var b = Box<string>(); return b as Box<number>; }
             def badEnum(): m.IO.State { return m.IO.BadState(); }
             def badMethod(): number {
                 var box = Box<string>();
                 box.Item = "wrong";
                 return (box as Box<number>).Get();
             }
-            def corrupted(): number {
+            def arrays() {
+                var a: Array<Box<number>> = [];
+                var d: Array<IntBox> = [];
+                if (d is Array<Box<number>> || a is Array<IntBox>) { throw Error("array variance"); }
+                a.Add(IntBox()); a.Add(null);
+                var nest: Array<Array<Box<number>>> = [a];
+                var raw: Array = a;
+                var failed = 0;
+                try { raw[0] = Box<string>(); } catch (e) { failed += 1; }
+                try { vm.RawSet(raw, 0, true); } catch (e) { failed += 1; }
+                var add = raw.Add;
+                try { add(false); } catch (e) { failed += 1; }
+                if (failed != 3 || !(a[0] is IntBox) || a[1] != null || a.Length != 2 ||
+                    !(nest is Array<Array<Box<number>>>) || nest is Array<Array<Box<string>>>) { throw Error("array writes"); }
+                var slice = a.Slice(0, 0);
+                a.Clear();
+                if (!(slice is Array<Box<number>>) || !(raw is Array<Box<number>>)) { throw Error("empty array type"); }
+                return a;
+            }
+            def corrupted() {
                 var xs:Array<string>=array();
-                xs.Add("invalid");
-                return (xs as Array<number>)[0];
+                return xs as Array<number>;
             }
         )", Resolve);
         auto Bytes = SerializeProgram(P);
@@ -149,18 +223,55 @@ int main(int Count, char** Args) {
 #endif
         auto Module = Registry.Install(Machine);
         RegisterModuleImport(Machine, [&](std::string_view, std::string_view Name) {
-            return Name == "type" ? Machine.GetTypeModule() : Module;
+            return Name == "type" ? Machine.GetTypeModule() : Name == "vm" ? Machine.GetVmModule() : Module;
         });
         auto Init = Image.Initialize(Machine);
         auto Result = Init.IsError() ? Init : Machine.Run(Image.Functions.at("main"), {});
         if (Result.IsError()) throw std::runtime_error(static_cast<ErrorObject*>(Result.AsObject())->GetMessage());
         if (!Result.Equals(Value::Number(17))) throw std::runtime_error("generic native index round trip failed");
+        auto Box = Machine.AddToRoot(Machine.Run(Image.Functions.at("boxes")));
+        if (Box.Get().IsError()) throw std::runtime_error(static_cast<ErrorObject*>(Box.Get().AsObject())->GetMessage());
+        auto Key = Value::String("Item"), Bad = Value::String("bad");
+        auto Object = Box.Get().AsScriptObject();
+        auto StringBox = Machine.AddToRoot(Machine.Run(Image.Functions.at("stringBox")));
+        if (Machine.Run(Image.Functions.at("write"), {StringBox.Get(), Bad}).IsError())
+            throw std::runtime_error("valid string store failed");
+        if (!Object->SetRaw(Key, Bad).IsError() ||
+            !Machine.Run(Image.Functions.at("write"), {Box.Get(), Bad}).IsError() ||
+            !Machine.Run(Image.Functions.at("indexed"), {Box.Get(), Key, Bad}).IsError() ||
+            !Machine.Run(Image.Functions.at("reflected"), {Box.Get()}).IsError() ||
+            !Machine.Run(Image.Functions.at("interfaceCast"), {Box.Get()}).Equals(Box.Get()) ||
+            !Machine.Run(Image.Functions.at("interfaceCast"), {StringBox.Get()}).IsError() ||
+            !Object->GetRaw(Key)->Equals(Value::Number(0)) ||
+            !Machine.Run(Image.Functions.at("badCast"), {}).IsError())
+            throw std::runtime_error("instantiated field or cast contract failed");
+        if (!Machine.Run(Image.Functions.at("invalidDefault")).Equals(Value::Bool(true)))
+            throw std::runtime_error("accepted an invalid instantiated field default");
+        auto Fresh = Machine.AddToRoot(Machine.Run(Image.Functions.at("fresh")));
+        auto FactoryResult = Machine.Run(Image.Functions.at("boundFactory"));
+        if (FactoryResult.IsError() || FactoryResult.AsScriptObject()->GetTypeDescriptor() != Object->GetTypeDescriptor() ||
+            Fresh.Get().AsScriptObject()->GetTypeDescriptor() != Object->GetTypeDescriptor())
+            throw std::runtime_error("type descriptor was not interned");
+        auto Array = Machine.AddToRoot(Machine.Run(Image.Functions.at("arrays")));
+        if (Array.Get().IsError()) throw std::runtime_error(static_cast<ErrorObject*>(Array.Get().AsObject())->GetMessage());
+        auto* Typed = Array.Get().AsScriptObject();
+        Typed->AppendArray(Value{});
+        if (!Typed->SetRaw(Value::Number(0), Bad).IsError() || Typed->GetArrayElement(0).GetType() != ValueType::Null)
+            throw std::runtime_error("host write violated element contract");
+        bool Refused = false;
+        try { Typed->AppendArray(Bad); } catch (const std::invalid_argument&) { Refused = true; }
+        if (!Refused || Typed->GetArrayLength() != 1) throw std::runtime_error("invalid host append");
+        auto Archive = Machine.SerializeArguments(std::array{Box.Get()});
+        Vm Worker(Image.Program);
+        auto Copy = Worker.DeserializeArguments(Archive).front();
+        if (!Copy.AsScriptObject()->SetRaw(Key, Bad).IsError() || !Copy.AsScriptObject()->GetRaw(Key)->Equals(Value::Number(0)))
+            throw std::runtime_error("message lost field contract");
         if (!Machine.Run(Image.Functions.at("badEnum"), {}).IsError())
             throw std::runtime_error("invalid native enum result accepted");
         if (!Machine.Run(Image.Functions.at("badMethod"), {}).IsError())
             throw std::runtime_error("unchecked erased method result");
         if (!Machine.Run(Image.Functions.at("corrupted"), {}).IsError())
-            throw std::runtime_error("unchecked erased array read");
+            throw std::runtime_error("invalid empty array cast");
         return 0;
     } catch (const std::exception& E) { std::cerr << E.what() << '\n'; return 1; }
 }

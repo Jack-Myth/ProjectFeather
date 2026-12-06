@@ -4,7 +4,8 @@ import jobs from "./threads-jobs.fe";
 var steps = 0;
 export var replies = 0;
 
-def Reply(result) {
+def Reply(result, flags) {
+    if (!(flags is Array<bool>) || flags is Array<number> || flags.Length != 2 || flags[0] != false || !flags[1]) { throw Error("typed reply"); }
     if (threads.Current() != threads.GetMainThread()) { return byte(-1); }
     if (jobs.value != 0) { return byte(-1); }
     if (result != 17) { return byte(-1); }
@@ -20,7 +21,13 @@ export def CheckThreadId(expected) {
     if (threads.Current() != expected) { return byte(-1); }
 }
 
-export def Step(expected, result) {
+export def Step(expected, result, flags) {
+    if (!(flags is Array<bool>) || flags[0] != true) { throw Error("typed worker input"); }
+    var rejected = false;
+    try { flags.Add(1); } catch (e) { rejected = true; }
+    if (!rejected || flags.Length != 1) { throw Error("worker element contract"); }
+    flags.Add(flags[0]);
+    flags[0] = false;
     if (jobs.value != 42) { return byte(-1); }
     if (steps != expected) { return byte(-1); }
     if (type.Of(result).Name != "byte") { return byte(-1); }
@@ -30,6 +37,6 @@ export def Step(expected, result) {
         var currentId = threads.Current();
         if (type.Of(currentId).Name != "number") { return byte(-1); }
         if (mainId == currentId) { return byte(-1); }
-        return threads.Post(mainId, Reply, result);
+        return threads.Post(mainId, Reply, [result, flags]);
     }
 }

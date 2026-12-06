@@ -61,7 +61,7 @@ template<class V> void BufferWriter(Class<V>& C) {
 }
 template<class V> void ArrayReader(Class<V>& C) {
     Method(C,"ToArray",{T::Generic(C.Key.Id.Module,"Array<number>"),{}},[](const V& A, Frame& F) {
-        auto Out = F.Machine().CreateArray();
+        auto Out = F.Machine().CreateArray(F.Machine().PrimitiveDescriptor(ValueType::Number));
         for (double X : A) Out->AppendArray(Value::Number(X));
         return Value::FromScript(Out);
     });

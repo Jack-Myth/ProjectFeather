@@ -76,13 +76,13 @@ void ExportMath(NativeRegistry& Module) {
 }
 }
 
-extern "C" FEATHER_NATIVE_EXPORT const Feather::NativeModuleDescriptor* FeatherNativeModuleV2() {
+extern "C" FEATHER_NATIVE_EXPORT const Feather::NativeModuleDescriptor* FeatherNativeModuleV3() {
     static const Feather::NativeModuleDescriptor Descriptor{
         {{0xc0,0xa1,0x24,0x32,0xf6,0x58,0x4b,0x42,0xb6,0x9a,0x87,0x73,0x2f,0xb4,0x08,0xa1}}, "math", nullptr};
     return &Descriptor;
 }
 
-extern "C" FEATHER_NATIVE_EXPORT void FeatherExportTypesV2(Feather::NativeRegistry& Registry) {
+extern "C" FEATHER_NATIVE_EXPORT void FeatherExportTypesV3(Feather::NativeRegistry& Registry) {
     ExportMath(Registry);
     Feather::ExportRandom(Registry);
     Feather::ExportLinearAlgebra(Registry);

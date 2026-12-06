@@ -26,6 +26,29 @@ ObjectTarget ConfigureTarget(llvm::Module& M) {
     M.setTargetTriple(Triple);
     M.setDataLayout(Machine->createDataLayout());
     if (Triple.isOSWindows()) {
+        // A freestanding image has no CRT to provide the x64 stack probe.
+        // RAX is the frame size. Touch every guard page before the caller
+        // adjusts RSP, preserving its argument registers and the size in RAX.
+        llvm::InitializeNativeTargetAsmParser();
+        M.appendModuleInlineAsm(R"asm(
+            .text
+            .p2align 4
+            .globl __chkstk
+        __chkstk:
+            leaq 8(%rsp), %r11
+            movq %rax, %r10
+        .Lfeather_probe_page:
+            cmpq $4096, %r10
+            jbe .Lfeather_probe_last
+            subq $4096, %r11
+            testb $0, (%r11)
+            subq $4096, %r10
+            jmp .Lfeather_probe_page
+        .Lfeather_probe_last:
+            subq %r10, %r11
+            testb $0, (%r11)
+            retq
+        )asm");
         // MSVC's COFF backend references this marker for floating-point operations.
         auto I32 = llvm::Type::getInt32Ty(M.getContext());
         new llvm::GlobalVariable(M, I32, true, llvm::GlobalValue::ExternalLinkage,

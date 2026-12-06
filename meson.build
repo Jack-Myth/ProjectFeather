@@ -41,6 +41,12 @@ FeatherSources = files(
   'src/Value/ByteBuffer.cpp',
   'src/Value/StringMembers.cpp',
   'src/Bytecode/Bytecode.cpp',
+  'src/Bytecode/Verifier.cpp',
+  'src/Codegen/Ir.cpp',
+  'src/Codegen/BuildIr.cpp',
+  'src/Codegen/Optimize.cpp',
+  'src/Bytecode/ClassLayout.cpp',
+  'src/Vm/TypeDescriptor.cpp',
   'src/Bytecode/ProgramImage.cpp',
   'src/Bytecode/SymbolImage.cpp',
   'src/Vm/Vm.cpp',
@@ -70,7 +76,7 @@ JitEnabled = get_option('jit').require(host_machine.cpu_family() == 'x86_64',
 CodegenEnabled = JitEnabled or get_option('aot').enabled()
 if CodegenEnabled
   add_project_arguments('-DFEATHER_ENABLE_CODEGEN=1', language : 'cpp')
-  FeatherSources += files('src/Codegen/Analysis.cpp', 'src/Codegen/RuntimeAbi.cpp')
+  FeatherSources += files('src/Codegen/RuntimeAbi.cpp')
 endif
 JitLibraries = []
 JitIncludes = []
@@ -96,7 +102,7 @@ if JitEnabled
   JitIncludes += AsmProject.include_directories('asmjit')
   JitArguments += ['-DASMJIT_STATIC', '-DASMJIT_NO_AARCH64', '-DASMJIT_NO_COMPILER',
     '-DASMJIT_NO_BUILDER', '-DASMJIT_NO_UJIT']
-  FeatherSources += files('src/Jit/JitEngine.cpp', 'src/Jit/X64/AsmJitBackend.cpp')
+  FeatherSources += files('src/Jit/JitEngine.cpp', 'src/Jit/X64/LinearScan.cpp', 'src/Jit/X64/AsmJitBackend.cpp')
 endif
 
 if FfiEnabled

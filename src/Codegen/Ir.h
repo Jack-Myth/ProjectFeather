@@ -1,0 +1,192 @@
+#pragma once
+#include "../Bytecode/Verifier.h"
+
+namespace Feather::Codegen {
+using BlockId = uint32_t;
+using ValueId = uint32_t;
+using StateId = uint32_t;
+inline constexpr uint32_t NoId = UINT32_MAX;
+
+enum class Repr { Void, F64, I64, Bool, Ptr, Boxed };
+// F64 operations have Feather's binary64 semantics, including ordered
+// comparisons, signed zero, and ArithmeticResult's non-trapping division.
+// Mod/bit operations use IntegerOrModulo semantics. No fast-math identities
+// are valid. Box and F64 frame materialization canonicalize NaNs. The checked
+// array-index conversion admits -0 as index zero and deopts on inexact input.
+enum class ArrayLayout { Runtime, Boxed, Bool8 };
+enum class IrOp {
+    Parameter,
+    Phi,
+    Constant,
+    Null,
+    Absent,
+    CatchSlot,
+    HomeLoad,
+    HomeStore,
+    Projection,
+    CheckValue,
+    F64Bin,
+    F64Cmp,
+    F64Neg,
+    I64Bin,
+    I64Cmp,
+    ByteToF64,
+    F64ToI64Checked,
+    I64ToF64,
+    Box,
+    Unbox,
+    GuardNonNull,
+    GuardNumber,
+    GuardShape,
+    GuardBounds,
+    GuardType,
+    GuardCallable,
+    LoadSlot,
+    StoreSlot,
+    LoadDynField,
+    StoreDynField,
+    LoadArrayData,
+    LoadArrayLen,
+    LoadArrayElem,
+    StoreArrayElem,
+    WriteBarrier,
+    CallDirect,
+    CallVirtual,
+    CallDynamic,
+    GuardAppendCapacity,
+    ArrayAppend,
+    NewArray,
+    NewInstance,
+    SafepointPoll,
+    RuntimeOp,
+    InlineEnter,
+    CheckReturn,
+    InlineLeave,
+    InlineArgument,
+    CheckStore,
+    EntryAt,
+    EntrySlot,
+    F64MinAssign,
+    CounterStart,
+    TryConcat,
+    LookupStringSlot,
+    LoadDictionaryValue,
+    StoreDictionaryValue
+};
+enum Effect : unsigned { MayThrow = 1, MayGC = 2, MayCall = 4, MayResize = 8, MayWrite = 16, MayDeopt = 32 };
+enum class Address { None, ClassSlot, DynField, ArrayElem, ArrayMeta, Global, FrameHome, Dictionary };
+enum class Phase { BeforeOp, AfterCommit, Unwind };
+enum class Exit { Jump, CondBranch, Return, Throw, Deopt };
+
+// An absent slot is an uninitialized temporary. A Phi may select Absent on
+// one edge only. In a boxed VM window that edge publishes the null word,
+// which also contributes no GC root. External entries consult the VM initialization map.
+// Home slots always refer to the materialized, address-taken VM local.
+struct FrameSlot {
+    unsigned Register;
+    ValueId Value;
+    bool Home = false;
+};
+struct FrameState {
+    unsigned Function, Pc;
+    Phase Stage;
+    StateId Caller = NoId;
+    std::vector<FrameSlot> Slots;
+    std::vector<unsigned> Byrefs;
+    // The outer physical frame owns its immutable actual-argument snapshot.
+    // For an inline frame this list includes the implicit receiver, if any.
+    std::vector<ValueId> Arguments;
+    unsigned ReturnDest = NoId;
+    bool Discard = false;
+    // Unwind installs the unraised exception at CatchRegister and resumes at
+    // CatchPc. Omitted temporaries are cleared when publishing the catch frame.
+    unsigned CatchPc = NoId, CatchRegister = NoId;
+};
+struct IrNode {
+    IrOp Op;
+    Repr Type;
+    unsigned Function, Pc;
+    // RuntimeOp runs the original Function/Pc helper once. Projection reads
+    // an additional output slot of that same execution (e.g. ResolveMethod).
+    std::vector<ValueId> Inputs;
+    uint64_t Key = 0; // Constant bits/index, operator, field reference, guard identity or slot.
+    Bytecode::Fact Fact{Bytecode::Kind::Dynamic};
+    unsigned Effects = 0;
+    Address Memory = Address::None;
+    StateId State = NoId, Committed = NoId;
+    ValueId Previous = NoId; // Previous ordered operation in this block, or its entry.
+    bool CanonicalNaN = false;
+    bool Guarded = false;     // Field fast path or resolved monomorphic call.
+    unsigned Target = NoId;   // Local function constant for a bound call.
+    bool Speculative = false; // Guard failure resumes the unexecuted loop header.
+    uint64_t Binding = 0;     // Immutable profile identity for a guarded fast path.
+    ArrayLayout Elements = ArrayLayout::Runtime;
+    // Live boxed references at a GC point, including SSA-only live ranges.
+    // Frame homes and the physical actual-argument vector are rooted by State.
+    std::vector<ValueId> Roots;
+};
+struct Edge {
+    BlockId To;
+    std::vector<ValueId> Args;
+    StateId State = NoId; // Committed bytecode edge; synthetic SSA edges may omit it.
+};
+struct ExceptionEdge {
+    ValueId Site; // NoId denotes the terminator.
+    BlockId Landing;
+    StateId State;
+};
+struct Terminator {
+    Exit Kind = Exit::Deopt;
+    ValueId Input = NoId;
+    StateId State = NoId;
+    std::vector<Edge> Edges; // CondBranch: false, true.
+};
+struct IrBlock {
+    std::vector<BlockId> Pred;
+    std::vector<ValueId> Params, Code;
+    Terminator End;
+    std::vector<ExceptionEdge> Exceptions;
+    unsigned CatchFunction = NoId, CatchPc = NoId;
+};
+// The owner is a frozen VM snapshot and must outlive both backend lowering
+// and any profile-dependent guards. IDs never identify host addresses.
+struct FunctionIR {
+    std::shared_ptr<const Module> Owner;
+    unsigned Function;
+    std::vector<IrBlock> Blocks;
+    std::vector<IrNode> Nodes;
+    std::vector<FrameState> States;
+};
+// Site identities belong to the consumer's immutable IC snapshot. GuardShape
+// tests the shape, slot binding and read/write contract. GuardCallable tests
+// the effective target, binding convention and receiver (including overrides).
+struct IrSite {
+    enum class Kind { Field, Callable, Number, Array } Tag;
+    uint64_t Identity;
+    unsigned Target = NoId;
+};
+// InlineEnter checks the real frame-depth budget and callee entry contracts.
+// Captured functions, bound factories with an unreconstructible environment,
+// and mismatched call-window conventions must fail GuardCallable. A miss
+// materializes BeforeOp and executes the original VM instruction once.
+using IrProfile = std::map<std::pair<unsigned, unsigned>, IrSite>;
+// Portable predictions refer to bytecode bindings. All hits require runtime guards.
+FEATHER_API IrProfile PredictIrSites(const Module& Owner);
+FEATHER_API FunctionIR BuildIr(std::shared_ptr<const Module> Owner, unsigned Function,
+                               const Bytecode::VerifiedFunction& Verified, const IrProfile& Profile = {},
+                               bool ResumeBlocks = false);
+// Both backends use the verified call window and the immutable target prototype.
+inline constexpr unsigned MaxInlineDepth = 3;
+FEATHER_API bool ProvenScalarReturn(const FunctionIR&, unsigned Function, ValueId);
+FEATHER_API bool MayCollectOnDirectPath(const FunctionIR&);
+FEATHER_API unsigned CallDepth(const FunctionIR&, StateId);
+FEATHER_API bool HasDirectEntry(const Module&, unsigned Function);
+FEATHER_API bool InlineReceiverProven(const FunctionIR&, const IrNode&);
+FEATHER_API bool CanCallDirect(const FunctionIR&, const IrNode&);
+struct IrOptimizationStats {
+    unsigned CallsInlined = 0, LoadsHoisted = 0, GuardsHoisted = 0, IntegerCounters = 0;
+};
+FEATHER_API IrOptimizationStats OptimizeIr(FunctionIR& IR, const IrProfile& Profile = {});
+FEATHER_API void VerifyIr(const FunctionIR& IR);
+FEATHER_API std::string FormatIr(const FunctionIR& IR);
+} // namespace Feather::Codegen

@@ -13,7 +13,7 @@ namespace Feather {
 namespace {
 
 constexpr std::uint8_t Magic[8] = {'F', 'T', 'H', 'R', 'R', 'G', 0, 0};
-constexpr std::uint16_t FormatVersion = 18;
+constexpr std::uint16_t FormatVersion = 21;
 constexpr std::size_t HeaderSize = 16;
 constexpr std::uint32_t MaxEntries = 65'536;
 
@@ -144,6 +144,10 @@ void ValidateProgram(const CompiledProgram& Input) {
     if (!FunctionAt(Input.Initializer) ||
         Input.Program->Constants[Input.Initializer].Function->ParameterCount != 0)
         Invalid("invalid initializer index");
+    for (const auto& [Name, B] : Input.Program->Bindings) {
+        if (B.Kind == BindingKind::Def && (!Input.Functions.contains(Name) || Input.Functions.at(Name) != B.Target ||
+            Input.Program->DeclarationInitializer != Input.Initializer)) Invalid("inconsistent def declaration");
+    }
     if (Input.Functions.size() > MaxEntries) Invalid("too many named functions");
     for (const auto& [Name, Index] : Input.Functions)
         if (!IsIdentifier(Name) || !FunctionAt(Index)) Invalid("invalid named function");
@@ -201,6 +205,8 @@ std::vector<std::uint8_t> SerializeProgram(const CompiledProgram& Input, std::si
             }
             Output.U32(static_cast<std::uint32_t>(Item.Function->ParameterTypes.size()));
             for (const auto& T : Item.Function->ParameterTypes) Output.String(T);
+            Output.U32(Item.Function->DeclaredType ? *Item.Function->DeclaredType : UINT32_MAX);
+            Output.U32(Item.Function->DeclaredRest ? *Item.Function->DeclaredRest : UINT32_MAX);
             Output.String(Item.Function->ReturnType); Output.String(Item.Function->RestType);
             break;
         }
@@ -226,11 +232,21 @@ std::vector<std::uint8_t> SerializeProgram(const CompiledProgram& Input, std::si
         Output.U8(Type.NativeModule.has_value());
         if (Type.NativeModule) Output.Raw(Type.NativeModule->Bytes);
         Output.String(Type.ImportAlias); Output.String(Type.ImportName); Output.U64(Type.ImportFingerprint);
+        Output.String(Type.DirectParent); Output.U32(Type.InheritedFields);
+        Output.U32(static_cast<std::uint32_t>(Type.DeclaredMethods.size()));
+        for (const auto& M : Type.DeclaredMethods) { Output.String(M.Name); Output.U8(M.Override); }
         Output.String(Type.DefinitionPath); Output.String(Type.DefinitionName);
         Output.U32(static_cast<std::uint32_t>(Type.Supertypes.size()));
         for (const auto& Name : Type.Supertypes) Output.String(Name);
         Output.U32(static_cast<std::uint32_t>(Type.Fields.size()));
-        for (const auto& F : Type.Fields) { Output.String(F.Name); Output.String(F.Type); WriteDefault(Output, F.Default); }
+        for (const auto& F : Type.Fields) {
+            Output.String(F.Name); Output.String(F.Type); WriteDefault(Output, F.Default);
+            Output.U32(F.Contract ? *F.Contract : UINT32_MAX); Output.U8(F.ImplicitDefault);
+        }
+        Output.U32(static_cast<std::uint32_t>(Type.BaseContracts.size()));
+        for (auto Id : Type.BaseContracts) Output.U16(Id);
+        Output.U32(static_cast<std::uint32_t>(Type.MemberContracts.size()));
+        for (const auto& [Name, Id] : Type.MemberContracts) { Output.String(Name); Output.U16(Id); }
         for (const auto* Table : {&Type.Methods, &Type.StaticMethods, &Type.MethodReferences}) {
             Output.U32(static_cast<std::uint32_t>(Table->size()));
             for (const auto& [Name, Function] : *Table) { Output.String(Name); Output.U32(Function); }
@@ -270,6 +286,24 @@ std::vector<std::uint8_t> SerializeProgram(const CompiledProgram& Input, std::si
             Output.U32(std::bit_cast<std::uint32_t>(Entry.Value));
         }
     }
+    Output.U32(static_cast<std::uint32_t>(Input.Program->Types.size()));
+    for (const auto& T : Input.Program->Types) {
+        Output.U8(static_cast<std::uint8_t>(T.Kind)); Output.String(T.Name);
+        Output.U16(T.Parameter); Output.U16(static_cast<TypeId>(T.Children.size()));
+        for (auto Id : T.Children) Output.U16(Id);
+    }
+    Output.U32(static_cast<std::uint32_t>(Input.Program->Bindings.size()));
+    for (const auto& [Name, B] : Input.Program->Bindings) {
+        Output.String(Name); Output.U8(static_cast<std::uint8_t>(B.Kind)); Output.U16(B.Target);
+    }
+    for (const auto* Refs : {&Input.Program->FieldRefs, &Input.Program->MethodRefs}) {
+        Output.U32(static_cast<std::uint32_t>(Refs->size()));
+        for (const auto& R : *Refs) { Output.U16(R.Owner); Output.String(R.Name); }
+    }
+    Output.U32(static_cast<std::uint32_t>(Input.Program->ImportedFunctions.size()));
+    for (auto& R : Input.Program->ImportedFunctions) {
+        Output.String(R.Alias); Output.U16(R.Name); Output.U16(R.Target); Output.U64(R.Fingerprint);
+    }
     auto PayloadSize = Output.Size() - HeaderSize;
     if (PayloadSize > std::numeric_limits<std::uint32_t>::max()) Invalid("bytecode artifact too large");
     Output.PatchU32(12, static_cast<std::uint32_t>(PayloadSize));
@@ -291,6 +325,12 @@ CompiledProgram DeserializeProgram(std::span<const std::uint8_t> Bytes, std::siz
         Invalid("source size differs from bytecode cache");
     CompiledProgram Result;
     Result.Program = std::make_shared<Module>();
+    auto OptionalType = [&]() -> std::optional<TypeId> {
+        auto Id = Input.U32();
+        if (Id == UINT32_MAX) return {};
+        if (Id > UINT16_MAX) Invalid("type index out of range");
+        return static_cast<TypeId>(Id);
+    };
     auto ConstantCount = Input.U32();
     if (ConstantCount > MaxEntries) Invalid("too many bytecode constants");
     Result.Program->Constants.reserve(ConstantCount);
@@ -336,6 +376,7 @@ CompiledProgram DeserializeProgram(std::span<const std::uint8_t> Bytes, std::siz
             auto N = Input.U32();
             if (N != 0 && N != Function->ParameterCount) Invalid("invalid parameter type count");
             while (N--) Function->ParameterTypes.push_back(Input.String());
+            Function->DeclaredType = OptionalType(); Function->DeclaredRest = OptionalType();
             Function->ReturnType = Input.String(); Function->RestType = Input.String();
             Result.Program->AddFunction(std::move(Function));
             break;
@@ -344,6 +385,7 @@ CompiledProgram DeserializeProgram(std::span<const std::uint8_t> Bytes, std::siz
         }
     }
     Result.Initializer = Input.U32();
+    Result.Program->DeclarationInitializer = Result.Initializer;
     auto FunctionCount = Input.U32();
     if (FunctionCount > MaxEntries) Invalid("too many named functions");
     for (std::uint32_t I = 0; I < FunctionCount; ++I) {
@@ -373,6 +415,13 @@ CompiledProgram DeserializeProgram(std::span<const std::uint8_t> Bytes, std::siz
         if (Native > 1) Invalid("invalid native type flag");
         if (Native) { auto& Id = Type.NativeModule.emplace(); for (auto& B : Id.Bytes) B = Input.U8(); }
         Type.ImportAlias = Input.String(); Type.ImportName = Input.String(); Type.ImportFingerprint = Input.U64();
+        Type.DirectParent = Input.String(); Type.InheritedFields = Input.U32();
+        for (auto N = CountEntries(); N; --N) {
+            auto Name = Input.String();
+            auto Override = Input.U8();
+            if (Override > 1) Invalid("invalid override flag");
+            Type.DeclaredMethods.push_back({std::move(Name), Override != 0});
+        }
         Type.DefinitionPath = Input.String(); Type.DefinitionName = Input.String();
         for (auto N = CountEntries(); N; --N) Type.Supertypes.push_back(Input.String());
         for (auto N = CountEntries(); N; --N) {
@@ -380,7 +429,15 @@ CompiledProgram DeserializeProgram(std::span<const std::uint8_t> Bytes, std::siz
             auto FieldType = Input.String();
             auto Default = ReadDefault(Input);
             if (!Default) Invalid("missing field default");
-            Type.Fields.push_back({std::move(Name), std::move(FieldType), std::move(*Default)});
+            auto Contract = OptionalType();
+            auto Flag = Input.U8();
+            if (Flag > 1) Invalid("invalid implicit field default flag");
+            Type.Fields.push_back({std::move(Name), std::move(FieldType), std::move(*Default), Contract, Flag != 0});
+        }
+        for (auto N = CountEntries(); N; --N) Type.BaseContracts.push_back(Input.U16());
+        for (auto N = CountEntries(); N; --N) {
+            auto Name = Input.String();
+            if (!Type.MemberContracts.emplace(std::move(Name), Input.U16()).second) Invalid("duplicate member declaration");
         }
         for (auto* Table : {&Type.Methods, &Type.StaticMethods, &Type.MethodReferences}) {
             for (auto N = CountEntries(); N; --N) {
@@ -425,6 +482,21 @@ CompiledProgram DeserializeProgram(std::span<const std::uint8_t> Bytes, std::siz
             E.Entries.push_back({Input.String(), std::bit_cast<std::int32_t>(Input.U32())});
         }
     }
+    for (auto N = CountEntries(); N; --N) {
+        TypeExpression T{static_cast<TypeKind>(Input.U8()), Input.String()};
+        T.Parameter = Input.U16();
+        for (auto M = Input.U16(); M; --M) T.Children.push_back(Input.U16());
+        Result.Program->Types.push_back(std::move(T));
+    }
+    for (auto N = CountEntries(); N; --N) {
+        auto Name = Input.String();
+        DeclarationBinding B{static_cast<BindingKind>(Input.U8()), Input.U16()};
+        if (!Result.Program->Bindings.emplace(std::move(Name), B).second) Invalid("duplicate declaration binding");
+    }
+    for (auto* Refs : {&Result.Program->FieldRefs, &Result.Program->MethodRefs})
+        for (auto N = CountEntries(); N; --N) Refs->push_back({Input.U16(), Input.String()});
+    for (auto N = CountEntries(); N; --N)
+        Result.Program->ImportedFunctions.push_back({Input.String(), Input.U16(), Input.U16(), Input.U64()});
     if (!Input.Done()) {
         Invalid("trailing bytecode data");
     }
