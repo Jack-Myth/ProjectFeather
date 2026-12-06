@@ -1,4 +1,5 @@
 #include "../Backend.h"
+#include "../../ForeignAbi.hpp"
 #include "CallingConvention.h"
 #include "LinearScan.h"
 #include "Unwind.h"
@@ -42,6 +43,7 @@ struct Emitter {
     UnwindInfo Unwind;
     RUNTIME_FUNCTION UnwindRow{};
 #endif
+    unsigned ForeignArgs = 0, ForeignCount = 0;
     unsigned Next, StartPc, Temp, CallSave, OutputsBase, SavedXmm;
     static unsigned Before(uint32_t Mask, unsigned I) { return std::popcount(Mask & ((1u << I) - 1)); }
     uint32_t NonvolatileGp() const { return (Places.GpMask & PreservedGp) | (Fast ? 0 : 0xc000); }
@@ -62,25 +64,40 @@ struct Emitter {
         auto Use = [&](ValueId V) {
             if (V != NoId) ++Uses[V];
         };
-        for (auto& S : F.States) {
-            for (auto& Slot : S.Slots)
-                if (!Slot.Home) Use(Slot.Value);
-            for (auto V : S.Arguments)
-                Use(V);
-        }
+        std::vector<bool> Counted(F.States.size());
+        auto UseState = [&](StateId Id) {
+            while (Id != NoId && !Counted[Id]) {
+                Counted[Id] = true;
+                const auto& S = F.States[Id];
+                for (auto& Slot : S.Slots) {
+                    if (!Slot.Home) Use(Slot.Value);
+                    Use(Slot.Present);
+                }
+                for (auto V : S.Arguments) Use(V);
+                Id = S.Caller;
+            }
+        };
         for (auto& Block : F.Blocks) {
             Use(Block.End.Input);
+            UseState(Block.End.State);
+            for (auto& E : Block.Exceptions) UseState(E.State);
             for (auto& E : Block.End.Edges)
                 for (auto V : E.Args)
                     Use(V);
         }
         unsigned Outgoing = 6;
         for (auto& N : F.Nodes) {
+            UseState(N.State);
+            UseState(N.Committed);
             for (auto V : N.Inputs)
                 Use(V);
             for (auto V : N.Roots)
                 Use(V);
             Capacity = std::max(Capacity, unsigned(N.Roots.size()));
+            if (N.Op == K::CallForeign && N.Inputs.size() <= 8) {
+                ForeignCount = std::max(ForeignCount, unsigned(N.Inputs.size()) + 1);
+                Outgoing = std::max(Outgoing, unsigned(N.Inputs.size()));
+            }
             if (N.Op == K::CallVirtual || CanCallDirect(F, N))
                 Outgoing = std::max(Outgoing, 2 + unsigned(N.Inputs.size()));
             if (N.Op == K::Projection) Outputs.try_emplace({N.Inputs[0], unsigned(N.Key)}, unsigned(Outputs.size()));
@@ -100,7 +117,8 @@ struct Emitter {
 #endif
         OutputsBase = CallXmm(16);
         Spills = OutputsBase + unsigned(Outputs.size()) * 8;
-        Scratch = Spills + Places.SpillWords * 8;
+        ForeignArgs = Spills + Places.SpillWords * 8;
+        Scratch = ForeignArgs + ForeignCount * 8;
         Saved = (Scratch + Capacity * 8 + 15) & ~15u;
         SavedXmm = (Saved + 8 * std::popcount(NonvolatileGp()) + 15) & ~15u;
         FrameBytes = SavedXmm + 16 * std::popcount(Places.XmmMask & PreservedXmm) + 8;
@@ -146,6 +164,16 @@ struct Emitter {
             A.movq(R, gp64(L.Index));
         else
             A.movsd(R, Memory(L));
+    }
+    Gp GpOperand(Location L, Gp Scratch) {
+        if (L.Kind == Bank::Gp) return gp64(L.Index);
+        Read(Scratch, L);
+        return Scratch;
+    }
+    Vec FloatOperand(Location L, Vec Scratch) {
+        if (L.Kind == Bank::Xmm) return xmm(L.Index);
+        Float(Scratch, L);
+        return Scratch;
     }
     void Write(Location L, Gp R) {
         if (L.Kind == Bank::Gp) {
@@ -204,10 +232,11 @@ struct Emitter {
                 A.mov(rax, VmValue::FromNumber(std::bit_cast<double>(N.Key)).Bits);
                 break;
             }
-            A.movq(xmm0, rax);
-            A.ucomisd(xmm0, xmm0);
-            A.mov(r10, UINT64_C(0x7ff8000000000000));
-            A.cmovp(rax, r10);
+            auto Source = Loc(V);
+            auto X = Source.Kind == Bank::Xmm ? xmm(Source.Index) : xmm0;
+            if (Source.Kind != Bank::Xmm) A.movq(X, rax);
+            A.ucomisd(X, X);
+            A.cmovp(rax, LiteralWord(UINT64_C(0x7ff8000000000000)));
             break;
         }
         case Repr::Bool:
@@ -322,6 +351,11 @@ struct Emitter {
         for (auto& Slot : S.Slots)
             if (!Slot.Home) {
                 Box(Slot.Value);
+                if (Slot.Present != NoId) {
+                    auto Valid = GpOperand(Loc(Slot.Present), r10);
+                    A.test(Valid, Valid);
+                    A.cmovz(rax, LiteralWord(VmValue::NullTag));
+                }
                 A.mov(qword_ptr(Base, Slot.Register * 8), rax);
             }
     }
@@ -621,6 +655,7 @@ struct Emitter {
         }
     }
     void Emit(ValueId V);
+    void ForeignCall(ValueId V);
     std::vector<Copy> Copies(const Edge& E) {
         std::vector<Copy> Moves;
         auto To = [&](ValueId V) { return Places.Blocks[E.To].at(V).Place; };
@@ -638,15 +673,16 @@ struct Emitter {
     bool FuseCompare(const IrBlock& Block) const {
         auto V = Block.End.Input;
         if (Block.End.Kind != Exit::CondBranch || Block.Code.empty() || Block.Code.back() != V || Uses[V] != 1 ||
-            F.Nodes[V].Op != K::F64Cmp)
+            (F.Nodes[V].Op != K::F64Cmp && F.Nodes[V].Op != K::I64Cmp))
             return false;
-        auto O = Op(F.Nodes[V].Key);
-        return O == Op::Less || O == Op::LessEqual;
+        return true;
     }
     void Branch(const IrBlock& Block, bool Fused) {
         const auto& T = Block.End;
-        if (Fused) {
-            const auto& N = F.Nodes[T.Input];
+        const auto& N = F.Nodes[T.Input];
+        if (Fused && N.Op == K::I64Cmp) {
+            A.cmp(GpOperand(Loc(N.Inputs[0]), rax), GpOperand(Loc(N.Inputs[1]), r10));
+        } else if (Fused) {
             auto L = Loc(N.Inputs[0]), R = Loc(N.Inputs[1]);
             auto Right = R.Kind == Bank::Xmm ? xmm(R.Index) : xmm1;
             if (R.Kind != Bank::Xmm) Float(Right, R);
@@ -668,7 +704,19 @@ struct Emitter {
                     A.jnz(L);
                 else
                     A.jz(L);
-            } else if (Op(F.Nodes[T.Input].Key) == Op::Less) {
+            } else if (Op(N.Key) == Op::Equal || Op(N.Key) == Op::NotEqual) {
+                bool Equal = True == (Op(N.Key) == Op::Equal);
+                auto Ordered = A.new_label();
+                if (N.Op == K::F64Cmp) A.jp(Equal ? Ordered : L);
+                if (Equal) A.je(L); else A.jne(L);
+                A.bind(Ordered);
+            } else if (N.Op == K::I64Cmp) {
+                if (Op(N.Key) == Op::Less) {
+                    if (True) A.jl(L); else A.jge(L);
+                } else {
+                    if (True) A.jle(L); else A.jg(L);
+                }
+            } else if (Op(N.Key) == Op::Less) {
                 if (True)
                     A.ja(L);
                 else
@@ -860,6 +908,145 @@ struct Emitter {
     }
 };
 
+void Emitter::ForeignCall(ValueId V) {
+    using namespace Foreign;
+    const auto& N = F.Nodes[V];
+    const auto& I = Inst(N);
+    auto S = ParseSignature(F.Owner->Constants[N.Key].Text);
+    if (!S.Direct(I.Flags)) { Step(V); return; }
+    const auto& Site = Fn(N.Function).ForeignSites[N.Key];
+    auto Miss = ExitAt(N.State);
+    A.mov(r11, reinterpret_cast<uintptr_t>(&Site));
+    A.cmp(qword_ptr(r11, offsetof(ForeignSite, Entry)), 0);
+    A.je(Miss);
+    for (unsigned J = 0; J < S.Params.size(); ++J) {
+        auto K = S.Params[J].Base;
+        Read(rax, Loc(N.Inputs[J]));
+        if (K == Kind::Ptr || K == Kind::Utf8) {
+            auto Null = A.new_label(), Done = A.new_label();
+            A.cmp(rax, LiteralWord(VmValue::NullTag));
+            A.je(Null);
+            A.mov(r10, rax);
+            A.shr(r10, 48);
+            A.cmp(r10d, unsigned((K == Kind::Utf8 ? VmValue::StringTag : VmValue::NativeTag) >> 48));
+            A.jne(Miss);
+            A.and_(rax, LiteralWord(VmValue::Payload));
+            if (K == Kind::Utf8) {
+                A.cmp(byte_ptr(rax, offsetof(VmString, Nul)), unsigned(VmString::NulState::Absent));
+                A.jne(Miss);
+                A.mov(rax, qword_ptr(rax, offsetof(VmString, Data)));
+            } else {
+                A.mov(rax, qword_ptr(rax, offsetof(VmNativeBox, ForeignAddress)));
+                A.test(rax, rax);
+                A.jz(Miss);
+                A.mov(rax, qword_ptr(rax));
+            }
+            A.jmp(Done);
+            A.bind(Null);
+            A.xor_(eax, eax);
+            A.bind(Done);
+        } else {
+            A.cmp(rax, LiteralWord(VmValue::NullTag));
+            A.jae(Miss);
+            if (K == Kind::F32) {
+                A.movq(xmm0, rax);
+                A.btr(rax, 63);
+                auto Fits = A.new_label();
+                A.cmp(rax, LiteralWord(std::bit_cast<uint64_t>(double(std::numeric_limits<float>::max()))));
+                A.jbe(Fits);
+                A.cmp(rax, LiteralWord(UINT64_C(0x7ff0000000000000)));
+                A.jb(Miss);
+                A.bind(Fits);
+                A.cvtsd2ss(xmm0, xmm0);
+                A.movd(eax, xmm0);
+            } else if (K != Kind::F64) {
+                auto [Low, High] = IntegerBounds(K);
+                A.movq(xmm0, rax);
+                A.cvttsd2si(rax, xmm0);
+                A.cvtsi2sd(xmm1, rax);
+                A.ucomisd(xmm0, xmm1);
+                A.jp(Miss);
+                A.jne(Miss);
+                A.cmp(rax, LiteralWord(uint64_t(Low)));
+                A.jl(Miss);
+                A.cmp(rax, LiteralWord(uint64_t(High)));
+                A.jg(Miss);
+            }
+        }
+        A.mov(Word(ForeignArgs + J * 8), rax);
+    }
+    SaveVolatile(true);
+    CArguments Layout;
+    for (unsigned J = 0; J < S.Params.size(); ++J) {
+        auto& Param = S.Params[J];
+        auto Raw = Word(ForeignArgs + J * 8);
+        if (Param.ByRef) A.lea(rax, Raw);
+        else A.mov(rax, Raw);
+        auto Arg = Layout.Next(Param);
+        switch (Arg.Location) {
+        case CArgument::Bank::Gp: A.mov(Arguments[Arg.Index], rax); break;
+        case CArgument::Bank::Xmm: A.movq(xmm(Arg.Index), rax); break;
+        case CArgument::Bank::Stack: A.mov(Word(ShadowSpace + Arg.Index * 8), rax); break;
+        }
+    }
+    A.mov(r11, reinterpret_cast<uintptr_t>(&Site));
+    A.mov(r10, qword_ptr(r11, offsetof(ForeignSite, Depth)));
+    A.inc(dword_ptr(r10));
+    A.call(qword_ptr(r11, offsetof(ForeignSite, Entry)));
+    A.mov(r11, reinterpret_cast<uintptr_t>(&Site));
+    A.mov(r10, qword_ptr(r11, offsetof(ForeignSite, Depth)));
+    A.dec(dword_ptr(r10));
+    if (Floating(S.Result)) A.movq(rax, xmm0);
+    unsigned Return = ForeignArgs + unsigned(S.Params.size()) * 8;
+    A.mov(Word(Return), rax);
+    SaveVolatile(false);
+    auto BoxC = [&](Kind K, unsigned Position, unsigned Offset, ValueId Previous) {
+        A.mov(rax, Word(Offset));
+        if (K == Kind::Ptr || K == Kind::Word || (!Position && K == Kind::U8)) {
+            Arg(2, rax);
+            if (Previous == NoId) ImmArg(3, VmValue::NullTag);
+            else { Read(rax, Loc(Previous)); Arg(3, rax); }
+            ImmArg(1, Position);
+            A.mov(rax, reinterpret_cast<uintptr_t>(&Site));
+            A.mov(rax, qword_ptr(rax, offsetof(ForeignSite, Binding)));
+            Arg(0, rax);
+            Call(Abi->ForeignResult, 4);
+            return;
+        }
+        switch (K) {
+        case Kind::Void: A.mov(rax, VmValue::NullTag); return;
+        case Kind::U8:
+            A.movzx(eax, al);
+            A.or_(rax, LiteralWord(VmValue::ByteTag));
+            return;
+        case Kind::I8: A.movsx(rax, al); break;
+        case Kind::I16: A.movsx(rax, ax); break;
+        case Kind::U16: A.movzx(eax, ax); break;
+        case Kind::I32: A.movsxd(rax, eax); break;
+        case Kind::U32: A.mov(eax, eax); break;
+        case Kind::F32: case Kind::F64:
+            A.movq(xmm0, rax);
+            if (K == Kind::F32) A.cvtss2sd(xmm0, xmm0);
+            A.movq(rax, xmm0);
+            A.ucomisd(xmm0, xmm0);
+            A.cmovp(rax, LiteralWord(UINT64_C(0x7ff8000000000000)));
+            return;
+        default: throw std::logic_error("invalid foreign result");
+        }
+        A.cvtsi2sd(xmm0, rax);
+        A.movq(rax, xmm0);
+    };
+    for (unsigned J = 0; J < S.Params.size(); ++J) {
+        if (!S.Params[J].ByRef) continue;
+        auto Out = Outputs.find({V, I.A + 1 + J});
+        if (Out == Outputs.end()) continue;
+        BoxC(S.Params[J].Base, J + 1, ForeignArgs + J * 8, N.Inputs[J]);
+        A.mov(Word(OutputsBase + Out->second * 8), rax);
+    }
+    BoxC(S.Result, 0, Return, NoId);
+    Write(Loc(V), rax);
+}
+
 void Emitter::Emit(ValueId V) {
     const auto& N = F.Nodes[V];
     if (N.Type != Repr::Void && Loc(V).Kind == Bank::Literal) return;
@@ -931,11 +1118,13 @@ void Emitter::Emit(ValueId V) {
             break;
         }
         ScriptObject(Miss());
-        if (T.Name == "Array" &&
-            std::ranges::find(F.Owner->Classes, T.Name, &ClassLayout::Name) == F.Owner->Classes.end() &&
-            std::ranges::find(F.Owner->Enums, T.Name, &EnumLayout::Name) == F.Owner->Enums.end()) {
+        if (auto Mask = ArrayContractMask(*F.Owner, T)) {
             A.cmp(byte_ptr(r10, Layout::Indexed), 0);
             A.je(Miss());
+            if (*Mask) {
+                A.cmp(byte_ptr(r10, Layout::ElementMask), *Mask);
+                A.jne(Miss());
+            }
             break;
         }
         A.mov(r10, qword_ptr(r10, Layout::Shape));
@@ -1004,15 +1193,49 @@ void Emitter::Emit(ValueId V) {
         case Op::Div:
             Id = asmjit::x86::Inst::kIdDivsd;
             break;
-        default:
-            Box(N.Inputs[0]);
+        case Op::Mod: {
+            auto Slow = A.new_label(), Done = A.new_label();
+            Float(xmm1, Right);
+            // Round trips prove integrality. Exclude the indefinite conversion sentinel
+            // to avoid signed division overflow. Restore the dividend sign for a zero result.
+            auto Convert = [&](Vec X, Gp Int) {
+                A.cvttsd2si(Int, X);
+                A.cmp(Int, LiteralWord(UINT64_C(1) << 63));
+                A.je(Slow);
+                A.cvtsi2sd(xmm0, Int);
+            };
+            Convert(xmm1, r10);
+            A.ucomisd(xmm0, xmm1);
+            A.jne(Slow);
+            A.test(r10, r10);
+            A.jz(Slow);
+            Float(xmm1, Left);
+            Convert(xmm1, rax);
+            A.ucomisd(xmm0, xmm1);
+            A.jne(Slow);
+            A.mov(Word(0), rdx);
+            A.cqo();
+            A.idiv(r10);
+            A.cvtsi2sd(xmm0, rdx);
+            A.test(rdx, rdx);
+            A.mov(rdx, Word(0));
+            A.jnz(Done);
+            A.movq(rax, xmm1);
+            A.and_(rax, LiteralWord(UINT64_C(1) << 63));
+            A.movq(xmm0, rax);
+            A.jmp(Done);
+            A.bind(Slow);
+            Read(rax, Left);
             Arg(0, rax);
-            Box(N.Inputs[1]);
+            Read(rax, Right);
             Arg(1, rax);
-            ImmArg(2, Key);
-            Call(Abi->NumericBinary, 3);
-            Result();
+            Call(Abi->Remainder, 2);
+            A.movq(xmm0, rax);
+            A.bind(Done);
+            FloatResult();
             return;
+        }
+        default: throw std::logic_error("invalid floating-point operation");
         }
         Float(Out, Left);
         if (Right.Kind == Bank::Stack || Right.Kind == Bank::Literal)
@@ -1030,7 +1253,36 @@ void Emitter::Emit(ValueId V) {
         BinaryFloat();
         Compare(Op(Key), true);
         break;
+    case K::ToIntegerBits: {
+        auto Done = A.new_label();
+        A.cvttsd2si(rax, FloatOperand(Input(0), xmm0));
+        A.cmp(rax, LiteralWord(UINT64_C(1) << 63));
+        A.jne(Done);
+        Read(rax, Input(0));
+        Arg(0, rax);
+        Call(Abi->IntegerBits, 1);
+        A.bind(Done);
+        A.mov(eax, eax);
+        break;
+    }
     case K::I64Bin:
+        if (Key >= unsigned(Op::BitAnd) && Key <= unsigned(Op::ShiftRight)) {
+            Left();
+            Read(r10, Input(1));
+            switch (Op(Key)) {
+            case Op::BitAnd: A.and_(eax, r10d); break;
+            case Op::BitOr: A.or_(eax, r10d); break;
+            case Op::BitXor: A.xor_(eax, r10d); break;
+            default:
+                A.xchg(rcx, r10);
+                if (Op(Key) == Op::ShiftLeft) A.shl(eax, cl);
+                else A.sar(eax, cl);
+                A.mov(rcx, r10);
+                break;
+            }
+            A.movsxd(rax, eax);
+            break;
+        }
         Left();
         Read(r10, Input(1));
         if (Op(Key) == Op::Add)
@@ -1052,28 +1304,89 @@ void Emitter::Emit(ValueId V) {
         FloatResult();
         return;
     case K::CounterStart:
-    case K::F64ToI64Checked:
-        Left();
+    case K::F64ToI64Checked: {
         if (N.Op == K::CounterStart) {
-            A.mov(r10, std::bit_cast<uint64_t>(9007199254740991.));
-            A.cmp(rax, r10);
+            Left();
+            auto Lower = F.Nodes[N.Inputs[1]].Key;
+            if (Lower) {
+                A.cmp(rax, LiteralWord(std::bit_cast<uint64_t>(double(Lower))));
+                A.jb(Miss());
+            }
+            A.cmp(rax, LiteralWord(std::bit_cast<uint64_t>(double(N.Key))));
             A.ja(Miss());
         }
-        A.movq(xmm0, rax);
-        A.cvttsd2si(rax, xmm0);
+        auto X = FloatOperand(Input(0), xmm0);
+        A.cvttsd2si(rax, X);
         A.test(rax, rax);
         A.js(Miss());
         A.cvtsi2sd(xmm1, rax);
-        A.ucomisd(xmm0, xmm1);
+        A.ucomisd(X, xmm1);
         A.jp(Miss());
         A.jne(Miss());
         break;
+    }
     case K::GuardBounds:
-        Left();
-        Read(r10, Input(1));
-        A.cmp(rax, r10);
+        A.cmp(GpOperand(Input(0), rax), GpOperand(Input(1), r10));
         A.jae(Miss());
         return;
+    case K::IsPrimitive: {
+        Left();
+        GuardRange(0, VmValue::RaisedTag, Miss());
+        auto Range = PrimitiveRange(F.Owner->Types[Key].Name);
+        if (Range.First) A.sub(rax, LiteralWord(Range.First));
+        A.cmp(rax, LiteralWord(Range.Limit - Range.First));
+        A.setb(al);
+        A.movzx(eax, al);
+        break;
+    }
+    case K::GuardBuffer: case K::GuardString: {
+        Left();
+        auto Expected = N.Op == K::GuardBuffer ? VmValue::NativeTag : VmValue::StringTag;
+        A.mov(r10, rax);
+        A.shr(r10, 48);
+        A.cmp(r10d, unsigned(Expected >> 48));
+        A.jne(Miss());
+        if (N.Op == K::GuardBuffer) {
+            ObjectPointer(N.Inputs[0]);
+            A.cmp(qword_ptr(r11, offsetof(VmNativeBox, Buffer)), 0);
+            A.je(Miss());
+        }
+        break;
+    }
+    case K::LoadStringByte:
+        ObjectPointer(N.Inputs[0]);
+        A.mov(r11, qword_ptr(r11, offsetof(VmString, Data)));
+        Read(r10, Input(1));
+        A.movzx(eax, byte_ptr(r11, r10));
+        break;
+    case K::StringLength:
+        ObjectPointer(N.Inputs[0]);
+        A.mov(rax, qword_ptr(r11, offsetof(VmString, Length)));
+        break;
+    case K::StoreBufferByte: case K::LoadBufferByte: case K::BufferLength: {
+        if (N.Op == K::StoreBufferByte) {
+            Left();
+            Arg(0, rax);
+            Call(Abi->CanStoreBufferByte, 1);
+            A.test(eax, eax);
+            A.jz(Miss());
+        }
+        ObjectPointer(N.Inputs[0]);
+        A.mov(r11, qword_ptr(r11, offsetof(VmNativeBox, Buffer)));
+        if (N.Op == K::BufferLength) {
+            A.mov(rax, qword_ptr(r11, offsetof(ByteBufferStorage, Size)));
+            break;
+        }
+        A.mov(r11, qword_ptr(r11, offsetof(ByteBufferStorage, Data)));
+        Read(r10, Input(1));
+        if (N.Op == K::LoadBufferByte) A.movzx(eax, byte_ptr(r11, r10));
+        else {
+            Read(rax, Input(2));
+            A.mov(byte_ptr(r11, r10), al);
+            return;
+        }
+        break;
+    }
     case K::TryConcat:
     case K::LookupStringSlot:
         ActivationArg();
@@ -1253,6 +1566,10 @@ void Emitter::Emit(ValueId V) {
         A.bind(Accepted);
         return;
     }
+    case K::LoadFieldBase:
+        ObjectPointer(N.Inputs[0]);
+        A.mov(rax, qword_ptr(r11, Layout::Fields));
+        break;
     case K::LoadSlot:
     case K::LoadDynField:
     case K::StoreSlot:
@@ -1262,15 +1579,16 @@ void Emitter::Emit(ValueId V) {
             Step(V);
             return;
         }
-        ObjectPointer(N.Inputs[0]);
-        A.mov(r10, qword_ptr(r11, Layout::Fields));
+        auto Base = r10;
         if (Dynamic) {
+            ObjectPointer(N.Inputs[0]);
+            A.mov(Base, qword_ptr(r11, Layout::Fields));
             ShapeCache(F.Nodes[N.Inputs[0]]);
             A.mov(r11d, dword_ptr(r11, offsetof(ShapeSite, Index)));
-        }
-        auto Cell = Dynamic ? qword_ptr(r10, r11, 3) : qword_ptr(r10, 8 * Key);
-        if (N.Inputs.size() > 1) {
-            Read(rax, Input(1));
+        } else Base = GpOperand(Input(1), r10);
+        auto Cell = Dynamic ? qword_ptr(Base, r11, 3) : qword_ptr(Base, 8 * Key);
+        if (N.Op == K::StoreSlot || N.Op == K::StoreDynField) {
+            Read(rax, Loc(N.Inputs.back()));
             A.mov(Cell, rax);
         } else {
             A.mov(rax, Cell);
@@ -1357,6 +1675,7 @@ void Emitter::Emit(ValueId V) {
     case K::CallDirect:
         Direct(V);
         return;
+    case K::CallForeign: ForeignCall(V); return;
     case K::RuntimeOp:
         if (I.Code == Op::JumpIfTrue || I.Code == Op::JumpIfFalse) {
             Left();
@@ -1421,29 +1740,72 @@ void Emitter::Emit(ValueId V) {
                 A.cmp(rax, r10);
                 A.sete(al);
             } else {
-                auto Num = A.new_label(), Done = A.new_label();
-                A.mov(r11, VmValue::NullTag);
-                A.cmp(rax, r11);
-                A.jb(Num);
-                A.mov(r11, VmValue::BoolTag);
-                A.xor_(rax, r11);
-                A.xor_(r10, r11);
-                A.cmp(rax, 1);
-                A.ja(Miss());
-                A.cmp(r10, 1);
-                A.ja(Miss());
+                auto Strings = A.new_label(), LeftString = A.new_label(), Mixed = A.new_label();
+                auto Same = A.new_label(), Done = A.new_label();
+                const bool StringL = F.Nodes[N.Inputs[0]].Fact.Tag == Bytecode::Kind::String;
+                const bool StringR = F.Nodes[N.Inputs[1]].Fact.Tag == Bytecode::Kind::String;
+                auto Tag = [&](Gp Bits, uint64_t Expected) {
+                    A.mov(r11, Bits);
+                    A.shr(r11, 48);
+                    A.cmp(r11d, unsigned(Expected >> 48));
+                };
+                if (!StringL && !StringR) {
+                    auto Num = A.new_label();
+                    A.cmp(rax, LiteralWord(VmValue::NullTag));
+                    A.jb(Num);
+                    Tag(rax, VmValue::BoolTag);
+                    A.jne(Strings);
+                    Tag(r10, VmValue::BoolTag);
+                    A.jne(Strings);
+                    A.cmp(rax, r10);
+                    A.sete(al);
+                    A.jmp(Done);
+                    A.bind(Num);
+                    A.cmp(r10, LiteralWord(VmValue::NullTag));
+                    A.jae(Strings);
+                    A.movq(xmm0, rax);
+                    A.movq(xmm1, r10);
+                    A.ucomisd(xmm0, xmm1);
+                    A.sete(al);
+                    A.setnp(r10b);
+                    A.and_(al, r10b);
+                    A.jmp(Done);
+                }
+                A.bind(Strings);
+                if (!StringL) {
+                    Tag(rax, VmValue::StringTag);
+                    A.je(LeftString);
+                    if (!StringR) {
+                        Tag(r10, VmValue::StringTag);
+                        A.jne(Miss());
+                    }
+                    A.cmp(rax, LiteralWord(VmValue::RaisedTag));
+                    A.jae(Miss());
+                    A.jmp(Mixed);
+                }
+                A.bind(LeftString);
                 A.cmp(rax, r10);
-                A.sete(al);
+                A.je(Same);
+                if (!StringR) {
+                    A.cmp(r10, LiteralWord(VmValue::RaisedTag));
+                    A.jae(Miss());
+                    Tag(r10, VmValue::StringTag);
+                    A.jne(Mixed);
+                }
+                Arg(0, rax);
+                Arg(1, r10);
+                A.and_(rax, LiteralWord(VmValue::Payload));
+                A.and_(r10, LiteralWord(VmValue::Payload));
+                A.mov(r11, qword_ptr(rax, offsetof(VmString, Length)));
+                A.cmp(r11, qword_ptr(r10, offsetof(VmString, Length)));
+                A.jne(Mixed);
+                Call(Abi->EqualStringBytes, 2);
                 A.jmp(Done);
-                A.bind(Num);
-                A.cmp(r10, r11);
-                A.jae(Miss());
-                A.movq(xmm0, rax);
-                A.movq(xmm1, r10);
-                A.ucomisd(xmm0, xmm1);
-                A.sete(al);
-                A.setnp(r10b);
-                A.and_(al, r10b);
+                A.bind(Same);
+                A.mov(eax, 1);
+                A.jmp(Done);
+                A.bind(Mixed);
+                A.xor_(eax, eax);
                 A.bind(Done);
             }
             A.movzx(eax, al);
@@ -1454,12 +1816,8 @@ void Emitter::Emit(ValueId V) {
                     auto It = Outputs.find({V, Slot});
                     if (It == Outputs.end()) continue;
                     Read(r10, Input(Index));
-                    if (Null) {
-                        A.mov(r11, VmValue::ScriptTag);
-                        A.cmp(r10, r11);
-                        A.mov(r11, VmValue::NullTag);
-                        A.cmovae(r10, r11);
-                    }
+                    A.cmp(r10, LiteralWord(VmValue::ScriptTag));
+                    A.cmovae(r10, LiteralWord(VmValue::NullTag));
                     A.mov(Word(OutputsBase + 8 * It->second), r10);
                 }
             } else {

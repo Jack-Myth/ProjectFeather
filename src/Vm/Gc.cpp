@@ -24,10 +24,18 @@ void Vm::UpdateCollectionThresholds(Collection Kind, std::size_t YoungLive) {
     NextMinorCollectionCount = std::min(Nursery, ScriptObjectLimit - OldScriptHeap.size());
     if (Kind == Collection::Major) {
         NextMajorCollectionCount = NextSweepSize(OldScriptHeap.size(), 2048);
-        NextWrapperSweep = NextSweepSize(StringHeap.size() + NativeHeap.size());
+        // A wrapper-triggered major traces every old object as well as the wrappers.
+        NextWrapperSweep = NextSweepSize(StringHeap.size() + NativeHeap.size(),
+                                         std::max(MinimumCollectionGrowth, OldScriptHeap.size() / 2));
         NextNativeRegistrySweep = NextSweepSize(NativeRegistry.size());
     }
-    CollectionPending = YoungScriptHeap.size() >= NextMinorCollectionCount || OldScriptHeap.size() >= NextMajorCollectionCount;
+    RefreshCollectionPending();
+}
+
+void Vm::RefreshCollectionPending() {
+    CollectionPending = GcSuppressionDepth ? GetScriptObjectCount() >= ScriptObjectLimit :
+        YoungScriptHeap.size() >= NextMinorCollectionCount || OldScriptHeap.size() >= NextMajorCollectionCount ||
+        StringHeap.size() + NativeHeap.size() >= NextWrapperSweep;
 }
 
 void Vm::Remember(ScriptObject* Object) noexcept {
@@ -48,11 +56,16 @@ void Vm::RegisterNativeObject(const std::shared_ptr<NativeObject>& Input) {
     NativeRegistry.push_back(Input);
 }
 
-void Vm::CollectGarbageIfSafe() {
-    if (ActiveRuns != 1 || ActiveNativeCalls != 0 || !ActiveExecution) return;
+bool Vm::CanCollectDuringRun() const {
+    if (ActiveRuns != 1 || ActiveNativeCalls != 0 || !ActiveExecution) return false;
 #if FEATHER_ENABLE_DEBUGGER
-    if (DebugCallbackSuppression != 0) return;
+    if (DebugCallbackSuppression != 0) return false;
 #endif
+    return true;
+}
+
+void Vm::CollectGarbageIfSafe() {
+    if (!CanCollectDuringRun()) return;
     const bool Major = OldScriptHeap.size() >= NextMajorCollectionCount || GetScriptObjectCount() >= ScriptObjectLimit ||
         StringHeap.size() + NativeHeap.size() >= NextWrapperSweep;
     (void)CollectGarbageImpl(Major ? Collection::Major : Collection::Minor);
@@ -129,24 +142,24 @@ std::size_t Vm::CollectGarbageImpl(Collection Kind) {
         MarkValue(Instance->Namespace);
     }
     for (const auto& [_, Entry] : HostRoots) MarkPublic(Entry);
-    if (ActiveExecution) {
+    for (auto* State = ActiveExecution; State; State = State->GcParent) {
 #if FEATHER_ENABLE_CODEGEN
-        for (auto R = ActiveExecution->NativeRoots; R; R = R->Parent)
+        for (auto R = State->NativeRoots; R; R = R->Parent)
             for (auto Bits : R->Bits) MarkValue(VmValue{Bits});
 #endif
-        const auto& Frames = ActiveExecution->Frames;
-        for (const auto& Entry : ActiveExecution->CallArguments) MarkValue(Entry);
+        const auto& Frames = State->Frames;
+        for (const auto& Entry : State->CallArguments) MarkValue(Entry);
         // A call consumes its caller's temporary suffix. Only the prefix below
         // the call window remains live until return, including across nested GC.
         for (std::size_t I = 0; I < Frames.size(); ++I) {
-            auto& Current = ActiveExecution->Frames[I];
+            auto& Current = State->Frames[I];
             const auto End = I + 1 < Frames.size() ? Frames[I + 1].ReturnBase() : Current.Extent();
             const auto& Initialized = Current.Runtime->Initialized;
             if (Initialized) {
                 // A clear bit may still contain an old pointer. Erase it before sweeping its target.
                 auto Mask = Initialized[Current.SitePc()];
                 for (auto Slot = Current.LocalsBase; Slot < End; ++Slot, Mask >>= 1) {
-                    auto& Value = ActiveExecution->Values[Slot];
+                    auto& Value = State->Values[Slot];
                     if (Mask & 1) {
                         MarkValue(Value);
                     } else {
@@ -155,11 +168,11 @@ std::size_t Vm::CollectGarbageImpl(Collection Kind) {
                 }
             } else {
                 for (auto Slot = Current.LocalsBase; Slot < End; ++Slot) {
-                    MarkValue(ActiveExecution->Values[Slot]);
+                    MarkValue(State->Values[Slot]);
                 }
             }
             if (I + 1 < Frames.size()) {
-                FrameStack::Clear(ActiveExecution->Values, End, Frames[I + 1].LocalsBase);
+                FrameStack::Clear(State->Values, End, Frames[I + 1].LocalsBase);
             }
             if (Current.Flags & Frame::HasSetterInput) {
                 MarkValue(Current.Cold->SetterInput);
@@ -178,8 +191,7 @@ std::size_t Vm::CollectGarbageImpl(Collection Kind) {
             }
         }
         // Values retains its high-water size. Future frames can reuse this tail after the sweep.
-        FrameStack::Clear(ActiveExecution->Values, Frames.empty() ? 0 : Frames.back().Extent(),
-                          ActiveExecution->Values.size());
+        FrameStack::Clear(State->Values, Frames.empty() ? 0 : Frames.back().Extent(), State->Values.size());
     }
     for (const auto& Entry : NativeRegistry) {
         auto Native = Entry.lock();
@@ -253,6 +265,7 @@ std::size_t Vm::Sweep(Collection Kind, std::size_t Promotions, std::span<ScriptO
             Object->Age = ScriptAge::Old;
             return false;
         });
+        ShortConcats.fill({});
         std::erase_if(ShortStrings, [](const auto& Entry) { return !Entry.second->Marked; });
         std::erase_if(StringHeap, [](auto& Entry) { return !std::exchange(Entry->Marked, false); });
         std::erase_if(NativeHeap, [](const auto& Entry) { return !Entry.second.Marked; });

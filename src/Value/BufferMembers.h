@@ -1,5 +1,5 @@
 #pragma once
-#include <string_view>
+#include <Feather/ByteBuffer.h>
 
 namespace Feather::BufferMembers {
 enum class Op { ToString, Get, Set, Fill, CopyFrom, Slice };
@@ -18,6 +18,8 @@ inline constexpr Method Methods[] = {
     {Op::CopyFrom, "CopyFrom", "void", 1, 4, {"ByteBuffer", "number", "number", "number"}},
     {Op::Slice, "Slice", "ByteBuffer", 1, 2, {"number", "number"}},
 };
+const ByteBufferStorage* Storage(NativeObject* Object);
+Value Invoke(ByteBufferView& Owner, const Method& Member, std::span<const Value> Args);
 inline const Method* Find(std::string_view Name) {
     for (const auto& M : Methods)
         if (Name == M.Name) return &M;

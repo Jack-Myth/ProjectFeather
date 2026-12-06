@@ -6,10 +6,10 @@ Feather::Value Create(const Feather::NativeModuleContext& Context) {
     return {};
 }
 }
-extern "C" FEATHER_NATIVE_EXPORT const Feather::NativeModuleDescriptor* FeatherNativeModuleV3() {
+extern "C" FEATHER_NATIVE_EXPORT const Feather::NativeModuleDescriptor* FeatherNativeModule() {
     static const Feather::NativeModuleDescriptor Descriptor{
         Feather::NetworkModuleGuid, "network", &Create};
     return &Descriptor;
 }
 
-extern "C" FEATHER_NATIVE_EXPORT void FeatherExportTypesV3(Feather::NativeRegistry& Registry) { Feather::ExportNetwork(Registry); }
+extern "C" FEATHER_NATIVE_EXPORT void FeatherExportTypes(Feather::NativeRegistry& Registry) { Feather::ExportNetwork(Registry); }

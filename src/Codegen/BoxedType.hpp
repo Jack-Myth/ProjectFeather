@@ -7,6 +7,22 @@ namespace Feather::Codegen {
 struct BoxedTypeRange {
     uint64_t First, Limit;
 };
+// Zero denotes the unapplied Array contract. A nonzero mask is an exact,
+// immutable element descriptor for these four distinct primitive types.
+inline std::optional<uint8_t> ArrayContractMask(const Module& Owner, const TypeExpression& Type) {
+    const auto Applied = Type.Kind == TypeKind::Apply;
+    if (Applied && Type.Children.size() != 2) return {};
+    const auto& Base = Applied ? Owner.Types[Type.Children[0]] : Type;
+    if ((Base.Kind != TypeKind::DeclRef && Base.Kind != TypeKind::Primitive) || Base.Name != "Array" ||
+        std::ranges::find(Owner.Classes, Base.Name, &ClassLayout::Name) != Owner.Classes.end() ||
+        std::ranges::find(Owner.Enums, Base.Name, &EnumLayout::Name) != Owner.Enums.end()) return {};
+    if (!Applied) return 0;
+    const auto& Element = Owner.Types[Type.Children[1]];
+    if (Element.Kind != TypeKind::Primitive || (Element.Name != "number" && Element.Name != "byte" &&
+        Element.Name != "bool" && Element.Name != "string")) return {};
+    return PrimitiveTypeMask(Element.Name);
+}
+
 inline BoxedTypeRange PrimitiveRange(std::string_view Name) {
     switch (PrimitiveTypeMask(Name)) {
     case UINT8_MAX: return {0, VmValue::RaisedTag};

@@ -1,4 +1,6 @@
+#include "../ForeignAbi.hpp"
 #include "IrInternal.h"
+#include "BoxedType.hpp"
 #include "../Bytecode/Instruction.h"
 #include <algorithm>
 #include <bit>
@@ -125,6 +127,12 @@ struct Builder {
                     {C.Type == Constant::Kind::String ? Kind::String : Kind::Dynamic});
     }
     ValueId Numeric(Op Operation, ValueId L, ValueId R) {
+        if (Operation >= Op::BitAnd && Operation <= Op::ShiftRight) {
+            auto Left = Emit(K::ToIntegerBits, Repr::I64, {L});
+            auto Right = Emit(K::ToIntegerBits, Repr::I64, {R});
+            auto Result = Emit(K::I64Bin, Repr::I64, {Left, Right}, unsigned(Operation));
+            return Emit(K::I64ToF64, Repr::F64, {Result}, 0, {Kind::Number});
+        }
         bool Cmp = IsNumericCompare(Operation);
         return Emit(Cmp ? K::F64Cmp : K::F64Bin, Cmp ? Repr::Bool : Repr::F64, {L, R}, static_cast<unsigned>(Operation),
                     {Cmp ? Kind::Bool : Kind::Number});
@@ -193,6 +201,13 @@ struct Builder {
             return;
         }
         switch (O) {
+        case Op::IsType: {
+            const auto& Type = IR.Owner->Types[Inst.Bx];
+            if (Type.Kind == TypeKind::Primitive && Type.Name != "void" && PrimitiveRange(Type.Name).Limit)
+                Write(A, Box(Emit(K::IsPrimitive, Repr::Bool, {Read(A)}, Inst.Bx, {Kind::Bool})));
+            else Write(A, Generic({Read(A)}));
+            break;
+        }
         case Op::Move: {
             auto V = Read(B);
             if (At(*Facts, B).Tag == Kind::Dynamic || At(*Facts, B).Tag == Kind::Uninit)
@@ -243,14 +258,17 @@ struct Builder {
             }
             if (Fast) Self = Emit(K::GuardShape, Repr::Boxed, {Self}, Site->Identity);
             auto Key = Fixed ? IR.Owner->FieldSlot(C) : Names.at(IR.Owner->Constants[C].Text);
+            std::vector<ValueId> Access{Self};
+            if (Fixed) Access.push_back(Emit(K::LoadFieldBase, Repr::Ptr, {Self}));
             if (Load) {
-                Write(A, Emit(Fixed ? K::LoadSlot : K::LoadDynField, Repr::Boxed, {Self}, Key, Out, Fast));
+                Write(A, Emit(Fixed ? K::LoadSlot : K::LoadDynField, Repr::Boxed, std::move(Access), Key, Out, Fast));
             } else {
                 auto V = Read(A);
                 bool PreBarrier = Fixed && !(Inst.Flags & Instruction::Proven);
                 if (PreBarrier || Fast) Emit(K::CheckStore, Repr::Void, {Self, V}, Key, {}, Fast);
                 if (PreBarrier) Emit(K::WriteBarrier, Repr::Void, {Self, V});
-                auto Store = Emit(Fixed ? K::StoreSlot : K::StoreDynField, Repr::Boxed, {Self, V}, Key, {}, Fast);
+                Access.push_back(V);
+                auto Store = Emit(Fixed ? K::StoreSlot : K::StoreDynField, Repr::Boxed, std::move(Access), Key, {}, Fast);
                 if ((Fixed || Fast) && !PreBarrier) Emit(K::WriteBarrier, Repr::Void, {Self, V});
                 if (!Fixed && !(Inst.Flags & Instruction::Discard)) Write(A, Store);
             }
@@ -268,6 +286,54 @@ struct Builder {
             Emit(K::WriteBarrier, Repr::Void, {Self, Value});
             auto Append = Emit(K::ArrayAppend, Repr::Void, {Self, Index, Value});
             IR.Nodes[Append].Elements = LayoutOf(At(*Facts, A));
+            break;
+        }
+        case Op::IsBuiltinBuffer:
+            // The host implementation uses its ordinary member lookup on a cold exit.
+            Emit(K::GuardBuffer, Repr::Boxed, {Read(B)});
+            Write(A, Box(Emit(K::Constant, Repr::Bool, {}, 1, {Kind::Bool})));
+            break;
+        case Op::CheckStringReceiver:
+            Emit(K::GuardString, Repr::Boxed, {Read(A)});
+            break;
+        case Op::CallForeign: {
+            std::vector<ValueId> Args;
+            for (unsigned J = 0; J < C; ++J) Args.push_back(Read(A + 1 + J));
+            auto Result = Emit(K::CallForeign, Repr::Boxed, std::move(Args), B);
+            Write(A, Result);
+            if (Inst.Flags) {
+                const auto Types = Foreign::ParseSignature(IR.Owner->Constants[B].Text);
+                for (unsigned J = 0; J < C; ++J)
+                    if (Types.Params[J].ByRef)
+                        Write(A + 1 + J, Emit(K::Projection, Repr::Boxed, {Result}, A + 1 + J));
+            }
+            break;
+        }
+        case Op::CallBufferMethod: case Op::CallStringMethod: {
+            std::vector<ValueId> Args;
+            for (unsigned J = 0; J <= Inst.Flags; ++J) Args.push_back(Read(B + J));
+            Write(A, Generic(std::move(Args)));
+            break;
+        }
+        case Op::StringByteAt: case Op::ByteBufferGet: case Op::ByteBufferSet:
+        case Op::StringLength: case Op::ByteBufferLength: {
+            bool String = O == Op::StringLength || O == Op::StringByteAt;
+            auto Self = Emit(String ? K::GuardString : K::GuardBuffer, Repr::Boxed, {Read(B)});
+            auto Len = Emit(String ? K::StringLength : K::BufferLength, Repr::I64, {Self});
+            if (O == Op::StringLength || O == Op::ByteBufferLength) {
+                Write(A, Box(Emit(K::I64ToF64, Repr::F64, {Len}, 0, {Kind::Number})));
+                break;
+            }
+            auto Index = Emit(K::F64ToI64Checked, Repr::I64, {Num(C)});
+            Emit(K::GuardBounds, Repr::Void, {Index, Len});
+            if (O != Op::ByteBufferSet)
+                Write(A, Box(Emit(String ? K::LoadStringByte : K::LoadBufferByte, Repr::I64, {Self, Index}, 0, {Kind::Byte})));
+            else {
+                auto Byte = Emit(K::F64ToI64Checked, Repr::I64, {Num(A)});
+                auto Limit = Emit(K::Constant, Repr::I64, {}, 256);
+                Emit(K::GuardBounds, Repr::Void, {Byte, Limit});
+                Emit(K::StoreBufferByte, Repr::Void, {Self, Index, Byte});
+            }
             break;
         }
         case Op::ArrayLength: {
@@ -381,7 +447,13 @@ struct Builder {
                     Args.push_back(Read(C + R));
             if (D.Control == Flow::Branch) {
                 ValueId Test;
-                if ((O == Op::BranchLess || O == Op::BranchLessConst) &&
+                if ((O == Op::JumpIfFalse || O == Op::JumpIfTrue) && IR.Nodes[Args.front()].Fact.Tag == Kind::Bool) {
+                    Test = Emit(K::Unbox, Repr::Bool, {Args.front()}, 0, {Kind::Bool});
+                } else if ((O == Op::BranchEqual || O == Op::BranchNotEqual) &&
+                           IR.Nodes[Args[0]].Fact.Tag == Kind::Number && IR.Nodes[Args[1]].Fact.Tag == Kind::Number) {
+                    auto L = Number(Args[0], {Kind::Number});
+                    Test = Numeric(O == Op::BranchEqual ? Op::Equal : Op::NotEqual, L, Number(Args[1], {Kind::Number}));
+                } else if ((O == Op::BranchLess || O == Op::BranchLessConst) &&
                     ((Site && Site->Tag == IrSite::Kind::Number) || (At(*Facts, A).Tag == Kind::Number &&
                     (O == Op::BranchLessConst || At(*Facts, B).Tag == Kind::Number)))) {
                     auto L = Num(A);
@@ -414,11 +486,6 @@ struct Builder {
         IR.Blocks.emplace_back(); // Entry prologue also handles a backedge to bytecode PC zero.
         Blocks.resize(Verified.Blocks.size(), NoId);
         Landings.resize(F.Handlers.size(), NoId);
-        std::vector<bool> LoopHead(Blocks.size());
-        for (unsigned B = 0; B < Blocks.size(); ++B)
-            if (Verified.Blocks[B].Entry)
-                for (auto Next : Verified.Blocks[B].Successors)
-                    if (Next <= B) LoopHead[Next] = true;
         for (unsigned B = 0; B < Blocks.size(); ++B)
             if (Verified.Blocks[B].Entry) {
                 Blocks[B] = static_cast<BlockId>(IR.Blocks.size());
@@ -437,8 +504,7 @@ struct Builder {
         if (ResumeBlocks) {
             for (unsigned B = 1; B < Blocks.size(); ++B) {
                 auto& V = Verified.Blocks[B];
-                if (!V.Entry || (!LoopHead[B] && !std::ranges::any_of(F.Handlers,
-                    [&](auto& H) { return H.CatchPc == V.Begin; }))) continue;
+                if (!V.Entry || !Verified.NativeEntries[V.Begin]) continue;
                 Pc = V.Begin;
                 auto Test = Emit(K::EntryAt, Repr::Bool, {}, Pc, {Kind::Bool});
                 auto Next = static_cast<BlockId>(IR.Blocks.size());
@@ -478,7 +544,7 @@ struct Builder {
                 Handler = V.Handler;
                 auto It = Profile.find({IR.Function, Pc});
                 Site = It == Profile.end() ? nullptr : &It->second;
-                if (Pc == V.Begin && LoopHead[B]) Emit(K::SafepointPoll, Repr::Void);
+                if (Pc == V.Begin && Verified.NativeEntries[Pc] == VerifiedFunction::LoopEntry) Emit(K::SafepointPoll, Repr::Void);
                 Lower();
             }
             Handler.reset();
@@ -489,8 +555,9 @@ struct Builder {
                     auto Resume = Verified.Blocks[Next].Begin;
                     End.Edges.push_back({Blocks.at(Next), Regs, Save(Phase::AfterCommit, Resume, States.back())});
                 }
-                if (End.Input != NoId && IR.Nodes[End.Input].Op == K::F64Cmp &&
-                    F.Code[V.End - 1].Flags & Instruction::Invert)
+                const auto& Last = F.Code[V.End - 1];
+                if (End.Kind == Exit::CondBranch && IR.Nodes[End.Input].Op != K::RuntimeOp &&
+                    (Last.Code == Op::JumpIfFalse || (Last.Flags & Instruction::Invert)))
                     std::swap(End.Edges[0], End.Edges[1]);
             }
         }

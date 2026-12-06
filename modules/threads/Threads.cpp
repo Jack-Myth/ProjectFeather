@@ -349,11 +349,11 @@ constexpr NativeModuleDescriptor Descriptor{ThreadsGuid, "threads", CreateThread
 } // namespace
 } // namespace Feather
 
-extern "C" FEATHER_NATIVE_EXPORT const Feather::NativeModuleDescriptor* FeatherNativeModuleV3() {
+extern "C" FEATHER_NATIVE_EXPORT const Feather::NativeModuleDescriptor* FeatherNativeModule() {
     return &Feather::Descriptor;
 }
 
-extern "C" FEATHER_NATIVE_EXPORT void FeatherExportTypesV3(Feather::NativeRegistry& Registry) {
+extern "C" FEATHER_NATIVE_EXPORT void FeatherExportTypes(Feather::NativeRegistry& Registry) {
     using namespace Feather;
     using T = NativeValueType;
     auto Add = [&](const char* Name, Operation Op, NativeSignature Signature) {

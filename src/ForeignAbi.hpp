@@ -33,4 +33,71 @@ inline FunctionType CallbackAbi(std::string_view Name) {
 inline std::string CallbackScript(std::string_view Name) {
     return MapTypeNames(CallbackAbi(Name).Text(), [](const std::string& P) { return std::string(Lookup(P)->Script); });
 }
+
+struct Parameter {
+    Kind Base;
+    bool ByRef = false;
+    std::string CallbackType;
+};
+inline bool Floating(Kind K) { return K == Kind::F32 || K == Kind::F64; }
+inline bool Unsigned(Kind K) { return K == Kind::U8 || K == Kind::U16 || K == Kind::U32; }
+inline unsigned Width(Kind K) {
+    switch (K) {
+    case Kind::I8: case Kind::U8: return 8;
+    case Kind::I16: case Kind::U16: return 16;
+    case Kind::I32: case Kind::U32: case Kind::F32: return 32;
+    default: return 64;
+    }
+}
+inline std::pair<int64_t, int64_t> IntegerBounds(Kind K) {
+    if (K == Kind::Word) return {-9007199254740991LL, 9007199254740991LL};
+    auto Limit = int64_t{1} << (Width(K) - !Unsigned(K));
+    return {Unsigned(K) ? 0 : -Limit, Limit - 1};
+}
+struct Signature {
+    std::string Library, Symbol;
+    Kind Result;
+    std::vector<Parameter> Params;
+    bool Direct(bool LocalCells) const {
+        if (Params.size() > 8) return false;
+        for (const auto& P : Params)
+            if (P.Base == Kind::Utf16 || !P.CallbackType.empty() ||
+                (P.ByRef && !LocalCells)) return false;
+        return true;
+    }
+};
+inline Signature ParseSignature(std::string_view Text) {
+    auto Part = [&]() {
+        auto End = Text.find('\0');
+        if (End == Text.npos) throw std::invalid_argument("incomplete FFI signature");
+        auto Name = Text.substr(0, End);
+        Text.remove_prefix(End + 1);
+        return std::string(Name);
+    };
+    Signature S;
+    S.Library = Part();
+    S.Symbol = Part();
+    if (S.Library.empty() || S.Symbol.empty()) throw std::invalid_argument("empty FFI library or symbol name");
+    auto End = Text.find('\0');
+    auto* Result = Lookup(Text.substr(0, End));
+    if (!Result || Result->Script == "string") throw std::invalid_argument("unsupported FFI return type");
+    S.Result = Result->Base;
+    while (End != Text.npos) {
+        Text.remove_prefix(End + 1);
+        End = Text.find('\0');
+        auto Name = Text.substr(0, End);
+        if (IsCallback(Name)) {
+            CallbackAbi(Name);
+            S.Params.push_back({Kind::Ptr, false, std::string(Name)});
+        } else {
+            bool Ref = Name.starts_with("byref ");
+            if (Ref) Name.remove_prefix(6);
+            auto* T = Lookup(Name);
+            if (!T || T->Base == Kind::Void || (Ref && T->Script == "string"))
+                throw std::invalid_argument("invalid foreign ABI type");
+            S.Params.push_back({T->Base, Ref});
+        }
+    }
+    return S;
+}
 }

@@ -20,7 +20,9 @@ struct VerifiedBlock {
 };
 struct CallWindow { unsigned Pc, Base, End; };
 struct VerifiedFunction {
+    enum EntryKind : uint8_t { None, FrameEntry, HandlerEntry, LoopEntry };
     std::vector<VerifiedBlock> Blocks;
+    std::vector<EntryKind> NativeEntries; // Indexed by bytecode PC.
     std::vector<CallWindow> Calls;
     std::set<unsigned> AddressTaken;
     bool HasTypedInstructions = false;

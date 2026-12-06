@@ -30,6 +30,17 @@ test('generic-bytecode', FeatherVmCli, args : [GenericBytecode])
 test('generic-source', FeatherCli, args : ['run', meson.current_source_dir() / 'fixtures/generics.fe'])
 M3Tests = executable('m3-tests', 'M3.cpp', dependencies : FeatherDependency)
 test('gc', M3Tests)
+VmGcTests = executable('vm-gc-tests', 'VmGc.cpp', dependencies : FeatherDependency)
+VmGcSource = files('fixtures/vm-gc.fe')
+test('vm-gc-interpreter', VmGcTests, args : VmGcSource)
+if JitEnabled
+  test('vm-gc-jit', VmGcTests, args : VmGcSource + ['eager'])
+endif
+if AotEnabled
+  VmGcNative = custom_target('vm-gc-fnc', input : VmGcSource, output : 'vm-gc.fnc',
+    command : [FeatherCompilerCli, '--aot', '@INPUT@', '-o', '@OUTPUT@'], build_by_default : true)
+  test('vm-gc-aot', VmGcTests, args : [VmGcNative])
+endif
 EmbedTests = executable('embed-tests', 'Embed.cpp', dependencies : [FeatherDependency, ThreadDependency])
 test('embed', EmbedTests)
 M4Tests = executable('m4-tests', 'M4.cpp', dependencies : FeatherDependency)
@@ -400,6 +411,17 @@ if FfiEnabled
     include_directories : include_directories('../include'), name_prefix : '', install : false)
   FfiConfig = configuration_data()
   FfiConfig.set('FFI_FIXTURE', './' + import('fs').name(FfiFixture.full_path()))
+  FfiGcSource = configure_file(input : 'fixtures/ffi-gc.fe', output : 'ffi-gc.fe', configuration : FfiConfig)
+  FfiGc = executable('ffi-gc-tests', 'FfiGc.cpp', dependencies : FeatherDependency)
+  test('ffi-gc-interpreter', FfiGc, args : [FfiGcSource], workdir : meson.current_build_dir(), depends : FfiFixture)
+  if JitEnabled
+    test('ffi-gc-jit', FfiGc, args : [FfiGcSource, 'eager'], workdir : meson.current_build_dir(), depends : FfiFixture)
+  endif
+  if AotEnabled
+    FfiGcNative = custom_target('ffi-gc-fnc', input : FfiGcSource, output : 'ffi-gc.fnc',
+      command : [FeatherCompilerCli, '--aot', '@INPUT@', '-o', '@OUTPUT@'], build_by_default : true)
+    test('ffi-gc-aot', FfiGc, args : [FfiGcNative], workdir : meson.current_build_dir(), depends : FfiFixture)
+  endif
   FfiSource = configure_file(input : 'fixtures/ffi.fe', output : 'ffi.fe', configuration : FfiConfig)
   FfiBytecode = custom_target('ffi-bytecode', depends : NativeDeclarationFiles, input : FfiSource, output : 'ffi.fbc', build_by_default : true,
     command : [FeatherCompilerCli, '@INPUT@', '-o', '@OUTPUT@'])
@@ -415,6 +437,6 @@ if FfiEnabled
     test('aot-ffi', FeatherVmCli, args : [FfiNative], workdir : meson.current_build_dir(),
       depends : [FfiFixture, TextNativeModule, StdioNativeModule])
   endif
-  test('ffi-bytecode', FeatherVmCli, args : [FfiBytecode],
+  test('ffi-bytecode', FeatherVmCli, args : ['--jit=off', FfiBytecode],
     workdir : meson.current_build_dir(), depends : [FfiFixture, TextNativeModule, StdioNativeModule])
 endif

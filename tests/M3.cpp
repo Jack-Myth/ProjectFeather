@@ -221,6 +221,37 @@ void ShortStringReuse() {
           "concatenation above the reuse limit");
 }
 
+void SubstringStorageAndWrapperPressure() {
+    auto Source = Compile("def slice(s: string, n: number) { return s.Substring(n); } def idle() {}");
+    Vm Machine(Source.Program);
+    auto Long = Value::String(std::string(64, 'a') + "abc");
+    auto Short = Value::String("abc");
+    auto Root = Machine.AddToRoot(Value::FromScript(Machine.CreateArray()));
+    for (unsigned I = 0; I < 4096; ++I)
+        Root.Get().AsScriptObject()->AppendArray(Value::FromScript(Machine.CreateScriptObject()));
+    Machine.SetGlobal("short", Short);
+    Machine.CollectGarbage();
+    auto Slice = Source.Functions.at("slice");
+    auto Full = Machine.Run(Slice, {Long, Value::Number(0)});
+    Check(&Full.AsString() == &Long.AsString(), "full slice copied string storage");
+    auto Tail = Machine.Run(Slice, {Long, Value::Number(64)});
+    Check(&Tail.AsString() == &Machine.GetGlobal("short").AsString(), "short slice missed intern table");
+
+    auto Before = Machine.GetGcStatistics().MajorCollectionCount;
+    std::vector<std::weak_ptr<const std::string>> Samples;
+    for (unsigned Batch = 0; Batch < 24; ++Batch) {
+        for (unsigned I = 0; I < 1024; ++I) {
+            auto Box = Machine.ImportValue(Value::String(std::string(50, 'x')));
+            if (I == 0) Samples.emplace_back(Box.StringBox()->Text);
+        }
+        Machine.Run(Source.Functions.at("idle"));
+        if (Batch >= 8) Check(Samples[Batch - 8].expired(), "temporary wrapper survived sustained pressure");
+    }
+    const auto Majors = Machine.GetGcStatistics().MajorCollectionCount - Before;
+    Check(Majors >= 2 && Majors < 20, "wrapper sweeps did not scale with old generation");
+    Check(Root.Get().AsScriptObject()->GetArrayLength() == 4096, "wrapper sweep lost the old graph");
+}
+
 void GlobalRoots() {
     auto ModuleValue = std::make_shared<Module>();
     ModuleValue->DeclareBinding("saved", BindingKind::Var);
@@ -509,7 +540,7 @@ int main() {
 #if FEATHER_ENABLE_JIT
         CollectionAfterWindowReuse(JitMode::Eager); SparseRegisterRoots(JitMode::Eager);
 #endif
-        FatalAllocationPath(); NativeRegistryChurn(); BoxedValues(); ShortStringReuse();
+        FatalAllocationPath(); NativeRegistryChurn(); BoxedValues(); ShortStringReuse(); SubstringStorageAndWrapperPressure();
         std::cout << "M3 tests passed\n";
         return 0;
     } catch (const std::exception& Failure) {

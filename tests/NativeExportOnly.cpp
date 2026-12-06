@@ -9,11 +9,11 @@ Value Create(const NativeModuleContext&) {
 }
 }
 
-extern "C" FEATHER_NATIVE_EXPORT void FeatherExportTypesV3(Feather::NativeRegistry& Registry) {
+extern "C" FEATHER_NATIVE_EXPORT void FeatherExportTypes(Feather::NativeRegistry& Registry) {
     RegisterGenericFixture(Registry);
 }
 
-extern "C" FEATHER_NATIVE_EXPORT const Feather::NativeModuleDescriptor* FeatherNativeModuleV3() {
+extern "C" FEATHER_NATIVE_EXPORT const Feather::NativeModuleDescriptor* FeatherNativeModule() {
     static const NativeModuleDescriptor Descriptor{Guid, "exportonly", &Create};
     return &Descriptor;
 }

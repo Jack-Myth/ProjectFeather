@@ -5,6 +5,13 @@ declare def Update(byref first: uint32, byref second: uint32): int32 from "@FFI_
 declare def CurrentProcess(): pointer from "@FFI_FIXTURE@" as GetCurrentProcess;
 declare def ExitCode(process: pointer, byref code: uint32): int32 from "@FFI_FIXTURE@" as GetExitCodeProcess;
 declare def Strings(a: utf8z, b: utf16z): int32 from "@FFI_FIXTURE@";
+declare def ScalarWidths(a: int8, b: uint8, c: int16, d: uint16, e: int32, f: uint32, g: intptr): float64 from "@FFI_FIXTURE@";
+declare def Utf8Size(value: utf8z): int32 from "@FFI_FIXTURE@";
+declare def WordResult(valid: int32): intptr from "@FFI_FIXTURE@";
+declare def WordCell(byref cell: intptr, valid: int32): void from "@FFI_FIXTURE@";
+declare def KeepAddress(byref cell: pointer): void from "@FFI_FIXTURE@";
+declare def MixProc(float64, int16, float32, uint8, int32): float64;
+declare def InvokeMixed(cb: MixProc): int32 from "@FFI_FIXTURE@";
 declare def Unused(): void from "never-loaded.dll";
 
 declare def Enumerate(callback: LocaleProc, flags: uint32, data: intptr, reserved: pointer): int32 from "@FFI_FIXTURE@";
@@ -27,6 +34,8 @@ declare def SumNine(a: int32,b: int32,c: int32,d: int32,e: int32,f: int32,g: int
 declare def Fill(a: pointer, b: pointer): void from "@FFI_FIXTURE@";
 declare def StoreAddress(destination: pointer, address: pointer): void from "@FFI_FIXTURE@";
 declare def Missing(): void from "@FFI_FIXTURE@";
+declare def AddBytes(data: pointer, length: uint32, delta: uint8): void from "@FFI_FIXTURE@";
+declare def ReadAfterCallback(data: pointer, cb: IntProc): int32 from "@FFI_FIXTURE@";
 
 import text;
 var count = 0;
@@ -35,6 +44,8 @@ def StopHere(locale: pointer, flags: number, data: number): number {
     return 0;
 }
 def Negative(n: number): number { return 0 - n; }
+def SumMixed(a: number, b: number, c: number, d: number, e: number): number { return a + b + c + d + e; }
+def CallbackThrows(n: number): number { throw Error("callback failure"); }
 def OutsideRange(n: number): number { return 4294967296; }
 def Change(byref a: number, byref b: number): number { a = a + 1; return b; }
 def CheckMemory() {
@@ -129,7 +140,10 @@ def CheckMemory() {
     if (stdio.IO.ByteBufferView.SamePtr(cb, Negative as SameIntProc) != true) { throw Error("badCallbackAddress"); }
     if (stdio.IO.ByteBufferView.SamePtr(cb, Negative as FloatProc)) { throw Error("badAbiIdentity"); }
     if (InvokeFloat(Negative) != -2.5) { throw Error("badFloatCallback"); }
+    if (InvokeMixed(SumMixed) != 1) { throw Error("mixed callback ABI"); }
     if (InvokeReference(Change) != 11) { throw Error("badReferenceCallback"); }
+    if (InvokeCallback(CallbackThrows, 0) != 0) { throw Error("callback exception escaped"); }
+    if ((CallbackThrows as IntProc).LastError.message != "callback failure") { throw Error("callback exception lost"); }
     SaveCallback(Negative);
     if (RunSaved() != -7) { throw Error("expiredCallback"); }
     if (InvokeCallback(Negative, 0) != -4) { throw Error("signedResult"); }
@@ -143,7 +157,86 @@ def RepeatNative(n: number): number { return InvokeNested(RepeatNative, n); }
 def ForwardUpdate(byref a: number, byref b: number) {
     return Update(byref a, byref b);
 }
+var callbackState: Array<number> = [];
+var callbackOwner: pointer = null;
+def AllocateInCallback(n: number): number {
+    var live = [n, n + 1];
+    callbackOwner = stdio.IO.ByteBufferView(text.EncodeZ("x雪ab", text.UTF16LE)).Ptr(2);
+    for (var i = 0; i < 8192; i += 1) {
+        var scratch = [i, n];
+        if (scratch[1] != n) { throw Error("callback argument changed"); }
+    }
+    callbackState = live;
+    return live[0] + live[1];
+}
+
+def CheckHotInterop() {
+    var bytes = ByteBuffer(10);
+    var slice = stdio.IO.ByteBufferView(bytes).Ptr(2);
+    var state = 5;
+    for (var i = 0; i < 511; i += 1) {
+        if (ForwardUpdate(byref state, byref state) != 8 + 3 * i || state != 8 + 3 * i) {
+            throw Error("hot byref alias/writeback");
+        }
+        AddBytes(slice, 6, 3);
+    }
+    for (var i = 0; i < 10; i += 1) {
+        var expected = 0;
+        if (i >= 2 && i < 8) { expected = 253; }
+        if (bytes.Get(i) != byte(expected)) { throw Error("offset mutation crossed boundary"); }
+    }
+    // Only the temporary pointer owns this buffer while C re-enters the VM.
+    if (ReadAfterCallback(stdio.IO.ByteBufferView(text.Encode("xab", text.UTF8)).Ptr(1),
+                          AllocateInCallback) != 390) { throw Error("callback owner or frame lost"); }
+    // Nested native calls defer collection until the outer VM reaches a safepoint.
+    if (callbackState[0] != 97 || callbackState[1] != 98 || length(callbackOwner) != 3) {
+        throw Error("callback state lost after deferred collection");
+    }
+}
+
+def Width(index: number, x: number): number {
+    var v: Array<number> = [0,0,0,0,0,0,0];
+    v[index] = x;
+    return ScalarWidths(v[0], v[1], v[2], v[3], v[4], v[5], v[6]);
+}
+def CheckContracts() {
+    var lows: Array<number> = [-128, 0, -32768, 0, -2147483648, 0, -9007199254740991];
+    var highs: Array<number> = [127, 255, 32767, 65535, 2147483647, 4294967295, 9007199254740991];
+    for (var i = 0; i < 7; i += 1) {
+        if (Width(i, lows[i]) != lows[i] || Width(i, highs[i]) != highs[i]) { throw Error("integer boundary"); }
+        var invalid: Array<number> = [lows[i] - 1, highs[i] + 1, 0.5, 0 / 0, 1 / 0, -1 / 0];
+        for (var j = 0; j < 6; j += 1) {
+            var rejected = false;
+            try { Width(i, invalid[j]); } catch (err) { rejected = true; }
+            if (!rejected) { throw Error("unchecked integer"); }
+        }
+    }
+    var bad = "abc" + text.Decode(ByteBuffer(1), text.UTF8) + "def";
+    for (var i = 0; i < 16; i += 1) {
+        if (Utf8Size("雪") != 3) { throw Error("UTF8 byte length"); }
+        var rejected = false;
+        try { Utf8Size(bad); } catch (err) { rejected = true; }
+        if (!rejected) { throw Error("embedded NUL accepted"); }
+        var n = 5;
+        var m = 12;
+        if (Update(byref n, byref m) != -1 || n != 8 || m != 12) { throw Error("distinct references"); }
+        if (Update(byref n, byref n) != 11 || n != 11) { throw Error("same local"); }
+        if (ForwardUpdate(byref n, byref m) != -1 || n != 14 || m != 12) { throw Error("distinct forwarded references"); }
+        rejected = false;
+        try { WordResult(0); } catch (err) { rejected = true; }
+        if (!rejected || WordResult(1) != 7) { throw Error("intptr return range"); }
+        WordCell(byref n, 1);
+        rejected = false;
+        try { WordCell(byref n, 0); } catch (err) { rejected = true; }
+        if (!rejected || n != 123) { throw Error("intptr writeback range"); }
+        var p: pointer = stdio.IO.ByteBufferView(text.EncodeZ("abc", text.UTF16LE)).Ptr();
+        KeepAddress(byref p);
+        if (length(p) != 3) { throw Error("pointer writeback owner"); }
+    }
+}
 def main() {
+    CheckContracts();
+    CheckHotInterop();
     var n = 7;
     if (ForwardUpdate(byref n, byref n) != 10) { throw Error("wrongAlias"); }
     if (n != 10) { throw Error("wrongWriteback"); }

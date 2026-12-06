@@ -5,8 +5,8 @@ namespace Feather {
 // Frame registers may relocate. Always resolve the index at the time of access.
 class LocalReference final : public NativeObject {
 public:
-    LocalReference(std::weak_ptr<bool> Lifetime, std::vector<Value>& Values, std::size_t Slot)
-        : Lifetime(std::move(Lifetime)), Host(&Values), Slot(Slot) {}
+    LocalReference(std::weak_ptr<bool> Lifetime, std::span<Value> Values, std::size_t Slot)
+        : Lifetime(std::move(Lifetime)), Host(Values.data()), Slot(Slot) {}
     LocalReference(std::weak_ptr<bool> Lifetime, Vm& Owner, std::vector<VmValue>& Values, std::size_t Slot,
                    const TypeDescriptor* Contract = nullptr)
         : Lifetime(std::move(Lifetime)), Owner(&Owner), Registers(&Values), Slot(Slot), Contract(Contract) {}
@@ -21,21 +21,21 @@ public:
         if (auto* Ref = Resolve(V)) return Ref->Get();
         return V;
     }
-    Value Get() const { return Host ? (*Host)[Slot] : Vm::ExportValue((*Registers)[Slot]); }
+    Value Get() const { return Host ? Host[Slot] : Vm::ExportValue((*Registers)[Slot]); }
     void Set(const Value& V) {
         if (Contract && !Owner->Accepts(*Contract, V)) throw std::invalid_argument("expected " + Contract->Text());
-        if (Host) (*Host)[Slot] = V;
+        if (Host) Host[Slot] = V;
         else (*Registers)[Slot] = Owner->ImportValue(V);
     }
     VmValue Load(Vm& Machine) const {
         CheckOwner(Machine);
-        return Host ? Machine.ImportValue((*Host)[Slot]) : (*Registers)[Slot];
+        return Host ? Machine.ImportValue(Host[Slot]) : (*Registers)[Slot];
     }
     VmValue Store(Vm& Machine, VmValue V) {
         CheckOwner(Machine);
         if (Contract && !Machine.Accepts(*Contract, Vm::ExportValue(V)))
             return Machine.ImportValue(Value::Error("expected " + Contract->Text()));
-        if (Host) (*Host)[Slot] = Vm::ExportValue(V);
+        if (Host) Host[Slot] = Vm::ExportValue(V);
         else (*Registers)[Slot] = V;
         return V;
     }
@@ -54,7 +54,7 @@ private:
     }
     std::weak_ptr<bool> Lifetime;
     Vm* Owner = nullptr;
-    std::vector<Value>* Host = nullptr;
+    Value* Host = nullptr;
     std::vector<VmValue>* Registers = nullptr;
     std::size_t Slot;
     const TypeDescriptor* Contract = nullptr;

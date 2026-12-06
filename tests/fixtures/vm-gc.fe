@@ -1,0 +1,67 @@
+import vm;
+var snapshot: dynamic = null;
+def Install(observer: dynamic) { snapshot = observer; }
+
+def Churn() {
+    for (var i = 0; i < 1300; i += 1) { var garbage = [i]; }
+}
+def Nested() {
+    var live = [37];
+    var result = vm.GC.RunSuppressed(@[live]{
+        vm.GC.RunSuppressed(Churn);
+        vm.Invoke(snapshot, []);
+        return [live[0] + 5];
+    });
+    vm.Invoke(snapshot, []);
+    return (result as Array)[0];
+}
+def Fail() {
+    vm.GC.RunSuppressed(@{
+        vm.GC.RunSuppressed(Churn);
+        vm.Invoke(snapshot, []);
+        throw Error("scope fault");
+    });
+}
+def Explicit() {
+    var parent = [23];
+    var returned = vm.GC.RunSuppressed(@{
+        var kept = [19];
+        Churn();
+        vm.Invoke(snapshot, []);
+        vm.GC.Collect();
+        vm.Invoke(snapshot, []);
+        return kept;
+    });
+    return parent[0] + (returned as Array)[0];
+}
+def Emergency() {
+    var parent = [42];
+    vm.GC.RunSuppressed(@{ Churn(); vm.Invoke(snapshot, []); });
+    return parent[0];
+}
+def CollectNow() {
+    var live = [42];
+    for (var i = 0; i < 16; i += 1) { var garbage = [i]; }
+    var gc = vm.GC;
+    gc.Collect();
+    return live[0];
+}
+def Wrappers() {
+    vm.GC.RunSuppressed(@{
+        var s = "x";
+        for (var i = 0; i < 1300; i += 1) { s = s + "x"; }
+        vm.Invoke(snapshot, []);
+    });
+}
+class Counter {
+    var n: number = 25;
+    def Read(): number { return this.n; }
+}
+def Callables() {
+    var bound = vm.Bind(Counter.Read.Invoke, Counter(), null);
+    return (vm.GC.RunSuppressed(bound) as number) + (vm.GC.RunSuppressed(snapshot) as number);
+}
+def BadCallable() { vm.GC.RunSuppressed(123); }
+def BadCount() { vm.Invoke(vm.GC.Collect, [1]); }
+def MissingCallback() { vm.Invoke(vm.GC.RunSuppressed, []); }
+def ReadOnly(gc) { gc.Collect = 0; }

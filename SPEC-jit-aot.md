@@ -19,11 +19,15 @@ The x64 allocator solves live-in and live-out sets on the whole CFG. State slots
 
 Code allocation uses separate writable and executable mappings. Each VM has a 64 MiB executable-code budget and a limit of 65,536 bytecode instructions per compiled function.
 
-## Runtime ABI version 16
+## Runtime ABI version 19
 
 Array offsets address the owning storage header. Exact boolean elements use one byte and have no GC edges. A native append checks the element contract and capacity before committing the cell and length without a safepoint. Boxed script edges link an old owner into the VM remembered list inline. A capacity miss executes the original append once in the VM. An unproven module-dependent contract uses the runtime descriptor check before the commit. Primitive checks and verified stores stay inline.
 
+`StringByteAt` guards the integer index and its unsigned byte bound before loading from immutable string storage. A failed guard resumes the original access. Compiled string equality checks identity and byte length inline. The allocation-free `EqualStringBytes` ABI leaf compares the contents of two distinct strings whose lengths have already matched.
+
 TryConcat returns an interned hit without allocation. LookupStringSlot returns an existing dictionary cell or null. Both backends deopt on misses. A lookup may serve multiple accesses to the same SSA owner and key within a block. The verifier rejects reuse across calls, collection points and resizing operations. A successful native store records the generational write barrier.
+
+Native bitwise operations consume the low 32 bits of truncated operands. Out-of-range and nonfinite conversions call an ABI leaf. Exact integer remainder preserves signed zero. Both backends check buffer receivers, indices and byte values before accessing fixed storage. A store with retained pointer fields resumes in the VM to invalidate overlapping owners.
 
 The ABI supplies numeric leaf operations, object and remembered-list offsets, frame publication and GC safepoints. A warmed instance allocation can use its bound class layout when no collection is pending. A cold site enters the VM at the original allocation PC to establish the binding.
 
@@ -47,7 +51,7 @@ feather debug --listen localhost:4567 --wait-debugger main.fnc
 
 ### Native module
 
-A `.fnc` exports `FeatherAotQueryModule`. The FNC1 header specifies format version 10, the platform, runtime ABI 16 and its exact table size. Each function record contains its constant index, instruction count and SSA entry. The loader verifies these against the embedded image before publishing any bindings. Each VM retains the mapped module and supplies its own constants and inline caches.
+A `.fnc` exports `FeatherAotQueryModule`. The FNC1 header specifies format version 13, the platform, runtime ABI 19 and its exact table size. Each function record contains its constant index, instruction count and SSA entry. The loader verifies these against the embedded image before publishing any bindings. Each VM retains the mapped module and supplies its own constants and inline caches.
 
 The compiler freezes the module, calls `BuildIr` with its verified function, then calls `OptimizeIr`. LLVM lowers block arguments to phis, scalars to native values, and shape and bounds checks to cold branches. Native entry at a loop or handler imports the published window through an explicit SSA predecessor. The verifier checks the graph before object emission. LLVM verifies the resulting module and runs O3 with ordinary binary64 semantics. Dynamic field accesses use shape-validated offsets and field-name TBAA. Virtual calls can use the bound receiver cache to enter one of several local native targets. Cache misses and external implementations use VM method resolution. The LLVM target and linker remain confined to the compiler. Freestanding Windows images include the x64 guard-page probe required for large spill frames.
 

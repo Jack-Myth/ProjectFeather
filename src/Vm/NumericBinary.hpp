@@ -4,6 +4,7 @@
 namespace Feather {
 // ECMAScript-style ToUint32: truncate, then reduce modulo 2^32.
 inline uint32_t IntegerBits(double Value) {
+    if (Value >= -0x1p63 && Value < 0x1p63) return static_cast<uint32_t>(static_cast<int64_t>(Value));
     if (!std::isfinite(Value)) return 0;
     double Reduced = std::fmod(std::trunc(Value), 4294967296.0);
     return static_cast<uint32_t>(Reduced < 0 ? Reduced + 4294967296.0 : Reduced);

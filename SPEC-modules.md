@@ -78,6 +78,14 @@ def Forward(fn) {
 
 `vm.RawSet(object, key, value)` 直接写入普通脚本对象的成员或数组的已有元素，返回写入值或 Error。类字段遵循声明类型。Native 对象通过各自的 `SetMember` 接口写入。
 
+### 垃圾回收
+
+`vm.GC` 是只读静态类。`vm.GC.RunSuppressed(fn)` 以零个实参调用 `fn`，返回其结果，并传播其抛出的 Error。可传入命名函数、`@{ ... }`、显式捕获的 `@[name]{ ... }`、绑定方法或 Native 可调用对象。实参数量错误或 `fn` 不可调用会产生 Error。
+
+抑制范围可以嵌套。范围内推迟由年轻代、老年代或字符串与 Native 包装对象数量触发的常规回收。达到脚本对象硬上限时，VM 仍会在安全点执行紧急完整回收。如果存活对象已占满上限，分配仍可能失败。最外层调用正常返回或因 Error 退出时，若仍达到常规阈值，VM 会在安全点立即回收。外部 Native 调用尚未返回时，待处理的回收延至安全点。
+
+`vm.GC.Collect(): void` 显式执行一次完整回收，在抑制范围内也生效。它不接受实参。从外部 C 回调或其他阻止回收的 Native 调用中重入脚本时，调用会产生 Error。
+
 ## delegate
 
 `delegate.Create(fn, self, context = null)` 返回可调用对象。每次调用先传入绑定的 `self`，随后传入非空的 `context`（若有），最后按顺序追加调用时提供的实参，并返回 `fn` 的结果。
@@ -126,7 +134,7 @@ Native 根对象建议实现 `GetObjectType() == ObjectType::Host`、只读 `Get
 
 ### 动态库入口
 
-文件名只解决定位，还需要统一的入口。每个库导出固定符号 `FeatherNativeModuleV3`，其开发期接口见 `include/Feather/NativeModule.h`：
+文件名只解决定位，还需要统一的入口。每个库导出固定符号 `FeatherNativeModule`，其开发期接口见 `include/Feather/NativeModule.h`：
 
 ```cpp
 struct NativeModuleContext {
@@ -140,7 +148,7 @@ struct NativeModuleDescriptor {
     const char* Name;               // 例如 "stdio"
     Value (*Create)(const NativeModuleContext&);
 };
-extern "C" const NativeModuleDescriptor* FeatherNativeModuleV3();
+extern "C" const NativeModuleDescriptor* FeatherNativeModule();
 ```
 
 宿主打开文件后先查找该符号，核对非零 GUID、声明名与请求的裸名相同，再注册导出并执行可选的初始化；同一宿主已装入的另一个模块若使用相同 GUID，也会被拒绝。GUID 是模块作者维护的稳定身份，同一模块的各个 `NativeObjectType` 都使用它，类型身份由 GUID 与类型名共同组成；模块改名或文件换路径不应顺便更换 GUID。`stdio` 从上下文取得输入/输出流；缺失服务时返回明确错误。描述符通过校验后，宿主在调用 `Create` 前保留库句柄，因为创建过程可能已向 VM 注册类型或回调。只有成功返回的 Host 对象才会进入名称缓存。额外的宿主服务以后扩展上下文版本，模块不得自行假定所有宿主都允许文件 IO。
@@ -156,7 +164,7 @@ Windows 构建与发行包把 SDL3 动态库放在 `modules/`，供同目录的 
 模块在导出入口一次性注册原生类、成员和可调用的 C++ 实现。类的身份由模块 GUID 和类名确定。下面的 Counter 是可默认构造的普通 C++ 类型。
 
 ```cpp
-extern "C" FEATHER_NATIVE_EXPORT void FeatherExportTypesV3(Feather::NativeRegistry& Registry) {
+extern "C" FEATHER_NATIVE_EXPORT void FeatherExportTypes(Feather::NativeRegistry& Registry) {
     auto Counters = Registry.Class<Counter>("Counter");
     Counters.Method<&Counter::Reset>("Reset");
     Registry.Function("CreateCounter", {Counters.Key.Id, {}}, [Key = Counters.Key](NativeCallFrame& Frame) {
@@ -457,7 +465,7 @@ OnReceive 启用期间，Receive/ReceiveFrom 返回 Error，避免竞争读取�
 
 每次网络 idle 服务最多派发一个事件，在 socket 间轮转。VM 每次 idle 最多调用 256 次服务并遵守单调截止时间。Sleep(0) 只有一个服务调用机会，不保证调用所有模块，也不保证数据已经到达。无事件时 VM 真实等待最多 5 ms 后重新检查，不忙轮询；回调耗时计入 sleep，已运行的回调不能被时间预算抢占。嵌套 sleep 只等待、不递归派发。回调中的长计算或阻塞 Native 调用仍可能造成超时。
 
-回调保存在 socket 的 GC 可见成员中，派发时还临时固定回调和事件。模块只弱引用已订阅 socket；脚本或宿主必须保留 socket 的引用，丢弃最后引用将关闭它。回调注册不使 socket 永久存活。Feather 无词法闭包，可用全局函数或显式创建的 delegate 保存状态。
+回调保存在 socket 的 GC 可见成员中，派发时还临时固定回调和事件。模块只弱引用已订阅 socket；脚本或宿主必须保留 socket 的引用，丢弃最后引用将关闭它。回调注册不使 socket 永久存活。回调可使用全局函数，也可用 `@[state]{ ... }` 按值显式捕获局部状态，或用 delegate 绑定接收者和上下文。
 
 ### 生命周期、权限和边界
 

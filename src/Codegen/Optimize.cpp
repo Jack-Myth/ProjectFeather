@@ -1,5 +1,6 @@
 #include "IrInternal.h"
 #include "../Bytecode/Instruction.h"
+#include "../Vm/NumericBinary.hpp"
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -31,8 +32,10 @@ struct Renames {
                     V = Get(V);
         }
         for (auto& S : IR.States) {
-            for (auto& Slot : S.Slots)
+            for (auto& Slot : S.Slots) {
                 Slot.Value = Get(Slot.Value);
+                Slot.Present = Get(Slot.Present);
+            }
             for (auto& V : S.Arguments)
                 V = Get(V);
         }
@@ -167,8 +170,10 @@ void InlineAt(FunctionIR& IR, BlockId B, unsigned Offset, FunctionIR Child, Valu
             if (N.Committed != NoId) N.Committed += StateBase;
         }
     for (auto& S : Child.States) {
-        for (auto& Slot : S.Slots)
+        for (auto& Slot : S.Slots) {
             if (!Slot.Home) Slot.Value = Map[Slot.Value];
+            if (Slot.Present != NoId) Slot.Present = Map[Slot.Present];
+        }
         S.Caller = Parent;
         S.Arguments = Actual;
         IR.States.push_back(std::move(S));
@@ -289,8 +294,8 @@ struct Scope {
 };
 
 bool Guard(K O) {
-    return O == K::GuardNumber || O == K::GuardType || O == K::GuardBounds || O == K::GuardShape ||
-           O == K::GuardNonNull || O == K::CheckValue;
+    return O == K::GuardBuffer || O == K::GuardString || O == K::GuardNumber || O == K::GuardType || O == K::GuardBounds || O == K::GuardShape ||
+           O == K::GuardNonNull || O == K::CheckValue || O == K::F64ToI64Checked || O == K::CounterStart;
 }
 void NumberValues(FunctionIR& IR, bool Guards) {
     Scope S(IR);
@@ -319,7 +324,8 @@ void NumberValues(FunctionIR& IR, bool Guards) {
                 }
             }
             bool IsStore = Store(N.Op);
-            bool Memory = N.Op == K::LookupStringSlot || Field(N.Op) || N.Op == K::LoadArrayData || N.Op == K::LoadArrayLen;
+            bool Memory = N.Op == K::LookupStringSlot || Field(N.Op) || N.Op == K::LoadFieldBase ||
+                          N.Op == K::LoadArrayData || N.Op == K::LoadArrayLen;
             if (Guards != Guard(N.Op)) continue;
             if (Guards && !N.Inputs.empty()) {
                 auto Input = N.Inputs.front();
@@ -340,7 +346,7 @@ void NumberValues(FunctionIR& IR, bool Guards) {
             if (N.Effects & MayCall) continue;
             if (N.Op == K::StoreArrayElem || N.Op == K::GuardCallable) continue;
             auto Inputs = N.Inputs;
-            if (Field(N.Op) || N.Op == K::LookupStringSlot || Guards)
+            if (Field(N.Op) || N.Op == K::LoadFieldBase || N.Op == K::LookupStringSlot || Guards)
                 for (auto& A : Inputs)
                     A = Identity(IR, A);
             if (IsStore) Inputs.pop_back();
@@ -470,12 +476,15 @@ void Canonicalize(FunctionIR& IR) {
     SimplifyPhis(IR);
     // States use the representation as a materialization recipe. Box is pure;
     // a scalar need not occupy a root slot until the frame is published.
-    for (auto& S : IR.States)
+    auto Scalar = [&](ValueId V) {
+        const auto& N = IR.Nodes[V];
+        return N.Op == K::Box ? N.Inputs.front() : V;
+    };
+    for (auto& S : IR.States) {
         for (auto& Slot : S.Slots)
-            if (!Slot.Home) {
-                auto& N = IR.Nodes[Slot.Value];
-                if (N.Op == K::Box) Slot.Value = N.Inputs[0];
-            }
+            if (!Slot.Home) Slot.Value = Scalar(Slot.Value);
+        for (auto& V : S.Arguments) V = Scalar(V);
+    }
 }
 ValueId AddNode(FunctionIR& IR, BlockId B, IrNode N, bool AtEntry = false) {
     auto Id = static_cast<ValueId>(IR.Nodes.size());
@@ -492,11 +501,26 @@ std::optional<double> FloatLiteral(const FunctionIR& IR, ValueId V) {
     if (N.Op == K::Constant && N.Type == Repr::F64) return std::bit_cast<double>(N.Key);
     return {};
 }
+constexpr int64_t MaxExact = INT64_C(1) << 53;
+struct IntegerRange { int64_t Min, Max; };
+using IntegerRanges = std::map<ValueId, IntegerRange>;
+
+ValueId GuardInteger(FunctionIR& IR, BlockId Pre, const Edge& E, ValueId Input, IntegerRange Range) {
+    auto State = IR.States.at(E.State);
+    State.Stage = Phase::BeforeOp;
+    auto Lower = AddNode(IR, Pre, {K::Constant, Repr::I64, State.Function, State.Pc, {}, uint64_t(Range.Min)});
+    IrNode Check{K::CounterStart, Repr::I64, State.Function, State.Pc, {Input, Lower}, uint64_t(Range.Max)};
+    Check.State = static_cast<StateId>(IR.States.size());
+    Check.Effects = MayDeopt;
+    IR.States.push_back(std::move(State));
+    return AddNode(IR, Pre, std::move(Check));
+}
+
 // A bottom-tested recurrence with an exact nonnegative entry and a finite
 // constant upper bound cannot overflow or encounter -0. The terminating
 // increment must itself fit in the binary64 exact-integer range.
-std::set<ValueId> LowerCounters(FunctionIR& IR, IrOptimizationStats& Stats) {
-    std::set<ValueId> Exact;
+IntegerRanges LowerCounters(FunctionIR& IR, IrOptimizationStats& Stats) {
+    IntegerRanges Exact;
     Scope S(IR);
     for (BlockId H = 0; H < IR.Blocks.size(); ++H) {
         auto& Header = IR.Blocks[H];
@@ -516,7 +540,10 @@ std::set<ValueId> LowerCounters(FunctionIR& IR, IrOptimizationStats& Stats) {
         if (!Limit || !std::isfinite(*Limit) || *Limit > 9007199254740991.0) continue;
         auto NextId = Test.Inputs[0];
         auto Next = IR.Nodes[NextId];
-        if (Next.Op != K::F64Bin || Next.Key != unsigned(Op::Add) || FloatLiteral(IR, Next.Inputs[1]) != 1.0) continue;
+        if (Next.Op != K::F64Bin || Next.Key != unsigned(Op::Add)) continue;
+        auto Step = FloatLiteral(IR, Next.Inputs[1]);
+        if (!Step || !(*Step >= 1 && *Step < MaxExact) || std::floor(*Step) != *Step ||
+            std::ceil(*Limit) > MaxExact - int64_t(*Step)) continue;
         auto Input = IR.Nodes[Next.Inputs[0]];
         if (Input.Op != K::Unbox) continue;
         auto P = std::ranges::find(Header.Params, Input.Inputs[0]);
@@ -525,15 +552,19 @@ std::set<ValueId> LowerCounters(FunctionIR& IR, IrOptimizationStats& Stats) {
         auto Back = IR.Nodes[End.Edges[1].Args[Col]];
         if (Back.Op != K::Box || Back.Inputs[0] != NextId) continue;
         bool Valid = true;
+        int64_t MinStart = MaxExact, MaxStart = 0;
         for (auto Pre : Outside) {
             auto E = std::ranges::find(IR.Blocks[Pre].End.Edges,H,&Edge::To);
             const auto& Initial = IR.Nodes[E->Args[Col]];
             if (Initial.Op == K::EntrySlot && E->State != NoId) continue;
             auto Start = Initial.Op == K::Box ? FloatLiteral(IR,Initial.Inputs[0]) : std::nullopt;
             if (!Start || !std::isfinite(*Start) || std::signbit(*Start) || std::floor(*Start) != *Start ||
-                *Start > 9007199254740991.0) { Valid = false; break; }
+                *Start > MaxExact - int64_t(*Step)) { Valid = false; break; }
+            MinStart = std::min(MinStart, int64_t(*Start));
+            MaxStart = std::max(MaxStart, int64_t(*Start));
         }
-        if (!Valid) continue;
+        if (!Valid || MinStart == MaxExact) continue;
+        IntegerRange Range{MinStart, std::max(MaxStart, int64_t(std::max(0., std::ceil(*Limit))))};
         auto Phi = *P;
         auto Src = IR.Nodes[Phi];
         for (auto Pre : Outside) {
@@ -541,19 +572,13 @@ std::set<ValueId> LowerCounters(FunctionIR& IR, IrOptimizationStats& Stats) {
             auto V = E->Args[Col];
             const auto Initial = IR.Nodes[V];
             if (Initial.Op == K::EntrySlot) {
-                auto S = IR.States[E->State];
-                S.Stage = Phase::BeforeOp;
-                IrNode Check{K::CounterStart,Repr::I64,S.Function,S.Pc,{V}};
-                Check.State = static_cast<StateId>(IR.States.size());
-                Check.Effects = MayDeopt;
-                IR.States.push_back(std::move(S));
-                E->Args[Col] = AddNode(IR,Pre,std::move(Check));
+                E->Args[Col] = GuardInteger(IR, Pre, *E, V, Range);
             } else {
                 auto Start = FloatLiteral(IR,Initial.Inputs[0]).value();
                 E->Args[Col] = AddNode(IR,Pre,{K::Constant,Repr::I64,Src.Function,Src.Pc,{},uint64_t(Start)});
             }
         }
-        auto One = AddNode(IR,H,{K::Constant,Repr::I64,Src.Function,Src.Pc,{},1},true);
+        auto Stride = AddNode(IR,H,{K::Constant,Repr::I64,Src.Function,Src.Pc,{},uint64_t(*Step)},true);
         // Keep the original ValueId for boxed uses and all frame snapshots.
         *P = static_cast<ValueId>(IR.Nodes.size());
         auto Integer = *P;
@@ -566,54 +591,315 @@ std::set<ValueId> LowerCounters(FunctionIR& IR, IrOptimizationStats& Stats) {
         Header.Code.insert(Header.Code.begin() + 1, Phi);
         auto& Code = IR.Blocks[S.Loc[NextId].Block].Code;
         auto Increment = static_cast<ValueId>(IR.Nodes.size());
-        IR.Nodes.push_back({K::I64Bin, Repr::I64, Next.Function, Next.Pc, {Integer, One}, unsigned(Op::Add)});
+        IR.Nodes.push_back({K::I64Bin, Repr::I64, Next.Function, Next.Pc, {Integer, Stride}, unsigned(Op::Add)});
         Code.insert(std::ranges::find(Code, NextId), Increment);
         IR.Nodes[NextId] = {K::I64ToF64, Repr::F64, Next.Function, Next.Pc, {Increment}, 0, {Bytecode::Kind::Number}};
         End.Edges[1].Args[Col] = Increment;
         ++Stats.IntegerCounters;
-        Exact.insert(Integer);
+        Exact[Integer] = Range;
+        Exact[Increment] = {Range.Min + int64_t(*Step), Range.Max + int64_t(*Step)};
     }
     return Exact;
 }
 
-// Preserve numeric representation across joins with a proven number on every
-// incoming edge. Box once at the join for any remaining boxed consumers.
+// Infer numeric representation through cycles of block arguments. A single
+// incoming non-number invalidates every dependent join. The original ID stays
+// a Box for real boxed consumers and becomes a scalar recipe in frame states.
 void FloatPhis(FunctionIR& IR) {
-    for (BlockId B=0; B<IR.Blocks.size(); ++B) {
-        auto& Block = IR.Blocks[B];
-        for (unsigned J=0; J<Block.Params.size(); ++J) {
-            auto Phi = Block.Params[J];
-            const auto Source = IR.Nodes[Phi];
-            if (Source.Type != Repr::Boxed || Source.Fact.Tag != Bytecode::Kind::Number) continue;
-            std::vector<std::pair<BlockId,Edge*>> Incoming;
-            bool Numbers = true;
-            for (auto Pred : Block.Pred)
-                for (auto& E : IR.Blocks[Pred].End.Edges)
-                    if (E.To == B) {
-                        Numbers &= IR.Nodes[E.Args[J]].Fact.Tag == Bytecode::Kind::Number;
-                        Incoming.emplace_back(Pred,&E);
-                    }
-            if (!Numbers || Incoming.empty()) continue;
-            auto Number = static_cast<ValueId>(IR.Nodes.size());
-            IR.Nodes.push_back({K::Phi,Repr::F64,Source.Function,Source.Pc,{},Source.Key,Source.Fact});
-            Block.Params[J] = Number;
-            // Repeated branch edges may name the same predecessor.
-            std::set<Edge*> Seen;
-            for (auto [Pred,E] : Incoming) {
-                if (!Seen.insert(E).second) continue;
-                auto V = E->Args[J];
-                if (V == Phi) E->Args[J] = Number;
-                else if (IR.Nodes[V].Op == K::Box) E->Args[J] = IR.Nodes[V].Inputs.front();
-                else E->Args[J] = AddNode(IR,Pred,{K::Unbox,Repr::F64,Source.Function,Source.Pc,{V},0,Source.Fact});
+    using IncomingEdge = std::pair<BlockId, Edge*>;
+    std::vector<std::vector<IncomingEdge>> Incoming(IR.Blocks.size());
+    std::vector<Values> Users(IR.Nodes.size());
+    std::vector<bool> Numeric(IR.Nodes.size());
+    Values Unknown;
+    for (auto& B : IR.Blocks)
+        for (auto P : B.Params) Numeric[P] = IR.Nodes[P].Type == Repr::Boxed;
+    for (BlockId B = 0; B < IR.Blocks.size(); ++B)
+        for (auto& E : IR.Blocks[B].End.Edges) {
+            Incoming[E.To].emplace_back(B, &E);
+            for (size_t J = 0; J < E.Args.size(); ++J) {
+                auto P = IR.Blocks[E.To].Params[J], V = E.Args[J];
+                if (!Numeric[P] || IR.Nodes[V].Fact.Tag == Bytecode::Kind::Number) continue;
+                if (IR.Nodes[V].Op == K::Phi && IR.Nodes[V].Type == Repr::Boxed)
+                    Users[V].push_back(P);
+                else Unknown.push_back(P);
             }
-            IR.Nodes[Phi] = {K::Box,Repr::Boxed,Source.Function,Source.Pc,{Number},unsigned(Repr::F64),Source.Fact};
-            IR.Nodes[Phi].CanonicalNaN = true;
-            Block.Code.insert(Block.Code.begin(),Phi);
+        }
+    while (!Unknown.empty()) {
+        auto P = Unknown.back();
+        Unknown.pop_back();
+        if (!Numeric[P]) continue;
+        Numeric[P] = false;
+        Unknown.insert(Unknown.end(), Users[P].begin(), Users[P].end());
+    }
+    const Bytecode::Fact Number{Bytecode::Kind::Number};
+    const auto OriginalCount = IR.Nodes.size();
+    Values Scalar(OriginalCount, NoId);
+    for (auto& B : IR.Blocks)
+        for (auto& P : B.Params) {
+            if (!Numeric[P]) continue;
+            auto N = IR.Nodes[P];
+            auto V = static_cast<ValueId>(IR.Nodes.size());
+            IR.Nodes.push_back({K::Phi, Repr::F64, N.Function, N.Pc, {}, N.Key, Number});
+            IR.Nodes[P] = {K::Box, Repr::Boxed, N.Function, N.Pc, {V}, unsigned(Repr::F64), Number};
+            IR.Nodes[P].CanonicalNaN = true;
+            B.Code.insert(B.Code.begin(), P);
+            Scalar[P] = V;
+            P = V;
+        }
+    for (BlockId B = 0; B < IR.Blocks.size(); ++B)
+        for (auto [Pred, E] : Incoming[B])
+            for (size_t J = 0; J < E->Args.size(); ++J) {
+                auto P = IR.Blocks[B].Params[J];
+                if (P < OriginalCount) continue; // An unchanged parameter has its original edge representation.
+                auto& V = E->Args[J];
+                if (Scalar[V] != NoId) V = Scalar[V];
+                else if (IR.Nodes[V].Op == K::Box) V = IR.Nodes[V].Inputs.front();
+                else {
+                    auto N = IR.Nodes[P];
+                    V = AddNode(IR, Pred, {K::Unbox, Repr::F64, N.Function, N.Pc, {V}, 0, Number});
+                }
+            }
+}
+
+// An uninitialized VM temporary is null on the entry edge and numeric on a
+// later edge. Keep the payload and its presence separate until publication.
+void LowerRecoveryPhis(FunctionIR& IR) {
+    std::vector<bool> Executed(IR.Nodes.size());
+    std::vector<std::vector<std::pair<BlockId, Edge*>>> Incoming(IR.Blocks.size());
+    for (auto& N : IR.Nodes)
+        for (auto V : N.Inputs) Executed[V] = true;
+    for (BlockId B = 0; B < IR.Blocks.size(); ++B) {
+        auto& T = IR.Blocks[B].End;
+        if (T.Input != NoId) Executed[T.Input] = true;
+        for (auto& E : T.Edges) {
+            Incoming[E.To].emplace_back(B, &E);
+            for (auto V : E.Args) Executed[V] = true;
+        }
+    }
+    std::vector<ValueId> Presence(IR.Nodes.size(), NoId);
+    for (auto& S : IR.States)
+        for (auto V : S.Arguments) Executed[V] = true;
+    for (BlockId B = 0; B < IR.Blocks.size(); ++B) {
+        auto& Params = IR.Blocks[B].Params;
+        std::map<std::vector<bool>, ValueId> Masks;
+        auto Count = Params.size();
+        for (unsigned J = 0; J < Count; ++J) {
+            auto Phi = Params[J];
+            auto N = IR.Nodes[Phi];
+            if (Executed[Phi] || N.Type != Repr::Boxed) continue;
+            std::vector<bool> Mask;
+            for (auto [Pred, E] : Incoming[B]) {
+                auto& Arg = IR.Nodes[E->Args[J]];
+                bool Number = Arg.Op == K::Box && IR.Nodes[Arg.Inputs[0]].Type == Repr::F64;
+                if (!Number && Arg.Op != K::Null && Arg.Op != K::Absent) break;
+                Mask.push_back(Number);
+            }
+            if (Mask.size() != Incoming[B].size() || std::ranges::find(Mask, true) == Mask.end()) continue;
+            bool Optional = std::ranges::find(Mask, false) != Mask.end();
+            bool NewMask = Optional && !Masks.contains(Mask);
+            if (NewMask) {
+                Masks[Mask] = static_cast<ValueId>(IR.Nodes.size());
+                Params.push_back(Masks[Mask]);
+                IR.Nodes.push_back({K::Phi, Repr::Bool, N.Function, N.Pc, {}, 0, {Bytecode::Kind::Bool}});
+            }
+            IR.Nodes[Phi].Type = Repr::F64;
+            IR.Nodes[Phi].Fact = {Bytecode::Kind::Number};
+            if (Optional) Presence[Phi] = Masks.at(Mask);
+            for (unsigned I = 0; I < Mask.size(); ++I) {
+                auto [Pred, E] = Incoming[B][I];
+                E->Args[J] = Mask[I] ? IR.Nodes[E->Args[J]].Inputs[0] :
+                    AddNode(IR, Pred, {K::Constant, Repr::F64, N.Function, N.Pc, {}, 0, {Bytecode::Kind::Number}});
+                if (NewMask)
+                    E->Args.push_back(AddNode(IR, Pred, {K::Constant, Repr::Bool, N.Function, N.Pc, {},
+                                                          uint64_t(Mask[I]), {Bytecode::Kind::Bool}}));
+            }
+        }
+    }
+    for (auto& S : IR.States)
+        for (auto& Slot : S.Slots)
+            if (!Slot.Home) Slot.Present = Presence[Slot.Value];
+}
+
+// A top-tested loop can admit a runtime seed, limit and positive invariant
+// stride. Restrict each to half the exact range on entry: even the last sum
+// is exact. Entry misses reconstruct the untouched loop header.
+void LowerAffineLoops(FunctionIR& IR, IntegerRanges& Exact, IrOptimizationStats& Stats) {
+    constexpr int64_t Half = MaxExact / 2 - 1;
+    Scope S(IR);
+    for (BlockId H = 0; H < IR.Blocks.size(); ++H) {
+        auto& Header = IR.Blocks[H];
+        if (Header.End.Kind != Exit::CondBranch || Header.Pred.size() != 2) continue;
+        auto TestId = Header.End.Input;
+        const auto Test = IR.Nodes[TestId];
+        if (Test.Op != K::F64Cmp || S.Loc[TestId].Block != H ||
+            (Test.Key != unsigned(Op::Less) && Test.Key != unsigned(Op::LessEqual))) continue;
+        auto Pre = Header.Pred[0], Latch = Header.Pred[1];
+        if (S.Dom.Dominates(H, Pre)) std::swap(Pre, Latch);
+        if (S.Dom.Dominates(H, Pre) || !S.Dom.Dominates(H, Latch) ||
+            IR.Blocks[Pre].End.Edges.size() != 1 || IR.Blocks[Latch].End.Edges.size() != 1) continue;
+        auto& Entry = IR.Blocks[Pre].End.Edges[0];
+        auto& Back = IR.Blocks[Latch].End.Edges[0];
+        auto Body = Header.End.Edges[1].To;
+        if (Entry.State == NoId || Entry.To != H || Back.To != H || IR.Blocks[Body].Pred.size() != 1 ||
+            !S.Dom.Dominates(Body, Latch)) continue;
+        auto Counter = Test.Inputs[0], Limit = Test.Inputs[1];
+        auto P = std::ranges::find(Header.Params, Counter);
+        if (P == Header.Params.end()) continue;
+        auto Col = size_t(P - Header.Params.begin());
+        const auto Next = IR.Nodes[Back.Args[Col]];
+        if (Next.Op != K::F64Bin || Next.Key != unsigned(Op::Add) || Next.Inputs[0] != Counter ||
+            !S.Dom.Dominates(Body, S.Loc[Back.Args[Col]].Block)) continue;
+        auto Step = Next.Inputs[1];
+        auto Invariant = [&](ValueId V, int64_t Min) {
+            if (auto K = FloatLiteral(IR, V))
+                return !std::signbit(*K) && *K >= Min && *K <= Half && std::floor(*K) == *K;
+            return V < S.Loc.size() && S.Dom.Dominates(S.Loc[V].Block, Pre) &&
+                   IR.Blocks[S.Loc[V].Block].Exceptions.empty();
+        };
+        if (!Invariant(Step, 1) || !Invariant(Limit, 0) || !Invariant(Entry.Args[Col], 0)) continue;
+        auto AtEntry = [&](ValueId V, int64_t Min) {
+            if (auto Number = FloatLiteral(IR, V))
+                return AddNode(IR, Pre, {K::Constant, Repr::I64, Test.Function, Test.Pc, {}, uint64_t(*Number)});
+            return GuardInteger(IR, Pre, Entry, V, {Min, Half});
+        };
+        auto Stride = AtEntry(Step, 1), Bound = AtEntry(Limit, 0), Initial = AtEntry(Entry.Args[Col], 0);
+        const auto Unit = FloatLiteral(IR, Step) == 1.0;
+        // A secondary cursor can advance by one on either arm, at most once
+        // per iteration of the controlling unit-stride loop.
+        for (size_t J = 0; J < Header.Params.size(); ++J) {
+            auto Phi = Header.Params[J];
+            if (IR.Nodes[Phi].Type != Repr::F64 || (J != Col && !Unit) || !Invariant(Entry.Args[J], 0)) continue;
+            std::map<ValueId, bool> Family;
+            std::map<std::pair<ValueId, bool>, bool> Proved;
+            auto Trace = [&](auto& Self, ValueId V, bool CanAdd) -> bool {
+                if (V == Phi) return true;
+                if (V >= S.Loc.size() || !S.Dom.Dominates(Body, S.Loc[V].Block)) return false;
+                auto [Proof, New] = Proved.try_emplace({V, CanAdd}, false);
+                if (!New) return Proof->second;
+                const auto& N = IR.Nodes[V];
+                if (N.Op == K::F64Bin && N.Key == unsigned(Op::Add) && CanAdd &&
+                    (J == Col ? N.Inputs[1] == Step : FloatLiteral(IR, N.Inputs[1]) == 1.0)) {
+                    if (!Self(Self, N.Inputs[0], false)) return false;
+                    Family[V] = true;
+                    Proof->second = true;
+                    return true;
+                }
+                if (N.Op != K::Phi || N.Type != Repr::F64) return false;
+                auto B = S.Loc[V].Block;
+                const auto& Block = IR.Blocks[B];
+                auto Pos = std::ranges::find(Block.Params, V) - Block.Params.begin();
+                // Only acyclic joins dominated by the body entry participate.
+                for (auto Pred : Block.Pred) {
+                    if (S.Dom.Dominates(B, Pred)) return false;
+                    for (auto& E : IR.Blocks[Pred].End.Edges)
+                        if (E.To == B && !Self(Self, E.Args[Pos], CanAdd)) return false;
+                }
+                Family[V] = false;
+                Proof->second = true;
+                return true;
+            };
+            if (!Trace(Trace, Back.Args[J], true) || Family.empty()) continue;
+            Family[Phi] = false;
+            std::map<ValueId, ValueId> Integer;
+            for (auto [V, Add] : Family) {
+                auto N = IR.Nodes[V];
+                Integer[V] = static_cast<ValueId>(IR.Nodes.size());
+                IR.Nodes.push_back({Add ? K::I64Bin : K::Phi, Repr::I64, N.Function, N.Pc});
+                Exact[Integer[V]] = {0, MaxExact};
+            }
+            auto Seed = J == Col ? Initial : AtEntry(Entry.Args[J], 0);
+            for (auto [V, Add] : Family) {
+                auto Id = Integer.at(V);
+                auto& Block = IR.Blocks[S.Loc[V].Block];
+                auto N = IR.Nodes[V];
+                if (Add) {
+                    IR.Nodes[Id].Inputs = {Integer.at(N.Inputs[0]), Stride};
+                    IR.Nodes[Id].Key = unsigned(Op::Add);
+                    Block.Code.insert(std::ranges::find(Block.Code, V), Id);
+                } else {
+                    auto Param = std::ranges::find(Block.Params, V);
+                    auto Index = Param - Block.Params.begin();
+                    *Param = Id;
+                    for (auto Pred : Block.Pred)
+                        for (auto& E : IR.Blocks[Pred].End.Edges)
+                            if (E.To == S.Loc[V].Block)
+                                E.Args[Index] = &E == &Entry ? Seed : Integer.at(E.Args[Index]);
+                    Block.Code.insert(Block.Code.begin(), V);
+                }
+                IR.Nodes[V] = {K::I64ToF64, Repr::F64, N.Function, N.Pc, {Id}, 0, {Bytecode::Kind::Number}};
+            }
+            if (J == Col) {
+                auto& Compare = IR.Nodes[TestId];
+                Compare.Op = K::I64Cmp;
+                Compare.Inputs = {Integer.at(Phi), Bound};
+            }
+            ++Stats.IntegerCounters;
         }
     }
 }
 
-void SimplifyBounds(FunctionIR& IR, const std::set<ValueId>& Exact) {
+void SimplifyBitwise(FunctionIR& IR, IntegerRanges& Exact) {
+    Renames R(IR.Nodes.size());
+    for (auto& Block : IR.Blocks) {
+        for (auto V : Block.Code) {
+            auto& N = IR.Nodes[V];
+            if (N.Op == K::ToIntegerBits) {
+                auto Input = N.Inputs.front();
+                const auto& Source = IR.Nodes[Input];
+                if (auto Literal = FloatLiteral(IR, Input)) {
+                    N = {K::Constant, Repr::I64, N.Function, N.Pc, {}, IntegerBits(*Literal)};
+                } else if (Source.Op == K::ByteToF64 || Source.Op == K::I64ToF64) {
+                    auto Id = Source.Inputs[0];
+                    const auto& Producer = IR.Nodes[Id];
+                    bool Signed32 = Producer.Op == K::I64Bin && Producer.Key >= unsigned(Op::BitAnd) &&
+                                    Producer.Key <= unsigned(Op::ShiftRight);
+                    if (Source.Op == K::ByteToF64 || Signed32 || Exact.contains(Id)) R.Map[V] = Id;
+                }
+            } else if (N.Op == K::ByteToF64) {
+                Exact[N.Inputs[0]] = {0, 255};
+            } else if (N.Op == K::I64Bin && N.Key == unsigned(Op::BitAnd)) {
+                for (auto Id : N.Inputs) {
+                    const auto& Mask = IR.Nodes[Id];
+                    if (Mask.Op == K::Constant && Mask.Key <= INT32_MAX) Exact[V] = {0, int64_t(Mask.Key)};
+                }
+            }
+        }
+    }
+    R.Apply(IR);
+}
+
+void LowerOffsets(FunctionIR& IR, IntegerRanges& Exact) {
+    for (auto& B : IR.Blocks) {
+        Values Code;
+        for (auto V : B.Code) {
+            const auto N = IR.Nodes[V];
+            if (N.Op == K::F64Bin && (N.Key == unsigned(Op::Add) || N.Key == unsigned(Op::Sub))) {
+                const auto& L = IR.Nodes[N.Inputs[0]];
+                auto C = FloatLiteral(IR, N.Inputs[1]);
+                if (L.Op == K::I64ToF64 && Exact.contains(L.Inputs[0]) && C && std::abs(*C) <= MaxExact &&
+                    std::floor(*C) == *C) {
+                    auto Base = L.Inputs[0];
+                    int64_t Offset = int64_t(N.Key == unsigned(Op::Add) ? *C : -*C);
+                    auto [Lo, Hi] = Exact.at(Base);
+                    if (Lo + Offset >= 0 && Hi + Offset <= MaxExact) {
+                        auto Imm = static_cast<ValueId>(IR.Nodes.size());
+                        IR.Nodes.push_back({K::Constant, Repr::I64, N.Function, N.Pc, {}, uint64_t(Offset)});
+                        Code.push_back(Imm);
+                        auto Sum = static_cast<ValueId>(IR.Nodes.size());
+                        IR.Nodes.push_back({K::I64Bin, Repr::I64, N.Function, N.Pc, {Base, Imm}, unsigned(Op::Add)});
+                        Code.push_back(Sum);
+                        Exact[Sum] = {Lo + Offset, Hi + Offset};
+                        IR.Nodes[V] = {K::I64ToF64, Repr::F64, N.Function, N.Pc, {Sum}, 0, {Bytecode::Kind::Number}};
+                    }
+                }
+            }
+            Code.push_back(V);
+        }
+        B.Code = std::move(Code);
+    }
+}
+
+void SimplifyBounds(FunctionIR& IR, const IntegerRanges& Exact) {
     Scope S(IR);
     Renames R(IR.Nodes.size());
     std::vector<bool> Drop(IR.Nodes.size());
@@ -629,24 +915,55 @@ void SimplifyBounds(FunctionIR& IR, const std::set<ValueId>& Exact) {
             auto& N = IR.Nodes[V];
             if (N.Op != K::F64ToI64Checked) continue;
             auto& A = IR.Nodes[N.Inputs[0]];
-            if (A.Op == K::I64ToF64 && Nonnegative(A.Inputs[0]) && IR.Nodes[A.Inputs[0]].Op == K::Phi) {
+            if (A.Op == K::ByteToF64 || (A.Op == K::I64ToF64 && Exact.contains(A.Inputs[0]))) {
                 R.Map[V] = A.Inputs[0];
                 Drop[V] = true;
             }
         }
     R.Apply(IR);
+    std::set<std::tuple<BlockId, ValueId, ValueId, bool, StateId>> EntryChecks;
     for (BlockId B = 0; B < IR.Blocks.size(); ++B)
         for (auto V : IR.Blocks[B].Code) {
             auto& N = IR.Nodes[V];
             if (N.Op != K::GuardBounds || !Nonnegative(N.Inputs[0])) continue;
+            auto Range = Exact.find(N.Inputs[0]);
+            const auto& Limit = IR.Nodes[N.Inputs[1]];
+            if (Range != Exact.end() && Limit.Op == K::Constant && uint64_t(Range->second.Max) < Limit.Key) {
+                Drop[V] = true;
+                continue;
+            }
             for (auto& C : IR.Blocks) {
                 auto& T = C.End;
                 if (T.Kind != Exit::CondBranch || IR.Blocks[T.Edges[1].To].Pred.size() != 1 ||
                     !S.Dom.Dominates(T.Edges[1].To, B))
                     continue;
                 auto& Cmp = IR.Nodes[T.Input];
+                if (Cmp.Op == K::I64Cmp && Cmp.Inputs[0] == N.Inputs[0] &&
+                    (Cmp.Key == unsigned(Op::Less) || Cmp.Key == unsigned(Op::LessEqual))) {
+                    auto Limit = Cmp.Inputs[1], Length = N.Inputs[1];
+                    bool Inclusive = Cmp.Key == unsigned(Op::LessEqual);
+                    const auto& Cap = IR.Nodes[Limit];
+                    if (!Inclusive && (Limit == Length ||
+                        (Cap.Op == K::CounterStart && IR.Nodes[Cap.Inputs[0]].Op == K::I64ToF64 &&
+                         IR.Nodes[Cap.Inputs[0]].Inputs[0] == Length))) {
+                        Drop[V] = true;
+                        break;
+                    }
+                    auto H = S.Loc[T.Input].Block;
+                    if (&IR.Blocks[H] != &C || C.Pred.size() != 2 || IR.Nodes[Length].Op != K::LoadArrayLen) continue;
+                    auto Pre = C.Pred.front();
+                    if (S.Dom.Dominates(H, Pre)) Pre = C.Pred.back();
+                    const auto& Edges = IR.Blocks[Pre].End.Edges;
+                    if (S.Dom.Dominates(H, Pre) || Edges.size() != 1 || Edges[0].To != H || Edges[0].State == NoId ||
+                        !S.Dom.Dominates(S.Loc[Limit].Block, Pre) || !S.Dom.Dominates(S.Loc[Length].Block, Pre) ||
+                        !IR.Blocks[S.Loc[Length].Block].Exceptions.empty() || !S.Stable(Length, V, IR.Nodes[Length]))
+                        continue;
+                    if (Cap.Op != K::Constant && Cap.Op != K::CounterStart) continue;
+                    EntryChecks.emplace(Pre, Limit, Length, Inclusive, Edges[0].State);
+                    Drop[V] = true;
+                    break;
+                }
                 if (Cmp.Key != unsigned(Op::Less)) continue;
-                if (Cmp.Op == K::I64Cmp && Cmp.Inputs == N.Inputs) Drop[V] = true;
                 if (Cmp.Op == K::F64Cmp) {
                     auto& L = IR.Nodes[Cmp.Inputs[0]];
                     auto& Len = IR.Nodes[Cmp.Inputs[1]];
@@ -656,6 +973,22 @@ void SimplifyBounds(FunctionIR& IR, const std::set<ValueId>& Exact) {
                 }
             }
         }
+    for (auto [Pre, Limit, Length, Inclusive, Snapshot] : EntryChecks) {
+        auto State = IR.States[Snapshot];
+        State.Stage = Phase::BeforeOp;
+        auto Last = Limit;
+        if (!Inclusive) {
+            auto MinusOne = AddNode(IR, Pre, {K::Constant, Repr::I64, State.Function, State.Pc, {}, UINT64_MAX});
+            Last = AddNode(IR, Pre, {K::I64Bin, Repr::I64, State.Function, State.Pc, {Last, MinusOne}, unsigned(Op::Add)});
+        }
+        IrNode Guard{K::GuardBounds, Repr::Void, State.Function, State.Pc, {Last, Length}};
+        Guard.Speculative = true;
+        Guard.Effects = MayDeopt;
+        Guard.State = static_cast<StateId>(IR.States.size());
+        IR.States.push_back(std::move(State));
+        AddNode(IR, Pre, std::move(Guard));
+    }
+    Drop.resize(IR.Nodes.size());
     RemoveNodes(IR, Drop);
 }
 } // namespace
@@ -672,8 +1005,10 @@ void PackIr(FunctionIR& IR, bool EliminateDead) {
     auto State = [&](StateId S) {
         while (S != NoId && !StateLive[S]) {
             StateLive[S] = true;
-            for (auto& Slot : IR.States[S].Slots)
+            for (auto& Slot : IR.States[S].Slots) {
                 Use(Slot.Value);
+                Use(Slot.Present);
+            }
             for (auto A : IR.States[S].Arguments)
                 Use(A);
             S = IR.States[S].Caller;
@@ -731,8 +1066,10 @@ void PackIr(FunctionIR& IR, bool EliminateDead) {
     }
     for (auto& S : Kept) {
         Remap(States, S.Caller);
-        for (auto& Slot : S.Slots)
+        for (auto& Slot : S.Slots) {
             Remap(Map, Slot.Value);
+            Remap(Map, Slot.Present);
+        }
         for (auto& A : S.Arguments)
             Remap(Map, A);
     }
@@ -779,8 +1116,16 @@ IrOptimizationStats OptimizeIr(FunctionIR& IR, const IrProfile& Profile) {
     auto Exact = LowerCounters(IR, Stats);
     FloatPhis(IR);
     Canonicalize(IR);
+    SimplifyPhis(IR);
+    LowerAffineLoops(IR, Exact, Stats);
+    SimplifyBitwise(IR, Exact);
+    LowerOffsets(IR, Exact);
     SimplifyBounds(IR, Exact);
     NumberValues(IR, false);
+    NumberValues(IR, true);
+    Canonicalize(IR);
+    PackIr(IR, true);
+    LowerRecoveryPhis(IR);
     PackIr(IR, true);
     ComputeRoots(IR);
     VerifyIr(IR);

@@ -1,0 +1,428 @@
+import stdio;
+import text;
+import type;
+import time;
+import json;
+import os;
+
+// Canonical event log. Keys are in lexical order, including the optional fields.
+def Document(): string {
+    var rows: Array<string> = [];
+    for (var i = 0; i < 900; i += 1) {
+        var active = "false";
+        if (i % 3 == 0) { active = "true"; }
+        var extra = "";
+        if (i % 2 == 0) { extra = ",\"retry\":null"; }
+        var id = text.FormatInt(i);
+        rows.Add("{\"active\":" + active + ",\"delta\":-" + text.FormatInt(i % 41) +
+            ".25,\"device\":\"edge-" + text.FormatInt(i % 37) + "\",\"id\":" + id +
+            ",\"meta\":{\"path\":\"C:\\\\logs\\\\edge\",\"site\":\"north\"}," +
+            "\"note\":\"probe \\\"" + id + "\\\"\\nline\\tend\"" + extra +
+            ",\"samples\":[" + id + ",null,false,3.5],\"tags\":[\"ingest\",\"temperature\"]}");
+    }
+    return "[" + type.String.Join(rows, ",") + "]";
+}
+
+def Numbers(s: string): Array<number> {
+    var result: Array<number> = [];
+    for (var i = 0; i < s.Length; i += 1) { result.Add(s.ByteAt(i) + 0); }
+    return result;
+}
+
+def Hash3(input: Array<number>, i: number): number {
+    return ((input[i] * 31 + input[i + 1]) * 31 + input[i + 2]) & 4095;
+}
+
+// Each flag byte describes eight tokens, low bit first. A set bit is a pair
+// (distance - 1, length - 3) packed into 12 and 4 bits respectively.
+def Compress(input: Array<number>): Array<number> {
+    var head: Array<number> = [];
+    var previous: Array<number> = [];
+    for (var i = 0; i < 4096; i += 1) { head.Add(-1); previous.Add(-1); }
+    var packed: Array<number> = [];
+    var n = input.Length;
+    var pos = 0;
+    while (pos < n) {
+        var flagIndex = packed.Length;
+        packed.Add(0);
+        var flags = 0;
+        for (var bit = 0; bit < 8 && pos < n; bit += 1) {
+            var length = 0;
+            var distance = 0;
+            if (pos + 2 < n) {
+                var candidate = head[Hash3(input, pos)];
+                var probes = 0;
+                while (candidate >= 0 && pos - candidate <= 4096 && probes < 32) {
+                    var k = 0;
+                    while (k < 18 && pos + k < n && input[pos + k] == input[candidate + k]) { k += 1; }
+                    if (k > length) { length = k; distance = pos - candidate; }
+                    if (k == 18) { break; }
+                    candidate = previous[candidate & 4095];
+                    probes += 1;
+                }
+            }
+            if (length >= 3) {
+                flags |= 1 << bit;
+                packed.Add((distance - 1) & 255);
+                packed.Add((((distance - 1) >> 8) << 4) | (length - 3));
+            } else {
+                packed.Add(input[pos]);
+                length = 1;
+            }
+            for (var j = 0; j < length; j += 1) {
+                if (pos + 2 < n) {
+                    var hash = Hash3(input, pos);
+                    previous[pos & 4095] = head[hash];
+                    head[hash] = pos;
+                }
+                pos += 1;
+            }
+        }
+        packed[flagIndex] = flags;
+    }
+    return packed;
+}
+
+def Decompress(packed: Array<number>): Array<number> {
+    var output: Array<number> = [];
+    var p = 0;
+    var n = packed.Length;
+    while (p < n) {
+        var flags = packed[p];
+        p += 1;
+        for (var bit = 0; bit < 8 && p < n; bit += 1) {
+            var low = packed[p];
+            p += 1;
+            if ((flags & (1 << bit)) == 0) {
+                output.Add(low);
+            } else {
+                var high = packed[p];
+                p += 1;
+                var fromIndex = output.Length - (1 + low + ((high >> 4) << 8));
+                var length = 3 + (high & 15);
+                for (var j = 0; j < length; j += 1) { output.Add(output[fromIndex + j]); }
+            }
+        }
+    }
+    return output;
+}
+
+def HashBytes(bytes: Array<number>): number {
+    var h = 1;
+    for (var i = 0; i < bytes.Length; i += 1) { h = (h * 131 + bytes[i]) % 2147483647; }
+    return h;
+}
+
+def CheckBytes(a: Array<number>, b: Array<number>) {
+    if (a.Length != b.Length) { throw Error("LZSS length"); }
+    for (var i = 0; i < a.Length; i += 1) {
+        if (a[i] != b[i]) { throw Error("LZSS data"); }
+    }
+}
+
+// An ordered JSON object preserves both missing members and explicit nulls.
+class Member {
+    var key: string;
+    var value: dynamic;
+    var next: Member;
+    def Member(key: string, value: dynamic) { this.key = key; this.value = value; }
+}
+class JsonObject {
+    var first: Member;
+    var last: Member;
+    def Add(key: string, value: dynamic) {
+        var p = this.first;
+        while (p != null) {
+            if (p.key == key) { throw Error("duplicate key"); }
+            p = p.next;
+        }
+        var member = Member(key, value);
+        if (this.last == null) { this.first = member; } else { this.last.next = member; }
+        this.last = member;
+    }
+}
+class Reader {
+    var source: string;
+    var pos: number;
+    def Reader(s: string) { this.source = s; }
+    def Peek(): number {
+        if (this.pos == this.source.Length) { return -1; }
+        return this.source.ByteAt(this.pos) + 0;
+    }
+    def Space() {
+        var c = this.Peek();
+        while (c == 32 || c == 9 || c == 10 || c == 13) { this.pos += 1; c = this.Peek(); }
+    }
+    def Take(c: number) {
+        if (this.Peek() != c) { throw Error("unexpected JSON token"); }
+        this.pos += 1;
+    }
+    def Literal(token: string) {
+        if (this.source.Substring(this.pos, token.Length) != token) { throw Error("invalid literal"); }
+        this.pos += token.Length;
+    }
+    def Hex4(): number {
+        var n = 0;
+        for (var i = 0; i < 4; i += 1) {
+            var c = this.Peek();
+            if (c >= 48 && c <= 57) { n = n * 16 + c - 48; }
+            else if (c >= 65 && c <= 70) { n = n * 16 + c - 55; }
+            else if (c >= 97 && c <= 102) { n = n * 16 + c - 87; }
+            else { throw Error("invalid hex digit"); }
+            this.pos += 1;
+        }
+        return n;
+    }
+    def Escape(): string {
+        var c = this.Peek();
+        this.pos += 1;
+        if (c == 34 || c == 47 || c == 92) { return type.String.FromCodePoint(c); }
+        if (c == 98) { return type.String.FromCodePoint(8); }
+        if (c == 102) { return type.String.FromCodePoint(12); }
+        if (c == 110) { return "\n"; }
+        if (c == 114) { return "\r"; }
+        if (c == 116) { return "\t"; }
+        if (c != 117) { throw Error("invalid escape"); }
+        var point = this.Hex4();
+        if (point >= 55296 && point <= 56319) {
+            this.Literal("\\u");
+            var low = this.Hex4();
+            if (low < 56320 || low > 57343) { throw Error("invalid surrogate pair"); }
+            point = 65536 + (point - 55296) * 1024 + low - 56320;
+        }
+        return type.String.FromCodePoint(point);
+    }
+    def ReadString(): string {
+        this.Take(34);
+        var start = this.pos;
+        var value = "";
+        while (true) {
+            var c = this.Peek();
+            if (c < 32) { throw Error("invalid string"); }
+            if (c == 34 || c == 92) {
+                value += this.source.Substring(start, this.pos - start);
+                this.pos += 1;
+                if (c == 34) { return value; }
+                value += this.Escape();
+                start = this.pos;
+            } else { this.pos += 1; }
+        }
+        return value;
+    }
+    def Digits() {
+        var start = this.pos;
+        var c = this.Peek();
+        while (c >= 48 && c <= 57) { this.pos += 1; c = this.Peek(); }
+        if (start == this.pos) { throw Error("expected digit"); }
+    }
+    def ReadNumber(): number {
+        var start = this.pos;
+        if (this.Peek() == 45) { this.pos += 1; }
+        if (this.Peek() == 48) { this.pos += 1; } else { this.Digits(); }
+        if (this.Peek() == 46) { this.pos += 1; this.Digits(); }
+        var c = this.Peek();
+        if (c == 101 || c == 69) {
+            this.pos += 1;
+            c = this.Peek();
+            if (c == 43 || c == 45) { this.pos += 1; }
+            this.Digits();
+        }
+        return type.Number.Parse(this.source.Substring(start, this.pos - start));
+    }
+    def Value(): dynamic {
+        this.Space();
+        var c = this.Peek();
+        if (c == 34) { return this.ReadString(); }
+        if (c == 110) { this.Literal("null"); return null; }
+        if (c == 116) { this.Literal("true"); return true; }
+        if (c == 102) { this.Literal("false"); return false; }
+        if (c == 91) {
+            this.pos += 1;
+            var items: Array = [];
+            this.Space();
+            if (this.Peek() != 93) {
+                while (true) {
+                    items.Add(this.Value());
+                    this.Space();
+                    if (this.Peek() != 44) { break; }
+                    this.pos += 1;
+                }
+            }
+            this.Take(93);
+            return items;
+        }
+        if (c == 123) {
+            this.pos += 1;
+            var obj = JsonObject();
+            this.Space();
+            if (this.Peek() != 125) {
+                while (true) {
+                    this.Space();
+                    var key = this.ReadString();
+                    this.Space();
+                    this.Take(58);
+                    obj.Add(key, this.Value());
+                    this.Space();
+                    if (this.Peek() != 44) { break; }
+                    this.pos += 1;
+                }
+            }
+            this.Take(125);
+            return obj;
+        }
+        return this.ReadNumber();
+    }
+}
+def Parse(s: string): dynamic {
+    var r = Reader(s);
+    var value = r.Value();
+    r.Space();
+    if (r.pos != s.Length) { throw Error("trailing JSON"); }
+    return value;
+}
+
+def Quote(s: string): string {
+    var result = "\"";
+    var start = 0;
+    for (var i = 0; i < s.Length; i += 1) {
+        var c = s.ByteAt(i) + 0;
+        if (c >= 32 && c != 34 && c != 92) { continue; }
+        result += s.Substring(start, i - start);
+        if (c == 34) { result += "\\\""; }
+        else if (c == 92) { result += "\\\\"; }
+        else if (c == 10) { result += "\\n"; }
+        else if (c == 9) { result += "\\t"; }
+        else if (c == 13) { result += "\\r"; }
+        else if (c == 8) { result += "\\b"; }
+        else if (c == 12) { result += "\\f"; }
+        else {
+            var hex = "0123456789abcdef";
+            result += "\\u00" + hex.Substring(c >> 4, 1) + hex.Substring(c & 15, 1);
+        }
+        start = i + 1;
+    }
+    return result + s.Substring(start) + "\"";
+}
+
+def Write(value: dynamic, parts: Array<string>) {
+    if (value is null) { parts.Add("null"); }
+    else if (value is bool) { if (value as bool) { parts.Add("true"); } else { parts.Add("false"); } }
+    else if (value is number) { parts.Add(text.FormatNumber(value as number)); }
+    else if (value is string) { parts.Add(Quote(value as string)); }
+    else if (value is Array) {
+        var items = value as Array;
+        parts.Add("[");
+        for (var i = 0; i < items.Length; i += 1) {
+            if (i > 0) { parts.Add(","); }
+            Write(items[i], parts);
+        }
+        parts.Add("]");
+    } else {
+        var obj = value as JsonObject;
+        parts.Add("{");
+        var member = obj.first;
+        while (member != null) {
+            parts.Add(Quote(member.key));
+            parts.Add(":");
+            Write(member.value, parts);
+            member = member.next;
+            if (member != null) { parts.Add(","); }
+        }
+        parts.Add("}");
+    }
+}
+
+def Stringify(value: dynamic): string {
+    var parts: Array<string> = [];
+    Write(value, parts);
+    return type.String.Join(parts, "");
+}
+
+def Report(name: string, seconds: number, checksum: number) {
+    stdio.Console.PrintLine(text.Format("{} {} {}", name, text.FormatNumber(seconds * 1000), text.FormatInt(checksum)));
+}
+
+def CheckDocument(encoded: string, source: string): number {
+    if (encoded != source) { throw Error("JSON canonical bytes differ"); }
+    return HashBytes(Numbers(encoded));
+}
+
+def NativeJson(doc: string) {
+    var graph = json.Parse(doc);
+    for (var batch = 0; batch < 2; batch += 1) {
+        var start = time.Monotonic();
+        var parsed = json.Parse(doc);
+        var dt = time.Monotonic() - start;
+        Report("json_native_parse", dt, CheckDocument(json.Stringify(parsed), doc));
+
+        start = time.Monotonic();
+        var encoded = json.Stringify(graph);
+        dt = time.Monotonic() - start;
+        Report("json_native_stringify", dt, CheckDocument(encoded, doc));
+    }
+}
+
+def SteadyJson(doc: string, parsing: bool) {
+    var graph = Parse(doc);
+    var encoded = Stringify(graph);
+    if (encoded != doc) { throw Error("warm-up mismatch"); }
+    var times: Array<number> = [];
+    for (var i = 0; i < 24; i += 1) {
+        var start = time.Monotonic();
+        if (parsing) { graph = Parse(doc); }
+        else { encoded = Stringify(graph); }
+        times.Add(time.Monotonic() - start);
+        if (parsing) {
+            if ((graph as Array).Length != 900) { throw Error("row count"); }
+        } else if (encoded != doc) { throw Error("canonical bytes"); }
+    }
+    if (parsing) { encoded = Stringify(graph); }
+    var checksum = CheckDocument(encoded, doc);
+    var name = "json_stringify_script";
+    if (parsing) { name = "json_parse_script"; }
+    for (var i = 0; i < times.Length; i += 1) { Report(name, times[i], checksum); }
+}
+
+def main() {
+    var doc = Document();
+    var args: Array<string> = os.Args();
+    if (args.Length > 0) {
+        if (args.Length == 1 && (args[0] == "steady-parse" || args[0] == "steady-stringify")) {
+            SteadyJson(doc, args[0] == "steady-parse");
+            return;
+        }
+        if (args.Length != 1 || args[0] != "native") { throw Error("expected native"); }
+        NativeJson(doc);
+        return;
+    }
+    var probe = Parse(" \r\n[{},[],\"\\u96ea\\ud83d\\ude00\",-1.25e2,true,false,null]\t");
+    if (Stringify(probe) != "[{},[],\"雪😀\",-125,true,false,null]") { throw Error("JSON grammar"); }
+    var corpus = Numbers(doc.Substring(0, 65536));
+    var reference = Compress(corpus);
+    stdio.Console.PrintLine(text.Format("fixture {} {} {}", doc.Length, corpus.Length, reference.Length));
+    var graph = Parse(doc);
+    for (var batch = 0; batch < 2; batch += 1) {
+        var start = time.Monotonic();
+        var packed = Compress(corpus);
+        var dt = time.Monotonic() - start;
+        CheckBytes(Decompress(packed), corpus);
+        Report("lzss_compress", dt, HashBytes(packed));
+
+        start = time.Monotonic();
+        var decoded = Decompress(reference);
+        dt = time.Monotonic() - start;
+        CheckBytes(decoded, corpus);
+        Report("lzss_decompress", dt, HashBytes(decoded));
+
+        start = time.Monotonic();
+        var parsed = Parse(doc);
+        dt = time.Monotonic() - start;
+        Report("json_parse_script", dt, CheckDocument(Stringify(parsed), doc));
+
+        start = time.Monotonic();
+        var encoded = Stringify(graph);
+        dt = time.Monotonic() - start;
+        Report("json_stringify_script", dt, CheckDocument(encoded, doc));
+
+    }
+}

@@ -25,7 +25,97 @@ def Bad(s, test) {
     if (test == 21) { s.Contains = 1; }
 }
 
+def DirectSlice(s: string, start: number, length: number, tail: bool): string {
+    if (tail) { return s.Substring(start); }
+    return s.Substring(start, length);
+}
+def SliceErrors(s, start: number, length: number, tail: bool, expected: string) {
+    for (var path = 0; path < 3; path += 1) {
+        var message = "";
+        try {
+            if (path == 0) { DirectSlice(s as string, start, length, tail); }
+            else if (path == 1) {
+                if (tail) { s.Substring(start); } else { s.Substring(start, length); }
+            } else {
+                var f = s.Substring;
+                if (tail) { f(start); } else { f(start, length); }
+            }
+        } catch (err: Error) { message = err.message; }
+        Check(message == expected);
+    }
+}
+def DirectByte(s: string, i: number): byte { return s.ByteAt(i); }
+def ReadByte(s, i, mode: number) {
+    if (mode == 0) { return DirectByte(s as string, i as number); }
+    if (mode == 1) { return s.ByteAt(i); }
+    var f = s.ByteAt;
+    return f(i);
+}
+def ByteError(s, i, expected: string, first: number) {
+    for (var mode = first; mode < 3; mode += 1) {
+        var message = "";
+        try { ReadByte(s, i, mode); } catch (err: Error) { message = err.message; }
+        Check(message == expected);
+    }
+}
+def Arity(s, extra: bool, bound: bool) {
+    if (bound) {
+        var f = s.ByteAt;
+        if (extra) { return f(0, 1); }
+        return f();
+    }
+    if (extra) { return s.ByteAt(0, 1); }
+    return s.ByteAt();
+}
+def EqualPair(a, b, expected: bool) {
+    Check((a == b) == expected);
+    Check((a != b) != expected);
+    if (a == b) { Check(expected); } else { Check(!expected); }
+    if (a != b) { Check(!expected); } else { Check(expected); }
+}
 def main() {
+    var octets = "A中🙂";
+    var byteIndex: byte = "\t".ByteAt(0);
+    var boundByte = octets.ByteAt;
+    Check(boundByte(0) + 0 == 65);
+    Check(octets.ByteAt(0) + 0 == 65);
+    Check(octets.ByteAt(1) + 0 == 228);
+    Check(octets.ByteAt(2) + 0 == 184);
+    Check(octets.ByteAt(7) + 0 == 130);
+    Check("0123456789".ByteAt(byteIndex) + 0 == 57);
+    Check(ReadByte("0123456789", byteIndex, 1) + 0 == 57);
+    Check(ReadByte("0123456789", byteIndex, 2) + 0 == 57);
+    for (var mode = 0; mode < 3; mode += 1) { Check(ReadByte(octets, 2, mode) + 0 == 184); }
+    var boundary = "string.Substring requires an in-range UTF-8 byte range";
+    SliceErrors(octets, 2, 0, true, boundary);
+    SliceErrors(octets, 1, 1, false, boundary);
+    SliceErrors(octets, 7, 2, false, boundary);
+    SliceErrors(octets, -1, 0, true, "string.Substring byte range out of bounds");
+    SliceErrors(octets, 1, 0.5, false, "string.Substring byte range out of bounds");
+    var range = "string.ByteAt byte range out of bounds";
+    ByteError(octets, -1, range, 0);
+    ByteError(octets, octets.Length, range, 0);
+    ByteError(octets, octets.Length + 1, range, 0);
+    ByteError(octets, 0.5, range, 0);
+    ByteError(octets, 0 / 0, range, 0);
+    ByteError(octets, 1 / 0, range, 0);
+    ByteError("", 0, range, 0);
+    ByteError(octets, false, "string.ByteAt expects a number argument", 1);
+    for (var n = 0; n < 4; n += 1) {
+        var message = "";
+        try { Arity(octets, n >= 2, n % 2 == 1); } catch (err: Error) { message = err.message; }
+        Check(message == "string.ByteAt received the wrong number of arguments");
+    }
+    var longText = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz";
+    EqualPair("ab", "xab".Substring(1), true);
+    EqualPair(longText, longText.Substring(0), true);
+    EqualPair(longText, ("!" + longText).Substring(1), true);
+    EqualPair(longText, longText.Substring(0, longText.Length - 1) + "!", false);
+    EqualPair(longText, longText.Substring(1), false);
+    EqualPair("a", null, false);
+    EqualPair(3, "a", false);
+    EqualPair("a", true, false);
+    EqualPair(object(), "a", false);
     var s: string = "A中🙂A";
     Check(s.Length == 9);
     Check("".Length == 0);

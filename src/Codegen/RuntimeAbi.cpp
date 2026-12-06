@@ -1,5 +1,10 @@
 #include "../Vm/NumericBinary.hpp"
 #include "RuntimeBridge.h"
+#ifdef FEATHER_ENABLE_FFI
+#include "../ForeignRuntime.h"
+#endif
+#include <Feather/ByteBuffer.h>
+#include <cstring>
 #include "../Vm/Internal.h"
 #if FEATHER_ENABLE_AOT
 #include "ObjectLayout.h"
@@ -29,11 +34,19 @@ const FeatherRuntimeAbi* FeatherGetRuntimeAbi(void) {
 #if FEATHER_ENABLE_AOT
     using Layout = Feather::NativeObjectLayout;
     static constexpr FeatherObjectOffsets Offsets{Layout::Shape, Layout::Fields,
-        Layout::Indexed, Layout::Data, Layout::Count, Layout::Age, Layout::OwnerVm, Layout::ElementMask,
+        Layout::Indexed, Layout::Data, Layout::Count,
+        offsetof(Feather::VmString, Length), offsetof(Feather::VmNativeBox, Buffer),
+        offsetof(Feather::ByteBufferStorage, Data), offsetof(Feather::ByteBufferStorage, Size),
+        offsetof(Feather::VmString, Nul), offsetof(Feather::VmString, Data), offsetof(Feather::VmNativeBox, ForeignAddress), Layout::Age, Layout::OwnerVm, Layout::ElementMask,
         Layout::Capacity, Layout::Kind, Layout::RememberedNext, Layout::RememberedHead};
 #endif
     static constexpr FeatherRuntimeAbi Abi{FeatherRuntimeAbiVersion,
                                            sizeof(FeatherRuntimeAbi),
+                                           [](uint64_t Left, uint64_t Right) -> uint32_t {
+                                               auto* L = Feather::VmValue{Left}.StringBox();
+                                               auto* R = Feather::VmValue{Right}.StringBox();
+                                               return std::memcmp(L->Data, R->Data, L->Length) == 0;
+                                           },
                                            Feather::RuntimeBridge::TryConcat,
                                            Feather::RuntimeBridge::LookupStringSlot,
 #if FEATHER_ENABLE_AOT
@@ -42,7 +55,12 @@ const FeatherRuntimeAbi* FeatherGetRuntimeAbi(void) {
                                            nullptr,
 #endif
                                            Feather::RuntimeBridge::AcceptsArrayElement,
-                                           Feather::NumericBinary,
+                                           [](uint64_t V) { return Feather::IntegerBits(std::bit_cast<double>(V)); },
+                                           [](uint64_t V) -> uint32_t {
+                                               return !Feather::VmValue{V}.NativeBox()->Buffer->Owner->PointerFields;
+                                           },
+                                           [](uint64_t L, uint64_t R) { return Feather::IntegerOrModulo(
+                                               std::bit_cast<double>(L), std::bit_cast<double>(R), Feather::Op::Mod); },
                                            Feather::RuntimeBridge::RestoreInline,
                                            Feather::RuntimeBridge::ReleaseInline,
                                            Feather::RuntimeBridge::ResumeAt,
@@ -51,6 +69,11 @@ const FeatherRuntimeAbi* FeatherGetRuntimeAbi(void) {
                                            FeatherStateBuffer,
                                            Feather::RuntimeBridge::TryNewInstance,
                                            Feather::RuntimeBridge::BeginDirectExit,
+#ifdef FEATHER_ENABLE_FFI
+                                           Feather::Foreign::BoxResult,
+#else
+                                           nullptr,
+#endif
                                            Feather::RuntimeBridge::ResumeDirect};
     return &Abi;
 }

@@ -1,0 +1,50 @@
+import stdio;
+import time;
+import text;
+
+declare def MixStep(acc: float64, i: int32, scale: float32, mask: uint32): float64 from "./ffi-bench-lib.dll";
+declare def TransformAndHash(data: pointer, len: uint32, seed: uint32): uint32 from "./ffi-bench-lib.dll";
+declare def AccumulateRecord(tag: utf8z, byref count: uint32, byref total: float64): int32 from "./ffi-bench-lib.dll";
+declare def StepProc(int32, int32): int32;
+declare def RunCallbackLoop(cb: StepProc, count: int32, seed: int32): int32 from "./ffi-bench-lib.dll";
+
+def Report(name: string, seconds: number, result: number) {
+    var ms = seconds * 1000;
+    stdio.Console.PrintLine(text.Format("{} {} {}", name, text.FormatNumber(ms), text.FormatInt(result)));
+}
+
+def Step(acc: number, i: number): number { return (acc * 3 + i) % 65521; }
+
+def Batch() {
+    var acc = 0;
+    var start = time.Monotonic();
+    for (var i = 0; i < 65536; i += 1) { acc = MixStep(acc, i, 0.25, 255); }
+    Report("ffi_scalar_loop", time.Monotonic() - start, acc);
+
+    var buffer = ByteBuffer(65536);
+    var data = stdio.IO.ByteBufferView(buffer).Ptr();
+    var hash = 2166136261;
+    start = time.Monotonic();
+    for (var i = 0; i < 256; i += 1) { hash = TransformAndHash(data, 65536, hash); }
+    Report("ffi_buffer_ptr", time.Monotonic() - start, hash);
+
+    var count = 0;
+    var total = 0;
+    var sums = 0;
+    var tags: Array<string> = ["sensor:a", "telemetry/雪"];
+    start = time.Monotonic();
+    for (var i = 0; i < 20000; i += 1) {
+        sums += AccumulateRecord(tags[i % 2], byref count, byref total);
+    }
+    Report("ffi_byref_string", time.Monotonic() - start, total * 4 + sums + count);
+
+    if (count != 20000 || sums != 24130000 || total != 6032500) { throw Error("record writeback"); }
+
+    var cb = Step as StepProc;
+    start = time.Monotonic();
+    var result = RunCallbackLoop(cb, 10000, 17);
+    Report("ffi_callback_loop", time.Monotonic() - start, result);
+}
+
+def main() { Batch(); Batch(); }
+

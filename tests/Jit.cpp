@@ -84,6 +84,16 @@ void CheckModes(const CompiledProgram& Program) {
             Require(Run("Join", {Value::Byte(2), Value::Number(3)}).AsNumber() == 5, "byte arithmetic");
             Require(Run("Caught").AsString() == "boom", "handler");
         }
+        for (unsigned Batch = 0; Batch < 3; ++Batch) {
+            for (unsigned I = 0; I < 600; ++I) {
+                auto Suffix = std::to_string(Batch * 600 + I);
+                Require(Run("Join", {Value::String("key"), Value::String(Suffix)}).AsString() == "key" + Suffix,
+                        "unique short concat");
+            }
+            Machine.CollectGarbage();
+            Require(Run("Join", {Value::String("one"), Value::String("two")}).AsString() == "onetwo",
+                    "short concat after wrapper sweep");
+        }
         Require(Run("Stress").AsNumber() == 512, "GC, array or field update");
         Require(Machine.GetGcStatistics().CollectionCount > 0, "GC was never triggered");
         auto Error = Value::Error("passed through");
@@ -98,8 +108,9 @@ void CheckNumbers(const CompiledProgram& Program) {
     Off.SetJitMode(JitMode::Off);
     Native.SetJitMode(JitMode::Eager);
     double Values[] = {-0., 0., -1., 3., INFINITY, -INFINITY, NAN};
+    Require(!Program.Initialize(Native).IsError(), "numeric fixture initializer");
     for (double A : Values) for (double B : Values) {
-        for (auto Name : {"Divide", "Math", "Less", "Same", "Different", "Inclusive"}) {
+        for (auto Name : {"Divide", "Math", "Less", "Same", "Different", "Inclusive", "PhiExit"}) {
             const auto Id = Program.Functions.at(Name);
             std::vector<Value> Args{Value::Number(A), Value::Number(B)};
             auto Left = Off.Run(Id, Args), Right = Native.Run(Id, Args);
@@ -108,6 +119,24 @@ void CheckNumbers(const CompiledProgram& Program) {
             Require(Same, Name);
         }
     }
+    for (auto Args : std::initializer_list<std::array<double, 3>>{
+             {4, 3, 12}, {4, 0.5, 5}, {-0., 2, -1}, {2, -0., 1}, {9007199254740991., 4, 9007199254740991.}}) {
+        std::vector<Value> Actual{Value::Number(Args[0]), Value::Number(Args[1]), Value::Number(Args[2])};
+        auto Id = Program.Functions.at("StrideEnd");
+        auto Want = Off.Run(Id, Actual).AsNumber();
+        Require(std::bit_cast<uint64_t>(Want) == std::bit_cast<uint64_t>(Native.Run(Id, Actual).AsNumber()),
+                "inexact stride, last addition or signed zero");
+    }
+    const auto& Fn = FunctionObject::FromObject(Native.GetGlobal("PhiExit").AsObject())->Runtime;
+    std::vector<VmValue> Slots(Fn.RegisterCount);
+    Slots[0] = VmValue::FromNumber(INFINITY);
+    Slots[1] = VmValue::FromNumber(0);
+    FeatherNativeActivation Activation{nullptr, 0};
+    Require(Fn.Native != nullptr, "numeric join was not compiled");
+    auto Pc = Fn.Native->Entry(Slots.data(), &Activation, 0);
+    auto Fault = Fn.Body->Code.at(Pc);
+    Require((Fault.Code == Op::Div || (Fault.Code == Op::NumBin && Fault.Flags == unsigned(Op::Div))) &&
+            Slots[2].Bits == UINT64_C(0x7ff8000000000000), "numeric phi cold PC or canonical NaN bits");
 }
 
 void CheckLeafCalls(const CompiledProgram& Program) {
@@ -360,6 +389,15 @@ int main(int Count, char** Args) {
                 return sum;
             }
             def Divide(a,b) { return a / b; }
+            def PhiExit(a:number,b:number):number {
+                var x=a*b;
+                if (a<=b) { x=a-b; }
+                return x + x/b;
+            }
+            def StrideEnd(j:number,s:number,limit:number):number {
+                while(j<=limit) { j=j+s; }
+                return j;
+            }
             def Math(a,b) { return -(a * b - a) + b; }
             def Less(a,b) { if (a < b) { return true; } return false; }
             def Same(a,b) { return a == b; }
@@ -419,6 +457,7 @@ int main(int Count, char** Args) {
         Vm Interpreter(Guards.Program);
         Interpreter.SetJitMode(JitMode::Off);
         Require(!Guards.Initialize(Interpreter).IsError(), "interpreter initializer");
+        TestNumericAndBufferOperations(GuardVm, Interpreter);
         TestScalarCalls(GuardVm, Interpreter);
         auto Observe = [](const FunctionRuntime& F, uint32_t Pc, auto Test) {
             static Jit::NativeEntry Original;

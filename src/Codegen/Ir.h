@@ -31,6 +31,7 @@ enum class IrOp {
     I64Bin,
     I64Cmp,
     ByteToF64,
+    ToIntegerBits,
     F64ToI64Checked,
     I64ToF64,
     Box,
@@ -71,10 +72,12 @@ enum class IrOp {
     TryConcat,
     LookupStringSlot,
     LoadDictionaryValue,
-    StoreDictionaryValue
+    StoreDictionaryValue,
+    LoadFieldBase,
+    GuardBuffer, GuardString, BufferLength, StringLength, LoadStringByte, LoadBufferByte, StoreBufferByte, IsPrimitive, CallForeign
 };
 enum Effect : unsigned { MayThrow = 1, MayGC = 2, MayCall = 4, MayResize = 8, MayWrite = 16, MayDeopt = 32 };
-enum class Address { None, ClassSlot, DynField, ArrayElem, ArrayMeta, Global, FrameHome, Dictionary };
+enum class Address { None, ClassSlot, DynField, ArrayElem, ArrayMeta, Global, FrameHome, Dictionary, FieldBase, BufferBytes };
 enum class Phase { BeforeOp, AfterCommit, Unwind };
 enum class Exit { Jump, CondBranch, Return, Throw, Deopt };
 
@@ -86,6 +89,7 @@ struct FrameSlot {
     unsigned Register;
     ValueId Value;
     bool Home = false;
+    ValueId Present = NoId; // At a recovery-only join, false materializes the null word.
 };
 struct FrameState {
     unsigned Function, Pc;

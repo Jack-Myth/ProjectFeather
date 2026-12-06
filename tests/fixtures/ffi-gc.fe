@@ -1,0 +1,28 @@
+import vm;
+declare def IntProc(int32): int32;
+declare def SaveCallback(cb: IntProc): void from "@FFI_FIXTURE@";
+declare def RunSaved(): int32 from "@FFI_FIXTURE@";
+declare def Strings(label: utf8z, value: utf16z): int32 from "@FFI_FIXTURE@";
+def CheckUtf16(value: string): number { return Strings("雪😀", value); }
+var observe: dynamic = null;
+var enabled = false;
+
+def Callback(n: number): number {
+    if (enabled) {
+        vm.Invoke(observe, [0]);
+        var refused = false;
+        try { vm.GC.RunSuppressed(vm.GC.Collect); }
+        catch (err) { refused = err.message == "vm.GC.Collect requires a GC safepoint"; }
+        if (!refused) { throw Error("foreign callback collected"); }
+        for (var i = 0; i < 32; i += 1) { var pair = [n, i]; }
+        vm.Invoke(observe, [1]);
+    }
+    return n;
+}
+def Install(probe: dynamic) { observe = probe; SaveCallback(Callback); }
+def Enable() { enabled = true; }
+def InvokeSaved(): number {
+    var result = RunSaved();
+    for (var i = 0; i < 4; i += 1) { result += i; }
+    return result;
+}

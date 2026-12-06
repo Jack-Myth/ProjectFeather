@@ -57,7 +57,7 @@ inline constexpr Descriptor Instructions[] = {
     {Form::ABx, Role::Register, Role::Type, Role::Zero, 0, Flow::Next}, // CheckType
     {Form::ABx, Role::Destination, Role::String, Role::Zero, 0, Flow::Next}, // MakeCallback
     {Form::ABC, Role::Destination, Role::ImportedClass, Role::Immediate, 0, Flow::Next}, // ForeignFunction
-    {Form::ABx, Role::Destination, Role::String, Role::Zero, 0, Flow::Next}, // FfiBind
+    {Form::ABC, Role::Temporary, Role::String, Role::Immediate, 1, Flow::Next}, // CallForeign (result followed by arguments, flag for local cells)
     {Form::ABC, Role::Register, Role::Zero, Role::Zero, 0, Flow::Exit}, // Throw
     {Form::ABC, Role::Destination, Role::Register, Role::Zero, 0, Flow::Next}, // MakeError
     {Form::ABC, Role::Destination, Role::Numeric, Role::ShortJump, 0, Flow::Branch}, // IncrementBranchLessConst
@@ -94,6 +94,15 @@ inline constexpr Descriptor Instructions[] = {
     {Form::ABC, Role::Register, Role::Register, Role::Zero, Instruction::Proven, Flow::Next}, // ArrayAppend (receiver, value)
     {Form::ABx, Role::Register, Role::String, Role::Zero, 0, Flow::Next}, // BindImport
     {Form::ABC, Role::PairDestination, Role::Register, Role::ImportRef, 0, Flow::Next}, // ResolveImport
+    {Form::ABC, Role::Destination, Role::Register, Role::Zero, 0, Flow::Next}, // StringLength
+    {Form::ABC, Role::Destination, Role::Register, Role::String, 0, Flow::Next}, // ByteBufferLength
+    {Form::ABC, Role::Register, Role::Zero, Role::Zero, 0, Flow::Next}, // CheckStringReceiver
+    {Form::ABC, Role::Destination, Role::Register, Role::Zero, 0, Flow::Next}, // IsBuiltinBuffer
+    {Form::ABC, Role::Destination, Role::Register, Role::Register, 0, Flow::Next}, // ByteBufferGet
+    {Form::ABC, Role::Register, Role::Register, Role::Register, 0, Flow::Next}, // ByteBufferSet
+    {Form::ABC, Role::Destination, Role::Temporary, Role::String, 3, Flow::Next}, // CallStringMethod
+    {Form::ABC, Role::Destination, Role::Temporary, Role::String, 7, Flow::Next}, // CallBufferMethod
+    {Form::ABC, Role::Destination, Role::Register, Role::Register, 0, Flow::Next}, // StringByteAt
 };
 inline constexpr bool IsNumericBinary(Op OpCode) {
     return (OpCode >= Op::Add && OpCode <= Op::Div) || (OpCode >= Op::Mod && OpCode <= Op::ShiftRight);

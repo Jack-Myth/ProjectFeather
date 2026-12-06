@@ -1,4 +1,5 @@
 #include "LinearScan.h"
+#include "../../Codegen/IrInternal.h"
 #include <algorithm>
 #include <array>
 #include <queue>
@@ -50,8 +51,10 @@ Allocation::Allocation(const FunctionIR& F, bool DirectEntry) : Blocks(F.Blocks.
         auto State = [&](StateId Id) {
             while (Id != NoId) {
                 const auto& S = F.States[Id];
-                for (auto& Slot : S.Slots)
+                for (auto& Slot : S.Slots) {
                     if (!Slot.Home) Use(Slot.Value);
+                    Use(Slot.Present);
+                }
                 for (auto V : S.Arguments)
                     Use(V);
                 Id = S.Caller;
@@ -102,7 +105,7 @@ Allocation::Allocation(const FunctionIR& F, bool DirectEntry) : Blocks(F.Blocks.
     constexpr uint32_t Xmms = 0xfffc;
     struct Range {
         BlockId Block;
-        unsigned First, Last;
+        unsigned First, Last, CallsThrough = 0;
     };
     std::vector<std::vector<Range>> Ranges(F.Nodes.size());
     std::vector<unsigned> Calls;
@@ -145,9 +148,28 @@ Allocation::Allocation(const FunctionIR& F, bool DirectEntry) : Blocks(F.Blocks.
         return Next == Used.begin() || std::prev(Next)->second < R.First;
     };
     using Pending = std::tuple<unsigned, ValueId, unsigned>;
+    struct Neighbor { BlockId Here, There; ValueId Other; };
+    std::vector<std::vector<Neighbor>> BackedgeCopies(F.Nodes.size());
+    auto Dom = Dominators(F);
+    for (BlockId B = 0; B < Blocks.size(); ++B)
+        for (auto& Edge : F.Blocks[B].End.Edges) {
+            if (!Dom.Dominates(Edge.To, B)) continue;
+            for (unsigned J = 0; J < Edge.Args.size(); ++J) {
+                auto Arg = Edge.Args[J], Phi = F.Blocks[Edge.To].Params[J];
+                BackedgeCopies[Arg].push_back({B, Edge.To, Phi});
+                BackedgeCopies[Phi].push_back({Edge.To, B, Arg});
+            }
+        }
     std::priority_queue<Pending, std::vector<Pending>, std::greater<>> Queue;
-    for (ValueId V = 0; V < Ranges.size(); ++V)
-        if (!Ranges[V].empty()) Queue.emplace(Ranges[V][0].First, V, 0);
+    for (ValueId V = 0; V < Ranges.size(); ++V) {
+        if (Ranges[V].empty()) continue;
+        unsigned Count = 0;
+        for (auto& R : Ranges[V]) {
+            Count += unsigned(std::ranges::upper_bound(Calls, R.Last) - std::ranges::lower_bound(Calls, R.First));
+            R.CallsThrough = Count;
+        }
+        Queue.emplace(Ranges[V][0].First, V, 0);
+    }
     while (!Queue.empty()) {
         auto [Start, V, First] = Queue.top();
         Queue.pop();
@@ -156,21 +178,28 @@ Allocation::Allocation(const FunctionIR& F, bool DirectEntry) : Blocks(F.Blocks.
         auto Mask = Kind == Bank::Gp ? Gps : Xmms;
         auto Preserved = Kind == Bank::Gp ? PreservedGp : PreservedXmm;
         auto& Registers = Kind == Bank::Gp ? GpUse : XmmUse;
-        auto Call = std::ranges::lower_bound(Calls, Start);
-        bool CrossesCall = Call != Calls.end() && *Call <= Life[First].Last;
         Location Best{Bank::Stack, 0};
         unsigned End = First;
+        std::tuple<unsigned, bool, int> BestCost{};
         for (unsigned I = 0; I < 16; ++I) {
             if (!(Mask & (1u << I))) continue;
             unsigned J = First;
             while (J < Life.size() && Fits(Registers[I], Life[J]))
                 ++J;
             if (J == First) continue;
-            bool Prefer =
-                bool(Preserved & (1u << I)) == CrossesCall && bool(Preserved & (1u << Best.Index)) != CrossesCall;
-            if (J > End || (J == End && Prefer)) {
+            unsigned Saves = Life[J - 1].CallsThrough - (First ? Life[First - 1].CallsThrough : 0);
+            const bool Nonvolatile = Preserved & (1u << I);
+            const auto UsedMask = Kind == Bank::Gp ? GpMask : XmmMask;
+            unsigned Cost = Nonvolatile ? unsigned(!(UsedMask & (1u << I))) : Saves;
+            int Copies = 0;
+            for (auto N : BackedgeCopies[V])
+                if (Life[First].Block <= N.Here && N.Here <= Life[J-1].Block &&
+                    Blocks[N.There].at(N.Other).Place == Location{Kind, I}) ++Copies;
+            auto Score = std::tuple{Cost, Nonvolatile != (Saves != 0), -Copies};
+            if (J > End || (J == End && Score < BestCost)) {
                 End = J;
                 Best = {Kind, I};
+                BestCost = Score;
             }
         }
         if (End == First) {

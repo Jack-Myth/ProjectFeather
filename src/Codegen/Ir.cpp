@@ -1,4 +1,5 @@
 #include "IrInternal.h"
+#include "BoxedType.hpp"
 #include "../Bytecode/Instruction.h"
 #include <algorithm>
 #include <sstream>
@@ -9,17 +10,19 @@ const char* IrName(K O) {
     static constexpr const char* Names[] = {
         "Parameter",     "Phi",           "Constant",      "Null",           "Absent",          "CatchSlot",
         "HomeLoad",      "HomeStore",     "Projection",    "CheckValue",     "F64Bin",          "F64Cmp",
-        "F64Neg",        "I64Bin",        "I64Cmp",        "ByteToF64",      "F64ToI64Checked", "I64ToF64",
+        "F64Neg",        "I64Bin",        "I64Cmp",        "ByteToF64",      "ToIntegerBits", "F64ToI64Checked", "I64ToF64",
         "Box",           "Unbox",         "GuardNonNull",  "GuardNumber",    "GuardShape",      "GuardBounds",
         "GuardType",     "GuardCallable", "LoadSlot",      "StoreSlot",      "LoadDynField",    "StoreDynField",
         "LoadArrayData", "LoadArrayLen",  "LoadArrayElem", "StoreArrayElem", "WriteBarrier",    "CallDirect",
         "CallVirtual",   "CallDynamic",   "GuardAppendCapacity", "ArrayAppend", "NewArray",       "NewInstance",     "SafepointPoll",
         "RuntimeOp",     "InlineEnter",   "CheckReturn",   "InlineLeave",    "InlineArgument",  "CheckStore", "EntryAt", "EntrySlot", "F64MinAssign", "CounterStart",
-        "TryConcat", "LookupStringSlot", "LoadDictionaryValue", "StoreDictionaryValue"};
+        "TryConcat", "LookupStringSlot", "LoadDictionaryValue", "StoreDictionaryValue", "LoadFieldBase",
+        "GuardBuffer", "GuardString", "BufferLength", "StringLength", "LoadStringByte", "LoadBufferByte", "StoreBufferByte", "IsPrimitive", "CallForeign"};
     return Names[static_cast<unsigned>(O)];
 }
 Address AddressOf(K Op) {
     switch (Op) {
+    case K::LoadFieldBase: return Address::FieldBase;
     case K::LoadSlot:
     case K::StoreSlot:
         return Address::ClassSlot;
@@ -30,6 +33,8 @@ Address AddressOf(K Op) {
     case K::LoadDictionaryValue:
     case K::StoreDictionaryValue:
         return Address::Dictionary;
+    case K::LoadBufferByte: case K::StoreBufferByte:
+        return Address::BufferBytes;
     case K::LoadArrayData:
     case K::LoadArrayLen:
     case K::GuardAppendCapacity:
@@ -42,6 +47,7 @@ Address AddressOf(K Op) {
     case K::HomeStore:
         return Address::FrameHome;
     case K::RuntimeOp:
+    case K::CallForeign:
     case K::CallDynamic:
     case K::CallVirtual:
     case K::CallDirect:
@@ -62,6 +68,7 @@ unsigned RequiredEffects(const IrNode& N, const Instruction& I) {
         return Unknown;
     case K::CallDirect:
     case K::CallVirtual:
+    case K::CallForeign:
     case K::CallDynamic:
         return Unknown;
     case K::LoadDynField:
@@ -95,12 +102,16 @@ unsigned RequiredEffects(const IrNode& N, const Instruction& I) {
     case K::NewArray:
         return MayGC | MayThrow;
     case K::GuardNonNull:
+    case K::GuardBounds:
         return N.Speculative ? MayDeopt : MayThrow;
     case K::GuardType:
-    case K::GuardBounds:
     case K::CheckValue:
     case K::CheckReturn:
         return MayThrow;
+    case K::IsPrimitive: return MayDeopt;
+    case K::StoreBufferByte:
+        return MayWrite | MayDeopt;
+    case K::GuardBuffer: case K::GuardString:
     case K::GuardNumber:
     case K::GuardCallable:
     case K::CounterStart:
@@ -132,6 +143,7 @@ bool Invalidates(const IrNode& Write, const IrNode& Read) {
     };
     if (Read.Op == K::LookupStringSlot) return Write.Effects & (MayCall | MayResize | MayGC);
     if (Write.Effects & MayCall) return true;
+    if (Read.Op == K::LoadFieldBase) return Write.Effects & MayResize;
     if (Read.Op == K::GuardShape)
         return (Write.Effects & (MayWrite | MayResize)) && Write.Op != K::WriteBarrier && Write.Op != K::StoreSlot &&
                !(Write.Op == K::StoreDynField && Write.Guarded);
@@ -313,7 +325,8 @@ void Signature(const FunctionIR& IR, const IrNode& N) {
     };
     switch (N.Op) {
     case K::Phi:
-        Require(N.Inputs.empty() && (N.Type == R::F64 || N.Type == R::I64 || N.Type == R::Boxed), "phi type");
+        Require(N.Inputs.empty() && (N.Type == R::F64 || N.Type == R::I64 || N.Type == R::Bool || N.Type == R::Boxed),
+                "phi type");
         break;
     case K::EntryAt:
         Require(N.Function == IR.Function && N.Key == N.Pc, "external entry");
@@ -336,7 +349,7 @@ void Signature(const FunctionIR& IR, const IrNode& N) {
         break;
     case K::F64Bin:
     case K::F64Cmp:
-        Require(N.Key <= UINT8_MAX && (N.Op == K::F64Bin ? Bytecode::IsNumericBinary(static_cast<Op>(N.Key))
+        Require(N.Key <= UINT8_MAX && (N.Op == K::F64Bin ? ((N.Key >= unsigned(Op::Add) && N.Key <= unsigned(Op::Div)) || N.Key == unsigned(Op::Mod))
                                                          : Bytecode::IsNumericCompare(static_cast<Op>(N.Key))),
                 "float operation");
         Match(N.Op == K::F64Bin ? R::F64 : R::Bool, {R::F64, R::F64});
@@ -344,13 +357,17 @@ void Signature(const FunctionIR& IR, const IrNode& N) {
     case K::I64Bin:
     case K::I64Cmp:
         Require(N.Op == K::I64Bin
-                    ? N.Key == unsigned(Op::Add) || N.Key == unsigned(Op::Sub) || N.Key == unsigned(Op::Mul)
+                    ? N.Key == unsigned(Op::Add) || N.Key == unsigned(Op::Sub) || N.Key == unsigned(Op::Mul) ||
+                        (N.Key >= unsigned(Op::BitAnd) && N.Key <= unsigned(Op::ShiftRight))
                     : Bytecode::IsNumericCompare(static_cast<Op>(N.Key)),
                 "integer operation");
         Match(N.Op == K::I64Bin ? R::I64 : R::Bool, {R::I64, R::I64});
         break;
     case K::CounterStart:
-        Match(R::I64, {R::Boxed});
+        Require(N.Inputs.size() == 2 && N.Type == R::I64 &&
+                (IR.Nodes[N.Inputs[0]].Type == R::Boxed || IR.Nodes[N.Inputs[0]].Type == R::F64) &&
+                IR.Nodes[N.Inputs[1]].Op == K::Constant && IR.Nodes[N.Inputs[1]].Type == R::I64 &&
+                IR.Nodes[N.Inputs[1]].Key <= N.Key && N.Key <= (UINT64_C(1) << 53), "exact integer range");
         break;
     case K::F64MinAssign:
         Match(R::F64, {R::F64, R::F64});
@@ -363,6 +380,7 @@ void Signature(const FunctionIR& IR, const IrNode& N) {
         Match(R::F64, {R::I64});
         if (N.Op == K::ByteToF64) Require(IR.Nodes[N.Inputs[0]].Fact.Tag == Bytecode::Kind::Byte, "byte input");
         break;
+    case K::ToIntegerBits:
     case K::F64ToI64Checked:
         Match(R::I64, {R::F64});
         break;
@@ -381,7 +399,25 @@ void Signature(const FunctionIR& IR, const IrNode& N) {
             throw std::invalid_argument("unproven unbox at " + BodyOf(IR, N.Function).DebugName + "." +
                                         std::to_string(N.Pc) + " from " + IrName(IR.Nodes.at(N.Inputs[0]).Op));
         break;
+    case K::IsPrimitive:
+        Require(N.Key < IR.Owner->Types.size() && IR.Owner->Types[N.Key].Kind == TypeKind::Primitive &&
+                PrimitiveRange(IR.Owner->Types[N.Key].Name).Limit, "primitive type test");
+        Match(R::Bool, {R::Boxed});
+        break;
+    case K::StringLength: case K::BufferLength:
+        Match(R::I64, {R::Boxed});
+        Require(IR.Nodes[N.Inputs[0]].Op == (N.Op == K::StringLength ? K::GuardString : K::GuardBuffer), "unchecked builtin receiver");
+        break;
+    case K::LoadStringByte: case K::LoadBufferByte:
+        Match(R::I64, {R::Boxed, R::I64});
+        Require(IR.Nodes[N.Inputs[0]].Op == (N.Op == K::LoadStringByte ? K::GuardString : K::GuardBuffer), "unchecked builtin receiver");
+        break;
+    case K::StoreBufferByte:
+        Match(R::Void, {R::Boxed, R::I64, R::I64});
+        Require(IR.Nodes[N.Inputs[0]].Op == K::GuardBuffer, "unchecked builtin receiver");
+        break;
     case K::InlineArgument:
+    case K::GuardBuffer: case K::GuardString:
     case K::GuardNonNull:
     case K::GuardType:
     case K::GuardNumber:
@@ -398,11 +434,19 @@ void Signature(const FunctionIR& IR, const IrNode& N) {
     case K::HomeStore:
         Match(R::Void, {R::Boxed});
         break;
+    case K::LoadFieldBase:
+        Match(R::Ptr, {R::Boxed});
+        Require(IR.Nodes[N.Inputs[0]].Fact.Tag == Bytecode::Kind::NonNullClass, "unproven field base");
+        break;
     case K::LoadSlot:
+        Match(R::Boxed, {R::Boxed, R::Ptr});
+        break;
     case K::LoadDynField:
         Match(R::Boxed, {R::Boxed});
         break;
     case K::StoreSlot:
+        Match(R::Boxed, {R::Boxed, R::Ptr, R::Boxed});
+        break;
     case K::StoreDynField:
         Match(R::Boxed, {R::Boxed, R::Boxed});
         break;
@@ -447,9 +491,10 @@ void Signature(const FunctionIR& IR, const IrNode& N) {
         Match(R::Void, {});
         break;
     case K::Projection:
-        Require(N.Inputs.size() == 1 && IR.Nodes.at(N.Inputs[0]).Op == K::RuntimeOp, "projection");
+        Require(N.Inputs.size() == 1 && (IR.Nodes.at(N.Inputs[0]).Op == K::RuntimeOp || IR.Nodes.at(N.Inputs[0]).Op == K::CallForeign), "projection");
         break;
     case K::CallDirect:
+    case K::CallForeign:
     case K::CallDynamic:
     case K::CallVirtual:
     case K::GuardCallable:
@@ -645,8 +690,13 @@ void VerifyIr(const FunctionIR& IR) {
                     if (!Slot.Home) {
                         Use(Slot.Value, P);
                         Require(IR.Nodes[Slot.Value].Type != Repr::Ptr, "interior pointer in frame");
+                        if (Slot.Present != NoId) {
+                            Use(Slot.Present, P);
+                            Require(IR.Nodes[Slot.Present].Type == Repr::Bool && IR.Nodes[Slot.Value].Type == Repr::F64,
+                                    "optional numeric recovery");
+                        }
                     } else
-                        Require(Slot.Value == NoId && IR.Owner->Verification(F).AddressTaken.contains(Last),
+                        Require(Slot.Value == NoId && Slot.Present == NoId && IR.Owner->Verification(F).AddressTaken.contains(Last),
                                 "byref home");
                 }
                 for (auto R : S.Byrefs)
@@ -656,7 +706,7 @@ void VerifyIr(const FunctionIR& IR) {
                 Require(Locals + (S.Stage == Phase::Unwind) == F.LocalCount, "incomplete local snapshot");
                 for (auto V : S.Arguments) {
                     Use(V, P);
-                    Require(IR.Nodes[V].Type == Repr::Boxed, "original argument");
+                    Require(IR.Nodes[V].Type != Repr::Ptr && IR.Nodes[V].Type != Repr::Void, "original argument");
                 }
                 if (S.Caller == NoId)
                     Require(S.Function == IR.Function, "inline chain root");
@@ -707,14 +757,21 @@ void VerifyIr(const FunctionIR& IR) {
                             IR.Nodes[N.Previous].Inputs == N.Inputs,
                         "missing callable guard");
             }
-            Require(!N.Speculative || N.Op == K::GuardNonNull, "speculative opcode");
+            Require(!N.Speculative || N.Op == K::GuardNonNull || N.Op == K::GuardBounds, "speculative opcode");
             if (N.Op == K::CallDirect || N.Op == K::GuardCallable || N.Op == K::InlineEnter) BodyOf(IR, N.Target);
             if (N.Op == K::CallDirect || N.Op == K::CallDynamic || N.Op == K::CallVirtual)
                 Require(N.Committed != NoId, "missing call continuation");
+            if (N.Op == K::CallForeign)
+                Require(I.Code == Op::CallForeign && I.BC.B == N.Key && I.BC.C == N.Inputs.size(),
+                        "foreign signature or argument window mismatch");
             if (N.Op == K::LoadSlot || N.Op == K::StoreSlot) {
                 Require(I.Code == (N.Op == K::LoadSlot ? Op::LoadSlot : Op::StoreSlot) &&
                             N.Key == IR.Owner->FieldSlot(I.BC.C),
                         "unbound slot");
+                auto Base = N.Inputs[1];
+                auto& Load = IR.Nodes[Base];
+                Require(Load.Op == K::LoadFieldBase && Identity(IR, Load.Inputs[0]) == Identity(IR, N.Inputs[0]) &&
+                        MemoryAvailable(IR, Def[Base], Pos[Base], B, P - 1, Load), "invalidated field base");
                 auto Receiver = IR.Nodes[N.Inputs[0]].Fact;
                 Require(Receiver.Tag == Bytecode::Kind::NonNullClass, "unproven slot receiver");
                 const auto& Ref = IR.Owner->FieldRefs[I.BC.C];
@@ -865,8 +922,10 @@ std::string FormatIr(const FunctionIR& IR) {
             S << " arg=%" << V;
         for (auto R : F.Byrefs)
             S << " byref=r" << R;
-        for (auto& R : F.Slots)
+        for (auto& R : F.Slots) {
             S << " r" << R.Register << "=" << (R.Home ? "home" : "%" + std::to_string(R.Value));
+            if (R.Present != NoId) S << " if %" << R.Present;
+        }
         S << '\n';
     }
     return S.str();

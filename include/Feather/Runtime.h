@@ -37,6 +37,7 @@ class NativeClassBase;
 class MessageValueArchive;
 struct Frame;
 struct ExecutionState;
+namespace Foreign::Detail { class Callback; }
 struct ModuleInstance;
 struct ObjectShape;
 struct TypeDescriptor;
@@ -483,9 +484,11 @@ enum class Op : std::uint8_t {
     JumpIfFalse, JumpIfTrue, BranchLess, BranchLessConst, BranchEqual, BranchNotEqual,
     NewObject, NewInstance, GetField, SetField, GetIndex, SetIndex, ResolveMethod, Call,
     CallMethod, MethodRef, ClassValue, Return, LocalRef, ReadRef, WriteRef, CheckType,
-    MakeCallback, ForeignFunction, FfiBind, Throw, MakeError, IncrementBranchLessConst, GetIndexOffset, MinAssign, ReturnNull, IsType, EnumValue, LessEqual, CallGlobal,
+    MakeCallback, ForeignFunction, CallForeign, Throw, MakeError, IncrementBranchLessConst, GetIndexOffset, MinAssign, ReturnNull, IsType, EnumValue, LessEqual, CallGlobal,
     Mod, BitAnd, BitOr, BitXor, ShiftLeft, ShiftRight, MakeClosure, PublishDef, NewTypedInstance, BindFactory, NewArray,
-    NumBin, NumCmp, NumNeg, ByteToNum, CheckNonNull, LoadSlot, StoreSlot, CallDirect, CallVirtual, ArrayGet, ArraySet, ArrayLength, ArrayAppend, BindImport, ResolveImport
+    NumBin, NumCmp, NumNeg, ByteToNum, CheckNonNull, LoadSlot, StoreSlot, CallDirect, CallVirtual, ArrayGet, ArraySet, ArrayLength, ArrayAppend, BindImport, ResolveImport,
+    StringLength, ByteBufferLength, CheckStringReceiver, IsBuiltinBuffer, ByteBufferGet, ByteBufferSet,
+    CallStringMethod, CallBufferMethod, StringByteAt
 };
 
 struct Instruction {
@@ -819,7 +822,8 @@ private:
     static constexpr std::size_t ShortStringCapacity = 4096;
     VmValue BoxString(std::string_view Text, const std::shared_ptr<const std::string>& Storage = {});
     VmValue FindShortString(std::string_view Text) const;
-    template<bool Allocate> VmValue ConcatStrings(const std::string& Left, const std::string& Right);
+    VmValue NewString(std::string_view Text, const std::shared_ptr<const std::string>& Storage);
+    template<bool Allocate> VmValue ConcatStrings(VmString* Left, VmString* Right);
     VmNativeBox* BoxNative(const std::shared_ptr<NativeObject>& Native, ModuleInstance* Instance = nullptr);
     void BindImport(const Module& Importer, const std::string& Alias, VmValue Value);
     void BindConstants(const std::shared_ptr<const Module>& Owner, bool Rooted, ModuleInstance* Instance = nullptr);
@@ -828,6 +832,10 @@ private:
             CollectGarbageIfSafe();
     }
     void CollectGarbageIfSafe();
+    bool CanCollectDuringRun() const;
+    void RefreshCollectionPending();
+    Value RunGcSuppressed(const Value& Callable);
+    Value CallNative(NativeObject& Target, const std::vector<Value>& Arguments);
     enum class Collection { Minor, Major };
     std::size_t CollectGarbageImpl(Collection Kind);
     std::size_t Sweep(Collection Kind, std::size_t Promotions, std::span<ScriptObject* const> NextRemembered);
@@ -844,7 +852,9 @@ private:
 #endif
 
     struct Dispatch;
-    Value Execute(ExecutionState& Execution);
+    friend class Foreign::Detail::Callback;
+    Value CallVmValues(ExecutionState& State, const FunctionRuntime& Target, std::span<const VmValue> Arguments);
+    Value Execute(ExecutionState& Execution, bool CheckedCallback = false);
 #if FEATHER_ENABLE_DEBUGGER
     void ReachDebugSafePoint(ExecutionState& Execution);
     void ReachDebugError(ExecutionState& Execution, const Value& Error,
@@ -853,6 +863,7 @@ private:
 #endif
 
     std::map<std::array<std::uint8_t, 16>, std::any> NativeStates;
+    NativeObjectType* BuiltinBufferType = nullptr;
     std::vector<std::shared_ptr<NativeObjectType>> OwnedNativeTypes;
     std::unordered_map<NativeTypeId, NativeObjectType*, NativeTypeIdHash> NativeTypes;
     std::shared_ptr<const Module> Program;
@@ -878,7 +889,8 @@ private:
     using NativeTypeEntry = std::pair<std::weak_ptr<NativeObject>, const TypeDescriptor*>;
     std::unordered_map<const NativeObject*, NativeTypeEntry> NativeInstanceTypes;
     const TypeDescriptor* DeclarationType(const Module& Owner, std::string_view Name);
-    Value CallInEnvironment(Value Target, std::vector<Value> Arguments, const TypeDescriptor* Environment);
+    Value CallInEnvironment(Value Target, std::vector<Value> Arguments, const TypeDescriptor* Environment,
+                            ExecutionState* GcParent = nullptr);
     std::unordered_map<const NativeObjectType*, std::pair<const Module*, std::uint32_t>> NativeDeclarations;
     const TypeDescriptor* NativeEnvironment = nullptr;
     const TypeDescriptor* ProjectType(const TypeDescriptor& Actual, const TypeDescriptor& Base);
@@ -900,6 +912,8 @@ private:
     ScriptObject* RememberedHead = nullptr;
     std::vector<std::unique_ptr<VmString>> StringHeap;
     std::unordered_map<std::string_view, VmString*> ShortStrings;
+    struct ConcatEntry { VmString *Left, *Right, *Result; };
+    std::array<ConcatEntry, 512> ShortConcats{};
     std::unordered_map<const NativeObject*, VmNativeBox> NativeHeap;
     std::size_t NextWrapperSweep = 1024;
     VmValue BuiltinImport;
@@ -938,6 +952,7 @@ private:
     friend FEATHER_API void RegisterModuleImport(Vm&, ModuleImportCallback);
     std::shared_ptr<ModuleImportCallback> ImportCallback;
     std::uint32_t ActiveNativeCalls = 0;
+    std::uint32_t GcSuppressionDepth = 0;
     ExecutionState* ActiveExecution = nullptr;
     std::vector<std::string> ScriptArgs;
     int ExitCode = 0;
@@ -952,6 +967,7 @@ private:
     std::vector<std::weak_ptr<IdleRegistration>> IdleHooks;
     std::size_t NextIdleHook = 0;
     bool IdleDispatching = false;
+    std::shared_ptr<NativeObject> GcCollect, GcRunSuppressed;
 };
 
 } // namespace Feather

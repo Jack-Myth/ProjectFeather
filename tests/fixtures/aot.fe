@@ -8,6 +8,12 @@ def Loop() {
 def Fib(n) { if (n < 2) { return n; } return Fib(n - 1) + Fib(n - 2); }
 def Add(a, b) { return a + b; }
 def Twice(n) { return n * 2; }
+def ReadByteLeaf(buf: ByteBuffer, index: number): byte { return buf.Get(index); }
+def ReadByteNumber(buf: ByteBuffer, index: number): number { return ReadByteLeaf(buf, index) + 0; }
+def StoreAndReadByte(buf: ByteBuffer, index: number, value: number): byte {
+    buf.Set(index, value);
+    return buf.Get(index);
+}
 def BitAndLeaf(a,b) { return a & b; }
 def BitOrLeaf(a,b) { return a | b; }
 def BitXorLeaf(a,b) { return a ^ b; }
@@ -391,6 +397,7 @@ def BoolCells():Array<bool> {
     if (flags.Length != 1 || flags[0]) { throw Error("clear"); }
     return part;
 }
+def ReadStringOctet(s: string, n: number): byte { return s.ByteAt(n); }
 def BoolIndex(flags:Array<bool>, index:number):bool { return flags[index]; }
 def BoolBounds(index:number):bool { var empty:Array<bool> = []; return empty[index]; }
 def BoxedAppend(items:Array<Base>, child:Base) { items.Add(child); }

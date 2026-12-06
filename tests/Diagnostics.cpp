@@ -70,6 +70,10 @@ private:
 int main() {
     try {
         const std::pair<std::string_view, std::string_view> InvalidControlFlow[] = {
+            {"import vm; def f(){ vm.GC.Collect(1); }", "wrong argument count"},
+            {"import alias from \"vm\"; def f(){ alias.GC.RunSuppressed(); }", "wrong argument count"},
+            {"import vm; def f(){ vm.GC.Collect = 0; }", "cannot assign to a method"},
+            {"import vm; def f(){ vm.GC = 0; }", "cannot assign to a read-only member"},
             {"def f(x){ return @[byref x]{}; }", "byref capture is not supported"},
             {"def f(x){ return @[x,x=1]{}; }", "duplicate capture"},
             {"def f(x){ return @[x](x){}; }", "collides with parameter"},

@@ -956,10 +956,11 @@ class ClassAnalysis {
         if (Member->Kind == NodeKind::Member) {
             auto Owner = Analyze(*Member->Children[0]);
             bool Reflection = Owner.starts_with("descriptor:") || Owner.starts_with("reflection:");
-            if (Owner.starts_with("module:") || Reflection) {
+            const bool GcClass = Owner == "builtin:vm.GC";
+            if (Owner.starts_with("module:") || Reflection || GcClass) {
                 auto& Key = *Member->Children[1];
                 if (Key.Kind == NodeKind::Literal && Key.Literal.GetType() == ValueType::String) {
-                    auto Qualified = (Reflection ? Owner : Owner.substr(7)) + "." + Key.Literal.AsString();
+                    auto Qualified = (Reflection || GcClass ? Owner : Owner.substr(7)) + "." + Key.Literal.AsString();
                     if (Reflection) {
                         if (!ImportedValues.contains("descriptor:Descriptor.Name")) DeclareReflectionMembers();
                         if (Owner.starts_with("descriptor:") && !ImportedFunctions.contains(Qualified) && !ImportedValues.contains(Qualified))
@@ -980,6 +981,7 @@ class ClassAnalysis {
                         return V->second;
                     }
                     if (Reflection) Fail(Key.At, "unknown reflection member");
+                    if (GcClass) Fail(Key.At, "unknown vm.GC member");
                     if (Types.contains(Qualified) || Enums.contains(Qualified)) {
                         if (!PublicTypes.contains(Qualified) || Key.Literal.AsString().find('.') != std::string::npos)
                             Fail(Key.At, "type is not exported: " + Qualified);
@@ -1074,14 +1076,21 @@ class ClassAnalysis {
             if (Owner == "string" && Key.Kind == NodeKind::Literal && Key.Literal.GetType() == ValueType::String) {
                 const auto& Name = Key.Literal.AsString();
                 if (GetterType && (Name == "Length" || StringMembers::Find(Name))) Fail(Key.At, "read-only string member");
-                if (Name == "Length" && !Call && !Writing) return "number";
+                if (Name == "Length" && !Call && !Writing) { Member->Builtin = Op::StringLength; return "number"; }
                 if (auto* Method = StringMembers::Find(Name); Method && Call) {
+                    N.Builtin = Method->Action == StringMembers::Op::ByteAt ? Op::StringByteAt : Op::CallStringMethod;
                     auto Count = N.Children.size() - 1;
-                    if (!Method->AcceptsCount(Count)) Fail(N.At, "wrong argument count for string." + Name);
+                    if (!Method->AcceptsCount(Count))
+                        Fail(N.At, Method->Action == StringMembers::Op::ByteAt ? "string.ByteAt received the wrong number of arguments"
+                                                                             : "wrong argument count for string." + Name);
                     for (size_t I = 0; I < Count; ++I) {
                         auto& Arg = *N.Children[I + 1];
                         if (Arg.ByRef) Fail(Arg.At, "string methods take arguments by value");
-                        Check(Arg.At, Method->Parameters[I], Analyze(Arg));
+                        auto Actual = Analyze(Arg);
+                        if (Method->Action == StringMembers::Op::ByteAt) {
+                            if (Actual != "number" && Actual != "byte") Fail(Arg.At, "string.ByteAt expects a number argument");
+                            Read(Arg, Actual, true); // Preserve the index proof across erased calls and field reads.
+                        } else Check(Arg.At, Method->Parameters[I], Actual);
                     }
                     return Method->Result;
                 }
@@ -1111,7 +1120,10 @@ class ClassAnalysis {
                     Fail(Key.At, "ByteBuffer member requires a name");
                 const auto& Name = Key.Literal.AsString();
                 if (Writing) Fail(Key.At, "cannot assign to ByteBuffer member");
-                if (Name == "Length" && !Call) return "number";
+                if (Name == "Length" && !Call) {
+                    if (Member->At.Kind == TokenKind::Dot) Member->Builtin = Op::ByteBufferLength;
+                    return "number";
+                }
                 auto* Method = BufferMembers::Find(Name);
                 if (!Method) Fail(Key.At, "unknown ByteBuffer member " + Name);
                 if (!Call) {
@@ -1123,6 +1135,9 @@ class ClassAnalysis {
                     return Signature + ")->" + Method->Result;
                 }
                 const auto Count = N.Children.size() - 1;
+                if (Member->At.Kind == TokenKind::Dot)
+                    N.Builtin = Method->Operation == BufferMembers::Op::Get ? Op::ByteBufferGet :
+                                Method->Operation == BufferMembers::Op::Set ? Op::ByteBufferSet : Op::CallBufferMethod;
                 if (Count < Method->Required || Count > Method->Count)
                     Fail(Key.At, "wrong argument count for ByteBuffer." + Name);
                 for (size_t I = 0; I < Count; ++I) {
@@ -1441,6 +1456,15 @@ public:
             if (S->Kind != NodeKind::Var || S->Children.empty()) continue;
             const auto& Import = *S->Children[0];
             if (Import.Kind != NodeKind::Import) continue;
+            if (Import.Name == "vm") {
+                ImportedValues.emplace(S->Name + ".GC", "builtin:vm.GC");
+                auto& Run = ImportedFunctions["builtin:vm.GC.RunSuppressed"];
+                Run.Parameters = {"fn"};
+                Run.ParameterTypes = {"dynamic"};
+                Run.Defaults.resize(1);
+                Run.ReturnType = "dynamic";
+                ImportedFunctions["builtin:vm.GC.Collect"].ReturnType = "void";
+            }
             if (Import.Name == "type") {
                 for (std::string Name : {"Of", "From", "Is"}) {
                     auto& Function = ImportedFunctions[S->Name + "." + Name];

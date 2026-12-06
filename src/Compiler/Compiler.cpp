@@ -269,6 +269,7 @@ struct Node {
     std::unique_ptr<FunctionAst> Function;
     Value Literal;
     const Node* Target = nullptr;
+    std::optional<Op> Builtin;
     bool PromoteLeft = false, PromoteRight = false;
     bool HasFinally = false;
     bool BareCapture = false;
@@ -1251,6 +1252,7 @@ private:
 };
 
 struct ConstantIndices {
+    std::unordered_map<unsigned, std::string> Foreign;
     std::unordered_map<std::string, std::uint32_t> Strings;
     std::unordered_map<std::uint64_t, std::uint32_t> Numbers;
     std::unordered_map<std::uint8_t, std::uint32_t> Bytes;
@@ -1306,9 +1308,9 @@ public:
 #ifdef FEATHER_ENABLE_FFI
         if (!Function.ForeignSignature.empty()) {
             auto Base = Reserve(Function.Parameters.size() + 1);
-            ABx(Op::FfiBind, Base, StringConstant(Function.ForeignSignature));
             for (unsigned I = 0; I < Function.Parameters.size(); ++I) ABC(Op::Move, Base + 1 + I, I);
-            ABC(Op::Call, Base, Base, static_cast<unsigned>(Function.Parameters.size()));
+            ABC(Op::CallForeign, Base, StringConstant(Function.ForeignSignature), static_cast<unsigned>(Function.Parameters.size()));
+            ABC(Op::Move, Base, Base);
             ABC(Op::Return, Base);
             return;
         }
@@ -1864,6 +1866,41 @@ private:
     void EmitCall(const Node& N, unsigned Dst, bool Discard = false, bool Tail = false) {
         SourceGuard Source(CurrentAt, N.At);
         const auto& Target = *N.Children[0];
+        if (N.Builtin) {
+            const auto Mark = FreeReg;
+            const auto Operation = *N.Builtin;
+            const auto Name = ConstantFor(Target.Children[1]->Literal, Target.At);
+            const auto Count = unsigned(N.Children.size() - 1);
+            const bool Buffer = Operation != Op::CallStringMethod && Operation != Op::StringByteAt;
+            // Snapshot the receiver and resolve host overrides before evaluating arguments.
+            auto Standard = Buffer ? Reserve() : 0;
+            auto Base = Buffer ? Reserve() : 0;
+            auto Self = Reserve();
+            EmitExpr(*Target.Children[0], Self);
+            if (Buffer) {
+                ABC(Op::IsBuiltinBuffer, Standard, Self);
+                auto Ready = Jump(Op::JumpIfTrue, Standard);
+                ABC(Op::ResolveMethod, Base, Self, Name);
+                Code.PatchJump(Ready, Code.Offset());
+                Owning[Base] = true;
+            } else ABC(Op::CheckStringReceiver, Self);
+            for (unsigned I = 1; I <= Count; ++I) EmitArgument(*N.Children[I], Reserve());
+
+            auto Fallback = Buffer ? Jump(Op::JumpIfFalse, Standard) : 0;
+            if (Operation == Op::ByteBufferGet || Operation == Op::StringByteAt) ABC(Operation, Discard ? Self : Dst, Self, Self + 1);
+            else if (Operation == Op::ByteBufferSet) {
+                ABC(Operation, Self + 2, Self, Self + 1);
+                if (!Discard) ABC(Op::LoadNull, Dst);
+            } else ABC(Operation, Discard ? Self : Dst, Self, Name, Count);
+            if (Buffer) {
+                auto Done = Jump();
+                Code.PatchJump(Fallback, Code.Offset());
+                ABC(Op::CallMethod, Discard ? 0 : Dst, Base, Count, Discard ? Instruction::Discard : 0);
+                Code.PatchJump(Done, Code.Offset());
+            }
+            Release(Mark);
+            return;
+        }
         if (N.ArrayReceiver) {
             auto Mark = FreeReg;
             auto Self = Operand(*Target.Children[0], false);
@@ -1893,6 +1930,44 @@ private:
             Release(Mark, false);
             return;
         }
+#ifdef FEATHER_ENABLE_FFI
+        if (Direct && Indices.Foreign.contains(*Direct) && !Virtual) {
+            const auto& Signature = Indices.Foreign.at(*Direct);
+            if (!Reuse) Reserve();
+            if (N.DirectTarget) ABx(Op::GetGlobal, Base, StringConstant(Target.Name));
+            auto Types = Foreign::ParseSignature(Signature);
+            bool Cells = false;
+            std::map<unsigned, unsigned> Locals;
+            for (unsigned I = 0; I < Count; ++I) {
+                const auto& Arg = *N.Children[I + 1];
+                if (!Arg.ByRef) continue;
+                auto Local = FindLocal(Arg.Name);
+                if (!Local || !Arg.CheckedRef || RefSlots.contains(*Local) ||
+                    !Locals.emplace(*Local, Base + 1 + I).second) {
+                    Cells = false;
+                    break;
+                }
+                Cells = true;
+            }
+            for (unsigned I = 0; I < Count; ++I) {
+                auto Slot = Reserve();
+                if (!Cells || !N.Children[I + 1]->ByRef) EmitArgument(*N.Children[I + 1], Slot);
+            }
+            // Snapshot referents after all argument expressions have run.
+            if (Cells) for (auto [Local, Slot] : Locals) ABC(Op::Move, Slot, Local);
+            ABC(Op::CallForeign, Base, StringConstant(Signature), Count, Cells);
+            if (Cells) for (auto [Local, Slot] : Locals) {
+                auto Index = Slot - Base - 1;
+                auto Contract = N.Children[Index + 1]->RefContract;
+                if (Contract && Types.Params[Index].Base == Foreign::Kind::U8) ABx(Op::CheckType, Slot, *Contract);
+                ABC(Op::Move, Local, Slot);
+            }
+            if (Types.Result == Foreign::Kind::Word || Types.Result == Foreign::Kind::Ptr || Types.Result == Foreign::Kind::U8) ABC(Op::Move, Base, Base);
+            if (!Discard && Base != Dst) ABC(Op::Move, Dst, Base);
+            Release(Mark);
+            return;
+        }
+#endif
         if (Direct || (Virtual && N.FixedOwner)) {
             // The window starts with the receiver (virtual) or the first argument (direct).
             // Capture the receiver before evaluating arguments which may replace its source.
@@ -2023,7 +2098,9 @@ private:
         ABC(Op::CheckNonNull, Reg);
     }
     void FieldOp(const Node& Target, bool Store, bool Named, unsigned Value, unsigned Receiver, unsigned Key, unsigned Flags = 0) {
-        if (Target.ArrayReceiver) {
+        if (Target.Builtin) {
+            ABC(*Target.Builtin, Value, Receiver, *Target.Builtin == Op::ByteBufferLength ? Key : 0);
+        } else if (Target.ArrayReceiver) {
             ABx(Op::CheckType, Receiver, *Target.ArrayReceiver);
             if (Named) ABC(Op::ArrayLength, Value, Receiver);
             else ABC(Store ? Op::ArraySet : Op::ArrayGet, Value, Receiver, Key);
@@ -2429,6 +2506,8 @@ static CompiledProgram CompileUnit(std::string_view Source, const DeclarationRes
     Result.Initializer = Result.Program->AddFunction(Initializer);
     Result.Program->DeclarationInitializer = Result.Initializer;
     ConstantIndices Indices;
+    for (const auto& F : Ast.Functions)
+        if (!F.ForeignSignature.empty()) Indices.Foreign.emplace(Result.Functions.at(F.Name), F.ForeignSignature);
     ClassAnalysis Analyzer(Ast, *Result.Program, Native.has_value());
     Analyzer.Import(Resolve);
     Analyzer.Run(Indices, HostGlobals);

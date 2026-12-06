@@ -1,6 +1,9 @@
 #pragma once
 #include <Feather/NativeModule.h>
 #include "../../src/ForeignAbi.hpp"
+#if FEATHER_ENABLE_JIT
+#include "../../src/Jit/Callback.h"
+#endif
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -22,6 +25,9 @@ public:
 class Factory final : public NativeObjectType {
 public:
     Factory(Vm& Machine) : NativeObjectType(Machine, ModuleId, "ForeignObject") {}
+#if FEATHER_ENABLE_JIT
+    std::shared_ptr<Jit::CallbackArena> CallbackCode;
+#endif
     std::unordered_map<Object*, std::unordered_map<std::string, RootHandle>> Callbacks;
     template<class T, class... Args> Value Make(Args&&... Input) {
         return Value::FromObject(CreateObject<T>(std::forward<Args>(Input)...));
@@ -55,13 +61,16 @@ inline void* PointerAddress(const Value& V) {
     Require(P || V.GetType() == ValueType::Null, "FFI expected a pointer or null");
     return P ? P->Address : nullptr;
 }
+inline void WriteNumber(Scalar&, Kind, double);
 inline void WriteScalar(Scalar& S, Kind K, const Value& V) {
     if (K == Kind::Ptr) {
         S.Put(PointerAddress(V));
         return;
     }
     Require(V.IsNumeric(), "FFI expected a number");
-    double N = V.AsNumber();
+    WriteNumber(S, K, V.AsNumber());
+}
+inline void WriteNumber(Scalar& S, Kind K, double N) {
     switch (K) {
     case Kind::I8: S.Put(Integer<int8_t>(N)); break;
     case Kind::U8: S.Put(Integer<uint8_t>(N)); break;

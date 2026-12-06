@@ -188,6 +188,70 @@ void TestLayoutGuards(Vm& Machine, Enter RunNative) {
         Require(Slots[K].AsNumber() == K + 1, "modified local missing on cold exit");
 }
 
+inline void TestNumericAndBufferOperations(Vm& Machine, Vm& Interpreter) {
+    auto Require = [](bool Ok, const char* Message) {
+        if (!Ok) throw std::runtime_error(Message);
+    };
+    auto Call = [&](const char* Name, std::vector<Value> Args) {
+        return Machine.Call(Machine.GetGlobal(Name), std::move(Args));
+    };
+    struct BitCase { const char* Function; double Left, Right, Expected; };
+    for (auto C : {BitCase{"BitAndLeaf", -1, 2147483648., -2147483648.},
+                   BitCase{"BitOrLeaf", 4294967301., 0, 5}, BitCase{"BitXorLeaf", -4294967299., -1, 2},
+                   BitCase{"ShiftRightLeaf", 2147483648., -1, -1}, BitCase{"ShiftLeftLeaf", 3.75, 33.5, 6},
+                   BitCase{"BitOrLeaf", double(NAN), 1, 1}, BitCase{"BitXorLeaf", double(INFINITY), -1, -1},
+                   BitCase{"ShiftLeftLeaf", -double(INFINITY), 12, 0}}) {
+        for (Vm* Engine : {&Interpreter, &Machine})
+            Require(Engine->Call(Engine->GetGlobal(C.Function), {Value::Number(C.Left), Value::Number(C.Right)})
+                    .Equals(Value::Number(C.Expected)), C.Function);
+    }
+    for (const auto* Name : {"BitAndLeaf", "BitOrLeaf", "BitXorLeaf", "ShiftLeftLeaf", "ShiftRightLeaf", "ModLeaf"}) {
+        for (auto L : {-0., -1., 2147483648., 4294967301., -4294967299., -2.5, 8.75,
+                       -0x1p63, 0x1p63, 0x1.0000000000001p63, -0x1.0000000000001p63,
+                       double(NAN), double(INFINITY), -double(INFINITY)}) {
+            for (auto R : {-1., -3.5, -0., 0., 2., 31., 32., 36., 0x1p63, double(NAN), double(INFINITY)}) {
+                std::vector<Value> Pair{Value::Number(L), Value::Number(R)};
+                auto Expected = Interpreter.Call(Interpreter.GetGlobal(Name), Pair);
+                Require(Machine.ImportValue(Call(Name, Pair)).Bits == Machine.ImportValue(Expected).Bits, Name);
+            }
+        }
+        auto Bytes = std::vector<Value>{Value::Byte(253), Value::Number(2)};
+        Require(Call(Name, Bytes).Equals(Interpreter.Call(Interpreter.GetGlobal(Name), Bytes)), Name);
+    }
+    auto Read = [](Vm& Engine, double Index) {
+        auto Buf = ByteBufferLibrary(Engine).Create("abc");
+        return Engine.Call(Engine.GetGlobal("ReadByteNumber"), {Buf, Value::Number(Index)});
+    };
+    Require(Read(Machine, 1).Equals(Value::Number(98)), "inlined byte read");
+    auto Expected = Read(Interpreter, 3);
+    auto Actual = Read(Machine, 3);
+    const auto ReferenceSite = Interpreter.GetErrorLocation(Expected), ActualSite = Machine.GetErrorLocation(Actual);
+    Require(Expected.IsError() && Actual.IsError() && ReferenceSite.has_value() == ActualSite.has_value() &&
+            (!ReferenceSite || ReferenceSite->ByteOffset == ActualSite->ByteOffset),
+            "inlined buffer bounds location");
+    for (Vm* Engine : {&Interpreter, &Machine}) {
+        auto Buffer = ByteBufferLibrary(*Engine).Create("abc");
+        auto Store = [&](double Index, double Byte) {
+            return Engine->Call(Engine->GetGlobal("StoreAndReadByte"), {Buffer, Value::Number(Index), Value::Number(Byte)});
+        };
+        Require(Store(-0., 255).Equals(Value::Byte(255)), "buffer byte result");
+        for (double Index : {-1., 0.5, 3., 4., double(NAN), double(INFINITY)})
+            Require(Store(Index, 1).IsError(), "buffer index guard");
+        for (double Byte : {-1., 1.5, 256., double(NAN), double(INFINITY)})
+            Require(Store(0, Byte).IsError(), "buffer value guard");
+        Require(*ByteBufferData(Buffer) == std::string("\xff" "bc", 3), "failed store changed buffer");
+        Buffer = ByteBufferLibrary(*Engine).Create(std::string(3 * sizeof(void*), 0));
+        auto* View = dynamic_cast<ByteBufferView*>(Buffer.AsObject());
+        View->PointerFields = std::make_unique<ByteBufferView::RetainedFields>();
+        View->PointerFields->emplace(0, Value::String("first"));
+        View->PointerFields->emplace(sizeof(void*), Value::String("second"));
+        Require(Store(2 * sizeof(void*), 7).Equals(Value::Byte(7)) && View->PointerFields->size() == 2,
+                "disjoint byte store released a pointer owner");
+        Require(Store(1, 8).Equals(Value::Byte(8)) && View->PointerFields->size() == 1 &&
+                View->PointerFields->contains(sizeof(void*)), "overlapping byte store retained the wrong owner");
+    }
+}
+
 inline void TestScalarCalls(Vm& Machine, Vm& Interpreter) {
     auto Require = [](bool Ok, const char* Message) {
         if (!Ok) throw std::runtime_error(Message);
@@ -205,19 +269,6 @@ inline void TestScalarCalls(Vm& Machine, Vm& Interpreter) {
     auto Items = Machine.AddToRoot(Value::FromScript(Machine.CreateArray()));
     for (unsigned N = 0; N < 16; ++N) Items.Get().AsScriptObject()->AppendArray(Value::Number(N));
     auto Inputs = std::vector<Value>{Items.Get(), Value::Number(0)};
-    for (const auto* Name : {"BitAndLeaf", "BitOrLeaf", "BitXorLeaf", "ShiftLeftLeaf", "ShiftRightLeaf", "ModLeaf"}) {
-        for (const auto& L : {Value::Number(-7), Value::Number(1), Value::Number(-2147483648.0),
-                 Value::Number(4294967295.0), Value::Number(4294967297.9), Value::Number(-2.5),
-                 Value::Number(NAN), Value::Number(INFINITY), Value::Byte(253)}) {
-            for (int R : {-1, 0, 2, 31, 36}) {
-                std::vector<Value> Pair{L, Value::Number(R)};
-                auto Expected = Machine.ImportValue(Interpreter.Call(Interpreter.GetGlobal(Name), Pair)).Bits;
-                Require(Machine.ImportValue(Call(Name, Pair)).Bits == Expected, Name);
-
-            }
-        }
-
-    }
     // a[i] == i, so XOR clears the low bits and the byte mask forces the helper on each trip.
     auto Masked = std::vector<Value>{Items.Get(), Value::Byte(7)};
     Require(Call("ForBits", Masked).AsNumber() == 16, "counted bitwise loop");

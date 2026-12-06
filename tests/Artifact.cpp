@@ -128,21 +128,39 @@ int main() {
         Check(Unused.StartPc == Unused.EndPc, "scope dropped at the next instruction must have an empty debug range");
         auto Source = Compile("var base = 2; def score(x = 3) { return base + x; }");
         auto Bytes = SerializeProgram(Source);
-        Check(Bytes.size() > 16 && Bytes[8] == 21 && Bytes[9] == 0,
+        Check(Bytes.size() > 16 && Bytes[8] == 24 && Bytes[9] == 0,
               "unexpected current bytecode version");
         Check(Bytes == SerializeProgram(Source), "artifact is not deterministic");
         // Independent little-endian fixture. Load true into register 256 and return it.
-        std::vector<std::uint8_t> Wire{'F','T','H','R','R','G',0,0,21,0,0,0,118,0,0,0,
+        std::vector<std::uint8_t> Wire{'F','T','H','R','R','G',0,0,24,0,0,0,118,0,0,0,
             255,255,255,255,255,255,255,255, 1,0,0,0, 2,
             0,0,0,0, 0,0,0,0, 0,0,0,0, 1,1,0,0, 0,0,0,0, 2,0,0,0,
             3,0,0,1,1,0,0,0, 37,0,0,1,0,0,0,0,
             0,0,0,0, 0,0,0,0, 255,255,255,255, 255,255,255,255, 0,0,0,0, 0,0,0,0,
             0,0,0,0, 0,0,0,0, 0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0};
+        {
+            auto Foreign = std::make_shared<Module>();
+            constexpr char Abi[] = "lib\0f\0int32\0int16";
+            auto Signature = Foreign->AddString(std::string(Abi, sizeof(Abi) - 1));
+            auto Fn = std::make_shared<FunctionPrototype>();
+            Builder Code;
+            Code.ABC(Op::CallForeign, 0, Signature, 1);
+            Code.ABC(Op::Return, 0);
+            Fn->Code = std::move(Code).Finish();
+            Fn->MaxRegisters = 2;
+            auto Id = Foreign->AddFunction(Fn);
+            Foreign->Validate();
+            Foreign->Constants[Id].EditFunction().MaxRegisters = 1;
+            Reject([&] { Foreign->Validate(); }, "short foreign argument window accepted");
+            Foreign->Constants[Id].EditFunction().MaxRegisters = 2;
+            Foreign->Constants[Signature].Text = "incomplete";
+            Reject([&] { Foreign->Validate(); }, "invalid foreign declaration accepted");
+        }
         auto Old = Wire;
-        Old[8] = 20;
-        try { DeserializeProgram(Old); throw std::runtime_error("accepted v20 image"); }
+        Old[8] = 22;
+        try { DeserializeProgram(Old); throw std::runtime_error("accepted v22 image"); }
         catch (const std::invalid_argument& E) {
-            Check(std::string_view(E.what()) == "unsupported bytecode format version", "incorrect v20 diagnostic");
+            Check(std::string_view(E.what()) == "unsupported bytecode format version", "incorrect v22 diagnostic");
         }
         auto Invalid = Compile("class Box<T>{var item:T;} def make(){return Box<number>();}");
         auto& Table = Invalid.Program->Types;

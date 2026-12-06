@@ -13,6 +13,7 @@
 #include "Internal.h"
 #include "../Object/MemberTable.hpp"
 #include "NumericBinary.hpp"
+#include "../Codegen/BoxedType.hpp"
 #include "../Codegen/RuntimeAbi.h"
 #if FEATHER_ENABLE_CODEGEN
 #include "../Codegen/RuntimeBridge.h"
@@ -23,6 +24,7 @@
 #include "LocalReference.hpp"
 #include "../Bytecode/Instruction.h"
 #include "../Value/StringMembers.h"
+#include "../Value/BufferMembers.h"
 #include "../Value/ArrayMembers.h"
 #include "../Value/ReflectionTypes.hpp"
 #include "../Value/TextConversions.hpp"
@@ -39,6 +41,7 @@
 
 namespace Feather {
 struct VmLifetime {
+    std::vector<Codegen::ForeignSite> ForeignSites;
 #if FEATHER_ENABLE_AOT
     bool HasAot = false;
 #endif
@@ -592,10 +595,10 @@ public:
 class VmModule final : public NativeObject {
 public:
     VmModule(NativeObjectType& Type, Value SetPaths, Value GetPaths,
-             Value GetArgc, Value GetArgv, Value Invoke, Value Bind, Value RawSet)
+             Value GetArgc, Value GetArgv, Value Invoke, Value Bind, Value RawSet, Value Gc)
         : NativeObject(Type), SetPaths(std::move(SetPaths)), GetPaths(std::move(GetPaths)),
           GetArgc(std::move(GetArgc)), GetArgv(std::move(GetArgv)),
-          Invoke(std::move(Invoke)), Bind(std::move(Bind)), RawSet(std::move(RawSet)) {}
+          Invoke(std::move(Invoke)), Bind(std::move(Bind)), RawSet(std::move(RawSet)), Gc(std::move(Gc)) {}
     ObjectType GetObjectType() const override { return ObjectType::Host; }
     Value GetMember(const Value& Key) override {
         if (Key.GetType() == ValueType::String) {
@@ -606,6 +609,7 @@ public:
             if (Key.AsString() == "Invoke") return Invoke;
             if (Key.AsString() == "Bind") return Bind;
             if (Key.AsString() == "RawSet") return RawSet;
+            if (Key.AsString() == "GC") return Gc;
         }
         return Value::Error("unknown vm module member");
     }
@@ -618,6 +622,7 @@ private:
     Value Invoke;
     Value Bind;
     Value RawSet;
+    Value Gc;
 };
 
 const InstructionLocation* LocationEntryAt(const FunctionPrototype& Body, std::size_t Pc) {
@@ -902,12 +907,18 @@ void Vm::BindConstants(const std::shared_ptr<const Module>& Owner, bool Rooted, 
 VmNativeBox* Vm::BoxNative(const std::shared_ptr<NativeObject>& Native, ModuleInstance* Instance) {
     auto [It, Inserted] = NativeHeap.try_emplace(Native.get(), Native);
     if (Inserted) {
+        It->second.Buffer = BufferMembers::Storage(Native.get());
         // A host-held temporary function can outlive its box and reuse its method cache.
         if (auto* Fn = FunctionObject::FromObject(Native.get())) {
             auto& Runtime = Fn->Runtime;
             if (!Runtime.Globals) {
                 if (!Instance && Fn->GetOwner() != Program)
                     Instance = ModuleByProgram.at(Fn->GetOwner().get()).get();
+                if (std::ranges::any_of(Runtime.Body->Code, [](auto I) { return I.Code == Op::CallForeign; })) {
+                    auto& Sites = Instance ? Instance->ForeignSites : Lifetime->ForeignSites;
+                    if (Sites.empty()) Sites.resize(Fn->GetOwner()->Constants.size());
+                    Runtime.ForeignSites = Sites.data();
+                }
                 Runtime.Instance = Instance;
                 Runtime.Constants = (Instance ? Instance->ConstantValues : ConstantValues).data();
                 Runtime.Globals = Instance ? &Instance->Globals : &Globals;
@@ -919,7 +930,7 @@ VmNativeBox* Vm::BoxNative(const std::shared_ptr<NativeObject>& Native, ModuleIn
                 Fn->RegisteredForGc = true;
             }
         }
-        if (StringHeap.size() + NativeHeap.size() >= NextWrapperSweep) CollectionPending = true;
+        if (StringHeap.size() + NativeHeap.size() >= NextWrapperSweep && !GcSuppressionDepth) CollectionPending = true;
     }
     return &It->second;
 }
@@ -934,24 +945,41 @@ VmValue Vm::BoxString(std::string_view Text, const std::shared_ptr<const std::st
         auto Hit = FindShortString(Text);
         if (!Hit.IsNull()) return Hit;
     }
+    return NewString(Text, Storage);
+}
+
+VmValue Vm::NewString(std::string_view Text, const std::shared_ptr<const std::string>& Storage) {
     const auto Hash = std::hash<std::string_view>{}(Text);
     auto Box = std::make_unique<VmString>(Storage ? Storage : std::make_shared<const std::string>(Text), Hash);
     auto Result = VmValue::FromString(Box.get());
     StringHeap.push_back(std::move(Box));
-    if (StringHeap.size() + NativeHeap.size() >= NextWrapperSweep) CollectionPending = true;
+    if (StringHeap.size() + NativeHeap.size() >= NextWrapperSweep && !GcSuppressionDepth) CollectionPending = true;
     if (Text.size() <= ShortStringLength && ShortStrings.size() < ShortStringCapacity)
         ShortStrings.emplace(Result.AsString(), Result.StringBox());
     return Result;
 }
 
 template<bool Allocate>
-VmValue Vm::ConcatStrings(const std::string& Left, const std::string& Right) {
+VmValue Vm::ConcatStrings(VmString* L, VmString* R) {
+    // The operands already carry their content hashes. A hit only compares identities.
+    auto& Entry = ShortConcats[(L->Hash * 31 + R->Hash) % ShortConcats.size()];
+    if (Entry.Left == L && Entry.Right == R) return VmValue::FromString(Entry.Result);
+    const auto& Left = *L->Text;
+    const auto& Right = *R->Text;
     if (Left.size() <= ShortStringLength && Right.size() <= ShortStringLength - Left.size()) {
         char Buffer[ShortStringLength];
         std::copy(Right.begin(), Right.end(), std::copy(Left.begin(), Left.end(), Buffer));
         std::string_view Text(Buffer, Left.size() + Right.size());
-        if constexpr (Allocate) return BoxString(Text);
-        return FindShortString(Text);
+        auto Result = FindShortString(Text);
+        if constexpr (Allocate) {
+            if (Result.IsNull()) {
+                const bool Intern = ShortStrings.size() < ShortStringCapacity;
+                Result = NewString(Text, {});
+                if (!Intern) return Result;
+            }
+        }
+        if (!Result.IsNull()) Entry = {L, R, Result.StringBox()};
+        return Result;
     }
     if constexpr (!Allocate) return {};
     auto Joined = std::make_shared<const std::string>(Left + Right);
@@ -1266,11 +1294,29 @@ Vm::Vm(std::shared_ptr<Module> Input, std::size_t MaxScriptObjects,
     auto& BindType = CreateNativeObjectType<NativeSingletonType>(CoreBuiltinsGuid, "Bind");
     auto Bind = Value::FromObject(BindType.Create<BindFunction>());
     auto& RawSetType = CreateNativeObjectType<NativeSingletonType>(CoreBuiltinsGuid, "RawSet");
+    auto& GcClass = CreateNativeObjectType<NativeClassBase>(CoreBuiltinsGuid, "GC");
+    GcClass.StaticMethod("RunSuppressed", {NativeValueType::Dynamic, {{"fn", NativeValueType::Dynamic}}},
+        [this](NativeCallFrame& Frame) { return RunGcSuppressed(Frame.Argument(0)); });
+    GcClass.StaticMethod("Collect", {NativeValueType::Void, {}}, [this](NativeCallFrame&) {
+        if (ActiveNativeCalls || (ActiveRuns && !CanCollectDuringRun()))
+            return Value::Error("vm.GC.Collect requires a GC safepoint");
+        CollectGarbageImpl(Collection::Major);
+        return Value{};
+    });
+    auto Gc = GcClass.ClassValue();
+    // Give the two trusted VM entry points stable identities, including for indirect calls.
+    auto BindControl = [&](const char* Name) {
+        auto Method = Gc.AsNativeObject()->GetMember(Value::String(Name));
+        Gc.AsNativeObject()->SetGcVisibleMember(Name, Method);
+        return Method.AsNativeObject();
+    };
+    GcCollect = BindControl("Collect");
+    GcRunSuppressed = BindControl("RunSuppressed");
     auto& VmModuleType = CreateNativeObjectType<NativeSingletonType>(CoreBuiltinsGuid, "vm");
     BuiltinVmModule = ImportValue(Value::FromObject(VmModuleType.Create<VmModule>(
         std::move(SetPaths), std::move(GetPaths),
         std::move(GetArgc), std::move(GetArgv), std::move(Invoke), std::move(Bind),
-        Value::FromObject(RawSetType.Create<RawSetFunction>()))));
+        Value::FromObject(RawSetType.Create<RawSetFunction>()), std::move(Gc))));
     BindConstants(Program, true);
 }
 
@@ -1359,7 +1405,8 @@ ScriptObject* Vm::AllocateScriptObject() {
     auto* Result = NewObject.get();
     YoungScriptHeap.push_back(std::move(NewObject));
     ++TotalAllocatedScriptObjects;
-    if (YoungScriptHeap.size() >= NextMinorCollectionCount)
+    if (YoungScriptHeap.size() >= NextMinorCollectionCount &&
+        (!GcSuppressionDepth || GetScriptObjectCount() >= ScriptObjectLimit))
         CollectionPending = true;
     return Result;
 }
@@ -1621,6 +1668,29 @@ bool Vm::IsCallable(const Value& Input) const {
     if (Input.IsScriptObject()) return FindScriptMethod(*Input.AsScriptObject(), "meta:call") != nullptr;
     return Input.GetType() == ValueType::Object && !Input.IsScriptObject() && Input.AsNativeObject()->IsCallable();
 }
+Value Vm::CallVmValues(ExecutionState& State, const FunctionRuntime& Target, std::span<const VmValue> Args) {
+    if (ActiveRuns + GcSuppressionDepth >= 64) throw std::runtime_error("VM reentrant call depth exceeded");
+    if (Target.Function->GetOwner() != Program && !ModuleByProgram.contains(Target.Function->GetOwner().get()))
+        throw std::invalid_argument("foreign callback target");
+    if (!State.Frames.empty() || Args.size() != Target.Body->ParameterCount || Target.Body->CaptureCount)
+        throw std::logic_error("invalid callback frame");
+    auto& Frame = State.Frames.Enter();
+    Frame = {};
+    Frame.Runtime = &Target;
+    Frame.SavedIp = Target.Code + 1;
+    try {
+        State.Values.assign(Args.begin(), Args.end());
+        if (Target.WritesParameters) Frame.SaveArguments(Args);
+        PrepareRegisters(*this, Frame, State.Values, Args.size(), nullptr);
+        auto Result = Execute(State, true);
+        while (!State.Frames.empty()) State.Frames.Pop();
+        return Result;
+    } catch (...) {
+        State = ExecutionState{};
+        throw;
+    }
+}
+
 Value Vm::Call(Value Target, std::vector<Value> Arguments) {
     return CallInEnvironment(std::move(Target), std::move(Arguments), nullptr);
 }
@@ -1631,8 +1701,33 @@ Value Vm::CallFactory(Value Target, std::vector<Value> Arguments, const TypeDesc
     return CallInEnvironment(std::move(Target), std::move(Arguments), &Environment);
 }
 
-Value Vm::CallInEnvironment(Value Target, std::vector<Value> Arguments, const TypeDescriptor* Environment) {
-    if (ActiveRuns >= 64) throw std::runtime_error("VM reentrant call depth exceeded");
+Value Vm::RunGcSuppressed(const Value& Callable) {
+    if (!IsCallable(Callable)) return Value::Error("vm.GC.RunSuppressed expects a callable");
+    Value Result;
+    try {
+        ActiveRunGuard Scope(GcSuppressionDepth, [this] { RefreshCollectionPending(); });
+        RefreshCollectionPending();
+        Result = CallInEnvironment(Callable, {}, nullptr, ActiveExecution);
+    } catch (...) {
+        MaybeCollectGarbage();
+        throw;
+    }
+    if (CollectionPending && !GcSuppressionDepth) {
+        auto Root = AddToRoot(Result);
+        MaybeCollectGarbage();
+    }
+    return Result;
+}
+
+Value Vm::CallNative(NativeObject& Target, const std::vector<Value>& Arguments) {
+    if (&Target == GcCollect.get() || &Target == GcRunSuppressed.get()) return Target.Call(Arguments);
+    ActiveRunGuard Guard(ActiveNativeCalls);
+    return Target.Call(Arguments);
+}
+
+Value Vm::CallInEnvironment(Value Target, std::vector<Value> Arguments, const TypeDescriptor* Environment,
+                            ExecutionState* GcParent) {
+    if (ActiveRuns + GcSuppressionDepth >= 64) throw std::runtime_error("VM reentrant call depth exceeded");
     std::vector<RootHandle> Roots;
     Roots.push_back(AddToRoot(Target));
     for (const auto& Argument : Arguments) Roots.push_back(AddToRoot(Argument));
@@ -1663,6 +1758,7 @@ Value Vm::CallInEnvironment(Value Target, std::vector<Value> Arguments, const Ty
         auto* Closure = ClosureObject::FromObject(Native);
         if (Closure || Native->HasFlag(Object::Flag::ScriptFunction)) {
             ExecutionState Execution;
+            Execution.GcParent = GcParent;
             auto Function = Closure ? Value::FromObject(Closure->Function) : Target;
             InitializeFrame(*this, Execution, ImportValue(Function), Arguments, Closure);
             if (Environment) {
@@ -1677,9 +1773,7 @@ Value Vm::CallInEnvironment(Value Target, std::vector<Value> Arguments, const Ty
             const TypeDescriptor* Saved;
             ~Restore() { Slot = Saved; }
         } GuardType{NativeEnvironment, std::exchange(NativeEnvironment, Environment)};
-        ActiveRunGuard Guard(ActiveNativeCalls);
-        auto Result = Native->Call(Arguments);
-        return Result;
+        return CallNative(*Native, Arguments);
     }
     return Value::Error("Invoke forwarding limit exceeded");
 }
@@ -1802,6 +1896,7 @@ static constexpr char ArrayMethodReceiver = 0;
 
 #if FEATHER_ENABLE_CODEGEN
 void FunctionRuntime::BindSsaSites() const {
+    NativeEntries = Function->GetOwner()->Verification(*Body).NativeEntries.data();
     const auto Count = Body->Code.size();
     for (unsigned Pc = 0; Pc < Count; ++Pc) {
         const auto& I = Body->Code[Pc];
@@ -1829,6 +1924,7 @@ void FunctionRuntime::BindSsaSites() const {
         default: break;
         }
     }
+    Sites.Foreign = ForeignSites;
     Sites.Initialized = Initialized.get();
 #ifdef FEATHER_TYPE_CONTRACTS
     Sites.CheckReturn = !Body->ReturnType.empty() && Body->ReturnType != "dynamic";
@@ -1972,7 +2068,7 @@ struct Vm::Dispatch : NativeContext {
     }
     bool TryConcat(const Instruction& I, VmValue Left, VmValue Right) {
         if (!Left.IsString() || !Right.IsString()) return false;
-        R[I.A] = Machine.ConcatStrings<true>(Left.AsString(), Right.AsString());
+        R[I.A] = Machine.ConcatStrings<true>(Left.StringBox(), Right.StringBox());
         return true;
     }
     void NewInstance(const Instruction& I) {
@@ -2026,6 +2122,8 @@ struct Vm::Dispatch : NativeContext {
     void MemberCall(VmValue Target, std::initializer_list<VmValue> Args,
                     Continuation Action, unsigned Dst, VmValue Setter = {});
     void MemberSlow(const Instruction& I);
+    void ReadStringByte(const Instruction& I);
+    void CallBuiltin(const Instruction& I);
     void CallSlow(const Instruction& I, std::size_t Base, std::size_t First, std::size_t Count,
                   Continuation Action, VmValue Callable);
     void Rare(const Instruction& I);
@@ -2246,13 +2344,19 @@ FEATHER_NOINLINE void Vm::Dispatch::Rare(const Instruction& I) {
         Raise(Error, DebugErrorOrigin::Operation);
         break;
     }
-    case Op::FfiBind:
+    case Op::CallForeign: {
 #ifdef FEATHER_ENABLE_FFI
-        Store(I.A, Foreign::Bind(Machine, Context->Constants[I.Bx].AsString()));
+        auto& Site = Context->ForeignSites[I.BC.B];
+        Site.Depth = &Machine.ActiveNativeCalls;
+        ActiveRunGuard Guard(Machine.ActiveNativeCalls);
+        auto Result = Foreign::Invoke(Machine, Site, Context->Constants[I.BC.B].AsString(),
+                                     {R + I.A + 1, I.BC.C}, I.Flags != 0, R[I.A]);
+        Checked(Result);
         break;
 #else
         throw std::runtime_error("FFI is disabled in this build");
 #endif
+    }
     case Op::MakeCallback: {
 #ifdef FEATHER_ENABLE_FFI
         const auto& Expected = Context->Constants[I.Bx].AsString();
@@ -2293,7 +2397,12 @@ FEATHER_NOINLINE void Vm::Dispatch::Rare(const Instruction& I) {
                 if (!Machine.Accepts(*Type, Input))
                     Raise(Value::Error("expected " + Type->Text()), DebugErrorOrigin::Operation);
                 const auto& Expr = Owner.Types[I.Bx];
-                if (Expr.Kind == TypeKind::Primitive || Expr.Kind == TypeKind::DeclRef) {
+                if (Expr.Kind == TypeKind::Apply) {
+                    if (auto Mask = Codegen::ArrayContractMask(Owner, Expr); Mask && *Mask) {
+                        if (Context->ShapeCache.empty()) Context->ShapeCache.resize(Context->Body->Code.size());
+                        Context->ShapeCache[SitePc()].ArrayMask = *Mask;
+                    }
+                } else if (Expr.Kind == TypeKind::Primitive || Expr.Kind == TypeKind::DeclRef) {
                     if (Context->ShapeCache.empty()) Context->ShapeCache.resize(Context->Body->Code.size());
                     auto& Site = Context->ShapeCache[SitePc()];
                     Site.AcceptedTypes = PrimitiveTypeMask(Expr.Name);
@@ -2409,11 +2518,11 @@ FEATHER_NOINLINE void Vm::Dispatch::CallSlow(const Instruction& I, std::size_t B
                 Current->EnsureExtras().Environment = Environment;
             }
         } else {
-            ActiveRunGuard NativeGuard(Machine.ActiveNativeCalls);
             std::vector<Value> Arguments;
             Arguments.reserve(CallArguments.size());
             for (auto Arg : CallArguments) Arguments.push_back(Machine.ExportValue(Arg));
-            auto Result = Environment ? Machine.CallFactory(Machine.ExportValue(Target), Arguments, *Environment) : Native->Call(Arguments);
+            auto Result = Environment ? Machine.CallFactory(Machine.ExportValue(Target), Arguments, *Environment)
+                                      : Machine.CallNative(*Native, Arguments);
             if (Result.IsError()) Raise(Result, DebugErrorOrigin::FunctionReturn);
             FrameStack::Clear(Values, Base, Current->Extent());
             R = Values.data() + Current->LocalsBase;
@@ -2422,6 +2531,47 @@ FEATHER_NOINLINE void Vm::Dispatch::CallSlow(const Instruction& I, std::size_t B
         CallArguments.clear();
         break;
     }
+}
+
+FEATHER_NOINLINE void Vm::Dispatch::ReadStringByte(const Instruction& I) {
+    auto Self = Checked(R[I.BC.B]);
+    if (!Self.IsString()) Raise(Value::Error("value has no members"), DebugErrorOrigin::Operation);
+    auto Index = Checked(R[I.BC.C]);
+    auto Result = StringMembers::ByteAt(Self.AsString(), Index.IsNumeric() ? std::optional(Index.NumericValue()) : std::nullopt);
+    if (auto* Error = std::get_if<const char*>(&Result))
+        Raise(Value::Error(*Error), DebugErrorOrigin::FunctionReturn);
+    R[I.A] = VmValue::FromByte(std::get<uint8_t>(Result));
+}
+
+FEATHER_NOINLINE void Vm::Dispatch::CallBuiltin(const Instruction& I) {
+    auto Self = Checked(R[I.BC.B]);
+    bool String = I.Code == Op::CallStringMethod;
+    if (String ? !Self.IsString() : !(Self.IsNativeObject() && Self.NativeBox()->Buffer))
+        Raise(Value::Error("value has no members"), DebugErrorOrigin::Operation);
+    const auto& Name = Context->Constants[I.BC.C].AsString();
+    const auto* Method = String ? StringMembers::Find(Name) : nullptr;
+    if (Method && Method->Action == StringMembers::Op::Substring) {
+        std::array<std::optional<double>, 2> Numbers;
+        for (unsigned J = 0; J < I.Flags; ++J) {
+            auto Arg = Checked(R[I.BC.B + J + 1]);
+            if (Arg.IsNumber()) Numbers[J] = Arg.AsNumber();
+        }
+        auto Result = StringMembers::Substring(Self.AsString(), std::span(Numbers).first(I.Flags));
+        if (auto* Error = std::get_if<const char*>(&Result))
+            Raise(Value::Error(*Error), DebugErrorOrigin::FunctionReturn);
+        const auto Slice = std::get<std::string_view>(Result);
+        R[I.A] = Slice.size() == Self.StringBox()->Length ? Self : Machine.BoxString(Slice);
+        return;
+    }
+    ActiveRunGuard Guard(Machine.ActiveNativeCalls);
+    std::array<Value, 4> Args;
+    for (unsigned J = 0; J < I.Flags; ++J)
+        Args[J] = Machine.ExportValue(Checked(R[I.BC.B + J + 1]));
+    auto Span = std::span<const Value>(Args).first(I.Flags);
+    auto Result = String ? StringMembers::Invoke(Machine, Machine.ExportValue(Self), *Method, Span)
+                         : BufferMembers::Invoke(*Self.NativeBox()->Buffer->Owner, *BufferMembers::Find(Name), Span);
+    if (Result.IsError()) Raise(Result, DebugErrorOrigin::FunctionReturn);
+    R[I.A] = Machine.ImportValue(Result);
 }
 
 FEATHER_NOINLINE void Vm::Dispatch::MemberSlow(const Instruction& I) {
@@ -2762,7 +2912,7 @@ VmValue* Vm::Dispatch::FrameCall(uint32_t Budget) {
     FeatherNativeActivation Child{this, Budget - 1};
     uint32_t At = 0;
     for (;;) {
-        const auto Exit = RunNative(Child, At);
+        const auto Exit = Context->NativeEntries[At] ? RunNative(Child, At) : At;
         if (Exit == FEATHER_NATIVE_TRANSFER) {
             if (!NativeTail) break;
             NativeTail = false;
@@ -2798,7 +2948,7 @@ uint64_t RuntimeBridge::TryConcat(FeatherNativeActivation* Activation, uint64_t 
     VmValue L{Left}, R{Right};
     auto& Machine = Activation->Context->Machine;
     if (!L.IsString() || !R.IsString() || Machine.CollectionPending) return UINT64_MAX;
-    auto Hit = Machine.ConcatStrings<false>(L.AsString(), R.AsString());
+    auto Hit = Machine.ConcatStrings<false>(L.StringBox(), R.StringBox());
     return Hit.IsNull() ? UINT64_MAX : Hit.Bits;
 }
 
@@ -2861,7 +3011,7 @@ ResumeFrame:
         Fetched = Ip;
         if (Poll) [[unlikely]] Observe(UnlimitedBudget);
 #if FEATHER_ENABLE_CODEGEN
-        if (Compiled && !Machine.CollectionPending) {
+        if (Compiled && !Machine.CollectionPending && Runtime.NativeEntries[SitePc()]) {
             const auto Exit = RunNative(Activation, SitePc());
             if (Exit == FEATHER_NATIVE_TRANSFER) {
                 if (Execution.NativeException) std::rethrow_exception(std::exchange(Execution.NativeException, {}));
@@ -2892,6 +3042,8 @@ InterpretSite:
             if (!Runtime.ShapeCache.empty()) {
                 const auto& Site = Runtime.ShapeCache[SitePc()];
                 if (Site.AcceptedTypes & TypeBit(Input.ValueTypeTag())) break;
+                if (Site.ArrayMask && Input.IsScriptObject() && Input.AsScriptObject()->IsArray() &&
+                    Input.AsScriptObject()->ElementMask == Site.ArrayMask) break;
                 if (Site.Index != UINT32_MAX && Input.IsScriptObject()) {
                     const auto* Shape = Input.AsScriptObject()->Shape;
                     const auto& Accepted = Runtime.CastShapes[Site.Index];
@@ -2932,6 +3084,54 @@ InterpretSite:
             if (!Registers[I.A].AsScriptObject()->AppendArrayValue(Checked(Registers[I.BC.B])))
                 Raise(Value::Error("invalid array element"));
             break;
+        case Op::IsBuiltinBuffer: {
+            auto Self = Checked(Registers[I.BC.B]);
+            Registers[I.A] = VmValue::FromBool(Self.IsNativeObject() && Self.NativeBox()->Buffer);
+            break;
+        }
+        case Op::StringByteAt: ReadStringByte(I); break;
+        case Op::CheckStringReceiver:
+        case Op::StringLength: case Op::ByteBufferLength:
+        case Op::ByteBufferGet: case Op::ByteBufferSet: {
+            const bool Prepare = Instruction == Op::CheckStringReceiver;
+            auto Self = Checked(Registers[Prepare ? I.A : I.BC.B]);
+            const bool String = Instruction == Op::CheckStringReceiver || Instruction == Op::StringLength;
+            auto* Buffer = Self.IsNativeObject() ? Self.NativeBox()->Buffer : nullptr;
+            if (!Buffer && Instruction == Op::ByteBufferLength) {
+                auto Lookup = I;
+                Lookup.Code = Op::GetField;
+                ResumeIp = Ip;
+                MemberSlow(Lookup);
+                goto ResumeFrame;
+            }
+            if (String ? !Self.IsString() : !Buffer)
+                Raise(Value::Error("value has no members"), DebugErrorOrigin::Operation);
+            if (Prepare) break;
+            if (Instruction == Op::StringLength || Instruction == Op::ByteBufferLength) {
+                Registers[I.A] = VmValue::FromNumberRaw(double(String ? Self.StringBox()->Length : Buffer->Size));
+                break;
+            }
+            auto Integer = [&](VmValue V, size_t Limit) {
+                Checked(V);
+                double N = V.NumericValue();
+                if (!V.IsNumeric() || !(N >= 0 && N <= double(Limit)) || std::trunc(N) != N)
+                    Raise(Value::Error("ByteBuffer integer out of range"), DebugErrorOrigin::FunctionReturn);
+                return size_t(N);
+            };
+            auto Index = Integer(Registers[I.BC.C], Buffer->Size);
+            if (Index == Buffer->Size)
+                Raise(Value::Error("ByteBuffer index out of bounds"), DebugErrorOrigin::FunctionReturn);
+            if (Instruction == Op::ByteBufferGet)
+                Registers[I.A] = VmValue::FromByte(static_cast<uint8_t>(Buffer->Data[Index]));
+            else {
+                auto Byte = char(Integer(Registers[I.A], 255));
+                Buffer->Owner->WriteRange(Index, 1).front() = Byte;
+            }
+            break;
+        }
+        case Op::CallStringMethod: case Op::CallBufferMethod:
+            CallBuiltin(I);
+            break;
         case Op::ArrayLength:
             Registers[I.A] = VmValue::FromNumberRaw(static_cast<double>(Registers[I.BC.B].AsScriptObject()->GetArrayLength()));
             break;
@@ -2971,7 +3171,7 @@ InterpretSite:
                     auto* Contract = (*Object.FieldContracts)[Slot];
                     if ((!Class.Signature || Class.Signature->Parameters.empty()) &&
                         (!Contract || Contract->Text() == Type) && StableLocalClass(Owner, Type, *Value.AsScriptObject())) {
-                        Runtime.ShapeCache[SitePc()] = {Object.Shape, Slot, 0, Value.AsScriptObject()->Shape};
+                        Runtime.ShapeCache[SitePc()] = {Object.Shape, Slot, 0, 0, Value.AsScriptObject()->Shape};
                     }
                 }
 #endif
@@ -3259,6 +3459,10 @@ void* RuntimeBridge::StepState(FeatherNativeActivation* A, uint32_t Pc, const ui
                 D.Raise(Value::Error("invalid array element"));
             return D.R;
         }
+        if (I.Code == Op::CallStringMethod || I.Code == Op::CallBufferMethod) {
+            D.CallBuiltin(I);
+            return D.R;
+        }
         if (I.Code == Op::NewInstance) {
             D.NewInstance(I);
             return D.R;
@@ -3292,7 +3496,7 @@ void* RuntimeBridge::StepState(FeatherNativeActivation* A, uint32_t Pc, const ui
 
 #endif
 
-Value Vm::Execute(ExecutionState& Execution) {
+Value Vm::Execute(ExecutionState& Execution, bool CheckedCallback) {
     if (ActiveRuns == 0) {
         FaultLocation.reset();
         FaultException = {};
@@ -3306,7 +3510,8 @@ Value Vm::Execute(ExecutionState& Execution) {
     if (OuterRun) {
         InstructionsRemaining = InstructionLimit;
     }
-    ActiveRunGuard Guard(ActiveRuns);
+    std::optional<ActiveRunGuard> Guard;
+    if (!Execution.GcParent) Guard.emplace(ActiveRuns);
     auto* PreviousExecution = ActiveExecution;
     ActiveExecution = &Execution;
     struct RestoreExecution {
@@ -3322,7 +3527,7 @@ Value Vm::Execute(ExecutionState& Execution) {
     D.ResumeIp = D.Context->Code;
     D.Fetched = D.ResumeIp;
     try {
-        if (D.Context->CheckParameters) {
+        if (!CheckedCallback && D.Context->CheckParameters) {
             auto Error = CheckArguments(*this, *D.Context, D.Current->OriginalArguments(Values));
             if (Error.IsError()) {
                 D.ReportError(ImportValue(Error), DebugErrorOrigin::Operation);
@@ -3383,7 +3588,7 @@ Value Vm::Execute(ExecutionState& Execution) {
         FaultObject = &Fault;
         FaultException = std::move(Thrown);
 #if FEATHER_ENABLE_DEBUGGER
-        if (ActiveRuns == 1) NotifyDebugExecutionFinished(true);
+        if (OuterRun) NotifyDebugExecutionFinished(true);
 #endif
         throw;
     } catch (...) {
@@ -3395,7 +3600,7 @@ Value Vm::Execute(ExecutionState& Execution) {
         FaultObject = nullptr;
         FaultException = std::move(Thrown);
 #if FEATHER_ENABLE_DEBUGGER
-        if (ActiveRuns == 1) NotifyDebugExecutionFinished(true);
+        if (OuterRun) NotifyDebugExecutionFinished(true);
 #endif
         throw;
     }

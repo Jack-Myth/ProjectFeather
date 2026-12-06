@@ -82,11 +82,32 @@ void Structure(const FunctionIR& IR, const Counts& Before, const IrOptimizationS
         }
         Check(Shared, "hot dictionary read and write did not share a probe");
     }
+    if (Name == "ReadStringOctet") {
+        Check(Count(IR, K::LoadStringByte) == 1 && Count(IR, K::GuardBounds) == 1, "missing checked string load");
+        for (const auto& N : IR.Nodes) {
+            if (N.Op != K::GuardBounds && N.Op != K::F64ToI64Checked) continue;
+            const auto& S = IR.States.at(N.State);
+            Check(S.Stage == Phase::BeforeOp && F.Code.at(S.Pc).Code == Op::StringByteAt,
+                  "string index guard must resume the original access");
+        }
+    }
+    if (Name == "ReadByteNumber") {
+        Check(Inlined(IR, "ReadByteLeaf"), "byte reader was not inlined");
+        bool HasFrame = false;
+        for (const auto& N : IR.Nodes)
+            if (N.Op == K::GuardBounds && IR.States.at(N.State).Caller != NoId) HasFrame = true;
+        Check(HasFrame, "inlined buffer bounds guard lost its caller");
+    }
     if (Name == "Nbody") {
         Check(Inlined(IR, "Sqrt"), "Newton loop was not inlined");
         Check(Stats.LoadsHoisted > 0 && Stats.GuardsHoisted > 0, "missing loop-invariant loads or non-null proof");
         Check(Count(IR, K::F64Bin) > 30 && Count(IR, K::Box) + Count(IR, K::Unbox) < Before.Boxes,
               "boxed numeric loop");
+        Check(std::ranges::any_of(IR.States, [&](const auto& S) {
+            return std::ranges::any_of(S.Slots, [&](const auto& Slot) {
+                return Slot.Present != NoId && IR.Nodes[Slot.Value].Type == Repr::F64;
+            });
+        }), "lost optional numeric temporary at Newton loop entry");
     }
     if (Name == "ParticleMethods" && Profiled)
         Check(Inlined(IR, "Particle.Advance") && Count(IR, K::GuardCallable) > 0, "unguarded or missing method inline");
@@ -177,6 +198,13 @@ void Adversarial() {
             return sum;
         }
         def afterCall(p, callback) { var old=p.x; callback(); return old+p.x; }
+        def fields(c:Cell, callback):number { var x=c.x; callback(); return x+c.x; }
+        def fieldsAfterAppend(c:Cell,a:Array<number>):number { var x=c.x; a.Add(1); return x+c.x; }
+        def stride(a:Array<number>, i:number, stop:number):number {
+            var j=i*i;
+            while(j<=stop) { a[j]=j; j=j+i; }
+            return j;
+        }
         def compactArray():bool { var flags:Array<bool>=[]; flags.Add(true); return flags[0]; }
         def mutableArray(a:Array<number>, i:number) {
             var old=a[i]; a.Add(9); return old+a[i];
@@ -247,6 +275,21 @@ void Adversarial() {
     OptimizeIr(Unknown);
     Check(Count(Unknown, K::CallDynamic) > 0 && Count(Unknown, K::LoadDynField) == 2,
           "unknown call failed to kill field facts");
+    for (auto Name : {"fields", "fieldsAfterAppend"}) {
+        auto Fields = Build(Name);
+        OptimizeIr(Fields);
+        Check(Count(Fields, K::LoadFieldBase) == 2 && Count(Fields, K::LoadSlot) == 2,
+              "field base survived a call or resize");
+        Reject(Fields, [](auto& F) {
+            auto A = std::ranges::find(F.Nodes, K::LoadSlot, &IrNode::Op);
+            auto B = std::find_if(std::next(A), F.Nodes.end(), [](auto& N) { return N.Op == K::LoadSlot; });
+            B->Inputs[1] = A->Inputs[1];
+        });
+    }
+    auto Stride = Build("stride");
+    OptimizeIr(Stride);
+    Check(Count(Stride, K::I64Cmp) && Count(Stride, K::I64Bin) && Count(Stride, K::F64ToI64Checked) == 0,
+          "positive invariant stride was not lowered");
     auto Compact = Build("compactArray");
     OptimizeIr(Compact);
     auto LoadBool = std::ranges::find(Compact.Nodes, K::LoadArrayElem, &IrNode::Op);

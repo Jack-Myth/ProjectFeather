@@ -1,5 +1,8 @@
 #include "Verifier.h"
+#include "../ForeignAbi.hpp"
 #include "Instruction.h"
+#include "../Value/StringMembers.h"
+#include "../Value/BufferMembers.h"
 #include "../TypeParameters.hpp"
 #include <Feather/Utf8.hpp>
 #include <algorithm>
@@ -131,6 +134,22 @@ static void VerifyStructure(const Module& Program, const FunctionPrototype& Func
             if (!Target) Invalid("null closure prototype");
             auto Count = Target->CaptureCount;
             if (!Count || Count > Function.MaxRegisters - I.BC.C) Invalid("invalid closure capture window");
+        }
+        if (I.Code == Op::CallForeign) {
+            auto Signature = Foreign::ParseSignature(Program.Constants[I.BC.B].Text);
+            if (Signature.Params.size() != I.BC.C || I.A + unsigned(I.BC.C) >= Function.MaxRegisters)
+                Invalid("invalid foreign call window");
+        }
+        if (I.Code == Op::CallStringMethod || I.Code == Op::CallBufferMethod) {
+            if (I.BC.B + unsigned(I.Flags) >= Function.MaxRegisters) Invalid("invalid builtin argument window");
+            const auto& Name = Program.Constants[I.BC.C].Text;
+            if (I.Code == Op::CallStringMethod) {
+                auto* M = StringMembers::Find(Name);
+                if (!M || !M->AcceptsCount(I.Flags)) Invalid("invalid string method");
+            } else {
+                auto* M = BufferMembers::Find(Name);
+                if (!M || I.Flags < M->Required || I.Flags > M->Count) Invalid("invalid buffer method");
+            }
         }
         if (I.Code == Op::LocalRef && (I.Flags ? I.BC.C >= Program.Types.size() : I.BC.C != 0))
             Invalid("invalid local reference contract");
@@ -345,7 +364,8 @@ struct Analysis {
             if (D.Control != Flow::Next) Start[P+1] = true;
             if (D.Control == Flow::Branch || D.Control == Flow::Jump) Start[Target(P)] = true;
             if (I.Code == Op::LocalRef) Result.AddressTaken.insert(I.BC.B);
-            Result.HasTypedInstructions |= I.Code >= Op::NumBin && I.Code <= Op::ArrayAppend;
+            Result.HasTypedInstructions |= (I.Code >= Op::NumBin && I.Code <= Op::ArrayAppend) ||
+                                           I.Code >= Op::StringLength;
             if (D.A == Role::Window || D.B == Role::Window) {
                 auto B = WindowBase(I);
                 Result.Calls.push_back({P, B, B + I.BC.C + (I.Code == Op::CallVirtual) +
@@ -422,6 +442,15 @@ struct Analysis {
         case Op::NumBin: case Op::NumCmp:
             Require(L.Tag == Kind::Number && R.Tag == Kind::Number);
             Out = {O == Op::NumCmp ? Kind::Bool : Kind::Number}; break;
+        case Op::IsBuiltinBuffer: Out = {Kind::Bool}; break;
+        case Op::CheckStringReceiver: Put(S, A, {Kind::String}); return;
+        case Op::StringByteAt:
+            Require(L.Tag == Kind::String && (R.Tag == Kind::Number || R.Tag == Kind::Byte));
+            Out = {Kind::Byte}; break;
+        case Op::StringLength: Out = {Kind::Number}; break;
+        case Op::ByteBufferGet: Out = {Kind::Byte}; break;
+        case Op::CallStringMethod: Out = Named(M, StringMembers::Find(M.Constants[C].Text)->Result); break;
+        case Op::CallBufferMethod: Out = Named(M, BufferMembers::Find(M.Constants[C].Text)->Result); break;
         case Op::NumNeg: case Op::ByteToNum:
             Require(L.Tag == (O == Op::NumNeg ? Kind::Number : Kind::Byte)); Out = {Kind::Number}; break;
         case Op::CheckNonNull:
@@ -484,7 +513,15 @@ struct Analysis {
                     }
                     Require(Fits);
                 } else if (Expected.Tag != Kind::Dynamic) Require(Expected == Actual);
-                else if (!Name.empty() && Name != "dynamic") Proven = false;
+                else if (!Name.empty() && Name != "dynamic") {
+                    // The entry contract is erased. The callee checks its applied element type.
+                    bool BuiltinArray = Name == "Array" && HasBuiltinReceiver(Actual, Op::NewArray);
+                    bool Buffer = Name == "ByteBuffer" && Actual.Tag == Kind::Contract &&
+                        M.Types[Actual.Id].Kind == TypeKind::Primitive && M.Types[Actual.Id].Name == Name;
+                    Proven &= (BuiltinArray || Buffer) &&
+                        std::ranges::find(M.Classes, Name, &ClassLayout::Name) == M.Classes.end() &&
+                        std::ranges::find(M.Enums, Name, &EnumLayout::Name) == M.Enums.end();
+                }
             }
             Require(!(I.Flags & Instruction::ArgumentsProven) || Proven);
             if (Rewrite && Proven) Rewrite->Flags |= Instruction::ArgumentsProven;
@@ -581,6 +618,14 @@ struct Analysis {
             return;
         case Op::ResolveImport:
             Put(S,A,{Kind::ImportHead,C}); Put(S,A+1,{Kind::ImportSelf,C}); return;
+        case Op::CallForeign:
+            if (I.Flags) {
+                const auto Types = Foreign::ParseSignature(M.Constants[B].Text);
+                for (unsigned J = 0; J < C; ++J)
+                    if (Types.Params[J].ByRef) Put(S,A+1+J,Out);
+            }
+            Put(S,A,Out);
+            return;
         case Op::ResolveMethod: Put(S,A+1,Out); Put(S,A,Out); return;
         default: break;
         }
@@ -656,6 +701,17 @@ struct Analysis {
 VerifiedFunction VerifyFunction(const Module& M, const FunctionPrototype& F) {
     VerifyStructure(M,F);
     Analysis A{M,F}; A.Run(nullptr);
+    auto& Entries = A.Result.NativeEntries;
+    Entries.resize(F.Code.size());
+    Entries[0] = VerifiedFunction::FrameEntry;
+    for (const auto& Handler : F.Handlers) Entries[Handler.CatchPc] = VerifiedFunction::HandlerEntry;
+    for (const auto& Block : A.Result.Blocks) {
+        if (!Block.Entry) continue;
+        for (auto Next : Block.Successors) {
+            auto Pc = A.Result.Blocks[Next].Begin;
+            if (Pc <= Block.Begin) Entries[Pc] = VerifiedFunction::LoopEntry;
+        }
+    }
     return std::move(A.Result);
 }
 RegisterState StateAt(const Module& M, const FunctionPrototype& F, unsigned Pc) {

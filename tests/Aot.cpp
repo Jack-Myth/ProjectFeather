@@ -40,7 +40,7 @@ void Test(const std::filesystem::path& File) {
     }
     auto Loop = Loaded->Program.Functions.at("Loop");
     auto Descriptor = OriginalDescriptor;
-    Descriptor.Reserved = ""; // A v10 module may carry a non-null pointer in this unused slot.
+    Descriptor.Reserved = ""; // A module may carry a non-null pointer in this unused slot.
     std::vector<FeatherAotFunction> Table(Descriptor.Functions, Descriptor.Functions + Descriptor.FunctionCount);
     for (auto& F : Table) if (F.Constant == Loop) { Original = F.Entry; F.Entry = Count; }
     Descriptor.Functions = Table.data();
@@ -61,6 +61,7 @@ void Test(const std::filesystem::path& File) {
         else Check(A.Equals(B), Name);
     };
     Image->Bind(Machine);
+    TestNumericAndBufferOperations(Machine, Reference);
     Compare("Recover", {Value::Number(2)});
     Compare("Recover", {Value::Number(NAN)});
     auto Point = Machine.AddToRoot(Machine.Call(Machine.GetGlobal("MakePoint"), {}));

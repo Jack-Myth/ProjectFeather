@@ -200,13 +200,13 @@ void RegisterSet(NativeRegistry& Registry) {
 }
 }
 
-extern "C" FEATHER_NATIVE_EXPORT const Feather::NativeModuleDescriptor* FeatherNativeModuleV3() {
+extern "C" FEATHER_NATIVE_EXPORT const Feather::NativeModuleDescriptor* FeatherNativeModule() {
     static const Feather::NativeModuleDescriptor Descriptor{
         {{0x45,0x82,0x3a,0xad,0x19,0xda,0x4f,0x33,0xac,0x21,0xa9,0xbc,0x14,0x73,0x68,0x04}}, "collections", nullptr};
     return &Descriptor;
 }
 
-extern "C" FEATHER_NATIVE_EXPORT void FeatherExportTypesV3(Feather::NativeRegistry& Registry) {
+extern "C" FEATHER_NATIVE_EXPORT void FeatherExportTypes(Feather::NativeRegistry& Registry) {
     Feather::Collections::RegisterMap(Registry);
     Feather::Collections::RegisterSet(Registry);
     Feather::Collections::RegisterAlgorithms(Registry);

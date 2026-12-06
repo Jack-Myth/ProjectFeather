@@ -18,12 +18,24 @@ class NativeObject;
 struct VmString {
     std::shared_ptr<const std::string> Text;
     const std::size_t Hash;
+    const std::size_t Length = Text->size();
     bool Marked = false;
+    enum class NulState : uint8_t { Unknown, Absent, Present };
+    mutable NulState Nul = NulState::Unknown;
+    const char* Data = Text->c_str();
+    bool HasNul() const {
+        if (Nul == NulState::Unknown)
+            Nul = Text->find('\0') == std::string::npos ? NulState::Absent : NulState::Present;
+        return Nul == NulState::Present;
+    }
 };
+struct ByteBufferStorage;
 struct FunctionRuntime;
 struct VmNativeBox {
     std::shared_ptr<NativeObject> Object;
     const FunctionRuntime* Script = nullptr;
+    const ByteBufferStorage* Buffer = nullptr;
+    void* const* ForeignAddress = nullptr;
     bool PreparedArrayAdd = false;
     bool Marked = false;
 };

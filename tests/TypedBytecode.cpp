@@ -28,6 +28,7 @@ void InvalidPrograms() {
         class Box { var x: number; def Hit(y: number): number { return this.x + y; } }
         def read(b: Box): number { return b.x; }
         def hit(b: Box): number { return b.Hit(3); }
+        def octet(s: string): byte { return s.ByteAt(0); }
         def square(n: number): number { return n*n; }
         def append() { var flags:Array<bool>=[]; flags.Add(true); }
         def call(): number { return square(4); }
@@ -40,6 +41,8 @@ void InvalidPrograms() {
         Reject([&] { M->Validate(); });
         Reject([&] { Vm Machine(M); });
     };
+    Change("octet", [](auto& F) { auto& I = Site(F, Op::StringByteAt); I.BC.C = I.BC.B; });
+    Change("octet", [](auto& F) { auto& I = Site(F, Op::StringByteAt); I.BC.B = I.BC.C; });
     Change("append", [](auto& F) {
         auto& Append = Site(F, Op::ArrayAppend);
         Check(Append.Flags == Instruction::Proven, "missing append element proof");

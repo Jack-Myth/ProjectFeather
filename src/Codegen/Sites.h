@@ -15,6 +15,7 @@ struct ShapeSite {
     uint32_t Index = UINT32_MAX; // Field slot or index into the local cast table.
     // Nullable class fields admit null via the mask and objects via AcceptedShape.
     uint8_t AcceptedTypes = 0;
+    uint8_t ArrayMask = 0; // Closed primitive Array<T> contract at a cast site.
     const ObjectShape* AcceptedShape = nullptr; // VM-validated local class field value.
 };
 struct MethodEntry {
@@ -27,7 +28,13 @@ struct MethodSite {
 };
 using LocalCastCache = std::array<const ObjectShape*, PicEntries>;
 
+struct ForeignSite {
+    void* Entry = nullptr;
+    void* Binding = nullptr;
+    uint32_t* Depth = nullptr;
+};
 struct SiteView {
+    const ForeignSite* Foreign = nullptr;
     const SiteView* const* Functions = nullptr; // VM-local AOT function bindings for this module.
     bool SimpleArity = false;
     bool CheckReturn = false;

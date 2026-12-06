@@ -1,5 +1,6 @@
 #pragma once
 #include "../Vm/Internal.h"
+#include <Feather/ByteBuffer.h>
 namespace Feather {
 // Offsets are local to this runtime build. No STL layout is exposed to code.
 struct NativeObjectLayout {

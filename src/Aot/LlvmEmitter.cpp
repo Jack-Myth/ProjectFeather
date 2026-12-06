@@ -1,3 +1,4 @@
+#include "../ForeignAbi.hpp"
 #include "LlvmEmitter.h"
 #include "Format.h"
 #include "Linker.h"
@@ -71,7 +72,7 @@ struct FunctionEmitter {
         return I;
     }
     V* At(V* Base, size_t Offset, llvm::Type* T) { return Load(Addr(Base, Offset), T, MetadataTag); }
-    V* Helper(size_t Offset, llvm::Type* Result, std::initializer_list<V*> Inputs) {
+    llvm::CallInst* Helper(size_t Offset, llvm::Type* Result, std::initializer_list<V*> Inputs) {
         std::vector<llvm::Type*> Types;
         for (auto A : Inputs) Types.push_back(A->getType());
         return B.CreateCall(llvm::FunctionType::get(Result, Types, false), At(Arg(0), Offset, B.getPtrTy()),
@@ -95,8 +96,12 @@ struct FunctionEmitter {
         }
     }
     void Spill(V* Base, const FrameState& S) {
-        for (auto& Slot : S.Slots)
-            if (!Slot.Home) B.CreateStore(Box(Slot.Value), Cell(Base, Slot.Register));
+        for (auto& Slot : S.Slots) {
+            if (Slot.Home) continue;
+            auto Bits = Box(Slot.Value);
+            if (Slot.Present != NoId) Bits = B.CreateSelect(Values[Slot.Present], Bits, B.getInt64(VmValue::NullTag));
+            B.CreateStore(Bits, Cell(Base, Slot.Register));
+        }
     }
     void Pack(const std::vector<ValueId>& Input) {
         for (unsigned J = 0; J < Input.size(); ++J) B.CreateStore(Box(Input[J]), Cell(Scratch, J));
@@ -209,6 +214,11 @@ struct FunctionEmitter {
             auto Capture = [&](unsigned Slot) {
                 Projections[{static_cast<ValueId>(&N - F.Nodes.data()), Slot}] = Load(Cell(W, Slot), B.getInt64Ty());
             };
+            if (I.Code == Op::CallForeign && I.Flags) {
+                auto S = Foreign::ParseSignature(F.Owner->Constants[I.BC.B].Text);
+                for (unsigned J = 0; J < S.Params.size(); ++J)
+                    if (S.Params[J].ByRef) Capture(I.A + 1 + J);
+            }
             if (Bytecode::Describe(I.Code).A == Bytecode::Role::PairDestination) Capture(I.A + 1u);
             if (N.Type == Repr::Bool && I.Flags & Instruction::ReleaseA) Capture(I.A);
             if (N.Type == Repr::Bool && I.Flags & Instruction::ReleaseB) Capture(I.BC.B);
@@ -338,6 +348,205 @@ struct FunctionEmitter {
         return Result;
     }
 
+    V* BoxedEqual(const IrNode& N, V* L, V* R, bool& ScalarOnly) {
+        auto Left = F.Nodes[N.Inputs[0]].Fact.Tag, Right = F.Nodes[N.Inputs[1]].Fact.Tag;
+        auto Valid = [&](V* S) { return B.CreateICmpULT(S, B.getInt64(VmValue::RaisedTag)); };
+        // A literal null is already checked. The other operand may carry a pending error.
+        const bool NullL = F.Nodes[N.Inputs[0]].Op == K::Null, NullR = F.Nodes[N.Inputs[1]].Op == K::Null;
+        if (NullL || NullR) {
+            Continue(Valid(NullL ? R : L), ExitBlock(N.State));
+            return B.CreateICmpEQ(L, R);
+        }
+
+        bool StringL = Left == Bytecode::Kind::String, StringR = Right == Bytecode::Kind::String;
+        if (!StringL && !StringR) {
+            ScalarOnly = true;
+            auto Numbers = B.CreateAnd(B.CreateICmpULT(L, B.getInt64(VmValue::NullTag)),
+                                       B.CreateICmpULT(R, B.getInt64(VmValue::NullTag)));
+            auto Booleans = B.CreateAnd(Tagged(L, VmValue::BoolTag), Tagged(R, VmValue::BoolTag));
+            Continue(B.CreateOr(Numbers, Booleans), ExitBlock(N.State));
+            // Emit integer identity first to preserve the x64 boxed-bool hot-loop schedule.
+            auto SameBits = B.CreateICmpEQ(L, R);
+            auto Floating = B.CreateFCmpOEQ(B.CreateBitCast(L, B.getDoubleTy()), B.CreateBitCast(R, B.getDoubleTy()));
+            return B.CreateSelect(Numbers, Floating, SameBits);
+        }
+        auto Done = NewBlock(), Distinct = NewBlock(), Bytes = NewBlock();
+        auto Result = llvm::PHINode::Create(B.getInt1Ty(), 3, "", Done);
+        V* LS = StringL ? B.getTrue() : Tagged(L, VmValue::StringTag);
+        V* RS = StringR ? B.getTrue() : Tagged(R, VmValue::StringTag);
+        if (!StringL || !StringR)
+            Continue(B.CreateAnd(Valid(L), Valid(R)), ExitBlock(N.State));
+        auto Same = B.CreateICmpEQ(L, R);
+        Result->addIncoming(Same, B.GetInsertBlock());
+        B.CreateCondBr(B.CreateAnd(B.CreateAnd(LS, RS), B.CreateNot(Same)), Distinct, Done);
+        B.SetInsertPoint(Distinct);
+        auto Length = [&](V* S) { return Field(S, offsetof(FeatherObjectOffsets, StringLength), B.getInt64Ty()); };
+        Result->addIncoming(B.getFalse(), Distinct);
+        B.CreateCondBr(B.CreateICmpEQ(Length(L), Length(R)), Bytes, Done);
+        B.SetInsertPoint(Bytes);
+        auto Match = Helper(offsetof(FeatherRuntimeAbi, EqualStringBytes), B.getInt32Ty(), {L, R});
+        Match->setOnlyReadsMemory();
+        Match->setDoesNotThrow();
+        Match->addFnAttr(llvm::Attribute::WillReturn);
+        Result->addIncoming(B.CreateIsNotNull(Match), Bytes);
+        B.CreateBr(Done);
+        B.SetInsertPoint(Done);
+        return Result;
+    }
+
+    V* ConvertibleInteger(V* X) {
+        auto F64 = B.getDoubleTy();
+        return B.CreateAnd(B.CreateFCmpOGT(X, llvm::ConstantFP::get(F64, -0x1p63)),
+                           B.CreateFCmpOLT(X, llvm::ConstantFP::get(F64, 0x1p63)));
+    }
+    V* IntegerBits(V* X) {
+        auto FastPath = NewBlock(), Slow = NewBlock(), Done = NewBlock();
+        B.CreateCondBr(ConvertibleInteger(X), FastPath, Slow);
+        B.SetInsertPoint(FastPath);
+        auto Bits = B.CreateTrunc(B.CreateFPToSI(X, B.getInt64Ty()), B.getInt32Ty());
+        B.CreateBr(Done);
+        B.SetInsertPoint(Slow);
+        auto Wrapped = Helper(offsetof(FeatherRuntimeAbi, IntegerBits), B.getInt32Ty(),
+                              {B.CreateBitCast(X, B.getInt64Ty())});
+        B.CreateBr(Done);
+        B.SetInsertPoint(Done);
+        auto Result = B.CreatePHI(B.getInt32Ty(), 2);
+        Result->addIncoming(Bits, FastPath);
+        Result->addIncoming(Wrapped, Slow);
+        return B.CreateZExt(Result, B.getInt64Ty());
+    }
+    V* Remainder(V* X, V* Y) {
+        auto U64 = B.getInt64Ty();
+        auto F64 = B.getDoubleTy();
+        auto Convert = NewBlock(), Integers = NewBlock(), Slow = NewBlock(), Done = NewBlock();
+        B.CreateCondBr(B.CreateAnd(ConvertibleInteger(X), ConvertibleInteger(Y)), Convert, Slow);
+        B.SetInsertPoint(Convert);
+        auto L = B.CreateFPToSI(X, U64), R = B.CreateFPToSI(Y, U64);
+        auto Exact = B.CreateAnd(B.CreateFCmpOEQ(X, B.CreateSIToFP(L, F64)),
+                                 B.CreateFCmpOEQ(Y, B.CreateSIToFP(R, F64)));
+        B.CreateCondBr(B.CreateAnd(Exact, B.CreateIsNotNull(R)), Integers, Slow);
+        B.SetInsertPoint(Integers);
+        auto Rem = B.CreateSRem(L, R);
+        auto Sign = B.CreateAnd(B.CreateBitCast(X, U64), B.getInt64(UINT64_C(1) << 63));
+        auto Value = B.CreateSelect(B.CreateIsNull(Rem), B.CreateBitCast(Sign, F64), B.CreateSIToFP(Rem, F64));
+        B.CreateBr(Done);
+        B.SetInsertPoint(Slow);
+        auto General = B.CreateBitCast(Helper(offsetof(FeatherRuntimeAbi, Remainder), U64,
+                                               {B.CreateBitCast(X, U64), B.CreateBitCast(Y, U64)}), F64);
+        B.CreateBr(Done);
+        B.SetInsertPoint(Done);
+        auto Result = B.CreatePHI(F64, 2);
+        Result->addIncoming(Value, Integers);
+        Result->addIncoming(General, Slow);
+        return Result;
+    }
+    V* ForeignCall(const IrNode& N) {
+        using namespace Foreign;
+        const auto& I = F.Owner->Constants[N.Function].Function->Code[N.Pc];
+        auto S = ParseSignature(F.Owner->Constants[N.Key].Text);
+        if (!S.Direct(I.Flags)) return Step(N);
+        auto Guard = [&](V* Ok) { Continue(Ok, ExitBlock(N.State)); };
+        auto P = B.getPtrTy();
+        auto U64 = B.getInt64Ty();
+        auto Double = B.getDoubleTy();
+        auto CType = [&](Kind K) -> llvm::Type* {
+            if (K == Kind::Void) return B.getVoidTy();
+            if (K == Kind::Ptr || K == Kind::Utf8) return P;
+            if (Floating(K)) return K == Kind::F32 ? B.getFloatTy() : Double;
+            return B.getIntNTy(Width(K));
+        };
+        auto Site = Addr(At(Sites(N.Function), offsetof(SiteView, Foreign), P), sizeof(ForeignSite) * N.Key);
+        auto EntryPoint = At(Site, offsetof(ForeignSite, Entry), P);
+        Guard(B.CreateIsNotNull(EntryPoint));
+        std::vector<V*> Args, Cells;
+        std::vector<llvm::Type*> Types;
+        for (unsigned J = 0; J < S.Params.size(); ++J) {
+            auto K = S.Params[J].Base;
+            V* Bits = Values.at(N.Inputs[J]);
+            V* Raw;
+            if (K == Kind::Ptr || K == Kind::Utf8) {
+                auto Null = B.GetInsertBlock(), Check = NewBlock(), Done = NewBlock();
+                B.CreateCondBr(B.CreateICmpEQ(Bits, B.getInt64(VmValue::NullTag)), Done, Check);
+                B.SetInsertPoint(Check);
+                V* Address;
+                if (K == Kind::Utf8) {
+                    Guard(Tagged(Bits, VmValue::StringTag));
+                    Guard(B.CreateICmpEQ(Field(Bits, offsetof(FeatherObjectOffsets, StringNul), B.getInt8Ty()),
+                                         B.getInt8(uint8_t(VmString::NulState::Absent))));
+                    Address = Field(Bits, offsetof(FeatherObjectOffsets, StringData), P);
+                } else {
+                    Guard(Tagged(Bits, VmValue::NativeTag));
+                    auto Slot = Field(Bits, offsetof(FeatherObjectOffsets, ForeignAddress), P);
+                    Guard(B.CreateIsNotNull(Slot));
+                    Address = B.CreateLoad(P, Slot);
+                }
+                auto Valid = B.GetInsertBlock();
+                B.CreateBr(Done);
+                B.SetInsertPoint(Done);
+                auto Result = B.CreatePHI(P, 2);
+                Result->addIncoming(llvm::ConstantPointerNull::get(P), Null);
+                Result->addIncoming(Address, Valid);
+                Raw = Result;
+            } else {
+                Guard(B.CreateICmpULT(Bits, B.getInt64(VmValue::NullTag)));
+                auto X = B.CreateBitCast(Bits, Double);
+                if (K == Kind::F64) Raw = X;
+                else if (K == Kind::F32) {
+                    auto Abs = B.CreateAnd(Bits, B.getInt64(INT64_MAX));
+                    Guard(B.CreateOr(B.CreateICmpULE(Abs, B.getInt64(std::bit_cast<uint64_t>(double(std::numeric_limits<float>::max())))),
+                                     B.CreateICmpUGE(Abs, B.getInt64(UINT64_C(0x7ff0000000000000)))));
+                    Raw = B.CreateFPTrunc(X, B.getFloatTy());
+                } else {
+                    auto [Low, High] = IntegerBounds(K);
+                    Guard(B.CreateAnd(B.CreateFCmpOGE(X, llvm::ConstantFP::get(Double, double(Low))),
+                                      B.CreateFCmpOLE(X, llvm::ConstantFP::get(Double, double(High)))));
+                    Raw = B.CreateFPToSI(X, U64);
+                    Guard(B.CreateFCmpOEQ(X, B.CreateSIToFP(Raw, Double)));
+                    Raw = B.CreateTruncOrBitCast(Raw, CType(K));
+                }
+            }
+            V* Cell = nullptr;
+            if (S.Params[J].ByRef) {
+                Cell = Stack(CType(K));
+                B.CreateStore(Raw, Cell);
+                Raw = Cell;
+            }
+            Args.push_back(Raw);
+            Cells.push_back(Cell);
+            Types.push_back(Raw->getType());
+        }
+        auto Depth = At(Site, offsetof(ForeignSite, Depth), P);
+        auto Before = B.CreateLoad(B.getInt32Ty(), Depth);
+        B.CreateStore(B.CreateAdd(Before, B.getInt32(1)), Depth);
+        auto Raw = B.CreateCall(llvm::FunctionType::get(CType(S.Result), Types, false), EntryPoint, Args);
+        B.CreateStore(Before, Depth);
+#ifndef _WIN32
+        // SysV's C ABI extends narrow integer arguments and results to the integer register width.
+        for (unsigned J = 0; J < S.Params.size(); ++J) {
+            auto& P = S.Params[J];
+            if (!P.ByRef && Width(P.Base) < 32)
+                Raw->addParamAttr(J, Unsigned(P.Base) ? llvm::Attribute::ZExt : llvm::Attribute::SExt);
+        }
+        if (Width(S.Result) < 32)
+            Raw->addRetAttr(Unsigned(S.Result) ? llvm::Attribute::ZExt : llvm::Attribute::SExt);
+#endif
+        auto BoxC = [&](Kind K, unsigned Position, V* X, V* Previous) -> V* {
+            if (K == Kind::Void) return B.getInt64(VmValue::NullTag);
+            if (K == Kind::Ptr || K == Kind::Word || (!Position && K == Kind::U8)) {
+                auto Binding = At(Site, offsetof(ForeignSite, Binding), P);
+                return Helper(offsetof(FeatherRuntimeAbi, ForeignResult), U64,
+                              {Binding, B.getInt32(Position), K == Kind::Ptr ? B.CreatePtrToInt(X, U64) : B.CreateZExtOrBitCast(X, U64), Previous});
+            }
+            if (K == Kind::U8) return B.CreateOr(B.CreateZExt(X, U64), B.getInt64(VmValue::ByteTag));
+            if (K == Kind::F32) X = B.CreateFPExt(X, Double);
+            else if (K != Kind::F64) X = Unsigned(K) ? B.CreateUIToFP(X, Double) : B.CreateSIToFP(X, Double);
+            return B.CreateSelect(B.CreateFCmpUNO(X, X), B.getInt64(UINT64_C(0x7ff8000000000000)), B.CreateBitCast(X, U64));
+        };
+        for (unsigned J = 0; J < Cells.size(); ++J)
+            if (Cells[J]) Projections[{ValueId(&N - F.Nodes.data()), I.A + 1 + J}] =
+                BoxC(S.Params[J].Base, J + 1, B.CreateLoad(CType(S.Params[J].Base), Cells[J]), Values[N.Inputs[J]]);
+        return BoxC(S.Result, 0, Raw, B.getInt64(VmValue::NullTag));
+    }
     V* Emit(const IrNode& N) {
         const auto& I = F.Owner->Constants[N.Function].Function->Code[N.Pc];
         auto L = N.Inputs.empty() ? nullptr : Values.at(N.Inputs[0]);
@@ -406,11 +615,11 @@ struct FunctionEmitter {
             return L;
         case K::GuardType: {
             const auto& T = F.Owner->Types[N.Key];
-            if ((T.Kind == TypeKind::DeclRef || T.Kind == TypeKind::Primitive) && T.Name == "Array" &&
-                std::ranges::find(F.Owner->Enums, T.Name, &EnumLayout::Name) == F.Owner->Enums.end() &&
-                std::ranges::find(F.Owner->Classes, T.Name, &ClassLayout::Name) == F.Owner->Classes.end()) {
+            if (auto Mask = ArrayContractMask(*F.Owner, T)) {
                 Guard(Tagged(L, VmValue::ScriptTag));
                 Guard(B.CreateIsNotNull(Field(L, offsetof(FeatherObjectOffsets, Indexed), B.getInt8Ty())));
+                if (*Mask) Guard(B.CreateICmpEQ(Field(L, offsetof(FeatherObjectOffsets, ElementMask), B.getInt8Ty()),
+                                                B.getInt8(*Mask)));
                 return L;
             }
             auto Range = T.IsScalarContract() ? PrimitiveRange(T.Name) : BoxedTypeRange{};
@@ -453,10 +662,8 @@ struct FunctionEmitter {
             case Op::Div:
                 Guard(B.CreateFCmpUNE(R, llvm::ConstantFP::get(B.getDoubleTy(), 0)));
                 return B.CreateFDiv(L, R);
-            default:
-                return B.CreateBitCast(Helper(offsetof(FeatherRuntimeAbi, NumericBinary), U64,
-                                              {Box(N.Inputs[0]), Box(N.Inputs[1]), B.getInt32(Key)}),
-                                       B.getDoubleTy());
+            case Op::Mod: return Remainder(L, R);
+            default: throw std::logic_error("invalid floating-point operation");
             }
         case K::F64Cmp:
             switch (static_cast<Op>(Key)) {
@@ -471,7 +678,20 @@ struct FunctionEmitter {
             default:
                 throw std::logic_error("invalid float comparison");
             }
+        case K::ToIntegerBits: return IntegerBits(L);
         case K::I64Bin:
+            if (Key >= unsigned(Op::BitAnd) && Key <= unsigned(Op::ShiftRight)) {
+                auto A = B.CreateTrunc(L, B.getInt32Ty()), C = B.CreateTrunc(R, B.getInt32Ty());
+                V* Bits;
+                switch (Op(Key)) {
+                case Op::BitAnd: Bits = B.CreateAnd(A, C); break;
+                case Op::BitOr: Bits = B.CreateOr(A, C); break;
+                case Op::BitXor: Bits = B.CreateXor(A, C); break;
+                case Op::ShiftLeft: Bits = B.CreateShl(A, B.CreateAnd(C, 31)); break;
+                default: Bits = B.CreateAShr(A, B.CreateAnd(C, 31)); break;
+                }
+                return B.CreateSExt(Bits, U64);
+            }
             switch (static_cast<Op>(Key)) {
             case Op::Add:
                 return B.CreateAdd(L, R);
@@ -500,8 +720,11 @@ struct FunctionEmitter {
             return B.CreateSIToFP(L, B.getDoubleTy());
         case K::CounterStart: {
             // Unsigned bit order rejects -0, negative values, NaNs and boxed tags.
-            Guard(B.CreateICmpULE(L, B.getInt64(std::bit_cast<uint64_t>(9007199254740991.0))));
-            auto Number = B.CreateBitCast(L, B.getDoubleTy());
+            auto Bits = B.CreateBitCast(L, U64);
+            auto Lower = F.Nodes[N.Inputs[1]].Key;
+            if (Lower) Guard(B.CreateICmpUGE(Bits, B.getInt64(std::bit_cast<uint64_t>(double(Lower)))));
+            Guard(B.CreateICmpULE(Bits, B.getInt64(std::bit_cast<uint64_t>(double(N.Key)))));
+            auto Number = B.CreateBitCast(Bits, B.getDoubleTy());
             auto Index = B.CreateFPToSI(Number, U64);
             Guard(B.CreateFCmpOEQ(Number, B.CreateSIToFP(Index, B.getDoubleTy())));
             return Index;
@@ -516,6 +739,34 @@ struct FunctionEmitter {
         case K::GuardBounds:
             Guard(B.CreateICmpULT(L, R));
             return nullptr;
+        case K::IsPrimitive: {
+            auto Range = PrimitiveRange(F.Owner->Types[Key].Name);
+            Guard(B.CreateICmpULT(L, B.getInt64(VmValue::RaisedTag)));
+            return B.CreateICmpULT(B.CreateSub(L, B.getInt64(Range.First)), B.getInt64(Range.Limit - Range.First));
+        }
+        case K::GuardString:
+            Guard(Tagged(L, VmValue::StringTag));
+            return L;
+        case K::GuardBuffer:
+            Guard(Tagged(L, VmValue::NativeTag));
+            Guard(B.CreateIsNotNull(Field(L, offsetof(FeatherObjectOffsets, BufferView), P)));
+            return L;
+        case K::LoadStringByte: {
+            auto Data = Field(L, offsetof(FeatherObjectOffsets, StringData), P);
+            return B.CreateZExt(Load(B.CreateGEP(B.getInt8Ty(), Data, R), B.getInt8Ty()), U64);
+        }
+        case K::StringLength: return Field(L, offsetof(FeatherObjectOffsets, StringLength), U64);
+        case K::BufferLength: case K::LoadBufferByte: case K::StoreBufferByte: {
+            auto View = Field(L, offsetof(FeatherObjectOffsets, BufferView), P);
+            if (N.Op == K::BufferLength)
+                return Load(LayoutField(View, offsetof(FeatherObjectOffsets, BufferSize)), U64);
+            auto Data = Load(LayoutField(View, offsetof(FeatherObjectOffsets, BufferData)), P);
+            auto Address = B.CreateGEP(B.getInt8Ty(), Data, R);
+            if (N.Op == K::LoadBufferByte) return B.CreateZExt(Load(Address, B.getInt8Ty()), U64);
+            Guard(B.CreateIsNotNull(Helper(offsetof(FeatherRuntimeAbi, CanStoreBufferByte), B.getInt32Ty(), {L})));
+            B.CreateStore(B.CreateTrunc(Values[N.Inputs[2]], B.getInt8Ty()), Address);
+            return nullptr;
+        }
         case K::TryConcat: {
             auto Bits = Helper(offsetof(FeatherRuntimeAbi, TryConcat), U64, {Arg(4), L, R});
             Guard(B.CreateICmpNE(Bits, B.getInt64(UINT64_MAX)));
@@ -676,6 +927,8 @@ struct FunctionEmitter {
             B.SetInsertPoint(Done);
             return nullptr;
         }
+        case K::LoadFieldBase:
+            return Field(L, offsetof(FeatherObjectOffsets, Fields), P);
         case K::LoadSlot:
         case K::StoreSlot:
         case K::LoadDynField:
@@ -684,11 +937,13 @@ struct FunctionEmitter {
             if (Dynamic && !N.Guarded) return Step(N);
             V* Offset =
                 Dynamic ? At(Cache(F.Nodes[N.Inputs[0]]), offsetof(ShapeSite, Index), B.getInt32Ty()) : B.getInt32(Key);
-            auto A = Cell(Field(L, offsetof(FeatherObjectOffsets, Fields), P), Offset);
+            auto Base = Dynamic ? Field(L, offsetof(FeatherObjectOffsets, Fields), P) : R;
+            auto A = Cell(Base, Offset);
             auto Tag = Dynamic ? FieldTag(Key) : ValueTag;
-            if (R) {
-                B.CreateStore(R, A)->setMetadata(llvm::LLVMContext::MD_tbaa, Tag);
-                return R;
+            if (N.Op == K::StoreSlot || N.Op == K::StoreDynField) {
+                auto Stored = Values[N.Inputs.back()];
+                B.CreateStore(Stored, A)->setMetadata(llvm::LLVMContext::MD_tbaa, Tag);
+                return Stored;
             }
             auto Bits = Load(A, U64, Tag);
             if (N.Effects & MayThrow) Guard(B.CreateICmpULT(Bits, B.getInt64(VmValue::RaisedTag)));
@@ -757,32 +1012,19 @@ struct FunctionEmitter {
             }
             return nullptr;
         }
+        case K::CallForeign: return ForeignCall(N);
         case K::RuntimeOp: {
             if (I.Code == Op::BranchEqual || I.Code == Op::BranchNotEqual || I.Code == Op::NotEqual ||
                 I.Code == Op::Equal) {
-                bool NullTest = F.Nodes[N.Inputs[0]].Op == K::Null || F.Nodes[N.Inputs[1]].Op == K::Null;
-                V* Eq;
-                if (NullTest) {
-                    auto Other = F.Nodes[N.Inputs[0]].Op == K::Null ? R : L;
-                    Guard(B.CreateICmpULT(Other, B.getInt64(VmValue::RaisedTag)));
-                    Eq = B.CreateICmpEQ(L, R);
-                } else {
-                    auto NumL = B.CreateICmpULT(L, B.getInt64(VmValue::NullTag));
-                    auto NumR = B.CreateICmpULT(R, B.getInt64(VmValue::NullTag));
-                    auto Numbers = B.CreateAnd(NumL, NumR);
-                    auto Booleans = B.CreateAnd(Tagged(L, VmValue::BoolTag), Tagged(R, VmValue::BoolTag));
-                    Guard(B.CreateOr(Numbers, Booleans));
-                    Eq = B.CreateSelect(
-                        Numbers, B.CreateFCmpOEQ(B.CreateBitCast(L, B.getDoubleTy()), B.CreateBitCast(R, B.getDoubleTy())),
-                        B.CreateICmpEQ(L, R));
-                }
+                bool ScalarOnly = false;
+                V* Eq = BoxedEqual(N, L, R, ScalarOnly);
                 if (I.Code == Op::BranchNotEqual || I.Code == Op::NotEqual) Eq = B.CreateNot(Eq);
                 if (N.Type != Repr::Bool) return B.CreateOr(B.CreateZExt(Eq, U64), B.getInt64(VmValue::BoolTag));
                 auto V = static_cast<ValueId>(&N - F.Nodes.data());
                 auto Released = [&](llvm::Value* Bits) {
-                    return NullTest ? B.CreateSelect(B.CreateICmpUGE(Bits, B.getInt64(VmValue::ScriptTag)),
-                                                     B.getInt64(VmValue::NullTag), Bits)
-                                    : Bits;
+                    if (ScalarOnly) return Bits;
+                    return B.CreateSelect(B.CreateICmpUGE(Bits, B.getInt64(VmValue::ScriptTag)),
+                                          B.getInt64(VmValue::NullTag), Bits);
                 };
                 if (I.Flags & Instruction::ReleaseA) Projections[{V, I.A}] = Released(L);
                 if (I.Flags & Instruction::ReleaseB) Projections[{V, I.BC.B}] = Released(R);

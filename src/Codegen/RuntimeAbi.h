@@ -17,7 +17,7 @@ typedef struct FeatherNativeContext FeatherNativeContext;
 typedef struct FeatherFrame FeatherFrame;
 #endif
 
-enum { FeatherRuntimeAbiVersion = 16 };
+enum { FeatherRuntimeAbiVersion = 19 };
 #define FEATHER_NATIVE_TRANSFER UINT32_MAX
 // Nested native calls consume DepthBudget. On transfer, the host resumes the active VM frame.
 typedef struct FeatherNativeActivation {
@@ -35,6 +35,8 @@ typedef struct FeatherStepResult {
 // Byte offsets supplied by the host. The artifact never embeds a C++ object layout.
 typedef struct FeatherObjectOffsets {
     uint32_t Shape, Fields, Indexed, Data, Count;
+    uint32_t StringLength, BufferView, BufferData, BufferSize;
+    uint32_t StringNul, StringData, ForeignAddress;
     uint32_t Age, OwnerVm, ElementMask, Capacity, Kind, RememberedNext, RememberedHead;
 } FeatherObjectOffsets;
 // Passed through native direct calls. Bindings and constants belong to the
@@ -51,14 +53,17 @@ typedef struct FeatherRuntimeAbi {
     uint32_t Version;
     uint32_t StructSize;
     // Allocation-free leaves. A miss resumes the original instruction in the VM.
+    uint32_t (*EqualStringBytes)(uint64_t Left, uint64_t Right); // Checked string tags and equal lengths.
     uint64_t (*TryConcat)(FeatherNativeActivation*, uint64_t Left, uint64_t Right); // UINT64_MAX on miss.
     // Interior pointer expires on any structural change. Never publish it in a VM frame.
     uint64_t* (*LookupStringSlot)(FeatherNativeActivation*, uint64_t Receiver, uint64_t Key);
     const FeatherObjectOffsets* ObjectOffsets;
     // Check a module-dependent element descriptor before a native store. Cannot enter script or collect.
     uint32_t (*AcceptsArrayElement)(FeatherScriptObject* Owner, uint64_t Value);
-    // Pure boxed numeric operation. UINT64_MAX delegates operand errors to the VM.
-    uint64_t (*NumericBinary)(uint64_t Left, uint64_t Right, uint32_t Opcode);
+    // Binary64 words keep leaf calls independent of platform floating-point argument registers.
+    uint32_t (*IntegerBits)(uint64_t Number);
+    uint32_t (*CanStoreBufferByte)(uint64_t Receiver);
+    uint64_t (*Remainder)(uint64_t Left, uint64_t Right);
     // Enter a virtual callee while rebuilding an outer-to-inner FrameState chain.
     // Arguments are boxed original actuals. No VM collection occurs during reconstruction.
     void* (*RestoreInline)(FeatherNativeActivation*, uint32_t CallPc, uint32_t Function,
@@ -81,6 +86,7 @@ typedef struct FeatherRuntimeAbi {
     // Reserve the original actuals followed by the register window on a cold return.
     uint64_t* (*BeginDirectExit)(FeatherNativeActivation*, uint32_t Function, uint32_t Pc,
                                  uint32_t Arguments, uint32_t Registers);
+    uint64_t (*ForeignResult)(void* Binding, uint32_t Position, uint64_t Bits, uint64_t Previous);
     uint32_t (*ResumeDirect)(FeatherNativeActivation*, uint32_t CallPc);
 } FeatherRuntimeAbi;
 

@@ -227,8 +227,6 @@ public:
         return Module.Build();
     }
 private:
-    // V2 modules allocate declaration map nodes in their own DLL. Keep their
-    // layout stable by storing the full declaration name in the existing key.
     bool HasNested(const std::string& Owner, const std::string& Member) const {
         auto Name = Owner + "." + Member;
         return HasClass(Name) || Schema.Enums.contains(Name);
@@ -296,8 +294,8 @@ struct NativeModuleDescriptor {
     Value (*Create)(const NativeModuleContext&);
 };
 
-inline constexpr const char* NativeModuleEntryName = "FeatherNativeModuleV3";
-inline constexpr const char* NativeExportEntryName = "FeatherExportTypesV3";
+inline constexpr const char* NativeModuleEntryName = "FeatherNativeModule";
+inline constexpr const char* NativeExportEntryName = "FeatherExportTypes";
 using NativeExportEntry = void (*)(NativeRegistry&);
 using NativeModuleEntry = const NativeModuleDescriptor* (*)();
 
@@ -305,4 +303,4 @@ using NativeModuleEntry = const NativeModuleDescriptor* (*)();
 
 // A native module defines this function with FEATHER_NATIVE_EXPORT. Its C linkage
 // fixes the symbol name; the descriptor and Feather values still use the C++ ABI.
-extern "C" FEATHER_NATIVE_EXPORT const Feather::NativeModuleDescriptor* FeatherNativeModuleV3();
+extern "C" FEATHER_NATIVE_EXPORT const Feather::NativeModuleDescriptor* FeatherNativeModule();

@@ -10,7 +10,6 @@
 #include <array>
 #include <atomic>
 #include <thread>
-#include <unordered_set>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -25,31 +24,24 @@
 #include <filesystem>
 #include <limits>
 
-namespace {
-using namespace Feather;
-using namespace Feather::Foreign::Detail;
-using Foreign::Kind;
-struct Spec {
-    Kind Base;
-    bool ByRef = false;
-    std::string CallbackType;
-    ffi_type* Abi() const {
-        if (ByRef) return &ffi_type_pointer;
-        switch (Base) {
-        case Kind::Void: return &ffi_type_void;
-        case Kind::I8: return &ffi_type_sint8;
-        case Kind::U8: return &ffi_type_uint8;
-        case Kind::I16: return &ffi_type_sint16;
-        case Kind::U16: return &ffi_type_uint16;
-        case Kind::I32: return &ffi_type_sint32;
-        case Kind::U32: return &ffi_type_uint32;
-        case Kind::F32: return &ffi_type_float;
-        case Kind::F64: return &ffi_type_double;
-        case Kind::Word: return &ffi_type_sint64;
-        default: return &ffi_type_pointer;
-        }
+namespace Feather::Foreign::Detail {
+using Spec = Foreign::Parameter;
+ffi_type* Abi(Kind Base, bool ByRef = false) {
+    if (ByRef) return &ffi_type_pointer;
+    switch (Base) {
+    case Kind::Void: return &ffi_type_void;
+    case Kind::I8: return &ffi_type_sint8;
+    case Kind::U8: return &ffi_type_uint8;
+    case Kind::I16: return &ffi_type_sint16;
+    case Kind::U16: return &ffi_type_uint16;
+    case Kind::I32: return &ffi_type_sint32;
+    case Kind::U32: return &ffi_type_uint32;
+    case Kind::F32: return &ffi_type_float;
+    case Kind::F64: return &ffi_type_double;
+    case Kind::Word: return &ffi_type_sint64;
+    default: return &ffi_type_pointer;
     }
-};
+}
 std::u16string Utf16(const std::string& Text) {
     ValidateUtf8(Text);
     std::u16string Result;
@@ -70,29 +62,44 @@ std::u16string Utf16(const std::string& Text) {
     }
     return Result;
 }
-const std::string& TextOf(const Value& V) {
-    Require(V.GetType() == ValueType::String, "FFI expected a string");
-    const auto& S = V.AsString();
-    Require(S.find('\0') == std::string::npos, "embedded NUL in FFI string");
-    return S;
-}
+template<class T> class CallStorage {
+public:
+    explicit CallStorage(size_t Size) {
+        if (Size > Inline.size()) Overflow = std::make_unique<T[]>(Size);
+    }
+    T* data() { return Overflow ? Overflow.get() : Inline.data(); }
+    T& operator[](size_t I) { return data()[I]; }
+private:
+    std::array<T, 8> Inline;
+    std::unique_ptr<T[]> Overflow;
+};
 // Libffi invokes this entry synchronously. Exceptions must never cross the native ABI.
 class Callback final : public Pointer {
 public:
     const std::string Signature;
-    Callback(NativeObjectType& T, Factory& F, Value Function, const std::string& Abi)
-        : Pointer(T, nullptr, {}), Signature(Abi), Objects(F), Thread(std::this_thread::get_id()), Target(std::move(Function)) {
+    Callback(NativeObjectType& T, Factory& F, Value Function, const std::string& Descriptor)
+        : Pointer(T, nullptr, {}), Signature(Descriptor), Objects(F), Thread(std::this_thread::get_id()), Target(std::move(Function)),
+          Function(FunctionObject::FromObject(Target.AsObject())->Runtime) {
         SetGcVisibleMember("target", Target);
-        auto Typespec = Foreign::CallbackAbi(Abi);
+        auto Typespec = Foreign::CallbackAbi(Descriptor);
         Result.Base = Foreign::Lookup(Typespec.Result)->Base;
         for (std::string_view P : Typespec.Parameters) {
             bool Ref = P.starts_with("byref ");
             if (Ref) P.remove_prefix(6);
             Params.push_back(Spec{Foreign::Lookup(P)->Base, Ref});
-            Types.push_back(Params.back().Abi());
+            Types.push_back(Abi(Params.back().Base, Ref));
         }
+#if FEATHER_ENABLE_JIT
+        if (F.GetVm().GetJitMode() != JitMode::Off) {
+            if (!F.CallbackCode) F.CallbackCode = Jit::CreateCallbackArena();
+            for (unsigned J = 0; J < Params.size(); ++J)
+                if (Params[J].Base == Kind::Ptr || Params[J].Base == Kind::Word) CheckedInputs.push_back(J);
+            Stub = F.CallbackCode->Compile(Params, Result.Base, this, EnterScalars);
+            if (Stub) { Address = Stub.get(); return; }
+        }
+#endif
         Require(ffi_prep_cif(&Cif, FFI_DEFAULT_ABI, static_cast<unsigned>(Types.size()),
-                             Result.Abi(), Types.data()) == FFI_OK, "invalid callback signature");
+                             Abi(Result.Base), Types.data()) == FFI_OK, "invalid callback signature");
         Closure.reset(static_cast<ffi_closure*>(ffi_closure_alloc(sizeof(ffi_closure), &Address)));
         Require(Closure && ffi_prep_closure_loc(Closure.get(), &Cif, Enter, this, Address) == FFI_OK,
                 "cannot prepare native callback");
@@ -107,46 +114,94 @@ public:
         return NativeObject::GetMember(Key);
     }
 private:
+    Value Invoke(std::span<const VmValue> Args) {
+        // A saved callback can synchronously reenter this same closure.
+        std::optional<ExecutionState> Nested;
+        auto& Active = Busy ? Nested.emplace() : State;
+        struct Restore {
+            bool& Slot;
+            bool Previous;
+            ~Restore() { Slot = Previous; }
+        } Guard{Busy, std::exchange(Busy, true)};
+        return Objects.GetVm().CallVmValues(Active, Function, Args);
+    }
+    bool OnOwnerThread() noexcept {
+        if (std::this_thread::get_id() == Thread) return true;
+        WrongThread.store(true, std::memory_order_relaxed);
+        return false;
+    }
+    void RecordFailure(const std::exception& E) noexcept {
+        try { Failure = Value::Error(E.what()); } catch (...) {}
+    }
+#if FEATHER_ENABLE_JIT
+    static uint64_t EnterScalars(void* Self, VmValue* Args) noexcept {
+        auto& C = *static_cast<Callback*>(Self);
+        if (!C.OnOwnerThread()) return 0;
+        try {
+            for (auto J : C.CheckedInputs) {
+                Scalar Raw;
+                Raw.Put(Args[J].Bits);
+                Args[J] = C.Objects.GetVm().ImportValue(ReadScalar(Raw, C.Params[J].Base, C.Objects, {}));
+            }
+            auto V = C.Invoke({Args, C.Params.size()});
+            if (V.IsError()) C.Failure = std::move(V);
+            else if (C.Result.Base != Kind::Void) {
+                Scalar Return;
+                WriteScalar(Return, C.Result.Base, V);
+                return Return.Get<uint64_t>();
+            }
+        } catch (const std::exception& E) { C.RecordFailure(E); }
+        catch (...) {}
+        return 0;
+    }
+    std::shared_ptr<void> Stub;
+    std::vector<unsigned> CheckedInputs;
+#endif
     static void Enter(ffi_cif*, void* Out, void** Raw, void* Self) noexcept {
         auto& C = *static_cast<Callback*>(Self);
         Scalar Return;
-        if (std::this_thread::get_id() != C.Thread) C.WrongThread = true;
-        else try {
-            std::vector<Value> Arguments;
-            std::vector<Value> Slots;
-            struct Cell { Kind Base; size_t Slot; Scalar Output; };
-            std::map<void*, Cell> Cells;
+        if (C.OnOwnerThread()) try {
+            const size_t Count = C.Params.size();
+            CallStorage<VmValue> Arguments(Count);
+            CallStorage<Value> Slots(Count);
+            struct Cell { void* Address; Kind Base; Scalar Output; };
+            CallStorage<Cell> Cells(Count);
+            size_t Used = 0;
             std::shared_ptr<bool> Lifetime;
             for (size_t I = 0; I < C.Params.size(); ++I) {
                 auto& P = C.Params[I];
                 void* Source = P.ByRef ? *static_cast<void**>(Raw[I]) : Raw[I];
                 Require(Source != nullptr, "null callback reference");
                 Scalar S;
-                std::memcpy(S.Data, Source, Spec{P.Base}.Abi()->size);
+                std::memcpy(S.Data, Source, Abi(P.Base)->size);
                 auto Input = ReadScalar(S, P.Base, C.Objects, {});
                 if (P.Base == Kind::U8) Input = Value::Number(S.Get<uint8_t>());
                 if (P.ByRef) {
-                    auto [It, Inserted] = Cells.try_emplace(Source, Cell{P.Base, Slots.size(), {}});
-                    Require(It->second.Base == P.Base, "conflicting callback reference types");
-                    if (Inserted) Slots.push_back(std::move(Input));
+                    size_t J = 0;
+                    while (J < Used && Cells[J].Address != Source) ++J;
+                    if (J == Used) {
+                        Cells[Used++] = {Source, P.Base, {}};
+                        Slots[J] = std::move(Input);
+                    }
+                    Require(Cells[J].Base == P.Base, "conflicting callback reference types");
                     if (!Lifetime) Lifetime = std::make_shared<bool>(true);
-                    Input = Value::FromObject(std::make_shared<LocalReference>(Lifetime, Slots, It->second.Slot));
+                    Input = Value::FromObject(std::make_shared<LocalReference>(Lifetime, std::span(Slots.data(), Used), J));
                 }
-                Arguments.push_back(std::move(Input));
+                Arguments[I] = C.Objects.GetVm().ImportValue(Input);
             }
-            auto V = C.Objects.GetVm().Call(C.Target, std::move(Arguments));
+            auto V = C.Invoke({Arguments.data(), Count});
             if (V.IsError()) C.Failure = V;
             else {
-                for (auto& [Addr, Cell] : Cells) WriteScalar(Cell.Output, Cell.Base, Slots[Cell.Slot]);
+                for (size_t J = 0; J < Used; ++J) WriteScalar(Cells[J].Output, Cells[J].Base, Slots[J]);
                 if (C.Result.Base != Kind::Void) WriteScalar(Return, C.Result.Base, V);
-                for (auto& [Addr, Cell] : Cells)
-                    std::memcpy(Addr, Cell.Output.Data, Spec{Cell.Base}.Abi()->size);
+                for (size_t J = 0; J < Used; ++J)
+                    std::memcpy(Cells[J].Address, Cells[J].Output.Data, Abi(Cells[J].Base)->size);
             }
         } catch (const std::exception& E) {
-            try { C.Failure = Value::Error(E.what()); } catch (...) {}
+            C.RecordFailure(E);
         } catch (...) {}
         if (C.Result.Base != Kind::Void) {
-            auto Width = C.Result.Abi()->size;
+            auto Width = Abi(C.Result.Base)->size;
             // Integral returns narrower than ffi_arg use a full signed/unsigned word.
             switch (C.Result.Base) {
             case Kind::I8: Return.Put(ffi_sarg(Return.Get<int8_t>())); break;
@@ -159,9 +214,12 @@ private:
         }
     }
     Factory& Objects;
-    std::thread::id Thread;
+    const std::thread::id Thread;
     std::atomic<bool> WrongThread{false};
     Value Target, Failure;
+    const FunctionRuntime& Function;
+    ExecutionState State;
+    bool Busy = false;
     Spec Result{Kind::Void};
     std::vector<Spec> Params;
     std::vector<ffi_type*> Types;
@@ -170,22 +228,23 @@ private:
 };
 struct Slot {
     Scalar Argument, Pointee;
-    std::u16string WideText;
+    LocalReference* Ref = nullptr;
+    LocalReference::CellId Cell{};
 };
-class Bound final : public Host {
+class Bound {
 public:
-    Bound(NativeObjectType& Type, Factory& F, std::string LibraryName, std::string Symbol, Spec Return, std::vector<Spec> Parameters)
-        : Host(Type), Objects(F), Name(std::move(Symbol)), Result(std::move(Return)), Params(std::move(Parameters)) {
+    Bound(Factory& F, Foreign::Signature Signature)
+        : Objects(F), Name(std::move(Signature.Symbol)), Result{Signature.Result}, Params(std::move(Signature.Params)) {
+        auto& LibraryName = Signature.Library;
         auto Path = FileModulePath::FromUtf8(LibraryName);
         Require(!Path.empty() && !Name.empty(), "empty FFI library or symbol name");
         Require(!Result.ByRef && Result.Base != Kind::Utf8 && Result.Base != Kind::Utf16, "unsupported FFI return type");
         for (const auto& S : Params) {
-            Require(S.Base != Kind::Void, "void parameter in FFI signature");
-            Types.push_back(S.Abi());
-            NeedsAuxiliary |= !S.CallbackType.empty() || S.ByRef || S.Base == Kind::Utf8 || S.Base == Kind::Utf16;
+            HasWide |= S.Base == Kind::Utf16;
+            Types.push_back(Abi(S.Base, S.ByRef));
         }
         Require(ffi_prep_cif(&Cif, FFI_DEFAULT_ABI, static_cast<unsigned>(Types.size()),
-                             Result.Abi(), Types.data()) == FFI_OK, "invalid FFI signature");
+                             Abi(Result.Base), Types.data()) == FFI_OK, "invalid FFI signature");
         auto File = Path.has_parent_path() ? std::filesystem::absolute(Path) : Path;
 #ifdef _WIN32
         DWORD Flags = LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
@@ -203,77 +262,103 @@ public:
 #endif
         if (!Entry) throw std::runtime_error("missing export " + Name + " in " + LibraryName);
     }
-    bool IsCallable() const override { return true; }
-    Value Call(const std::vector<Value>& Args) override {
-        try { return Invoke(Args); }
-        catch (const std::exception& E) { return Value::Error(Name + ": " + E.what()); }
-    }
-private:
-    Value Invoke(const std::vector<Value>& Args) {
-        Require(Args.size() == Params.size(), "wrong argument count");
-        constexpr size_t InlineArgs = 8;
-        if (!NeedsAuxiliary && !Args.empty() && Args.size() <= InlineArgs) {
-            // Invocation-local: a native callback may reenter this same Bound.
-            std::array<Scalar, InlineArgs> Slots;
-            std::array<void*, InlineArgs> Addresses;
-            for (size_t I = 0; I < Args.size(); ++I) {
-                if (Args[I].IsError()) return Args[I];
-                WriteScalar(Slots[I], Params[I].Base, Args[I]);
-                Addresses[I] = Slots[I].Data;
+    VmValue Invoke(std::span<VmValue> Args, bool LocalCells, VmValue& ResultSlot) {
+        auto& Machine = Objects.GetVm();
+        try {
+            Require(Args.size() == Params.size(), "wrong argument count");
+            CallStorage<Slot> Slots(Args.size());
+            CallStorage<void*> Addresses(Args.size());
+            std::optional<CallStorage<std::u16string>> Wide;
+            if (HasWide) Wide.emplace(Args.size());
+            for (size_t I = 0; I < Params.size(); ++I) {
+                auto& Slot = Slots[I];
+                auto& P = Params[I];
+                auto V = Args[I];
+                if (V.IsRaised()) return V;
+                Addresses[I] = Slot.Argument.Data;
+                if (!P.CallbackType.empty()) {
+                    auto Callback = Foreign::CallbackAddress(Machine, Vm::ExportValue(V), P.CallbackType);
+                    if (Callback.IsError()) return Machine.ImportValue(Callback);
+                    Slot.Argument.Put(As<Pointer>(Callback)->Address);
+                } else if (P.ByRef) {
+                    size_t Owner = I;
+                    if (!LocalCells) {
+                        Slot.Ref = LocalReference::Resolve(V);
+                        Require(Slot.Ref, "ByRef parameter requires a reference");
+                        Slot.Cell = Slot.Ref->Identity();
+                        for (size_t J = 0; J < I; ++J) {
+                            if (Slots[J].Ref && Slots[J].Cell == Slot.Cell) { Owner = J; break; }
+                        }
+                        Require(Params[Owner].Base == P.Base, "aliased Ref has conflicting types");
+                        if (Owner == I) V = Slot.Ref->Load(Machine);
+                        else Slot.Ref = nullptr;
+                    }
+                    if (Owner == I) Write(Slot.Pointee, P.Base, V);
+                    Slot.Argument.Put(Slots[Owner].Pointee.Data);
+                } else if (P.Base == Kind::Utf8 || P.Base == Kind::Utf16) {
+                    if (V.IsNull()) Slot.Argument.Put(static_cast<void*>(nullptr));
+                    else {
+                        Require(V.IsString(), "FFI expected a string");
+                        Require(!V.StringBox()->HasNul(), "embedded NUL in FFI string");
+                        if (P.Base == Kind::Utf8) Slot.Argument.Put(V.AsString().c_str());
+                        else {
+                            auto& Text = (*Wide)[I];
+                            Text = Utf16(V.AsString());
+                            Slot.Argument.Put(Text.c_str());
+                        }
+                    }
+                } else Write(Slot.Argument, P.Base, V);
             }
             Scalar Output;
             ffi_call(&Cif, FFI_FN(Entry), Output.Data, Addresses.data());
-            return ReadScalar(Output, Result.Base, Objects, Library);
-        }
-        std::vector<Slot> Slots(Args.size());
-        std::vector<void*> Addresses(Args.size());
-        std::map<LocalReference::CellId, size_t> Refs;
-        for (size_t I = 0; I < Args.size(); ++I) {
-            auto& Slot = Slots[I];
-            auto S = Params[I];
-            const auto& V = Args[I];
-            if (V.IsError()) return V;
-            Addresses[I] = Slot.Argument.Data;
-            if (!S.CallbackType.empty()) {
-                auto Entry = Foreign::CallbackAddress(Objects.GetVm(), V, S.CallbackType);
-                if (Entry.IsError()) return Entry;
-                Slot.Argument.Put(As<Pointer>(Entry)->Address);
-            } else if (S.ByRef) {
-                auto* Local = LocalReference::Resolve(V);
-                Require(Local, "ByRef parameter requires a reference");
-                auto Cell = Local->Identity();
-                auto [It, Fresh] = Refs.emplace(Cell, I);
-                Require(Params[It->second].Base == S.Base, "aliased Ref has conflicting types");
-                if (Fresh) WriteScalar(Slot.Pointee, S.Base, Local->Get());
-                Slot.Argument.Put(&Slots[It->second].Pointee.Data[0]);
-            } else if (S.Base == Kind::Utf8 || S.Base == Kind::Utf16) {
-                if (V.GetType() == ValueType::Null) Slot.Argument.Put(static_cast<void*>(nullptr));
-                else if (S.Base == Kind::Utf8) Slot.Argument.Put(TextOf(V).c_str());
-                else {
-                    Slot.WideText = Utf16(TextOf(V));
-                    Slot.Argument.Put(Slot.WideText.c_str());
+            for (size_t I = 0; I < Args.size(); ++I) {
+                if (!Params[I].ByRef || (!LocalCells && !Slots[I].Ref)) continue;
+                const auto& Data = Slots[I].Pointee;
+                if (LocalCells) {
+                    Args[I] = BoxResult(unsigned(I + 1), Data, Args[I]);
+                    continue;
                 }
-            } else WriteScalar(Slot.Argument, S.Base, V);
+                if (Params[I].Base == Kind::Ptr) {
+                    auto Previous = Slots[I].Ref->Get();
+                    if (auto* P = As<Pointer>(Previous); P && P->Address == Data.Get<void*>()) continue;
+                }
+                auto Updated = ReadScalar(Data, Params[I].Base, Objects, Library);
+                Slots[I].Ref->Set(Updated);
+            }
+            ResultSlot = BoxResult(0, Output);
+            return {};
+        } catch (const std::exception& E) { return Machine.ImportValue(Value::Error(Name + ": " + E.what())); }
+    }
+    VmValue BoxResult(unsigned Position, const Scalar& Data, VmValue Previous = {}) {
+        auto K = Position ? Params[Position - 1].Base : Result.Base;
+#ifdef FEATHER_TYPE_CONTRACTS
+        // ReadScalar preserves C uint8 as a Feather byte. Declared returns have a number contract.
+        if (!Position && K == Kind::U8) return Objects.GetVm().ImportValue(Value::Error("expected return type number"));
+#endif
+        if (K == Kind::Ptr && Previous.IsNativeObject()) {
+            auto Slot = Previous.NativeBox()->ForeignAddress;
+            if (Slot && *Slot == Data.Get<void*>()) return Previous;
         }
-        Scalar Output;
-        ffi_call(&Cif, FFI_FN(Entry), Output.Data, Addresses.data());
-        for (auto [_, Index] : Refs) {
-            auto* Local = LocalReference::Resolve(Args[Index]);
-            auto Previous = Local->Get();
-            const auto& Data = Slots[Index].Pointee;
-            if (Params[Index].Base == Kind::Ptr && As<Pointer>(Previous) &&
-                As<Pointer>(Previous)->Address == Data.Get<void*>()) continue;
-            auto Updated = ReadScalar(Data, Params[Index].Base, Objects, Library);
-            Local->Set(Updated);
+        try { return Objects.GetVm().ImportValue(ReadScalar(Data, K, Objects, Library)); }
+        catch (const std::exception& E) { return Objects.GetVm().ImportValue(Value::Error(Name + ": " + E.what())); }
+    }
+    void* Entry{};
+private:
+    static void Write(Scalar& S, Kind K, VmValue V) {
+        if (K == Kind::Ptr) {
+            auto Slot = Foreign::PointerSlot(V);
+            Require(Slot, "FFI expected a pointer or null");
+            std::memcpy(S.Data, Slot, sizeof(void*));
+            return;
         }
-        return ReadScalar(Output, Result.Base, Objects, Library);
+        Require(V.IsNumber(), "FFI expected a number");
+        WriteNumber(S, K, V.AsNumber());
     }
     Factory& Objects;
     std::string Name;
+    bool HasWide = false;
     std::shared_ptr<void> Library;
-    void* Entry{};
     Spec Result{Kind::Void};
-    bool NeedsAuxiliary = false;
     std::vector<Spec> Params;
     std::vector<ffi_type*> Types;
     ffi_cif Cif{};
@@ -311,41 +396,32 @@ Value CallbackAddress(Vm& Machine, const Value& Input, std::string_view Signatur
 }
 bool IsPointer(const Value& Input) { return Input.GetType() == ValueType::Null || As<Pointer>(Input); }
 
-Value Bind(Vm& Machine, const std::string& Signature) {
-    auto& F = GetFactory(Machine);
-    using Cache = std::unordered_map<std::string, Value>;
-    auto& State = Machine.ModuleState(ModuleId);
-    if (!State.has_value()) State.emplace<Cache>();
-    auto& Bindings = std::any_cast<Cache&>(State);
-    if (auto It = Bindings.find(Signature); It != Bindings.end()) return It->second;
-    try {
-        std::vector<std::string> Names;
-        std::vector<Spec> Types;
-        size_t Start = 0;
-        while (Start <= Signature.size()) {
-            auto End = Signature.find('\0', Start);
-            auto Part = std::string_view(Signature).substr(Start, End - Start);
-            if (Names.size() < 2) Names.emplace_back(Part);
-            else if (IsCallback(Part)) {
-                Require(!Types.empty(), "unsupported callback return type");
-                CallbackAbi(Part);
-                Types.push_back({Kind::Ptr, false, std::string(Part)});
-            } else {
-                bool ByRef = Part.starts_with("byref ");
-                if (ByRef) Part.remove_prefix(6);
-                auto* Type = Lookup(Part);
-                Require(Type && !(ByRef && Type->Script == "string"), "invalid foreign ABI type");
-                Types.push_back({Type->Base, ByRef});
-            }
-            if (End == std::string::npos) break;
-            Start = End + 1;
-        }
-        Require(!Types.empty(), "missing FFI return type");
-        auto Return = Types.front();
-        Types.erase(Types.begin());
-        auto Function = F.Make<Bound>(F, Names[0], Names[1], Return, std::move(Types));
-        Bindings.emplace(Signature, Function);
-        return Function;
-    } catch (const std::exception& E) { return Value::Error(E.what()); }
+const void* PointerSlot(VmValue V) noexcept {
+    static void* const Null = nullptr;
+    if (V.IsNull()) return &Null;
+    if (V.IsNativeObject() && V.NativeBox()->ForeignAddress) return V.NativeBox()->ForeignAddress;
+    auto* P = V.IsNativeObject() ? dynamic_cast<Pointer*>(V.AsNativeObject()) : nullptr;
+    if (P) V.NativeBox()->ForeignAddress = &P->Address;
+    return P ? &P->Address : nullptr;
+}
+uint64_t BoxResult(void* Binding, uint32_t Position, uint64_t Bits, uint64_t Previous) {
+    Scalar Data;
+    Data.Put(Bits);
+    return static_cast<Bound*>(Binding)->BoxResult(Position, Data, VmValue{Previous}).Bits;
+}
+VmValue Invoke(Vm& Machine, Codegen::ForeignSite& Site, const std::string& Signature,
+               std::span<VmValue> Args, bool LocalCells, VmValue& ResultSlot) {
+    if (!Site.Binding) {
+        try {
+            using Cache = std::unordered_map<std::string, std::shared_ptr<Bound>>;
+            auto& State = Machine.ModuleState(ModuleId);
+            if (!State.has_value()) State.emplace<Cache>();
+            auto& Slot = std::any_cast<Cache&>(State)[Signature];
+            if (!Slot) Slot = std::make_shared<Bound>(GetFactory(Machine), ParseSignature(Signature));
+            Site.Binding = Slot.get();
+            Site.Entry = Slot->Entry;
+        } catch (const std::exception& E) { return Machine.ImportValue(Value::Error(E.what())); }
+    }
+    return static_cast<Bound*>(Site.Binding)->Invoke(Args, LocalCells, ResultSlot);
 }
 }

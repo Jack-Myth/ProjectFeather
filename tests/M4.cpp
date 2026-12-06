@@ -11,11 +11,12 @@ namespace {
 void Check(bool Condition, const char* Message) {
     if (!Condition) throw std::runtime_error(Message);
 }
-void Reject(std::string_view Source, const char* Message) {
+void Reject(std::string_view Source, const char* Message, std::string_view Diagnostic = {}) {
     try { (void)Compile(Source); }
     catch (const std::runtime_error& Error) {
         Check(std::string(Error.what()).find("source byte ") != std::string::npos,
               "source error lacks position");
+        Check(std::string_view(Error.what()).ends_with(Diagnostic), "unexpected compiler diagnostic");
         return;
     }
     throw std::runtime_error(Message);
@@ -446,6 +447,12 @@ int main() {
         catch (const std::invalid_argument&) {}
 
         Reject(R"(def f(s: string) { return s.Equals(1); })", "wrong string argument type accepted");
+        Reject(R"(def f(s: string) { return s.ByteAt(); })", "missing ByteAt index accepted",
+               "string.ByteAt received the wrong number of arguments");
+        Reject(R"(def f(s: string) { return s.ByteAt(0, 1); })", "extra ByteAt argument accepted",
+               "string.ByteAt received the wrong number of arguments");
+        Reject(R"(def f(s: string) { return s.ByteAt(false); })", "boolean ByteAt index accepted",
+               "string.ByteAt expects a number argument");
         Reject(R"(def f(s: string) { return s.Substring(); })", "missing string method argument accepted");
         Reject(R"(def f(s: string) { return s.Trim(1); })", "extra string method argument accepted");
         Reject(R"(def f(s: string, x: number) { return s.Substring(byref x); })", "string byref argument accepted");

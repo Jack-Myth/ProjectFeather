@@ -2,6 +2,7 @@
 
 #include "VmValue.hpp"
 #include "../Codegen/Sites.h"
+#include "../Bytecode/Verifier.h"
 #include "../Codegen/RuntimeAbi.h"
 #if FEATHER_ENABLE_AOT
 #include "../Aot/Format.h"
@@ -112,11 +113,13 @@ struct FunctionRuntime {
     // A null table selects eager clearing, including for hand-written code that reads an unwritten slot.
     std::unique_ptr<std::uint64_t[]> Initialized;
 
+    Codegen::ForeignSite* ForeignSites = nullptr;
     mutable std::vector<Codegen::ShapeSite> ShapeCache;
     mutable std::vector<Codegen::LocalCastCache> CastShapes;
     mutable std::vector<Codegen::MethodSite> MethodCache;
     mutable std::vector<VmValue*> GlobalCache;
 #if FEATHER_ENABLE_CODEGEN
+    mutable const Bytecode::VerifiedFunction::EntryKind* NativeEntries = nullptr;
     mutable Codegen::SiteView Sites;
     mutable std::vector<const Vm::InstanceBinding*> Allocations;
     void BindSsaSites() const;
@@ -164,6 +167,7 @@ inline FunctionObject* CallablePrototype(Object* Input) {
 }
 
 struct ModuleInstance {
+    std::vector<Codegen::ForeignSite> ForeignSites;
     enum class State { Loaded, Initializing, Initialized, Failed };
     std::string Id;
     std::shared_ptr<Module> Source;
@@ -244,6 +248,8 @@ class FrameStack {
 public:
     static constexpr size_t Limit = 1024;
     FrameStack() = default;
+    FrameStack(FrameStack&&) = default;
+    FrameStack& operator=(FrameStack&&) = default;
     FrameStack(const FrameStack&) = delete;
     FrameStack& operator=(const FrameStack&) = delete;
 
@@ -293,6 +299,8 @@ struct ExecutionState {
     std::vector<VmValue> Values;
     std::vector<VmValue> CallArguments;
     FrameStack Frames;
+    // A VM-managed callback shares its caller's run and safepoints. Both register files are live.
+    ExecutionState* GcParent = nullptr;
 };
 
 } // namespace Feather

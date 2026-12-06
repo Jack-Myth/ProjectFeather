@@ -2,6 +2,12 @@
 #include <Feather/Runtime.h>
 
 namespace Feather {
+class ByteBufferView;
+struct ByteBufferStorage {
+    char* Data;
+    std::size_t Size;
+    ByteBufferView* Owner;
+};
 // Fixed-size storage. Its data address stays valid for the lifetime of the buffer.
 class FEATHER_API ByteBufferView : public NativeObject {
 public:
