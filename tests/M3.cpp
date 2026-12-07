@@ -531,7 +531,7 @@ void FatalAllocationPath() {
 }
 } // namespace
 
-int main() {
+int RunM3Tests(int, char**) {
     try {
         CyclesAndRoots(); NativeVisibilityAndBoundaries(); GlobalRoots();
         GenerationalCollection(); LargeOldGeneration(); CompactArrayAccounting();

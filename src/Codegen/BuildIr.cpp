@@ -183,7 +183,10 @@ struct Builder {
             return Number(V, IR.Nodes[V].Fact);
         };
         if (O == Op::Add && (At(*Facts,B).Tag == Kind::String || At(*Facts,C).Tag == Kind::String)) {
-            Write(A, Emit(K::TryConcat, Repr::Boxed, {Read(B), Read(C)}, 0, Out));
+            auto String = [&](unsigned Reg) {
+                return Emit(K::GuardString, Repr::Boxed, {Read(Reg)}, 0, {Kind::String});
+            };
+            Write(A, Emit(K::TryConcat, Repr::Boxed, {String(B), String(C)}, 0, Out));
             return;
         }
         if (IsNumericBinary(O) || (IsNumericCompare(O) && Site && Site->Tag == IrSite::Kind::Number) ||
@@ -209,8 +212,9 @@ struct Builder {
         }
         case Op::IsType: {
             const auto& Type = IR.Owner->Types[Inst.Bx];
-            if (Type.Kind == TypeKind::Primitive && Type.Name != "void" && PrimitiveRange(Type.Name).Limit)
-                Write(A, Box(Emit(K::IsPrimitive, Repr::Bool, {Read(A)}, Inst.Bx, {Kind::Bool})));
+            if ((Type.Kind == TypeKind::Primitive && Type.Name != "void" && PrimitiveRange(Type.Name).Limit) ||
+                ArrayContractMask(*IR.Owner, Type))
+                Write(A, Box(Emit(K::IsType, Repr::Bool, {Read(A)}, Inst.Bx, {Kind::Bool})));
             else Write(A, Generic({Read(A)}));
             break;
         }
@@ -287,8 +291,8 @@ struct Builder {
             break;
         case Op::ArrayAppend: {
             auto Self = Read(A), Value = Read(B);
-            auto Index = Emit(K::GuardAppendCapacity, Repr::I64, {Self});
             Emit(K::CheckStore, Repr::Void, {Self, Value});
+            auto Index = Emit(K::GuardAppendCapacity, Repr::I64, {Self});
             Emit(K::WriteBarrier, Repr::Void, {Self, Value});
             auto Append = Emit(K::ArrayAppend, Repr::Void, {Self, Index, Value});
             IR.Nodes[Append].Elements = LayoutOf(At(*Facts, A));
@@ -305,12 +309,19 @@ struct Builder {
         case Op::CallForeign: {
             std::vector<ValueId> Args;
             for (unsigned J = 0; J < C; ++J) Args.push_back(Read(A + 1 + J));
-            if (Foreign::ParseSignature(IR.Owner->Constants[B].Text).Direct(Inst.Flags))
+            const auto Types = Foreign::ParseSignature(IR.Owner->Constants[B].Text);
+            Fact ResultFact{Kind::Dynamic};
+            if (Types.Direct(Inst.Flags)) {
                 Args.push_back(Emit(K::ResolveForeign, Repr::Ptr, {}, B));
-            auto Result = Emit(K::CallForeign, Repr::Boxed, std::move(Args), B);
+                // These C results are boxed inline. Pointer, intptr and uint8
+                // returns use the host and can produce a Feather error value.
+                auto T = Types.Result;
+                if (Foreign::Floating(T) || (Foreign::Integral(T) && T != Foreign::Kind::Word && T != Foreign::Kind::U8))
+                    ResultFact = {Kind::Number};
+            }
+            auto Result = Emit(K::CallForeign, Repr::Boxed, std::move(Args), B, ResultFact);
             Write(A, Result);
             if (Inst.Flags) {
-                const auto Types = Foreign::ParseSignature(IR.Owner->Constants[B].Text);
                 for (unsigned J = 0; J < C; ++J)
                     if (Types.Params[J].ByRef)
                         Write(A + 1 + J, Emit(K::Projection, Repr::Boxed, {Result}, A + 1 + J));
@@ -320,7 +331,9 @@ struct Builder {
         case Op::CallBufferMethod: case Op::CallStringMethod: {
             std::vector<ValueId> Args;
             for (unsigned J = 0; J <= Inst.Flags; ++J) Args.push_back(Read(B + J));
-            Write(A, Generic(std::move(Args)));
+            auto Substring = O == Op::CallStringMethod && IR.Owner->Constants[C].Text == "Substring";
+            Write(A, Substring ? Emit(K::StringSubstring, Repr::Boxed, std::move(Args), 0, Out)
+                               : Generic(std::move(Args)));
             break;
         }
         case Op::StringByteAt: case Op::ByteBufferGet: case Op::ByteBufferSet:
@@ -669,7 +682,8 @@ bool CanCallDirect(const FunctionIR& F, const IrNode& N) {
     if (N.Op != IrOp::CallDirect || !HasDirectEntry(*F.Owner, N.Target)) return false;
     auto& I = F.Owner->Constants[N.Function].Function->Code[N.Pc];
     auto& Target = *F.Owner->Constants[N.Target].Function;
-    return (N.Guarded || I.Code == Op::CallDirect) && !(I.Flags & (Instruction::ImportTarget | Instruction::Tail)) &&
+    return (N.Guarded || I.Code == Op::CallDirect) && !(I.Flags & Instruction::ImportTarget) &&
+           (!(I.Flags & Instruction::Tail) || (I.Code == Op::CallDirect && N.Target != N.Function)) &&
            Target.ParameterCount == CallArguments(F, N).size();
 }
 IrProfile PredictIrSites(const Module& Owner) {
@@ -688,7 +702,7 @@ IrProfile PredictIrSites(const Module& Owner) {
             const auto& I = Body->Code[Pc];
             const auto Site = std::pair{F,Pc};
             const uint64_t Identity = (uint64_t(F) << 32) | Pc;
-            if (I.Code == Op::GetField || I.Code == Op::SetField)
+            if (I.Code == Op::SetField)
                 Profile[Site] = {IrSite::Kind::Field,(uint64_t(F) << 32) | (uint64_t(I.BC.C) << 1) | unsigned(I.Code == Op::SetField)};
             if (I.Code == Op::GetIndex || I.Code == Op::GetIndexOffset || I.Code == Op::SetIndex)
                 Profile[Site] = {IrSite::Kind::Array,UINT64_MAX};

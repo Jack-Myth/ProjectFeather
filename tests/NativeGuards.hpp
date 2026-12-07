@@ -422,6 +422,33 @@ void TestSiteOperations(Vm& Machine, WithProbe Observe, bool WholeEntry = true) 
     Call("JoinThree", Strings);
     Check(Direct("JoinThree", Strings, true).AsString() == Prefix + "leftright", "concat roots and interior resume");
 
+    std::vector<Value> Pair{Value::String(Prefix), Value::String("tail")};
+    Call("JoinPair", Pair);
+    Check(Direct("JoinPair", Pair, true).AsString() == Prefix + "tail", "binary concatenation at a GC point");
+    const auto Text = Value::String(Prefix + "雪!");
+    Call("SliceBytes", {Text, Value::Number(0), Value::Number(1)});
+    Check(Direct("SliceBytes", {Text, Value::Number(96), Value::Number(3)}, true).AsString() == "雪", "UTF-8 slice across GC");
+    Call("SliceSuffix", {Text, Value::Number(0)});
+    Check(Direct("SliceSuffix", {Text, Value::Number(96)}).AsString() == "雪!", "one-argument substring");
+    for (double Index : {97., -1., 0.5, 101.}) {
+        auto Error = Call("SliceSuffix", {Text, Value::Number(Index)});
+        auto Message = Index == 97. ? "string.Substring requires an in-range UTF-8 byte range"
+                                    : "string.Substring byte range out of bounds";
+        Check(Error.IsError() && static_cast<ErrorObject*>(Error.AsObject())->GetMessage() == Message &&
+              Machine.GetErrorLocation(Error).has_value(), "substring fault message and source");
+    }
+
+    Check(Call("CheckArrayEnvironments").AsBool(), "array site reused another type environment");
+    Call("EmptyBoolArray");
+    auto Empty = Machine.AddToRoot(Direct("EmptyBoolArray", {}));
+    auto Untyped = Machine.AddToRoot(Value::FromScript(Machine.CreateArray()));
+    for (auto Name : {"IsBoolArray", "IsAnyArray"}) {
+        Call(Name, {Empty.Get()});
+        Check(Direct(Name, {Empty.Get()}).AsBool() && !Direct(Name, {Value::Number(1)}).AsBool() &&
+              !Direct(Name, {Value{}}).AsBool() && !Direct(Name, {Fixed.Get()}).AsBool(), Name);
+        Check(Direct(Name, {Untyped.Get()}).AsBool() == (std::string_view(Name) == "IsAnyArray"), Name);
+    }
+
     auto Dictionary = Machine.AddToRoot(Value::FromScript(Machine.CreateScriptObject()));
     auto* Map = Dictionary.Get().AsScriptObject();
     for (unsigned N = 0; N <= ObjectShape::MaxFields; ++N)
@@ -435,6 +462,11 @@ void TestSiteOperations(Vm& Machine, WithProbe Observe, bool WholeEntry = true) 
     auto Bits = [&](const Value& V) { return Machine.ImportValue(V).Bits; };
     auto Left = Bits(Value::String("leaf.")), Right = Bits(Value::String("probe"));
     Check(Abi.TryConcat(&Activation, Left, Right) == UINT64_MAX, "intern miss must defer allocation");
+    auto EmptyText = Bits(Value::String("")), LongText = Bits(Text);
+    Check(Abi.TryConcat(&Activation, EmptyText, LongText) == LongText &&
+          Abi.TryConcat(&Activation, LongText, EmptyText) == LongText, "empty string identity");
+    Check(Abi.Substring(&Activation, LongText, VmValue::FromNumber(0).Bits, 0, false) == LongText,
+          "full substring identity");
     auto Joined = Bits(Value::String("leaf.probe"));
     Check(Abi.TryConcat(&Activation, Left, Right) == Joined, "intern hit");
     auto Receiver = Bits(Dictionary.Get()), ZeroKey = Bits(Value::String("0"));

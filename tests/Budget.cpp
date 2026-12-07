@@ -990,7 +990,7 @@ void CheckWideRegisters() {
 
 } // namespace
 
-int main() {
+int RunBudgetTests(int, char**) {
     try {
         CheckExactBudget();
         CheckLoopInstructions();

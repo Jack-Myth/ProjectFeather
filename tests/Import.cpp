@@ -61,7 +61,7 @@ private:
 
 } // namespace
 
-int main() {
+int RunImportTests(int, char**) {
     try {
         GlobalDeclarations Globals{{"scale", "(number)->number"}, {"factor", "number"}};
         auto Declared = Compile("def main(): number { return scale(factor); }", {}, Globals);

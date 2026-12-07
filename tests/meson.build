@@ -1,29 +1,72 @@
-M1Tests = executable('m1-tests', 'M1.cpp', dependencies : FeatherDependency)
-test('bytecode-vm', M1Tests)
-M2Tests = executable('m2-tests', 'M2.cpp', dependencies : FeatherDependency)
-test('object-dispatch', M2Tests)
-IdleTests = executable('idle-tests', 'Idle.cpp', dependencies : FeatherDependency)
-test('idle', IdleTests)
+TestOptions = ['b_lto=false', 'optimization=0']
+TestLinkArgs = []
+if meson.get_compiler('cpp').get_id() == 'msvc' and StaticConsumer and get_option('b_lto')
+  # libfeather contains /GL objects. Request LTCG up front so LINK does not restart.
+  TestLinkArgs += '/LTCG'
+endif
+
+TestCases = ['M1', 'M2', 'Idle', 'SsaIr']
+TestSources = []
+if get_option('debugger')
+  TestCases += 'Dap'
+endif
+if CompilerEnabled
+  TestCases += [
+    'AnonymousFunction', 'Artifact', 'Byte', 'Classes', 'Diagnostics', 'Embed', 'GetType',
+    'Import', 'M3', 'M4', 'Multimodule', 'Quick', 'StdIo', 'Time', 'TypedBytecode', 'VmGc',
+  ]
+  TestSources += files('../modules/stdio/StdIo.cpp', '../modules/time/Time.cpp', '../modules/time/Calendar.cpp')
+  if get_option('debugger')
+    TestCases += ['Budget', 'Debug']
+  endif
+  if JitEnabled
+    TestCases += 'Jit'
+    TestSources += files('JitRegisters.cpp')
+  endif
+  if AotEnabled
+    TestCases += 'Aot'
+  endif
+  if BuildModules
+    TestCases += ['Generics', 'Window']
+    TestSources += files('../modules/window/Window.cpp')
+    if FfiEnabled
+      TestCases += 'FfiGc'
+    endif
+  endif
+endif
+
+TestEntries = []
+foreach Case : TestCases
+  TestSources += files(Case + '.cpp')
+  TestEntries += 'FEATHER_TEST(' + Case + ')'
+endforeach
+configure_file(input : 'TestCases.inc.in', output : 'TestCases.inc',
+  configuration : {'TEST_ENTRIES': '\n'.join(TestEntries)})
+FeatherTests = executable('feather-tests', 'TestRunner.cpp', TestSources,
+  dependencies : [FeatherDependency, ThreadDependency], include_directories : JitIncludes,
+  cpp_args : JitArguments, link_with : JitLibraries, link_args : TestLinkArgs,
+  override_options : TestOptions)
+
+test('bytecode-vm', FeatherTests, args : ['M1'])
+test('object-dispatch', FeatherTests, args : ['M2'])
+test('idle', FeatherTests, args : ['Idle'])
 
 if get_option('debugger')
-  DapTests = executable('dap-tests', 'Dap.cpp', dependencies : FeatherDependency)
-  test('dap-adapter', DapTests)
+  test('dap-adapter', FeatherTests, args : ['Dap'])
   SocketTests = executable('socket-tests', 'Socket.cpp', '../src/Cli/Socket.cpp',
-    dependencies : [FeatherDependency] + SocketSystemDependencies)
+    override_options : TestOptions, dependencies : [ThreadDependency] + SocketSystemDependencies)
   test('debug-socket-transport', SocketTests)
 endif
 
-SsaTests = executable('ssa-ir-tests', 'SsaIr.cpp', dependencies : FeatherDependency)
 SsaInputs = CompilerEnabled ? files('../benchmarks/mixed/workloads.fe',
   '../benchmarks/extended/workloads.fe', 'fixtures/aot.fe') : []
-test('ssa-ir', SsaTests, args : SsaInputs, timeout : 120)
+test('ssa-ir', FeatherTests, args : ['SsaIr'] + SsaInputs, timeout : 120)
 
 if not CompilerEnabled
   subdir_done()
 endif
 
-ClassTests = executable('class-tests', 'Classes.cpp', dependencies : FeatherDependency)
-test('class-dispatch', ClassTests)
+test('class-dispatch', FeatherTests, args : ['Classes'])
 ClassCalls = files('fixtures/class-calls.fe')
 test('class-calls-interpreter', FeatherCli, args : ['run', '--jit=off', ClassCalls])
 if JitEnabled
@@ -38,25 +81,20 @@ GenericBytecode = custom_target('generics-bytecode', input : 'fixtures/generics.
   command : [FeatherCompilerCli, '@INPUT@', '-o', '@OUTPUT@'])
 test('generic-bytecode', FeatherVmCli, args : [GenericBytecode])
 test('generic-source', FeatherCli, args : ['run', meson.current_source_dir() / 'fixtures/generics.fe'])
-M3Tests = executable('m3-tests', 'M3.cpp', dependencies : FeatherDependency)
-test('gc', M3Tests)
-VmGcTests = executable('vm-gc-tests', 'VmGc.cpp', dependencies : FeatherDependency)
+test('gc', FeatherTests, args : ['M3'])
 VmGcSource = files('fixtures/vm-gc.fe')
-test('vm-gc-interpreter', VmGcTests, args : VmGcSource)
+test('vm-gc-interpreter', FeatherTests, args : ['VmGc'] + VmGcSource)
 if JitEnabled
-  test('vm-gc-jit', VmGcTests, args : VmGcSource + ['eager'])
+  test('vm-gc-jit', FeatherTests, args : ['VmGc'] + VmGcSource + ['eager'])
 endif
 if AotEnabled
   VmGcNative = custom_target('vm-gc-fnc', input : VmGcSource, output : 'vm-gc.fnc',
     command : [FeatherCompilerCli, '--aot', '@INPUT@', '-o', '@OUTPUT@'], build_by_default : true)
-  test('vm-gc-aot', VmGcTests, args : [VmGcNative])
+  test('vm-gc-aot', FeatherTests, args : ['VmGc', VmGcNative])
 endif
-EmbedTests = executable('embed-tests', 'Embed.cpp', dependencies : [FeatherDependency, ThreadDependency])
-test('embed', EmbedTests)
-M4Tests = executable('m4-tests', 'M4.cpp', dependencies : FeatherDependency)
-test('source-compiler', M4Tests)
-QuickTests = executable('quick-tests', 'Quick.cpp', dependencies : FeatherDependency)
-test('quick', QuickTests)
+test('embed', FeatherTests, args : ['Embed'])
+test('source-compiler', FeatherTests, args : ['M4'])
+test('quick', FeatherTests, args : ['Quick'])
 
 test('cli-main-error', FeatherCli,
   args : ['run', meson.current_source_dir() / 'fixtures/cli-main-error.fe'],
@@ -71,13 +109,10 @@ CompilerInputCopy = configure_file(input : 'fixtures/cli-ok.fe',
 test('compiler-rejects-input-as-output', FeatherCompilerCli,
   args : [CompilerInputCopy, '-o', CompilerInputCopy], expected_fail : true)
 
-ArtifactTests = executable('artifact-tests', 'Artifact.cpp', dependencies : FeatherDependency)
-test('artifact', ArtifactTests)
-TypedTests = executable('typed-bytecode-tests', 'TypedBytecode.cpp', dependencies : FeatherDependency)
-test('typed-bytecode', TypedTests)
+test('artifact', FeatherTests, args : ['Artifact'])
+test('typed-bytecode', FeatherTests, args : ['TypedBytecode'])
 
-ImportTests = executable('import-tests', 'Import.cpp', dependencies : FeatherDependency)
-test('import', ImportTests)
+test('import', FeatherTests, args : ['Import'])
 test('cli-multifile-caller-relative', FeatherCli,
   args : ['run', meson.current_source_dir() / 'fixtures/nested-root.fe'])
 test('cli-multifile-cycle', FeatherCli,
@@ -127,41 +162,37 @@ test('cli-vm-rejects-debug-option', FeatherVmCli,
   args : [ClassArtifacts[0], '--wait-debugger'], depends : ClassArtifacts[0],
   expected_fail : true)
 
-StdIoTests = executable('stdio-tests', 'StdIo.cpp', '../modules/stdio/StdIo.cpp',
-  dependencies : FeatherDependency)
-test('stdio', StdIoTests)
+test('stdio', FeatherTests, args : ['StdIo'])
 if BuildModules
-  WindowTests = executable('window-tests', 'Window.cpp', '../modules/window/Window.cpp',
-    dependencies : FeatherDependency)
   WindowBytecode = custom_target('window-bytecode', input : files('fixtures/window.fe'), output : 'window.fbc',
     command : [FeatherCompilerCli, '@INPUT@', '-o', '@OUTPUT@'], depends : NativeDeclarationFiles)
-  test('window-mock-script', WindowTests, args : [WindowBytecode])
+  test('window-mock-script', FeatherTests, args : ['Window', WindowBytecode])
   if JitEnabled
-    test('window-mock-jit', WindowTests, args : [WindowBytecode, '--jit'])
+    test('window-mock-jit', FeatherTests, args : ['Window', WindowBytecode, '--jit'])
   endif
   if AotEnabled
     WindowNative = custom_target('window-mock-fnc', input : WindowBytecode, output : 'window.fnc',
       command : [FeatherCompilerCli, '--aot', '@INPUT@', '-o', '@OUTPUT@'])
-    test('window-mock-aot', WindowTests, args : [WindowNative, '--aot'])
+    test('window-mock-aot', FeatherTests, args : ['Window', WindowNative, '--aot'])
   endif
   WindowSurfaceTests = executable('window-surface-tests', 'WindowSurface.cpp',
     '../src/Cli/File.cpp', '../src/Cli/NativeModules.cpp',
+    override_options : TestOptions, link_args : TestLinkArgs,
     dependencies : [FeatherDependency, Sdl3Dependency, NativeLoaderSystemDependency])
   test('window-surface-dll', WindowSurfaceTests, args : [WindowNativeModule],
     env : {'SDL_VIDEO_DRIVER': 'dummy', 'SDL_AUDIO_DRIVER': 'dummy'})
   SystemHostTests = executable('system-host-tests', 'SystemHost.cpp',
     '../src/Cli/File.cpp', '../src/Cli/NativeModules.cpp',
+    override_options : TestOptions, link_args : TestLinkArgs,
     dependencies : [FeatherDependency, NativeLoaderSystemDependency])
   test('system-host', SystemHostTests, args : [meson.project_build_root() / 'modules'],
     depends : SystemModuleTargets + [StdioNativeModule, TimeNativeModule, NetworkNativeModule, TextNativeModule])
 endif
-TimeTests = executable('time-tests', 'Time.cpp',
-  '../modules/time/Time.cpp', '../modules/time/Calendar.cpp',
-  dependencies : FeatherDependency)
-test('time-core', TimeTests)
+test('time-core', FeatherTests, args : ['Time'])
 if BuildModules and RenderModuleAvailable
   RenderHostTests = executable('render-host-tests', 'Render.cpp',
     '../src/Cli/File.cpp', '../src/Cli/NativeModules.cpp',
+    override_options : TestOptions, link_args : TestLinkArgs,
     dependencies : [FeatherDependency, NativeLoaderSystemDependency])
   FontFixture = meson.project_source_root() / 'subprojects/bgfx-cmake/bgfx/examples/runtime/font/droidsans.ttf'
   test('render-host', RenderHostTests, args : [meson.project_build_root() / 'modules', FontFixture], depends : NativeDeclarationFiles)
@@ -186,39 +217,32 @@ endif
 ModuleLoaderTests = executable('module-loader-tests', 'ModuleLoader.cpp',
   '../src/Cli/File.cpp', '../src/Cli/ModuleLoader.cpp', '../src/Cli/NativeModules.cpp',
   cpp_args : '-DFEATHER_CLI_SOURCE_LOADER=1',
+  override_options : TestOptions, link_args : TestLinkArgs,
   dependencies : [FeatherDependency, NativeLoaderSystemDependency])
 test('module-loader-relative-id', ModuleLoaderTests,
   args : [meson.current_source_dir() / 'fixtures/multi-root.fe'])
 if get_option('debugger')
-  BudgetTests = executable('budget-tests', 'Budget.cpp', dependencies : FeatherDependency)
-  test('budget', BudgetTests)
+  test('budget', FeatherTests, args : ['Budget'])
 endif
 
-DiagnosticsTests = executable('diagnostics-tests', 'Diagnostics.cpp', dependencies : FeatherDependency)
-test('runtime-diagnostics', DiagnosticsTests)
+test('runtime-diagnostics', FeatherTests, args : ['Diagnostics'])
 
 if get_option('debugger')
-  DebugTests = executable('debug-tests', 'Debug.cpp', dependencies : FeatherDependency)
-  test('debug-protocol', DebugTests)
+  test('debug-protocol', FeatherTests, args : ['Debug'])
 endif
 
-MultimoduleTests = executable('multimodule-tests', 'Multimodule.cpp', dependencies : FeatherDependency)
-test('multimodule', MultimoduleTests)
+test('multimodule', FeatherTests, args : ['Multimodule'])
 
-ByteTests = executable('byte-tests', 'Byte.cpp', '../modules/stdio/StdIo.cpp',
-  dependencies : FeatherDependency)
-test('byte', ByteTests, args : [meson.current_build_dir() / 'byte-test.bin'])
+test('byte', FeatherTests, args : ['Byte', meson.current_build_dir() / 'byte-test.bin'])
 
-GetTypeTests = executable('get-type-tests', 'GetType.cpp', dependencies : FeatherDependency)
-test('get-type', GetTypeTests)
+test('get-type', FeatherTests, args : ['GetType'])
 # Contract checking retains call frames, while the training workload requires tail-call reuse.
 if not get_option('type_contracts').enable_auto_if(get_option('buildtype') == 'debug').enabled()
   test('modern-feature-smoke', FeatherCli,
     args : ['run', meson.project_source_root() / 'benchmarks/pgo/features.fe'])
 endif
 
-AnonymousFunctionTests = executable('anonymous-function-tests', 'AnonymousFunction.cpp', dependencies : FeatherDependency)
-test('anonymous-function', AnonymousFunctionTests)
+test('anonymous-function', FeatherTests, args : ['AnonymousFunction'])
 
 CoreSyntax = files('fixtures/core-syntax.fe')
 test('core-syntax-interpreter', FeatherCli, args : ['run', '--jit=off', CoreSyntax])
@@ -271,9 +295,7 @@ ExceptionBytecode = custom_target('exception-bytecode', input : ExceptionSource,
 test('exception-bytecode', FeatherVmCli, args : [ExceptionBytecode])
 
 if JitEnabled
-  JitTests = executable('jit-tests', 'Jit.cpp', 'JitRegisters.cpp', dependencies : FeatherDependency,
-    include_directories : JitIncludes, link_with : JitLibraries, cpp_args : JitArguments)
-  test('jit-equivalence', JitTests, args : files('fixtures/aot.fe'))
+  test('jit-equivalence', FeatherTests, args : ['Jit'] + files('fixtures/aot.fe'))
   foreach Mode : ['off', 'auto', 'eager']
     test('jit-source-' + Mode, FeatherCli, args : ['run', '--jit=' + Mode, ExceptionSource])
     test('jit-bytecode-' + Mode, FeatherVmCli, args : ['--jit=' + Mode, ExceptionBytecode])
@@ -285,8 +307,7 @@ endif
 if AotEnabled
   AotFixture = custom_target('aot-fixture', input : 'fixtures/aot.fe', output : 'fixture.fnc', build_by_default : true,
     command : [FeatherCompilerCli, '--aot', '@INPUT@', '-o', '@OUTPUT@'])
-  AotTests = executable('aot-tests', 'Aot.cpp', dependencies : FeatherDependency)
-  test('aot-equivalence', AotTests, args : [AotFixture])
+  test('aot-equivalence', FeatherTests, args : ['Aot', AotFixture])
 endif
 
 if not BuildModules
@@ -297,17 +318,16 @@ ExportOnlyFixture = shared_module('exportonly.felib', 'NativeExportOnly.cpp',
   name_prefix : '', name_suffix : NativeModuleSuffix, dependencies : FeatherDependency)
 GenericDeclaration = custom_target('generic-declaration', output : 'generic-export.fdecl',
   command : [FeatherCli, 'export-native', 'exportonly', ExportOnlyFixture, '@OUTPUT@'])
-GenericTests = executable('generic-tests', 'Generics.cpp', dependencies : FeatherDependency)
-test('generic-contracts', GenericTests, args : [GenericDeclaration])
+test('generic-contracts', FeatherTests, args : ['Generics', GenericDeclaration])
 if JitEnabled
-  test('nested-native-jit', GenericTests, args : [GenericDeclaration, '--jit'])
+  test('nested-native-jit', FeatherTests, args : ['Generics', GenericDeclaration, '--jit'])
 endif
 if AotEnabled
   NestedSdkBytecode = custom_target('nested-native-fbc', input : GenericDeclaration, output : 'nested-native.fbc',
-    command : [GenericTests, '@INPUT@', '--emit', '@OUTPUT@'])
+    command : [FeatherTests, 'Generics', '@INPUT@', '--emit', '@OUTPUT@'])
   NestedSdkNative = custom_target('nested-native-fnc', input : NestedSdkBytecode, output : 'nested-native.fnc',
     command : [FeatherCompilerCli, '--aot', '@INPUT@', '-o', '@OUTPUT@'])
-  test('nested-native-aot', GenericTests, args : [GenericDeclaration, '--aot', NestedSdkNative])
+  test('nested-native-aot', FeatherTests, args : ['Generics', GenericDeclaration, '--aot', NestedSdkNative])
 endif
 test('native-export-only', FeatherCli, args : ['export-native', 'exportonly', ExportOnlyFixture,
   meson.current_build_dir() / 'exportonly.fdecl'])
@@ -331,6 +351,7 @@ CollectionsBytecode = custom_target('collections-bytecode', input : CollectionsS
 test('collections-source', FeatherCli, args : ['run', CollectionsSource], depends : NativeDeclarationFiles)
 test('collections-bytecode', FeatherVmCli, args : [CollectionsBytecode], depends : NativeDeclarationFiles)
 CollectionsTests = executable('collections-tests', 'Collections.cpp', '../src/Cli/File.cpp', '../src/Cli/NativeModules.cpp',
+  override_options : TestOptions, link_args : TestLinkArgs,
   dependencies : [FeatherDependency, NativeLoaderSystemDependency])
 test('collections-gc-and-types', CollectionsTests, args : [meson.project_build_root() / 'modules'], depends : NativeDeclarationFiles)
 
@@ -370,6 +391,7 @@ test('cli-run-bytecode', FeatherCli, args : ['run', MultiArtifacts[0]],
 NetworkTests = executable('network-tests', 'Network.cpp', NetworkSources,
   '../modules/stdio/StdIo.cpp', '../modules/time/Time.cpp', '../modules/time/Calendar.cpp',
   include_directories : include_directories('../modules/network'),
+  override_options : TestOptions, link_args : TestLinkArgs,
   dependencies : NetworkDependencies)
 test('network-loopback', NetworkTests, timeout : 30)
 test('cli-network-udp', FeatherCli,
@@ -433,15 +455,14 @@ if FfiEnabled
   FfiConfig = configuration_data()
   FfiConfig.set('FFI_FIXTURE', './' + import('fs').name(FfiFixture.full_path()))
   FfiGcSource = configure_file(input : 'fixtures/ffi-gc.fe', output : 'ffi-gc.fe', configuration : FfiConfig)
-  FfiGc = executable('ffi-gc-tests', 'FfiGc.cpp', dependencies : FeatherDependency)
-  test('ffi-gc-interpreter', FfiGc, args : [FfiGcSource], workdir : meson.current_build_dir(), depends : FfiFixture)
+  test('ffi-gc-interpreter', FeatherTests, args : ['FfiGc', FfiGcSource], workdir : meson.current_build_dir(), depends : FfiFixture)
   if JitEnabled
-    test('ffi-gc-jit', FfiGc, args : [FfiGcSource, 'eager'], workdir : meson.current_build_dir(), depends : FfiFixture)
+    test('ffi-gc-jit', FeatherTests, args : ['FfiGc', FfiGcSource, 'eager'], workdir : meson.current_build_dir(), depends : FfiFixture)
   endif
   if AotEnabled
     FfiGcNative = custom_target('ffi-gc-fnc', input : FfiGcSource, output : 'ffi-gc.fnc',
       command : [FeatherCompilerCli, '--aot', '@INPUT@', '-o', '@OUTPUT@'], build_by_default : true)
-    test('ffi-gc-aot', FfiGc, args : [FfiGcNative], workdir : meson.current_build_dir(), depends : FfiFixture)
+    test('ffi-gc-aot', FeatherTests, args : ['FfiGc', FfiGcNative], workdir : meson.current_build_dir(), depends : FfiFixture)
   endif
   FfiSource = configure_file(input : 'fixtures/ffi.fe', output : 'ffi.fe', configuration : FfiConfig)
   FfiBytecode = custom_target('ffi-bytecode', depends : NativeDeclarationFiles, input : FfiSource, output : 'ffi.fbc', build_by_default : true,

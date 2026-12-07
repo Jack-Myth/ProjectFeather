@@ -16,11 +16,12 @@ struct WorkDirectory {
 };
 }
 
-void Compile(const CompiledProgram& Program, std::string_view ModuleName, const std::filesystem::path& Output) {
+void Compile(const CompiledProgram& Program, std::string_view ModuleName, const std::filesystem::path& Output,
+             const EmitOptions& Options) {
     WorkDirectory Work(Output.parent_path());
     auto Object = Work.Path / "module.o";
     auto Artifact = Work.Path / "module.fnc";
-    EmitObject(Program, ModuleName, Object);
+    EmitObject(Program, ModuleName, Object, Options);
     Link(Object, Artifact);
     std::filesystem::rename(Artifact, Output);
 }

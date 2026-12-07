@@ -17,7 +17,7 @@ typedef struct FeatherNativeContext FeatherNativeContext;
 typedef struct FeatherFrame FeatherFrame;
 #endif
 
-enum { FeatherRuntimeAbiVersion = 20 };
+enum { FeatherRuntimeAbiVersion = 23 };
 #define FEATHER_NATIVE_TRANSFER UINT32_MAX
 // Nested native calls consume DepthBudget. On transfer, the host resumes the active VM frame.
 typedef struct FeatherRootSpan {
@@ -58,13 +58,14 @@ typedef struct FeatherDirectContext {
 typedef struct FeatherRuntimeAbi {
     uint32_t Version;
     uint32_t StructSize;
-    // Allocation-free leaves. A miss resumes the original instruction in the VM.
+    // Allocation-free leaves.
     uint32_t (*EqualStringBytes)(uint64_t Left, uint64_t Right); // Checked string tags and equal lengths.
     uint64_t (*TryConcat)(FeatherNativeActivation*, uint64_t Left, uint64_t Right); // UINT64_MAX on miss.
     // Interior pointer expires on any structural change. Never publish it in a VM frame.
     uint64_t* (*LookupStringSlot)(FeatherNativeActivation*, uint64_t Receiver, uint64_t Key);
-    // Allocating call. Roots links the live native frames until return.
+    // Allocating string operations. Roots links the live native frames until return.
     uint64_t (*ConcatStrings)(FeatherNativeActivation*, const uint64_t* Parts, uint32_t Count);
+    uint64_t (*Substring)(FeatherNativeActivation*, uint64_t Self, uint64_t Start, uint64_t Length, uint32_t HasLength);
     const FeatherObjectOffsets* ObjectOffsets;
     // Check a module-dependent element descriptor before a native store. Cannot enter script or collect.
     uint32_t (*AcceptsArrayElement)(FeatherScriptObject* Owner, uint64_t Value);
@@ -89,13 +90,21 @@ typedef struct FeatherRuntimeAbi {
     // Reserve a large publication buffer outside the native stack. Count zero
     // releases Buffer. This operation cannot collect or enter script code.
     uint64_t* (*StateBuffer)(FeatherNativeActivation*, uint64_t* Buffer, uint32_t Count);
-    // A warmed class allocation can proceed while collection is clear.
+    // Warmed allocations can proceed while collection is clear. UINT64_MAX requests the original VM operation.
     uint64_t (*TryNewInstance)(FeatherNativeActivation*, uint32_t Function, uint32_t Pc);
+    uint64_t (*TryNewArray)(FeatherNativeActivation*, uint32_t Function, uint32_t Pc);
     // Reserve the original actuals followed by the register window on a cold return.
     uint64_t* (*BeginDirectExit)(FeatherNativeActivation*, uint32_t Function, uint32_t Pc,
                                  uint32_t Arguments, uint32_t Registers);
     uint64_t (*ForeignResult)(void* Binding, uint32_t Position, uint64_t Bits, uint64_t Previous);
     uint32_t (*ResumeDirect)(FeatherNativeActivation*, uint32_t CallPc);
+    // Misses return UINT64_MAX. ResolveMethod writes the second word of its prepared pair.
+    uint64_t (*TryNativeMember)(FeatherNativeActivation*, uint32_t Function, uint32_t Pc,
+                                uint64_t Receiver, uint64_t* Second);
+    uint64_t (*TryCallNative)(FeatherNativeActivation*, const uint64_t* Window, uint32_t Count, uint32_t Method);
+    // Owner is a checked, full array. Growing its backing storage cannot run VM collection
+    // or enter script. Zero requests a cold exit before committing the append.
+    uint32_t (*TryGrowArray)(FeatherNativeActivation*, uint64_t Owner);
 } FeatherRuntimeAbi;
 
 FEATHER_API const FeatherRuntimeAbi* FeatherGetRuntimeAbi(void);

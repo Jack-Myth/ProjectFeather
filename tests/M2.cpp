@@ -83,7 +83,7 @@ void FlatDictionary() {
     for (unsigned N = 0; Keys.size() < 180; ++N) {
         auto Text = std::string(80, 'k') + std::to_string(N);
         if ((std::hash<std::string_view>{}(Text) & 255) != 255) continue;
-        Dict->SetRaw(Value::String(Text), Value::Number(Keys.size()));
+        Dict->SetRaw(Value::String(Text), Value::Number(static_cast<double>(Keys.size())));
         Keys.push_back(std::move(Text));
     }
     for (int I = 0; I < 600; ++I) Dict->SetRaw(Value::Number(I), Value::Number(I));
@@ -205,7 +205,7 @@ void ShapeAndDictionaryFallback() {
 }
 } // namespace
 
-int main() {
+int RunM2Tests(int, char**) {
     try {
         MemberInstructions(); FlatDictionary(); NativeAndErrorMembers(); ShapeAndDictionaryFallback();
         std::cout << "M2 tests passed\n";

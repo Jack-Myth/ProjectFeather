@@ -117,7 +117,7 @@ void CheckRegisterInstructions() {
 
 } // namespace
 
-int main() {
+int RunArtifactTests(int, char**) {
     try {
         CheckRegisterInstructions();
         auto EmptyScope = Compile("def local(x) { if (true) { var unused = x + 1; } return x; }");

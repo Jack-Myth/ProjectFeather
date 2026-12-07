@@ -1,5 +1,6 @@
 #include "Linker.h"
 #include "AotConfig.h"
+#include "Cpu.h"
 #include "Format.h"
 #include <Feather/FileModulePath.hpp>
 #include <llvm/IR/Constants.h>
@@ -7,20 +8,29 @@
 #include <llvm/IR/Module.h>
 #include <llvm/MC/TargetRegistry.h>
 #include <llvm/Support/FileSystem.h>
+#include <llvm/Support/Program.h>
 #include <llvm/Support/TargetSelect.h>
 #include <llvm/Target/TargetMachine.h>
 #include <llvm/TargetParser/Host.h>
-#include <llvm/Support/Program.h>
+#include <llvm/Transforms/Utils/Cloning.h>
 
 namespace Feather::Aot {
-ObjectTarget ConfigureTarget(llvm::Module& M) {
+ObjectTarget ConfigureTarget(llvm::Module& M, std::string_view Cpu) {
     llvm::InitializeNativeTarget();
     llvm::InitializeNativeTargetAsmPrinter();
     llvm::Triple Triple(llvm::sys::getDefaultTargetTriple());
     std::string Error;
     const auto* Target = llvm::TargetRegistry::lookupTarget(Triple, Error);
     if (!Target) throw std::runtime_error(Error);
-    std::unique_ptr<llvm::TargetMachine> Machine(Target->createTargetMachine(Triple, "generic", "",
+    uint32_t Level = 1;
+    std::string Tune;
+    if (Cpu == "native") {
+        Level = HostIsaLevel();
+        Tune = llvm::sys::getHostCPUName().str();
+    } else if (Cpu == "x86-64-v3") Level = 3;
+    else if (Cpu != "generic") throw std::invalid_argument("unknown AOT CPU");
+    const auto Arch = Level > 1 ? "x86-64-v" + std::to_string(Level) : "generic";
+    std::unique_ptr<llvm::TargetMachine> Machine(Target->createTargetMachine(Triple, Arch, "",
         llvm::TargetOptions{}, llvm::Reloc::PIC_, {}, llvm::CodeGenOptLevel::Aggressive));
     if (!Machine) throw std::runtime_error("cannot create LLVM target machine");
     M.setTargetTriple(Triple);
@@ -54,7 +64,41 @@ ObjectTarget ConfigureTarget(llvm::Module& M) {
         new llvm::GlobalVariable(M, I32, true, llvm::GlobalValue::ExternalLinkage,
                                  llvm::ConstantInt::get(I32, 0), "_fltused");
     }
-    return {std::move(Machine), CurrentTarget()};
+    return {std::move(Machine), CurrentTarget(), Level, std::move(Tune)};
+}
+
+bool MatchesDump(std::string_view Symbol, std::string_view Function) {
+    if (Function == "*") return true;
+    if (!Symbol.starts_with(Function)) return false;
+    Symbol.remove_prefix(Function.size());
+    for (auto Suffix : {".ssa", ".direct", ".callback", ".resume", ".entry"})
+        if (Symbol.starts_with(Suffix)) return true;
+    return false;
+}
+
+void DumpAssembly(llvm::Module& M, llvm::TargetMachine& Machine, std::string_view Function) {
+    // Run the same whole-module code generator on a copy: machine passes mutate IR.
+    auto Copy = llvm::CloneModule(M);
+    llvm::SmallVector<char, 0> Bytes;
+    llvm::raw_svector_ostream Output(Bytes);
+    llvm::legacy::PassManager Codegen;
+    Machine.Options.MCOptions.AsmVerbose = true;
+    if (Machine.addPassesToEmitFile(Codegen, Output, nullptr, llvm::CodeGenFileType::AssemblyFile))
+        throw std::runtime_error("LLVM target cannot emit assembly");
+    Codegen.run(*Copy);
+    llvm::errs() << "Target assembly\n";
+    llvm::StringRef Lines(Bytes.data(), Bytes.size());
+    if (Function == "*") { llvm::errs() << Lines; return; }
+    bool Selected = false;
+    while (!Lines.empty()) {
+        auto [Line, Rest] = Lines.split('\n');
+        Lines = Rest;
+        constexpr llvm::StringLiteral Begin = "-- Begin function ";
+        if (auto Pos = Line.find(Begin); Pos != Line.npos)
+            Selected = MatchesDump(Line.drop_front(Pos + Begin.size()).trim(), Function);
+        if (Selected) llvm::errs() << Line << '\n';
+        if (Line.contains("-- End function")) Selected = false;
+    }
 }
 
 void WriteObject(llvm::Module& M, llvm::TargetMachine& Machine, const std::filesystem::path& Path) {

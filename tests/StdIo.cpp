@@ -122,7 +122,7 @@ void CheckFiles(Value IO, const std::filesystem::path& Root, Value Buffer) {
 
 } // namespace
 
-int main() {
+int RunStdIoTests(int, char**) {
     try {
         std::istringstream Input("first line\n");
         std::ostringstream Output;

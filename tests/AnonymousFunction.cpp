@@ -18,7 +18,7 @@ void Exercise(CompiledProgram program) {
     Check(machine.GetGlobal("total").AsNumber() == 2, "global assignments not preserved");
 }
 }
-int main() {
+int RunAnonymousFunctionTests(int, char**) {
     try {
         auto program = Compile(R"(
             var total = 0;
@@ -165,4 +165,5 @@ int main() {
         Reject([]{ Compile("var code = @{ def f() {} };"); });
         std::cout << "Anonymous function tests passed\n";
     } catch(const std::exception& failure) { std::cerr << failure.what() << '\n'; return 1; }
+    return 0;
 }

@@ -133,7 +133,7 @@ Allocation::Allocation(const FunctionIR& F, bool DirectEntry) : Blocks(F.Blocks.
             }
             if (N.Op == IrOp::CallForeign) ForeignCalls.push_back(Pos - 1);
             else if ((N.Effects & MayCall) || N.Op == IrOp::NewInstance || N.Op == IrOp::NewArray ||
-                N.Op == IrOp::LookupStringSlot || N.Op == IrOp::TryConcat ||
+                N.Op == IrOp::LookupStringSlot ||
                 StoreCall)
                 Calls.push_back(Pos - 1);
         }

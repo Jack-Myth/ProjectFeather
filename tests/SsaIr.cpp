@@ -82,6 +82,15 @@ void Structure(const FunctionIR& IR, const Counts& Before, const IrOptimizationS
         }
         Check(Shared, "hot dictionary read and write did not share a probe");
     }
+    if (Name == "JoinPair" || Name == "SliceBytes" || Name == "SliceSuffix") {
+        auto Op = Name == "JoinPair" ? K::TryConcat : K::StringSubstring;
+        auto Node = std::ranges::find(IR.Nodes, Op, &IrNode::Op);
+        Check(Node != IR.Nodes.end() && (Node->Effects & MayGC) && MayCollectOnDirectPath(IR),
+              "missing allocating string operation");
+        Check(std::ranges::find(Node->Roots, Node->Inputs[0]) != Node->Roots.end(), "unrooted string receiver");
+    }
+    if (Name == "IsBoolArray" || Name == "IsAnyArray")
+        Check(Count(IR, K::IsType) == 1, "array contract type test");
     if (Name == "ReadStringOctet") {
         Check(Count(IR, K::LoadStringByte) == 1 && Count(IR, K::GuardBounds) == 1, "missing checked string load");
         for (const auto& N : IR.Nodes) {
@@ -181,6 +190,7 @@ template <class Edit> void Reject(FunctionIR IR, Edit Mutate) {
     throw std::runtime_error("verifier accepted damaged IR");
 }
 #if FEATHER_ENABLE_COMPILER
+#if FEATHER_ENABLE_FFI
 void ForeignLoop() {
     auto P = Compile(R"(
         declare def Mix(a: float64, i: int32, k: uint32): float64 from "unused.dll";
@@ -189,7 +199,6 @@ void ForeignLoop() {
             for (var i = 0; i < 65536; i += 1) { a = Mix(a, i, 255); }
             return a;
         }
-        def Step(a: number, i: number): number { return (a * 3 + i) % 65521; }
     )");
     auto M = P.Program->FreezeModule();
     for (auto Resume : {false, true}) {
@@ -203,6 +212,12 @@ void ForeignLoop() {
             if (N.Op == K::ResolveForeign) Check(N.Speculative, "foreign target inside loop");
         Check(!ReplayableCallback(IR), "effectful callback cannot replay");
     }
+}
+#endif
+
+void ArithmeticCallback() {
+    auto P = Compile("def Step(a: number, i: number): number { return (a * 3 + i) % 65521; }");
+    auto M = P.Program->FreezeModule();
     auto Id = P.Functions.at("Step");
     auto IR = BuildIr(M, Id, M->Verification(*M->Constants[Id].Function));
     OptimizeIr(IR);
@@ -461,7 +476,7 @@ void Suite(const char* File) {
     std::cout << File << " functions=" << Functions << '\n';
 }
 } // namespace
-int main(int argc, char** argv) {
+int RunSsaIrTests(int argc, char** argv) {
     try {
         BytecodeInput();
 #if FEATHER_ENABLE_COMPILER
@@ -479,7 +494,10 @@ int main(int argc, char** argv) {
                   (N->Effects & (MayGC | MayThrow)) == (MayGC | MayThrow), "five-part concatenation state");
         }
         ClassCalls();
+#if FEATHER_ENABLE_FFI
         ForeignLoop();
+#endif
+        ArithmeticCallback();
 #endif
         for (int I = 1; I < argc; ++I)
             Suite(argv[I]);
@@ -487,4 +505,5 @@ int main(int argc, char** argv) {
         std::cerr << E.what() << '\n';
         return 1;
     }
+    return 0;
 }

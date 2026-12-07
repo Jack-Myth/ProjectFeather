@@ -170,7 +170,7 @@ void Run() {
 
 } // namespace
 
-int main() {
+int RunDapTests(int, char**) {
     try {
         Run();
         std::cout << "DAP adapter tests passed\n";

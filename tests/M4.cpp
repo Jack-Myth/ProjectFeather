@@ -92,7 +92,7 @@ private:
 };
 }
 
-int main() {
+int RunM4Tests(int, char**) {
     try {
         CheckStringMethodLifetime();
         auto Compiled = Compile(R"(

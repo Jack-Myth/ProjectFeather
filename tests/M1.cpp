@@ -219,7 +219,7 @@ void InvalidBytecode() {
 }
 } // namespace
 
-int main() {
+int RunM1Tests(int, char**) {
     try {
         ArithmeticAndErrors(); CallsAndDefaults(); BranchLoopAndGlobals(); InvalidBytecode();
         GlobalCallWindow(); JumpIntoCompareBranch();

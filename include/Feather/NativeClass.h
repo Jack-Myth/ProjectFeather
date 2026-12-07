@@ -74,20 +74,22 @@ private:
 class FEATHER_API NativeBinding final {
 public:
     using Callback = std::function<Value(NativeCallFrame&)>;
-    NativeBinding(NativeSignature Signature, Callback Body);
+    NativeBinding(NativeSignature Signature, Callback Body, NativeCallMode Mode = NativeCallMode::Framed);
+    NativeCallMode CallMode() const { return Mode; }
     const NativeSignature& GetSignature() const { return Declaration; }
     Value Call(Vm& Machine, const Value& Self, std::span<const Value> Args) const;
     Value CallMember(Vm& Machine, const Value& Self, std::span<const Value> Args, std::string_view Name) const;
 private:
     NativeSignature Declaration;
     Callback Body;
+    NativeCallMode Mode;
 };
 
 class FEATHER_API NativeClassBase : public NativeObjectType {
 public:
     NativeClassBase(Vm& Machine, NativeModuleGuid Module, std::string Name);
     NativeClassBase* GetParent() const { return Parent.get(); }
-    void Method(std::string Name, NativeSignature Signature, NativeBinding::Callback Body);
+    void Method(std::string Name, NativeSignature Signature, NativeBinding::Callback Body, NativeCallMode Mode = NativeCallMode::Framed);
     const std::map<std::string,NativeBinding>& GetMethods() const { return Methods; }
 protected:
     void Field(std::string Name, NativeValueType Type);

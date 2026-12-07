@@ -127,7 +127,7 @@ using ModuleImportCallback = std::function<Value(std::string_view CallerModuleId
 
 class FEATHER_API Object {
 public:
-    enum class Flag : std::uint8_t { ScriptFunction = 1u << 0, Closure = 1u << 1 };
+    enum class Flag : std::uint8_t { ScriptFunction = 1u << 0, Closure = 1u << 1, ReplayableCall = 1u << 2 };
 
     Object() = default;
     // Flags describe the concrete object and must not transfer through base copies.
@@ -141,8 +141,13 @@ public:
 private:
     friend class FunctionObject;
     friend class ClosureObject;
+    friend class NativeObject;
     std::uint8_t Flags = 0;
 };
+
+// Replayable calls can run with unpublished script frames. They must not enter
+// script, inspect the caller, or have observable side effects if retried.
+enum class NativeCallMode { Framed, Replayable };
 
 class FEATHER_API NativeObject : public Object {
 public:
@@ -153,6 +158,8 @@ public:
     virtual Value Call(const std::vector<Value>& Arguments);
     virtual Value GetMember(const Value& Key);
     virtual Value SetMember(const Value& Key, const Value& Input);
+    // A read of an existing data member without executing a getter or entering script.
+    virtual const Value* FindDataMember(const std::string&) const noexcept { return nullptr; }
     void SetGcVisibleMember(std::string Name, Value Input);
     void RemoveGcVisibleMember(const std::string& Name);
 protected:
@@ -161,7 +168,10 @@ protected:
         return It == GcVisibleMembers.end() ? nullptr : &It->second;
     }
     NativeObject() = default;
-    explicit NativeObject(NativeObjectType& InputType) : Type(&InputType) {}
+    explicit NativeObject(NativeObjectType& InputType, NativeCallMode Mode = NativeCallMode::Framed)
+        : Type(&InputType) {
+        if (Mode == NativeCallMode::Replayable) Flags |= static_cast<std::uint8_t>(Flag::ReplayableCall);
+    }
 private:
     friend class Vm;
     friend class VmDebugContext;
@@ -227,6 +237,7 @@ public:
     std::size_t GetArrayLength() const;
     bool IsArray() const noexcept { return Indexed; }
     Value GetArrayElement(std::size_t Index) const;
+    Value JoinArrayStrings(std::string_view Separator) const;
     std::vector<Value> ExportArrayElements() const;
     // Unordered shallow snapshot of stored fields. Script references follow Value::FromScript
     // lifetime rules. Use ExportArrayElements() for arrays.
@@ -330,6 +341,7 @@ private:
         void Insert(std::size_t Index, VmValue Input);
         void Erase(std::size_t Index);
     private:
+        friend struct RuntimeBridge;
         void Grow();
         void Release() noexcept;
     };
@@ -823,7 +835,7 @@ private:
     VmValue BoxString(std::string_view Text, const std::shared_ptr<const std::string>& Storage = {});
     VmValue FindShortString(std::string_view Text) const;
     VmValue NewString(std::string_view Text, const std::shared_ptr<const std::string>& Storage);
-    VmValue ConcatStrings(const VmValue* Parts, size_t Count);
+    template<class Word> VmValue ConcatStrings(const Word* Parts, size_t Count);
     template<bool Allocate> VmValue ConcatStrings(VmString* Left, VmString* Right);
     VmNativeBox* BoxNative(const std::shared_ptr<NativeObject>& Native, ModuleInstance* Instance = nullptr);
     void BindImport(const Module& Importer, const std::string& Alias, VmValue Value);
@@ -883,6 +895,7 @@ private:
     };
     using LayoutKey = std::tuple<std::shared_ptr<const Module>, std::uint32_t, const TypeDescriptor*>;
     using InstanceBinding = std::pair<const LayoutKey, ClassLayout>;
+    ScriptObject* AllocateArray(const TypeDescriptor& Application);
     ScriptObject* AllocateInstance(const InstanceBinding& Binding);
     std::map<LayoutKey, ClassLayout> ClassLayouts;
     std::set<TypeDescriptor> Descriptors;

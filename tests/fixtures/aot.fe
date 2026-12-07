@@ -6,6 +6,11 @@ def Loop() {
     return sum;
 }
 def Fib(n) { if (n < 2) { return n; } return Fib(n - 1) + Fib(n - 2); }
+def Toggle(n: number, bit: bool): bool {
+    if (n <= 0) { return bit; }
+    if (n < 8) { return Toggle(n - 1, !bit); }
+    return !Toggle(n - 1, bit);
+}
 def Add(a, b) { return a + b; }
 def Twice(n) { return n * 2; }
 def ReadByteLeaf(buf: ByteBuffer, index: number): byte { return buf.Get(index); }
@@ -236,6 +241,26 @@ class SiteDefaults { var n: number = 37; var label: string = "initialized"; }
 def NewDefault() { return SiteDefaults(); }
 def ApplyClass(f) { return f(7); }
 def InvalidConstruction() { return ApplyClass(SiteDefaults); }
+def JoinPair(a: string, b: string): string { return a + b; }
+def SliceBytes(s: string, start: number, count: number): string { return s.Substring(start, count); }
+def SliceSuffix(s: string, start: number): string { return s.Substring(start); }
+def IsBoolArray(value): bool { return value is Array<bool>; }
+def IsAnyArray(value): bool { return value is Array; }
+def EmptyBoolArray(): Array<bool> { return []; }
+def AppendBool(items: Array<bool>, value: bool) { items.Add(value); }
+class ArrayMaker<T> {
+    def Fresh(): Array<Array<T>> { return []; }
+}
+def CheckArrayEnvironments(): bool {
+    var numbers = ArrayMaker<number>();
+    var strings = ArrayMaker<string>();
+    for (var i = 0; i < 4; i += 1) {
+        if (!(numbers.Fresh() is Array<Array<number>>) || !(strings.Fresh() is Array<Array<string>>)) {
+            return false;
+        }
+    }
+    return true;
+}
 def JoinThree(a,b,c) { return (a + b) + c; }
 def ReadKey(receiver,key) { return receiver[key]; }
 def StoreThenMiss(receiver,key,missing) { receiver[key] = 42; return receiver[missing]; }
@@ -397,6 +422,11 @@ def BoolCells():Array<bool> {
     if (flags.Length != 1 || flags[0]) { throw Error("clear"); }
     return part;
 }
+def ParseScalar(types, input: string) { return types.Number.Parse(input); }
+def TailParse(types, input: string) { return ParseScalar(types, input); }
+def ParseWith(fn, input) { return fn(input); }
+def ReadNative(receiver) { return receiver.ReadValue(); }
+
 def ReadStringOctet(s: string, n: number): byte { return s.ByteAt(n); }
 def BoolIndex(flags:Array<bool>, index:number):bool { return flags[index]; }
 def BoolBounds(index:number):bool { var empty:Array<bool> = []; return empty[index]; }

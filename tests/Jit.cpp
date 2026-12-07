@@ -359,7 +359,7 @@ void CheckDebugger(const CompiledProgram& Program) {
 }
 }
 
-int main(int Count, char** Args) {
+int RunJitTests(int Count, char** Args) {
     try {
         const auto* Abi = FeatherGetRuntimeAbi();
         Require(Abi->Version == FeatherRuntimeAbiVersion && Abi->StructSize == sizeof(*Abi) && Abi->StepState && Abi->ResumeDirect, "runtime ABI");

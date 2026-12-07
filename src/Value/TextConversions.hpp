@@ -48,14 +48,6 @@ inline std::optional<Value> ParseBool(std::string_view Text) {
 inline Value Join(const Value& Items, const Value& Separator) {
     if (Separator.GetType() != ValueType::String) return Value::Error("expected string separator");
     if (!Items.IsScriptObject() || !Items.AsScriptObject()->IsArray()) return Value::Error("Join expects an array");
-    const auto* Array = Items.AsScriptObject();
-    std::string Out;
-    for (size_t I = 0; I < Array->GetArrayLength(); ++I) {
-        auto Item = Array->GetArrayElement(I);
-        if (Item.GetType() != ValueType::String) return Value::Error("Join expects string elements");
-        if (I) Out += Separator.AsString();
-        Out += Item.AsString();
-    }
-    return Value::String(std::move(Out));
+    return Items.AsScriptObject()->JoinArrayStrings(Separator.AsString());
 }
 } // namespace Feather::TextConversions

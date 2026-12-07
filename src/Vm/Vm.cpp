@@ -961,10 +961,11 @@ VmValue Vm::NewString(std::string_view Text, const std::shared_ptr<const std::st
     return Result;
 }
 
-VmValue Vm::ConcatStrings(const VmValue* Parts, size_t Count) {
+template<class Word>
+VmValue Vm::ConcatStrings(const Word* Parts, size_t Count) {
     size_t Total = 0, NonEmpty = 0, Last = 0;
     for (size_t I = 0; I < Count; ++I) {
-        auto Length = Parts[I].AsString().size();
+        auto Length = std::bit_cast<VmValue>(Parts[I]).AsString().size();
         if (!Length) continue;
         if (Length > SIZE_MAX - Total) throw std::length_error("string concatenation overflow");
         Total += Length;
@@ -972,24 +973,26 @@ VmValue Vm::ConcatStrings(const VmValue* Parts, size_t Count) {
         Last = I;
     }
     if (!Total) return BoxString("");
-    if (NonEmpty == 1) return Parts[Last];
+    if (NonEmpty == 1) return std::bit_cast<VmValue>(Parts[Last]);
     if (Total <= ShortStringLength) {
         char Buffer[ShortStringLength];
         auto* Next = Buffer;
         for (size_t I = 0; I < Count; ++I) {
-            const auto& Text = Parts[I].AsString();
+            const auto& Text = std::bit_cast<VmValue>(Parts[I]).AsString();
             Next = std::copy(Text.begin(), Text.end(), Next);
         }
         return BoxString(std::string_view(Buffer, Total));
     }
     auto Joined = std::make_shared<std::string>();
     Joined->reserve(Total);
-    for (size_t I = 0; I < Count; ++I) Joined->append(Parts[I].AsString());
+    for (size_t I = 0; I < Count; ++I) Joined->append(std::bit_cast<VmValue>(Parts[I]).AsString());
     return BoxString(*Joined, Joined);
 }
 
 template<bool Allocate>
 VmValue Vm::ConcatStrings(VmString* L, VmString* R) {
+    if (!L->Length) return VmValue::FromString(R);
+    if (!R->Length) return VmValue::FromString(L);
     // The operands already carry their content hashes. A hit only compares identities.
     auto& Entry = ShortConcats[(L->Hash * 31 + R->Hash) % ShortConcats.size()];
     if (Entry.Left == L && Entry.Right == R) return VmValue::FromString(Entry.Result);
@@ -1530,11 +1533,15 @@ ScriptObject* Vm::CreateArray(const TypeDescriptor* Element) {
         throw std::invalid_argument("array element descriptor belongs to another VM");
     auto* Base = &*Descriptors.insert({TypeKind::DeclRef, "Array"}).first;
     auto* Application = &*Descriptors.insert({TypeKind::Apply, {}, nullptr, nullptr, {Base, Element}}).first;
+    return AllocateArray(*Application);
+}
+ScriptObject* Vm::AllocateArray(const TypeDescriptor& Application) {
+    auto* Element = Application.Children[1];
     auto* Result = AllocateScriptObject();
     Result->Shape = nullptr;
     std::construct_at(&Result->Elements, *Element);
     Result->Indexed = true;
-    Result->InstanceType = Application;
+    Result->InstanceType = &Application;
     Result->ElementMask = Element->Kind == TypeKind::Dynamic ? UINT8_MAX :
         Element->Kind == TypeKind::Primitive ? PrimitiveTypeMask(Element->Name) : 0;
     return Result;
@@ -1939,6 +1946,12 @@ std::optional<SourceLocation> Vm::GetErrorLocation(const Value& Input) const {
 static constexpr char ArrayMethodReceiver = 0;
 
 #if FEATHER_ENABLE_CODEGEN
+static bool IsClosedType(const Module& Owner, TypeId Id) {
+    const auto& Type = Owner.Types[Id];
+    return Type.Kind != TypeKind::TypeParam &&
+        std::ranges::all_of(Type.Children, [&](auto Child) { return IsClosedType(Owner, Child); });
+}
+
 void FunctionRuntime::BindSsaSites() const {
     NativeEntries = Function->GetOwner()->Verification(*Body).NativeEntries.data();
     const auto Count = Body->Code.size();
@@ -1948,6 +1961,9 @@ void FunctionRuntime::BindSsaSites() const {
         case Op::GetGlobal: case Op::SetGlobal: case Op::CallGlobal: case Op::CallDirect:
             if (GlobalCache.empty()) GlobalCache.resize(Count);
             if (I.Code == Op::CallDirect && !(I.Flags & Instruction::ImportTarget)) GlobalCache[Pc] = Constants + Body->Code[Pc].BC.B;
+            break;
+        case Op::NewArray:
+            if (ArrayAllocations.empty()) ArrayAllocations.resize(Count);
             break;
         case Op::NewInstance:
             if (Allocations.empty()) Allocations.resize(Count);
@@ -2430,6 +2446,10 @@ FEATHER_NOINLINE void Vm::Dispatch::Rare(const Instruction& I) {
         } else if (Instruction == Op::NewArray) {
             auto* Array = Machine.CreateArray(Type);
             R[I.A] = VmValue::FromScript(Array);
+#if FEATHER_ENABLE_CODEGEN
+            if (!Context->ArrayAllocations.empty() && IsClosedType(Owner, I.Bx))
+                Context->ArrayAllocations[SitePc()] = Array->GetTypeDescriptor();
+#endif
         } else {
             auto Input = Machine.ExportValue(Checked(R[I.A]));
             if (Instruction == Op::BindFactory) {
@@ -2996,14 +3016,13 @@ VmValue* Vm::Dispatch::FrameCall(uint32_t Budget) {
     return nullptr;
 }
 
-uint64_t RuntimeBridge::ConcatStrings(FeatherNativeActivation* A, const uint64_t* Parts, uint32_t Count) noexcept {
+template<class F>
+static uint64_t WithNativeRoots(FeatherNativeActivation* A, F Allocate) noexcept {
     auto& E = A->Context->Execution;
     auto Parent = std::exchange(E.NativeRoots, A->Roots);
     uint64_t Result = UINT64_MAX;
     try {
-        auto& Machine = A->Context->Machine;
-        if (Machine.CollectionPending) Machine.MaybeCollectGarbage();
-        Result = Machine.ConcatStrings(reinterpret_cast<const VmValue*>(Parts), Count).Bits;
+        Result = Allocate(A->Context->Machine);
     } catch (...) {
         E.AllocationException = std::current_exception();
     }
@@ -3011,10 +3030,82 @@ uint64_t RuntimeBridge::ConcatStrings(FeatherNativeActivation* A, const uint64_t
     return Result;
 }
 
+uint64_t RuntimeBridge::TryNativeMember(FeatherNativeActivation* A, uint32_t Function, uint32_t Pc,
+                                        uint64_t Receiver, uint64_t* Second) noexcept {
+    auto& D = *static_cast<Vm::Dispatch*>(A->Context);
+    const auto* Fn = D.Context->Constants[Function].NativeBox()->Script;
+    const auto& I = Fn->Code[Pc];
+    auto* Object = VmValue{Receiver}.AsNativeObject();
+    if (I.Code == Op::ResolveMethod) {
+        if (auto* Class = Object->GetInstanceClass()) {
+            auto Hit = FindCachedMethod(Fn->MethodCache[Pc], Class);
+            if (Hit.IsNull()) return UINT64_MAX;
+            *Second = Receiver;
+            return Hit.Bits;
+        }
+        if (I.Flags) return UINT64_MAX;
+    }
+    const auto* Member = Object->FindDataMember(Fn->Constants[I.BC.C].AsString());
+    if (!Member || Member->IsError()) return UINT64_MAX;
+    return WithNativeRoots(A, [&](Vm& Machine) {
+        auto Bits = Machine.ImportValue(*Member).Bits;
+        if (I.Code == Op::GetField) return Bits;
+        *Second = Bits;
+        return VmValue::NullTag;
+    });
+}
+
+uint64_t RuntimeBridge::TryCallNative(FeatherNativeActivation* A, const uint64_t* Window,
+                                      uint32_t Count, uint32_t Method) noexcept {
+    // [callable, args...], [callable, self, args...] or [null, callable, args...].
+    const unsigned Head = Method && VmValue{Window[0]}.IsNull();
+    VmValue Callable{Window[Head]};
+    if (!Callable.IsNativeObject() || Callable.IsRaised() || !Callable.AsNativeObject()->HasFlag(Object::Flag::ReplayableCall))
+        return UINT64_MAX;
+    return WithNativeRoots(A, [&](Vm& Machine) -> uint64_t {
+        Machine.MaybeCollectGarbage();
+        auto* Target = Callable.AsNativeObject();
+        if (Machine.CollectionPending || !Target->IsCallable()) return UINT64_MAX;
+        std::vector<Value> Args;
+        Args.reserve(Count - Head - 1);
+        for (unsigned J = Head + 1; J < Count; ++J) {
+            VmValue Arg{Window[J]};
+            if (Arg.IsRaised()) return UINT64_MAX;
+            Args.push_back(Machine.ExportValue(Arg));
+        }
+        auto Result = Machine.CallNative(*Target, Args);
+        return Result.IsError() ? UINT64_MAX : Machine.ImportValue(Result).Bits;
+    });
+}
+
+uint64_t RuntimeBridge::ConcatStrings(FeatherNativeActivation* A, const uint64_t* Parts, uint32_t Count) noexcept {
+    return WithNativeRoots(A, [&](Vm& Machine) {
+        Machine.MaybeCollectGarbage();
+        if (Count == 2)
+            return Machine.ConcatStrings<true>(VmValue{Parts[0]}.StringBox(), VmValue{Parts[1]}.StringBox()).Bits;
+        return Machine.ConcatStrings(Parts, Count).Bits;
+    });
+}
+
+uint64_t RuntimeBridge::Substring(FeatherNativeActivation* A, uint64_t Self, uint64_t Start, uint64_t Length,
+                                  uint32_t HasLength) noexcept {
+    const VmValue Text{Self}, First{Start}, Count{Length};
+    if (!Text.IsString() || !First.IsNumber() || (HasLength && !Count.IsNumber())) return UINT64_MAX;
+    std::array<std::optional<double>, 2> Args{First.AsNumber(), HasLength ? Count.AsNumber() : 0.0};
+    auto Slice = StringMembers::Substring(Text.AsString(), std::span(Args).first(HasLength ? 2 : 1));
+    auto* Bytes = std::get_if<std::string_view>(&Slice);
+    if (!Bytes) return UINT64_MAX;
+    if (Bytes->size() == Text.StringBox()->Length) return Self;
+    return WithNativeRoots(A, [&](Vm& Machine) {
+        Machine.MaybeCollectGarbage();
+        return Machine.BoxString(*Bytes).Bits;
+    });
+}
+
 uint64_t RuntimeBridge::TryConcat(FeatherNativeActivation* Activation, uint64_t Left, uint64_t Right) noexcept {
     VmValue L{Left}, R{Right};
     auto& Machine = Activation->Context->Machine;
-    if (!L.IsString() || !R.IsString() || Machine.CollectionPending) return UINT64_MAX;
+    if (!L.IsString() || !R.IsString()) return UINT64_MAX;
     auto Hit = Machine.ConcatStrings<false>(L.StringBox(), R.StringBox());
     return Hit.IsNull() ? UINT64_MAX : Hit.Bits;
 }
@@ -3230,16 +3321,23 @@ InterpretSite:
                 auto Value = Checked(Registers[I.A]);
                 Checked(Object.StoreClassSlot(Slot, Value));
 #if FEATHER_ENABLE_CODEGEN
-                // A successful checked store proves this exact pair of local class shapes.
-                // A generic field can depend on type arguments absent from the receiver shape.
-                if (!Runtime.ShapeCache.empty() && Value.IsScriptObject() && Object.Shape &&
+                // The receiver shape guards its field mask and any validated local class shape.
+                // Generic type arguments are absent from the receiver shape.
+                if (!Runtime.ShapeCache.empty() && Object.Shape &&
                     Object.GetClassModule() == &Owner) {
                     const auto& Class = Owner.Classes[Object.ClassIndex];
                     const auto& Type = Class.Fields[Slot].Type;
                     auto* Contract = (*Object.FieldContracts)[Slot];
                     if ((!Class.Signature || Class.Signature->Parameters.empty()) &&
-                        (!Contract || Contract->Text() == Type) && StableLocalClass(Owner, Type, *Value.AsScriptObject())) {
-                        Runtime.ShapeCache[SitePc()] = {Object.Shape, Slot, 0, 0, Value.AsScriptObject()->Shape};
+                        (!Contract || Contract->Text() == Type)) {
+                        auto& Site = Runtime.ShapeCache[SitePc()];
+                        if (Site.Shape != Object.Shape)
+                            Site = {Object.Shape, Slot, PrimitiveTypeMask(Type)};
+                        if (!PrimitiveTypeMask(Type)) {
+                            if (Value.IsNull()) Site.AcceptedTypes |= TypeBit(ValueType::Null);
+                            if (Value.IsScriptObject() && StableLocalClass(Owner, Type, *Value.AsScriptObject()))
+                                Site.AcceptedShape = Value.AsScriptObject()->Shape;
+                        }
                     }
                 }
 #endif
@@ -3423,6 +3521,15 @@ InterpretSite:
 }
 
 #if FEATHER_ENABLE_CODEGEN
+uint64_t RuntimeBridge::TryNewArray(FeatherNativeActivation* A, uint32_t Function, uint32_t Pc) noexcept {
+    auto& D = *static_cast<Vm::Dispatch*>(A->Context);
+    auto* Runtime = D.Context->Constants[Function].NativeBox()->Script;
+    auto* Application = Runtime->ArrayAllocations[Pc];
+    if (!Application || D.Machine.CollectionPending) return UINT64_MAX;
+    try { return VmValue::FromScript(D.Machine.AllocateArray(*Application)).Bits; }
+    catch (...) { return UINT64_MAX; }
+}
+
 uint64_t RuntimeBridge::TryNewInstance(FeatherNativeActivation* A, uint32_t Function, uint32_t Pc) noexcept {
     auto& D = *static_cast<Vm::Dispatch*>(A->Context);
     const auto* Runtime = D.Context->Constants[Function].NativeBox()->Script;
@@ -3483,6 +3590,11 @@ void* RuntimeBridge::RestoreInline(FeatherNativeActivation* A, uint32_t CallPc, 
         auto* Target = D.Context->Constants[Function].NativeBox()->Script;
         for (unsigned J = 0; J < Count; ++J) D.R[W.First + J] = VmValue{Arguments[J]};
         const auto Base = D.Current->LocalsBase;
+        if (I.Code == Op::CallDirect && (I.Flags & Instruction::Tail)) {
+            // Recreate the same logical stack as dispatch, including tail-frame replacement.
+            D.EnterScript(I, *Target, W, false);
+            return D.R;
+        }
         D.Enter(*Target, Base + W.Base, Base + W.First, Count,
                 I.Flags & Instruction::Discard ? Frame::Continuation::Discard : Frame::Continuation::Result,
                 I.A, nullptr, nullptr, true);

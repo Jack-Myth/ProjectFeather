@@ -251,7 +251,8 @@ void Execution() {
     Reject([&] { Invalid.Validate(); });
 }
 }
-int main() {
+int RunTypedBytecodeTests(int, char**) {
     try { InvalidPrograms(); Execution(); Imports(); }
     catch (const std::exception& E) { std::cerr << E.what() << '\n'; return 1; }
+    return 0;
 }

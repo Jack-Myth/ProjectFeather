@@ -8,7 +8,7 @@ using namespace Feather;
 namespace {
 void Check(bool Good, const char* Message) { if (!Good) throw std::runtime_error(Message); }
 }
-int main() {
+int RunIdleTests(int, char**) {
     try {
         Vm Machine(std::make_shared<Module>());
         for (int I = 0; I < 2048; ++I) {

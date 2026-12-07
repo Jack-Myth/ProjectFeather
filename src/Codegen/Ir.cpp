@@ -17,8 +17,8 @@ const char* IrName(K O) {
         "LoadArrayData", "LoadArrayLen",  "LoadArrayElem", "StoreArrayElem", "WriteBarrier",    "CallDirect",
         "CallVirtual",   "CallDynamic",   "GuardAppendCapacity", "ArrayAppend", "NewArray",       "NewInstance",     "SafepointPoll",
         "RuntimeOp",     "InlineEnter",   "CheckReturn",   "InlineLeave",    "InlineArgument",  "CheckStore", "EntryAt", "EntrySlot", "F64MinAssign", "CounterStart",
-        "TryConcat", "ConcatStrings", "LookupStringSlot", "LoadDictionaryValue", "StoreDictionaryValue", "LoadFieldBase",
-        "GuardBuffer", "GuardString", "BufferLength", "StringLength", "LoadStringByte", "LoadBufferByte", "StoreBufferByte", "IsPrimitive", "CallForeign", "ResolveForeign"};
+        "TryConcat", "ConcatStrings", "StringSubstring", "LookupStringSlot", "LoadDictionaryValue", "StoreDictionaryValue", "LoadFieldBase",
+        "GuardBuffer", "GuardString", "BufferLength", "StringLength", "LoadStringByte", "LoadBufferByte", "StoreBufferByte", "IsType", "CallForeign", "ResolveForeign"};
     return Names[static_cast<unsigned>(O)];
 }
 Address AddressOf(K Op) {
@@ -86,7 +86,9 @@ unsigned RequiredEffects(const IrNode& N, const Instruction& I) {
         return MayWrite | MayDeopt;
     case K::ConcatStrings:
         return MayCall | MayGC | MayThrow;
+    case K::StringSubstring:
     case K::TryConcat:
+        return MayDeopt | MayCall | MayGC | MayThrow;
     case K::LookupStringSlot:
     case K::LoadDictionaryValue:
     case K::CheckStore:
@@ -98,7 +100,7 @@ unsigned RequiredEffects(const IrNode& N, const Instruction& I) {
     case K::HomeStore:
         return MayWrite;
     case K::GuardAppendCapacity:
-        return MayThrow | MayDeopt;
+        return MayThrow | MayDeopt | MayResize;
     case K::ArrayAppend:
         return MayWrite | MayResize;
     case K::NewInstance:
@@ -111,7 +113,7 @@ unsigned RequiredEffects(const IrNode& N, const Instruction& I) {
     case K::CheckValue:
     case K::CheckReturn:
         return MayThrow;
-    case K::IsPrimitive: return MayDeopt;
+    case K::IsType: return MayDeopt;
     case K::StoreBufferByte:
         return MayWrite | MayDeopt;
     case K::GuardBuffer: case K::GuardString:
@@ -403,9 +405,11 @@ void Signature(const FunctionIR& IR, const IrNode& N) {
             throw std::invalid_argument("unproven unbox at " + BodyOf(IR, N.Function).DebugName + "." +
                                         std::to_string(N.Pc) + " from " + IrName(IR.Nodes.at(N.Inputs[0]).Op));
         break;
-    case K::IsPrimitive:
-        Require(N.Key < IR.Owner->Types.size() && IR.Owner->Types[N.Key].Kind == TypeKind::Primitive &&
-                PrimitiveRange(IR.Owner->Types[N.Key].Name).Limit, "primitive type test");
+    case K::IsType:
+        Require(BodyOf(IR, N.Function).Code[N.Pc].Code == Op::IsType &&
+                BodyOf(IR, N.Function).Code[N.Pc].Bx == N.Key && N.Key < IR.Owner->Types.size() &&
+                ((IR.Owner->Types[N.Key].Kind == TypeKind::Primitive && PrimitiveRange(IR.Owner->Types[N.Key].Name).Limit) ||
+                 ArrayContractMask(*IR.Owner, IR.Owner->Types[N.Key])), "native type test");
         Match(R::Bool, {R::Boxed});
         break;
     case K::StringLength: case K::BufferLength:
@@ -472,7 +476,17 @@ void Signature(const FunctionIR& IR, const IrNode& N) {
         break;
     case K::TryConcat:
         Match(R::Boxed, {R::Boxed, R::Boxed});
+        Require(std::ranges::all_of(N.Inputs, [&](auto V) { return IR.Nodes[V].Op == K::GuardString; }),
+                "unchecked concatenation operands");
         break;
+    case K::StringSubstring: {
+        const auto& I = BodyOf(IR, N.Function).Code[N.Pc];
+        Require(I.Code == Op::CallStringMethod && IR.Owner->Constants.at(I.BC.C).Text == "Substring" &&
+                (I.Flags == 1 || I.Flags == 2) && N.Inputs.size() == 1u + I.Flags && N.Type == R::Boxed &&
+                std::ranges::all_of(N.Inputs, [&](auto V) { return IR.Nodes.at(V).Type == R::Boxed; }),
+                "substring signature");
+        break;
+    }
     case K::LookupStringSlot:
         Match(R::Ptr, {R::Boxed, R::Boxed});
         break;
@@ -493,9 +507,13 @@ void Signature(const FunctionIR& IR, const IrNode& N) {
         Match(R::Void, {R::Boxed, R::Ptr, R::I64, R::Boxed});
         break;
     case K::NewArray:
-    case K::NewInstance:
+    case K::NewInstance: {
+        auto OpCode = BodyOf(IR, N.Function).Code[N.Pc].Code;
+        Require(N.Op == K::NewArray ? OpCode == Op::NewArray :
+                (OpCode == Op::NewInstance || OpCode == Op::NewTypedInstance), "allocation site opcode");
         Match(R::Boxed, {});
         break;
+    }
     case K::InlineLeave:
     case K::SafepointPoll:
         Match(R::Void, {});
@@ -839,10 +857,16 @@ void VerifyIr(const FunctionIR& IR) {
                             "dictionary store barrier");
                 }
             }
-            if (N.Op == K::WriteBarrier && PreBarrier && !DictionaryBarrier)
-                Require(N.Previous != NoId && IR.Nodes[N.Previous].Op == K::CheckStore &&
-                            IR.Nodes[N.Previous].Inputs == N.Inputs,
+            if (N.Op == K::WriteBarrier && PreBarrier && !DictionaryBarrier) {
+                auto Check = N.Previous;
+                if (I.Code == Op::ArrayAppend) {
+                    Require(Check != NoId && IR.Nodes[Check].Op == K::GuardAppendCapacity &&
+                            IR.Nodes[Check].Inputs.front() == N.Inputs.front(), "missing append capacity");
+                    Check = IR.Nodes[Check].Previous;
+                }
+                Require(Check != NoId && IR.Nodes[Check].Op == K::CheckStore && IR.Nodes[Check].Inputs == N.Inputs,
                         "unchecked pre-barrier");
+            }
             if (N.Op == K::ArrayAppend || N.Op == K::StoreSlot || N.Op == K::StoreArrayElem || (N.Op == K::StoreDynField && N.Guarded)) {
                 auto Barrier = PreBarrier ? N.Previous : P < Block.Code.size() ? Block.Code[P] : NoId;
                 Require(Barrier != NoId && IR.Nodes[Barrier].Op == K::WriteBarrier &&

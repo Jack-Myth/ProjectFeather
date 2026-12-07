@@ -3,6 +3,7 @@
 #include <iostream>
 #include <stdexcept>
 using namespace Feather;
+namespace {
 void Check(bool Good, const char* Message) {
     if (!Good) throw std::runtime_error(Message);
 }
@@ -260,7 +261,9 @@ void CheckReflectedModules() {
     if (Result.AsNumber() != 0) throw std::runtime_error("reflection check " + std::to_string(Result.AsNumber()));
 }
 
-int main() {
+}
+
+int RunGetTypeTests(int, char**) {
     try {
         CheckReflectedModules();
         for (auto Expr : {"type.From(1).GetEnumEntries()[0].Name = \"changed\"", "type.Of()", "type.Of(1, 2)", "type.Number.Parse(1)", "type.Byte.Parse(\"1\", true)", "type.Bool.Parse(false)",

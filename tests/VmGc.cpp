@@ -31,7 +31,7 @@ void ExpectError(const Value& V, std::string_view Text) {
 }
 }
 
-int main(int argc, char** argv) try {
+int RunVmGcTests(int argc, char** argv) try {
     CompiledProgram Program;
 #if FEATHER_ENABLE_AOT
     std::shared_ptr<const Aot::NativeImage> Image;

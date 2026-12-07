@@ -67,7 +67,7 @@ private:
 };
 }
 
-int main() {
+int RunDiagnosticsTests(int, char**) {
     try {
         const std::pair<std::string_view, std::string_view> InvalidControlFlow[] = {
             {"import vm; def f(){ vm.GC.Collect(1); }", "wrong argument count"},

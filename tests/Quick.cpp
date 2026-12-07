@@ -51,7 +51,7 @@ public:
 };
 }
 
-int main() {
+int RunQuickTests(int, char**) {
     try {
         auto Compiled = Compile(R"(
             /* a multiline comment before the first quick line

@@ -111,13 +111,13 @@ Value Format(NativeCallFrame& Frame) {
 
 void ExportText(NativeRegistry& Module) {
     using T = NativeValueType;
-    Module.Function("Format", {T::String, {{"template", T::String}}, NativeParameter{"values", T::Dynamic}}, Format);
+    Module.Function("Format", {T::String, {{"template", T::String}}, NativeParameter{"values", T::Dynamic}}, Format, NativeCallMode::Replayable);
     Module.Function("FormatNumber", {T::String, {{"value", T::Number}, {"precision", T::Number, Value::Number(-1)}}}, [](NativeCallFrame& Frame) {
         double Precision = Frame.ArgumentOrDefault(1).AsNumber();
         if (Precision != std::trunc(Precision) || Precision < -1 || Precision > 100)
             return Value::Error("precision must be -1 or 0..100");
         return Value::String(NumberText(Frame.Argument(0).AsNumber(), static_cast<int>(Precision)));
-    });
+    }, NativeCallMode::Replayable);
     Module.Function("FormatInt", {T::String, {{"value", T::Number}, {"radix", T::Number, Value::Number(10)}}}, [](NativeCallFrame& Frame) {
         double Number = Frame.Argument(0).AsNumber();
         double Radix = Frame.ArgumentOrDefault(1).AsNumber();
@@ -127,7 +127,7 @@ void ExportText(NativeRegistry& Module) {
         char Buffer[66];
         auto Result = std::to_chars(Buffer, Buffer + sizeof Buffer, static_cast<std::int64_t>(Number), static_cast<int>(Radix));
         return Value::String(std::string(Buffer, Result.ptr));
-    });
+    }, NativeCallMode::Replayable);
     Module.Constant("UTF8", T::String, Value::String("UTF-8"));
     Module.Constant("UTF16LE", T::String, Value::String("UTF-16LE"));
     for (bool Z : {false, true}) {

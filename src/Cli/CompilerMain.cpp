@@ -16,16 +16,26 @@ namespace {
 #if FEATHER_ENABLE_AOT
 int CompileNative(std::span<const std::filesystem::path> Arguments) {
     std::filesystem::path Input, Output;
+    Feather::Aot::EmitOptions Options;
     for (size_t I = 0; I < Arguments.size(); ++I) {
         const auto& A = Arguments[I];
-        if (A == "-o") {
+        const auto Text = Feather::Cli::PathText(A);
+        if (Text.starts_with("--dump-ir=")) {
+            Options.DumpFunction = Text.substr(10);
+            if (Options.DumpFunction.empty()) throw std::invalid_argument("expected a function name or *");
+        } else if (Text.starts_with("--cpu=")) {
+            Options.Cpu = Text.substr(6);
+            if (Options.Cpu == "v3") Options.Cpu = "x86-64-v3";
+            else if (Options.Cpu != "generic" && Options.Cpu != "native")
+                throw std::invalid_argument("expected --cpu=generic|v3|native");
+        } else if (A == "-o") {
             if (++I == Arguments.size() || !Output.empty()) throw std::invalid_argument("expected one output path");
             Output = Arguments[I];
         } else if (A.native().starts_with('-')) throw std::invalid_argument("unknown AOT option");
         else if (Input.empty()) Input = A;
         else throw std::invalid_argument("expected one AOT input");
     }
-    if (Input.empty()) throw std::invalid_argument("usage: featherc --aot <entry.fe|entry.fbc> [-o output.fnc]");
+    if (Input.empty()) throw std::invalid_argument("usage: featherc --aot <entry.fe|entry.fbc> [-o output.fnc] [--dump-ir=<fn>] [--cpu=generic|v3|native]");
     if (Output.empty()) Output = std::filesystem::path(Input).replace_extension(".fnc");
     Output = std::filesystem::absolute(Output);
     if (std::filesystem::exists(Output) && std::filesystem::equivalent(Input, Output))
@@ -35,7 +45,7 @@ int CompileNative(std::span<const std::filesystem::path> Arguments) {
     else if (Input.extension() == ".fbc") Program = Feather::DeserializeProgram(Feather::Cli::ReadFile(Input));
     else throw std::invalid_argument("AOT input must be .fe or .fbc");
 
-    Feather::Aot::Compile(Program, Feather::Cli::PathText(Input.filename()), Output);
+    Feather::Aot::Compile(Program, Feather::Cli::PathText(Input.filename()), Output, Options);
     return 0;
 }
 #endif
@@ -76,7 +86,7 @@ int main(int ArgCount, char** Arguments) {
     if ((ArgCount != 4 && !HasSymbols) || !HasOutput) {
         std::cerr << "usage: featherc <source.fe> -o <program.fbc> [--symbols <program.fbs>]\n";
 #if FEATHER_ENABLE_AOT
-        std::cerr << "       featherc --aot <entry.fe|entry.fbc> [-o output.fnc]\n";
+        std::cerr << "       featherc --aot <entry.fe|entry.fbc> [-o output.fnc] [--dump-ir=<fn>] [--cpu=generic|v3|native]\n";
 #endif
         return 2;
     }

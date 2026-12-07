@@ -33,7 +33,7 @@ Value Call(const Value& Module, const char* Name, std::vector<Value> Arguments =
 }
 } // namespace
 
-int main() {
+int RunTimeTests(int, char**) {
     try {
         auto Program = Compile("def main() { return null; }");
         Vm Machine(Program.Program);

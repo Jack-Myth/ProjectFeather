@@ -40,7 +40,16 @@ try {
         Copy-Item $Compiler $IsolatedCompiler
         if ($Runtime) { Copy-Item $Runtime $Run }
         Invoke-Checked $IsolatedCompiler @('a.fe', '-o', 'isolated.fbc', '--symbols', 'isolated.fbs')
-        Invoke-Checked $IsolatedCompiler @('--aot', 'isolated.fbc', '-o', 'isolated.fnc')
+        $Dump = Invoke-Process $IsolatedCompiler @('--aot', '--dump-ir=Twice', '--cpu=native', 'isolated.fbc', '-o', 'isolated.fnc')
+        if ($Dump.ExitCode -ne 0) { throw $Dump.StdErr }
+        foreach ($Marker in @('Optimized Feather IR', 'Pre-O3 LLVM IR', 'internal fastcc', 'Post-O3 LLVM IR',
+                               'Target assembly', 'Begin function Twice.ssa')) {
+            if (!$Dump.StdErr.Contains($Marker)) { throw "missing $Marker in bytecode diagnostic dump" }
+        }
+        $Quiet = Invoke-Process $Compiler @('--aot', '--cpu=v3', 'a.fe', '-o', 'v3.fnc')
+        if ($Quiet.ExitCode -ne 0 -or $Quiet.StdErr.Length) { throw "unexpected v3 compiler output: $($Quiet.StdErr)" }
+        $InvalidCpu = Invoke-Process $Compiler @('--aot', '--cpu=invalid', 'a.fe')
+        if ($InvalidCpu.ExitCode -eq 0) { throw 'accepted unknown CPU' }
         # Keep 160 values live across allocation to exercise large SSA frames in a freestanding FNC.
         $Params = (0..159 | ForEach-Object { "p$_" }) -join ','
         $Values = (0..159 | ForEach-Object { '"v' + $_ + '"' }) -join ','

@@ -18,6 +18,14 @@ uint32_t Feather::RuntimeBridge::AcceptsArrayElement(ScriptObject* Owner, uint64
     catch (...) { return false; } // Resume the original VM operation to report the failure.
 }
 
+uint32_t Feather::RuntimeBridge::TryGrowArray(FeatherNativeActivation* A, uint64_t Owner) noexcept {
+    if (!A || !A->Context || A->Context->Machine.CollectionPending) return 0;
+    // Grow replaces native backing storage. It cannot run GC or set the collection flag.
+    try { VmValue{Owner}.AsScriptObject()->Elements.Grow(); }
+    catch (...) { return 0; }
+    return 1;
+}
+
 extern "C" {
 static uint64_t* FeatherStateBuffer(FeatherNativeActivation* A, uint64_t* Buffer, uint32_t Count) {
     if (!Count) {
@@ -50,6 +58,7 @@ const FeatherRuntimeAbi* FeatherGetRuntimeAbi(void) {
                                            Feather::RuntimeBridge::TryConcat,
                                            Feather::RuntimeBridge::LookupStringSlot,
                                            Feather::RuntimeBridge::ConcatStrings,
+                                           Feather::RuntimeBridge::Substring,
 #if FEATHER_ENABLE_AOT
                                            &Offsets,
 #else
@@ -69,13 +78,17 @@ const FeatherRuntimeAbi* FeatherGetRuntimeAbi(void) {
                                            Feather::RuntimeBridge::StepState,
                                            FeatherStateBuffer,
                                            Feather::RuntimeBridge::TryNewInstance,
+                                           Feather::RuntimeBridge::TryNewArray,
                                            Feather::RuntimeBridge::BeginDirectExit,
 #ifdef FEATHER_ENABLE_FFI
                                            Feather::Foreign::BoxResult,
 #else
                                            nullptr,
 #endif
-                                           Feather::RuntimeBridge::ResumeDirect};
+                                           Feather::RuntimeBridge::ResumeDirect,
+                                           Feather::RuntimeBridge::TryNativeMember,
+                                           Feather::RuntimeBridge::TryCallNative,
+                                           Feather::RuntimeBridge::TryGrowArray};
     return &Abi;
 }
 }

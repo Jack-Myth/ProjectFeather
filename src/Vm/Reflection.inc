@@ -2,8 +2,8 @@ using ReflectionArgs = const std::vector<Value>&;
 
 class ReflectionFunction final : public NativeObject {
 public:
-    ReflectionFunction(NativeObjectType& Type, unsigned Min, unsigned Max, std::function<Value(ReflectionArgs)> Body)
-        : NativeObject(Type), MinArity(Min), MaxArity(Max), Body(std::move(Body)) {}
+    ReflectionFunction(NativeObjectType& Type, unsigned Min, unsigned Max, std::function<Value(ReflectionArgs)> Body, NativeCallMode Mode)
+        : NativeObject(Type, Mode), MinArity(Min), MaxArity(Max), Body(std::move(Body)) {}
     ObjectType GetObjectType() const override {
         return ObjectType::Host;
     }
@@ -35,9 +35,7 @@ public:
 
     Value GetMember(const Value& Key) override {
         if (Key.GetType() == ValueType::String) {
-            if (auto It = Members.find(Key.AsString()); It != Members.end()) {
-                return It->second;
-            }
+            if (auto* Member = FindDataMember(Key.AsString())) return *Member;
             if (auto It = Properties.find(Key.AsString()); It != Properties.end()) {
                 return It->second();
             }
@@ -45,12 +43,18 @@ public:
         return Value::Error("unknown reflection member");
     }
 
-    void Method(std::string Name, unsigned Arity, std::function<Value(ReflectionArgs)> Body) {
-        Method(std::move(Name), Arity, Arity, std::move(Body));
+    const Value* FindDataMember(const std::string& Key) const noexcept override {
+        auto It = Members.find(Key);
+        return It == Members.end() ? nullptr : &It->second;
     }
-    void Method(std::string Name, unsigned Min, unsigned Max, std::function<Value(ReflectionArgs)> Body) {
+    void Method(std::string Name, unsigned Arity, std::function<Value(ReflectionArgs)> Body,
+                NativeCallMode Mode = NativeCallMode::Framed) {
+        Method(std::move(Name), Arity, Arity, std::move(Body), Mode);
+    }
+    void Method(std::string Name, unsigned Min, unsigned Max, std::function<Value(ReflectionArgs)> Body,
+                NativeCallMode Mode = NativeCallMode::Framed) {
         Members.emplace(std::move(Name), Value::FromObject(std::make_shared<ReflectionFunction>(
-                                             *GetNativeObjectType(), Min, Max, std::move(Body))));
+                                             *GetNativeObjectType(), Min, Max, std::move(Body), Mode)));
     }
     std::map<std::string, Value> Members;
     std::map<std::string, std::function<Value()>> Properties;
@@ -71,7 +75,9 @@ class TypeModule final : public ReflectionRecord {
 public:
     explicit TypeModule(NativeObjectType& Type) : ReflectionRecord(Type), Machine(Type.GetVm()) {
         for (auto [Key, Name] : ReflectionTypes::Builtins) {
-            Properties.emplace(Key, [this, Name] { return Builtin(Name); });
+            Properties.emplace(Key, [this, Key, Name] {
+                return Members.emplace(Key, Builtin(Name)).first->second;
+            });
         }
         Method("Of", 1, [this](ReflectionArgs A) { return Of(A[0]); });
         Method("From", 1, [this](ReflectionArgs A) { return From(A[0]); });
@@ -126,7 +132,7 @@ private:
                     return Value::Bool(Parsed.has_value());
                 }
                 return Parsed ? *Parsed : Value::Error("invalid or out-of-range input");
-            });
+            }, ByRef ? NativeCallMode::Framed : NativeCallMode::Replayable);
         }
     }
 
@@ -158,11 +164,11 @@ private:
                 AddParser(D, "Parse", Value::Bool(false), false,
                           [](std::string_view Text, int) { return TextConversions::ParseBool(Text); });
             } else if (Name == "string") {
-                D.Method("Join", 2, [](ReflectionArgs A) { return TextConversions::Join(A[0], A[1]); });
+                D.Method("Join", 2, [](ReflectionArgs A) { return TextConversions::Join(A[0], A[1]); }, NativeCallMode::Replayable);
                 D.Method("IsEmpty", 1, [](ReflectionArgs A) {
                     if (A[0].GetType() != ValueType::String) return Value::Error("expected string");
                     return Value::Bool(A[0].AsString().empty());
-                });
+                }, NativeCallMode::Replayable);
                 D.Method("FromCodePoint", 1, [](ReflectionArgs A) {
                     if (!A[0].IsNumeric()) return Value::Error("expected Unicode code point");
                     double N = A[0].AsNumber();
@@ -171,7 +177,7 @@ private:
                     std::string Text;
                     AppendUtf8(Text, static_cast<std::uint32_t>(N));
                     return Value::String(std::move(Text));
-                });
+                }, NativeCallMode::Replayable);
             }
         }
         return Slot;

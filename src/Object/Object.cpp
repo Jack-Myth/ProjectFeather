@@ -303,6 +303,28 @@ Value ScriptObject::GetArrayElement(std::size_t Index) const {
     if (Index >= Elements.Size) throw std::out_of_range("array index out of range");
     return Vm::ExportValue(Elements.Get(Index));
 }
+Value ScriptObject::JoinArrayStrings(std::string_view Separator) const {
+    const auto Count = GetArrayLength();
+    std::string Out;
+    size_t Size = 0;
+    if (Count > 1) {
+        if (Separator.size() > Out.max_size() / (Count - 1)) throw std::length_error("joined string too long");
+        Size = Separator.size() * (Count - 1);
+    }
+    for (size_t I = 0; I < Count; ++I) {
+        auto Item = Elements.Get(I);
+        if (!Item.IsString()) return Value::Error("Join expects string elements");
+        const auto Length = Item.StringBox()->Length;
+        if (Length > Out.max_size() - Size) throw std::length_error("joined string too long");
+        Size += Length;
+    }
+    Out.reserve(Size);
+    for (size_t I = 0; I < Count; ++I) {
+        if (I) Out.append(Separator);
+        Out.append(Elements.Get(I).AsString());
+    }
+    return Value::String(std::move(Out));
+}
 std::vector<Value> ScriptObject::ExportArrayElements() const {
     std::vector<Value> Result;
     Result.reserve(GetArrayLength());

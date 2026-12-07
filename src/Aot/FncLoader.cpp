@@ -1,4 +1,5 @@
 #include "FncLoader.h"
+#include "Cpu.h"
 #include "../Vm/Internal.h"
 #ifdef _WIN32
 #define NOMINMAX
@@ -38,6 +39,8 @@ std::shared_ptr<const NativeImage> ImageLoader::Open(const FeatherAotHeader* Inf
         Info->AbiVersion != FeatherRuntimeAbiVersion || Info->AbiSize != sizeof(FeatherRuntimeAbi) ||
         Info->ModuleCount != 1 || !Info->Modules)
         throw std::runtime_error("incompatible .fnc format, target or runtime ABI");
+    if (Info->IsaLevel != 1 && (Info->IsaLevel < 2 || Info->IsaLevel > HostIsaLevel()))
+        throw std::runtime_error("unsupported .fnc x86-64 ISA level");
     const auto& M = *Info->Modules;
     if (!M.Path || !*M.Path || !M.Image || !M.ImageSize || M.ImageSize > (64u << 20) ||
         M.SymbolSize > (64u << 20) || (M.SymbolSize && !M.Symbols) || !M.Functions)

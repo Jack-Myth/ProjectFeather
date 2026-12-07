@@ -513,7 +513,7 @@ void EvaluationConditionsAndMutation() {
 }
 }
 
-int main() {
+int RunDebugTests(int, char**) {
     try {
         ProtocolRoundTrip();
         SteppingAcrossCalls();

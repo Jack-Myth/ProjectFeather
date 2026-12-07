@@ -31,9 +31,9 @@ public:
     NativeModuleBuilder(Vm& Machine, NativeModuleGuid Id, std::string Name);
     NativeModuleBuilder(Vm& Machine, const NativeModuleDeclaration& Declaration);
     NativeModuleBuilder(Vm&, NativeModuleDeclaration&&) = delete;
-    void BindFunction(std::string Name, NativeBinding::Callback Body);
-    void AddFunction(std::string Name, Function Body);
-    void AddFunction(std::string Name, NativeSignature Signature, NativeBinding::Callback Body);
+    void BindFunction(std::string Name, NativeBinding::Callback Body, NativeCallMode Mode = NativeCallMode::Framed);
+    void AddFunction(std::string Name, Function Body, NativeCallMode Mode = NativeCallMode::Framed);
+    void AddFunction(std::string Name, NativeSignature Signature, NativeBinding::Callback Body, NativeCallMode Mode = NativeCallMode::Framed);
     template<class T> NativeClass<T>& Class(std::string Name) {
         auto& Type = Machine.CreateNativeObjectType<NativeClass<T>>(Id, Name);
         AddClass(Type);
@@ -101,11 +101,11 @@ public:
         NativeValueType Type(std::string Spelling) const {
             return NativeValueType::Generic(Key.Id.Module, std::move(Spelling));
         }
-        void Method(std::string Name, NativeSignature Sig, NativeBinding::Callback Body) {
+        void Method(std::string Name, NativeSignature Sig, NativeBinding::Callback Body, NativeCallMode Mode = NativeCallMode::Framed) {
             if (!Body) throw std::invalid_argument("missing native implementation");
             AddMethod(Name, Sig);
-            Registry.Schema.Installers.push_back([Key = Key, Name, Sig, Body = std::move(Body)](Vm& Vm, NativeModuleBuilder&) {
-                Key.In(Vm).Method(Name, Sig, Body);
+            Registry.Schema.Installers.push_back([Key = Key, Name, Sig, Body = std::move(Body), Mode](Vm& Vm, NativeModuleBuilder&) {
+                Key.In(Vm).Method(Name, Sig, Body, Mode);
             });
         }
         void StaticMethod(std::string Name, NativeSignature Sig, NativeBinding::Callback Body) {
@@ -206,12 +206,12 @@ public:
         Type.Tag = NativeValueType::Enumeration;
         return Type;
     }
-    void Function(std::string Name, NativeSignature Sig, NativeBinding::Callback Body) {
+    void Function(std::string Name, NativeSignature Sig, NativeBinding::Callback Body, NativeCallMode Mode = NativeCallMode::Framed) {
         Sig.Validate();
         if (!Body || Name.empty() || Schema.Values.contains(Name) || HasClass(Name) || !Schema.Functions.emplace(Name, Sig).second)
             throw std::invalid_argument("invalid native function: " + Name);
-        Schema.Installers.push_back([Name, Body = std::move(Body)](Vm&, NativeModuleBuilder& Module) {
-            Module.BindFunction(Name, Body);
+        Schema.Installers.push_back([Name, Body = std::move(Body), Mode](Vm&, NativeModuleBuilder& Module) {
+            Module.BindFunction(Name, Body, Mode);
         });
     }
     void Constant(std::string Name, NativeValueType Type, Value Literal) {

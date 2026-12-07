@@ -110,7 +110,7 @@ void CheckMessageArchive() {
 }
 }
 
-int main() {
+int RunEmbedTests(int, char**) {
     try {
         auto Program = std::make_shared<Module>();
         auto Name = Program->AddString("double");

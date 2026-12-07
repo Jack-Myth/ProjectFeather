@@ -146,7 +146,7 @@ void TestOrderedComparisons() {
 }
 } // namespace
 
-int main(int Argc, char** Argv) {
+int RunByteTests(int Argc, char** Argv) {
     try {
         TestOrderedComparisons();
         TestWritableBuffer();

@@ -178,7 +178,7 @@ function Build-WithPgo {
             }
         }
         Invoke-Checked meson ($CompileArguments + @('feather', 'featherc', 'feathervm', 'runtime-bench',
-            'stdio-declarations', 'time-declarations', 'text-declarations'))
+            'stdio-declarations', 'time-declarations', 'text-declarations', 'json-declarations', 'os-declarations'))
 
         Write-Host 'Training and merging profiles'
         # Exclude counters from earlier runs and the build-time declaration exports.
@@ -186,15 +186,30 @@ function Build-WithPgo {
             $Base = Join-Path $Build $Image
             Get-ChildItem -LiteralPath (Split-Path $Base) -Filter "$(Split-Path $Base -Leaf)!*.pgc" -File | Remove-Item
         }
-        foreach ($Workload in @('mixed\workloads.fe', 'extended\workloads.fe', 'pgo\features.fe')) {
+        foreach ($Workload in @('mixed\workloads.fe', 'extended\workloads.fe', 'pgo\features.fe', 'comprehensive\workloads.fe')) {
             $Source = Join-Path "$SourceDirectory\benchmarks" $Workload
-            $Bytecode = Join-Path $Build ("training-" + [guid]::NewGuid().ToString('N') + '.fbc')
+            $Token = [guid]::NewGuid().ToString('N')
+            $Bytecode = Join-Path $Build "training-$Token.fbc"
             $TrainingArtifacts += $Bytecode
-            Invoke-Checked "$Build\feather.exe" @('run', $Source)
+            Invoke-Checked "$Build\feather.exe" @('run', '--jit=off', $Source)
             Invoke-Checked "$Build\featherc.exe" @($Source, '-o', $Bytecode)
-            Invoke-Checked "$Build\feathervm.exe" @($Bytecode)
+            Invoke-Checked "$Build\feathervm.exe" @('--jit=off', $Bytecode)
+            if ($Settings.jit -ne 'disabled') {
+                Invoke-Checked "$Build\feather.exe" @('run', $Source)
+                Invoke-Checked "$Build\feathervm.exe" @($Bytecode)
+            }
+            if ($Settings.aot -eq 'enabled') {
+                $NativeImage = Join-Path $Build "training-$Token.fnc"
+                $TrainingArtifacts += $NativeImage
+                Invoke-Checked "$Build\featherc.exe" @('--aot', $Source, '-o', $NativeImage)
+                Invoke-Checked "$Build\feathervm.exe" @($NativeImage)
+                Invoke-Checked "$Build\feather.exe" @('run', $NativeImage)
+            }
         }
-        Invoke-Checked "$Build\benchmarks\runtime-bench.exe" @()
+        Invoke-Checked "$Build\benchmarks\runtime-bench.exe" @('--jit=off')
+        if ($Settings.jit -ne 'disabled') {
+            Invoke-Checked "$Build\benchmarks\runtime-bench.exe" @()
+        }
         foreach ($Image in $Images) {
             $Base = Join-Path $Build $Image
             $Counters = @(Get-ChildItem -LiteralPath (Split-Path $Base) -Filter "$(Split-Path $Base -Leaf)!*.pgc" -File)

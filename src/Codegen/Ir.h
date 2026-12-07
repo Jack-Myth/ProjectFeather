@@ -69,12 +69,12 @@ enum class IrOp {
     EntrySlot,
     F64MinAssign,
     CounterStart,
-    TryConcat, ConcatStrings,
+    TryConcat, ConcatStrings, StringSubstring,
     LookupStringSlot,
     LoadDictionaryValue,
     StoreDictionaryValue,
     LoadFieldBase,
-    GuardBuffer, GuardString, BufferLength, StringLength, LoadStringByte, LoadBufferByte, StoreBufferByte, IsPrimitive, CallForeign, ResolveForeign
+    GuardBuffer, GuardString, BufferLength, StringLength, LoadStringByte, LoadBufferByte, StoreBufferByte, IsType, CallForeign, ResolveForeign
 };
 enum Effect : unsigned { MayThrow = 1, MayGC = 2, MayCall = 4, MayResize = 8, MayWrite = 16, MayDeopt = 32 };
 enum class Address { None, ClassSlot, DynField, ArrayElem, ArrayMeta, Global, FrameHome, Dictionary, FieldBase, BufferBytes };

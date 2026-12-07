@@ -85,8 +85,8 @@ void NativeSignature::Validate() const {
         if (Rest->Default) throw std::invalid_argument("rest parameter cannot have a default");
     }
 }
-NativeBinding::NativeBinding(NativeSignature Signature, Callback Action)
-    : Declaration(std::move(Signature)), Body(std::move(Action)) {
+NativeBinding::NativeBinding(NativeSignature Signature, Callback Action, NativeCallMode Mode)
+    : Declaration(std::move(Signature)), Body(std::move(Action)), Mode(Mode) {
     Declaration.Validate();
     if (!Body) throw std::invalid_argument("missing native implementation");
 }
@@ -123,7 +123,7 @@ namespace {
 class MethodTarget final : public NativeObject {
 public:
     MethodTarget(std::shared_ptr<NativeClassBase> Owner, const NativeBinding& Binding, std::string Name)
-        : NativeObject(*Owner), Owner(std::move(Owner)), Binding(Binding), Name(std::move(Name)) {}
+        : NativeObject(*Owner, Binding.CallMode()), Owner(std::move(Owner)), Binding(Binding), Name(std::move(Name)) {}
     ObjectType GetObjectType() const override { return ObjectType::Host; }
     bool IsCallable() const override { return true; }
     Value Call(const std::vector<Value>& Args) override {
@@ -194,8 +194,8 @@ private:
 }
 NativeClassBase::NativeClassBase(Vm& Machine, NativeModuleGuid Module, std::string Name)
     : NativeObjectType(Machine, Module, std::move(Name)) {}
-void NativeClassBase::Method(std::string Name, NativeSignature Signature, NativeBinding::Callback Body) {
-    if (Name.empty() || Fields.contains(Name) || StaticMethods.contains(Name) || !Methods.try_emplace(Name,std::move(Signature),std::move(Body)).second)
+void NativeClassBase::Method(std::string Name, NativeSignature Signature, NativeBinding::Callback Body, NativeCallMode Mode) {
+    if (Name.empty() || Fields.contains(Name) || StaticMethods.contains(Name) || !Methods.try_emplace(Name,std::move(Signature),std::move(Body),Mode).second)
         throw std::invalid_argument("invalid or duplicate native method: " + Name);
 }
 void NativeClassBase::Field(std::string Name, NativeValueType Type) {

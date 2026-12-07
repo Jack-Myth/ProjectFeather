@@ -9,6 +9,7 @@
 
 using namespace Feather;
 
+namespace {
 class Observer final : public NativeObject {
 public:
     explicit Observer(Vm& Machine) : Machine(Machine) {}
@@ -29,7 +30,9 @@ private:
     Vm& Machine;
 };
 
-int main(int argc, char** argv) try {
+}
+
+int RunFfiGcTests(int argc, char** argv) try {
     CompiledProgram Program;
 #if FEATHER_ENABLE_AOT
     std::shared_ptr<const Aot::NativeImage> Image;

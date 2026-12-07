@@ -9,8 +9,8 @@ namespace {
 
 class ExportedFunction final : public NativeObject {
 public:
-    ExportedFunction(NativeObjectType& Type, NativeModuleBuilder::Function Body)
-        : NativeObject(Type), Body(std::move(Body)) {}
+    ExportedFunction(NativeObjectType& Type, NativeModuleBuilder::Function Body, NativeCallMode Mode)
+        : NativeObject(Type, Mode), Body(std::move(Body)) {}
 
     ObjectType GetObjectType() const override { return ObjectType::Host; }
     bool IsCallable() const override { return true; }
@@ -34,9 +34,12 @@ public:
     Value GetMember(const Value& Key) override {
         if (Key.GetType() != ValueType::String)
             return Value::Error("member name must be a string");
-        auto Found = Members.find(Key.AsString());
-        if (Found == Members.end()) return Value::Error("unknown " + Name + " member");
-        return Found->second;
+        if (auto* Member = FindDataMember(Key.AsString())) return *Member;
+        return Value::Error("unknown " + Name + " member");
+    }
+    const Value* FindDataMember(const std::string& Key) const noexcept override {
+        auto It = Members.find(Key);
+        return It == Members.end() ? nullptr : &It->second;
     }
 
     std::unordered_map<std::string, Value> Members;
@@ -63,22 +66,22 @@ NativeModuleBuilder::NativeModuleBuilder(Vm& Machine, const NativeModuleDeclarat
     : NativeModuleBuilder(Machine, Schema.Id, Schema.Name) {
     Declaration = &Schema;
 }
-void NativeModuleBuilder::BindFunction(std::string Name, NativeBinding::Callback Body) {
+void NativeModuleBuilder::BindFunction(std::string Name, NativeBinding::Callback Body, NativeCallMode Mode) {
     if (!Declaration) throw std::logic_error("BindFunction requires a module declaration");
     const auto& Signature = Declaration->Functions.at(Name);
-    AddFunction(std::move(Name), Signature, std::move(Body));
+    AddFunction(std::move(Name), Signature, std::move(Body), Mode);
 }
-void NativeModuleBuilder::AddFunction(std::string Name, Function Body) {
+void NativeModuleBuilder::AddFunction(std::string Name, Function Body, NativeCallMode Mode) {
     if (!Body) throw std::invalid_argument("empty native module function");
     if (Name.empty() || Module->Members.contains(Name)) throw std::invalid_argument("invalid or duplicate export: " + Name);
     auto& Type = Machine.CreateNativeObjectType<NativeSingletonType>(Id, Name);
-    Module->Members.emplace(std::move(Name), Value::FromObject(Type.Create<ExportedFunction>(std::move(Body))));
+    Module->Members.emplace(std::move(Name), Value::FromObject(Type.Create<ExportedFunction>(std::move(Body), Mode)));
 }
 
-void NativeModuleBuilder::AddFunction(std::string Name, NativeSignature Signature, NativeBinding::Callback Body) {
+void NativeModuleBuilder::AddFunction(std::string Name, NativeSignature Signature, NativeBinding::Callback Body, NativeCallMode Mode) {
     AddFunction(Name, [Binding = NativeBinding(Signature, std::move(Body)), Vm = &Machine](const std::vector<Value>& Args) {
         return Binding.Call(*Vm, Value{}, Args);
-    });
+    }, Mode);
     Module->Functions.emplace(std::move(Name), Signature);
 }
 

@@ -68,7 +68,7 @@ public:
 };
 }
 
-int main(int Count, char** Args) {
+int RunWindowTests(int Count, char** Args) {
     try {
         Check(Count == 2 || Count == 3, "expected compiled window fixture");
         std::string_view Mode = Count == 3 ? Args[2] : "";
@@ -113,4 +113,5 @@ int main(int Count, char** Args) {
         Window = {};
         Check(S.Destroyed == 3, "implicit close on last reference");
     } catch (const std::exception& E) { std::cerr << E.what() << '\n'; return 1; }
+    return 0;
 }

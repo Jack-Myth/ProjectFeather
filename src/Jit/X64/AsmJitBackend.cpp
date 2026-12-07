@@ -475,6 +475,15 @@ struct Emitter {
         A.mov(r10, VmValue::Payload);
         A.and_(r10, rax);
     }
+    void GuardArray(uint8_t Mask, Label Miss) {
+        ScriptObject(Miss);
+        A.cmp(byte_ptr(r10, Layout::Indexed), 0);
+        A.je(Miss);
+        if (Mask) {
+            A.cmp(byte_ptr(r10, Layout::ElementMask), Mask);
+            A.jne(Miss);
+        }
+    }
     void ObjectPointer(ValueId V) {
         A.mov(r11, VmValue::Payload);
         Read(rax, Loc(V));
@@ -1191,16 +1200,11 @@ void Emitter::Emit(ValueId V) {
             GuardRange(Range.First, Range.Limit, Miss());
             break;
         }
-        ScriptObject(Miss());
         if (auto Mask = ArrayContractMask(*F.Owner, T)) {
-            A.cmp(byte_ptr(r10, Layout::Indexed), 0);
-            A.je(Miss());
-            if (*Mask) {
-                A.cmp(byte_ptr(r10, Layout::ElementMask), *Mask);
-                A.jne(Miss());
-            }
+            GuardArray(*Mask, Miss());
             break;
         }
+        ScriptObject(Miss());
         A.mov(r10, qword_ptr(r10, Layout::Shape));
         A.test(r10, r10);
         A.jz(Miss());
@@ -1403,10 +1407,21 @@ void Emitter::Emit(ValueId V) {
         A.cmp(GpOperand(Input(0), rax), GpOperand(Input(1), r10));
         A.jae(Miss());
         return;
-    case K::IsPrimitive: {
+    case K::IsType: {
         Left();
         GuardRange(0, VmValue::RaisedTag, Miss());
-        auto Range = PrimitiveRange(F.Owner->Types[Key].Name);
+        const auto& T = F.Owner->Types[Key];
+        if (auto Mask = ArrayContractMask(*F.Owner, T)) {
+            auto No = A.new_label(), Done = A.new_label();
+            GuardArray(*Mask, No);
+            A.mov(eax, 1);
+            A.jmp(Done);
+            A.bind(No);
+            A.xor_(eax, eax);
+            A.bind(Done);
+            break;
+        }
+        auto Range = PrimitiveRange(T.Name);
         if (Range.First) A.sub(rax, LiteralWord(Range.First));
         A.cmp(rax, LiteralWord(Range.Limit - Range.First));
         A.setb(al);
@@ -1461,36 +1476,55 @@ void Emitter::Emit(ValueId V) {
         }
         break;
     }
+    case K::TryConcat:
     case K::ConcatStrings:
-        RootSpan(N, true);
-        for (unsigned J = 0; J < N.Inputs.size(); ++J) {
-            Read(rax, Input(J));
-            Arg(4 + J, rax);
+    case K::StringSubstring: {
+        auto Done = A.new_label();
+        if (N.Op == K::TryConcat) {
+            ActivationArg();
+            Left();
+            Arg(1, rax);
+            Read(rax, Input(1));
+            Arg(2, rax);
+            Call(Abi->TryConcat, 3);
+            A.cmp(rax, -1);
+            A.jne(Done);
         }
+        RootSpan(N, true);
         ActivationArg();
-        AddrArg(1, 32);
-        ImmArg(2, N.Inputs.size());
-        Call(Abi->ConcatStrings, 3);
+        if (N.Op == K::StringSubstring) {
+            for (unsigned J = 0; J < N.Inputs.size(); ++J) {
+                Read(rax, Input(J));
+                Arg(1 + J, rax);
+            }
+            if (N.Inputs.size() == 2) ImmArg(3, 0);
+            ImmArg(4, N.Inputs.size() == 3);
+            Call(Abi->Substring, 5);
+        } else {
+            for (unsigned J = 0; J < N.Inputs.size(); ++J) {
+                Read(rax, Input(J));
+                Arg(4 + J, rax);
+            }
+            AddrArg(1, 32);
+            ImmArg(2, N.Inputs.size());
+            Call(Abi->ConcatStrings, 3);
+        }
         A.mov(r11, rax);
         RootSpan(N, false);
         A.mov(rax, r11);
         A.cmp(rax, -1);
         A.je(Miss());
+        A.bind(Done);
         break;
-    case K::TryConcat:
+    }
     case K::LookupStringSlot:
         ActivationArg();
         Left();
         Arg(1, rax);
         Read(rax, Input(1));
         Arg(2, rax);
-        if (N.Op == K::TryConcat) {
-            Call(Abi->TryConcat, 3);
-            A.cmp(rax, -1);
-        } else {
-            Call(Abi->LookupStringSlot, 3);
-            A.test(rax, rax);
-        }
+        Call(Abi->LookupStringSlot, 3);
+        A.test(rax, rax);
         A.je(Miss());
         break;
     case K::LoadDictionaryValue:
@@ -1509,12 +1543,23 @@ void Emitter::Emit(ValueId V) {
         ObjectPointer(N.Inputs[0]);
         A.mov(rax, qword_ptr(r11, N.Op == K::LoadArrayData ? Layout::Data : Layout::Count));
         break;
-    case K::GuardAppendCapacity:
+    case K::GuardAppendCapacity: {
+        auto Ready = A.new_label();
         ObjectPointer(N.Inputs[0]);
         A.mov(rax, qword_ptr(r11, Layout::Count));
         A.cmp(rax, qword_ptr(r11, Layout::Capacity));
-        A.jae(Miss());
+        A.jb(Ready);
+        ActivationArg();
+        Read(rax, Input(0));
+        Arg(1, rax);
+        Call(Abi->TryGrowArray, 2);
+        A.test(eax, eax);
+        A.jz(Miss());
+        ObjectPointer(N.Inputs[0]);
+        A.mov(rax, qword_ptr(r11, Layout::Count));
+        A.bind(Ready);
         break;
+    }
     case K::ArrayAppend:
     case K::StoreArrayElem:
     case K::LoadArrayElem: {
@@ -1573,19 +1618,11 @@ void Emitter::Emit(ValueId V) {
             A.jz(Miss());
             A.cmp(r10, qword_ptr(r11, offsetof(ShapeSite, Shape)));
             A.jne(Miss());
-            Read(rax, Input(1));
-            ScriptObject(Miss());
-            A.mov(r10, qword_ptr(r10, Layout::Shape));
-            A.test(r10, r10);
-            A.jz(Miss());
-            A.cmp(r10, qword_ptr(r11, offsetof(ShapeSite, AcceptedShape)));
-            A.jne(Miss());
-            return;
         }
-        bool Field = I.Code == Op::SetField;
+        bool Field = I.Code == Op::SetField || I.Code == Op::StoreSlot;
         auto Accepted = A.new_label();
         if (Field) {
-            ShapeCache(F.Nodes[N.Inputs[0]]);
+            if (I.Code == Op::SetField) ShapeCache(F.Nodes[N.Inputs[0]]);
             A.movzx(r10d, byte_ptr(r11, offsetof(ShapeSite, AcceptedTypes)));
         } else {
             ObjectPointer(N.Inputs[0]);
@@ -1924,18 +1961,18 @@ void Emitter::Emit(ValueId V) {
         }
         [[fallthrough]];
     case K::CallDynamic:
-    case K::NewArray:
         Step(V);
         return;
+    case K::NewArray:
     case K::NewInstance:
-        if (I.Code != Op::NewInstance) {
+        if (I.Code == Op::NewTypedInstance) {
             Step(V);
             return;
         }
         ActivationArg();
         ImmArg(1, N.Function);
         ImmArg(2, N.Pc);
-        Call(Abi->TryNewInstance, 3);
+        Call(N.Op == K::NewArray ? Abi->TryNewArray : Abi->TryNewInstance, 3);
         A.cmp(rax, -1);
         A.je(Miss());
         break;
@@ -1983,8 +2020,10 @@ class X64Backend final : public Backend {
                 using FieldKey = std::tuple<uint64_t, const ObjectShape*, uint32_t, uint8_t, const ObjectShape*>;
                 std::map<FieldKey, uint64_t> Fields;
                 for (unsigned Pc = 0; Pc < Fn->ShapeCache.size(); ++Pc) {
-                    auto It = Profile.find({J, Pc});
                     auto& Cache = Fn->ShapeCache[Pc];
+                    if (Fn->Code[Pc].Code == Op::GetField)
+                        Profile[{J, Pc}] = {IrSite::Kind::Field, (uint64_t(J) << 32) | (uint64_t(Fn->Code[Pc].BC.C) << 1)};
+                    auto It = Profile.find({J, Pc});
                     if (!Cache.Shape || It == Profile.end() || It->second.Tag != IrSite::Kind::Field) continue;
                     // Equal identities share a checked slot only for the same
                     // field name and access contract in this immutable snapshot.

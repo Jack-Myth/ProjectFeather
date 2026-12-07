@@ -9,7 +9,8 @@
 #include <iostream>
 
 using namespace Feather;
-static void Reject(const char* Source, std::string_view Diagnostic, const DeclarationResolver& Resolve = {}) {
+namespace {
+void Reject(const char* Source, std::string_view Diagnostic, const DeclarationResolver& Resolve = {}) {
     try { Compile(Source, Resolve); }
     catch (const std::exception& E) {
         if (std::string_view(E.what()).find(Diagnostic) != std::string_view::npos) return;
@@ -18,7 +19,9 @@ static void Reject(const char* Source, std::string_view Diagnostic, const Declar
     throw std::runtime_error(std::string("missing diagnostic for ") + Source);
 }
 
-int main(int Count, char** Args) {
+}
+
+int RunGenericsTests(int Count, char** Args) {
     try {
         Reject("class B<T>{var v:T;} var b=B<number>(); b.v=true;", "expected number");
         Reject("class B<T>{} var b=B<string,number>();", "type argument count");

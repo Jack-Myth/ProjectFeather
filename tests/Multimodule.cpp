@@ -15,7 +15,7 @@ void Check(bool Good, const char* Message) {
 
 } // namespace
 
-int main() {
+int RunMultimoduleTests(int, char**) {
     try {
         auto Library = DeserializeProgram(SerializeProgram(Compile(R"(
             export class Outer {

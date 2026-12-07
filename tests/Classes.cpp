@@ -7,7 +7,8 @@
 
 using namespace Feather;
 
-static void CheckClassStores() {
+namespace {
+void CheckClassStores() {
     auto Program = Compile(R"(
         import vm;
         import type;
@@ -105,7 +106,7 @@ static void CheckClassStores() {
         throw std::runtime_error("computed class key reused a different field's slot");
 }
 
-static void CheckFieldImages() {
+void CheckFieldImages() {
     auto Program = Compile("class Packet { var payload: number = 11; } def make() { return Packet(); }");
     Vm Receiver(Program.Program);
     auto& Field = Program.Program->Classes.front().Fields.front();
@@ -174,7 +175,7 @@ static void CheckFieldImages() {
     if (Unlinked.GetScriptObjectCount() != Count) throw std::runtime_error("allocated before binding field defaults");
 }
 
-static void CheckRestArguments() {
+void CheckRestArguments() {
     auto Program = Compile("def rest(n: number = 7) { return n; }");
     auto Index = Program.Functions.at("rest");
     Program.Program->Constants[Index].EditFunction().RestType = "number";
@@ -185,7 +186,7 @@ static void CheckRestArguments() {
         throw std::runtime_error("default or rest argument contract");
 }
 
-static void CheckMethodCache() {
+void CheckMethodCache() {
     auto Program = Compile(R"(
         interface Reader { def Read(): number; }
         class Base implement Reader { def Read(): number { return 11; } }
@@ -246,7 +247,7 @@ static void CheckMethodCache() {
     }
 }
 
-static void CheckClassDefaultsAfterGc() {
+void CheckClassDefaultsAfterGc() {
     auto Program = Compile(R"(
         class Small { var text: string = "inline default"; }
         class Large extend Small {
@@ -272,7 +273,9 @@ static void CheckClassDefaultsAfterGc() {
     }
 }
 
-int main() {
+}
+
+int RunClassesTests(int, char**) {
     try {
         CheckFieldImages();
         CheckRestArguments();

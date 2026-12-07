@@ -126,6 +126,7 @@ struct FunctionRuntime {
     mutable const Bytecode::VerifiedFunction::EntryKind* NativeEntries = nullptr;
     mutable Codegen::SiteView Sites;
     mutable std::vector<const Vm::InstanceBinding*> Allocations;
+    mutable std::vector<const TypeDescriptor*> ArrayAllocations;
     void BindSsaSites() const;
 #endif
 };

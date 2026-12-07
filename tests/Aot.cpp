@@ -1,5 +1,7 @@
 #include "../src/Aot/FncLoader.h"
+#include "../src/Aot/Cpu.h"
 #include "NativeGuards.hpp"
+#include <Feather/NativeClass.h>
 #include <bit>
 #include <cmath>
 #include <iostream>
@@ -29,14 +31,22 @@ void Test(const std::filesystem::path& File) {
     const auto& OriginalDescriptor = Aot::ImageLoader::Descriptor(*Loaded);
     auto Runtime = FeatherGetRuntimeAbi();
     FeatherAotHeader Header{Aot::Magic, Aot::FormatVersion, Aot::CurrentTarget(), Runtime->Version,
-                           Runtime->StructSize, 1, &OriginalDescriptor};
+                           Runtime->StructSize, 1, 1, &OriginalDescriptor};
     for (auto Field : {&FeatherAotHeader::Magic, &FeatherAotHeader::Version, &FeatherAotHeader::Target,
                        &FeatherAotHeader::AbiVersion, &FeatherAotHeader::AbiSize}) {
         auto Incompatible = Header;
-        ++(Incompatible.*Field);
+        if (Field == &FeatherAotHeader::Version) --Incompatible.Version;
+        else ++(Incompatible.*Field);
         try { Aot::ImageLoader::Open(&Incompatible, {}); }
         catch (const std::runtime_error&) { continue; }
         throw std::runtime_error("accepted incompatible native descriptor");
+    }
+    for (uint32_t Level : {0u, Aot::HostIsaLevel() + 1, UINT32_MAX}) {
+        auto Invalid = Header;
+        Invalid.IsaLevel = Level;
+        try { Aot::ImageLoader::Open(&Invalid, {}); }
+        catch (const std::runtime_error&) { continue; }
+        throw std::runtime_error("accepted invalid x86-64 ISA level");
     }
     auto Loop = Loaded->Program.Functions.at("Loop");
     auto Descriptor = OriginalDescriptor;
@@ -104,6 +114,71 @@ void Test(const std::filesystem::path& File) {
         Check(!Program.Initialize(Generational).IsError(), "GC fixture initializer");
         TestGenerationalStores(Generational,nullptr);
     }
+    for (auto Name : {"ParseScalar", "ParseWith", "TailParse"}) {
+        const auto& Fn = FunctionObject::FromObject(Machine.GetGlobal(Name).AsObject())->Runtime;
+        auto Parse = [&](Vm& M, const char* Text) {
+            auto Target = M.GetTypeModule();
+            if (std::string_view(Name) == "ParseWith") {
+                Target = Target.AsNativeObject()->GetMember(Value::String("Number"));
+                Target = Target.AsNativeObject()->GetMember(Value::String("Parse"));
+            }
+            return M.Call(M.GetGlobal(Name), {Target, Value::String(Text)});
+        };
+        Check(Parse(Machine, "17").AsNumber() == 17, "warm native parser");
+        const bool Collect = std::string_view(Name) == "ParseWith";
+        NativeFrameProbe::CollectAtEntry = Collect;
+        Observe(Fn, 0, [&] {
+            Check(Parse(Machine, "23").AsNumber() == 23, "native parser result");
+        });
+        NativeFrameProbe::CollectAtEntry = false;
+        Check(!Collect || NativeFrameProbe::Collected, "native call did not service GC with its arguments rooted");
+        Check(NativeFrameProbe::Exit < Fn.Body->Code.size() && Fn.Code[NativeFrameProbe::Exit].Code == Op::Return,
+              "native parser did not reach return");
+        auto Expected = Parse(Reference, "?");
+        Value Actual;
+        Observe(Fn, 0, [&] { Actual = Parse(Machine, "?"); });
+#ifndef FEATHER_TYPE_CONTRACTS
+        if (std::string_view(Name) == "TailParse")
+            Check(NativeFrameProbe::Fault.size() == 1 && NativeFrameProbe::Fault.front().first == "ParseScalar",
+                  "sibling tail exit reconstructed a discarded caller");
+#endif
+        Check(Expected.IsError() && Actual.IsError(), "native parser accepted invalid input");
+        Check(Machine.GetErrorLocation(Actual).value().ByteOffset == Reference.GetErrorLocation(Expected).value().ByteOffset,
+              "native parser error location");
+    }
+    {
+        auto& Type = Machine.CreateNativeObjectType<NativeClass<int>>(NativeModuleGuid{{1}}, "Counter");
+        Type.Method("ReadValue", {NativeValueType::Number, {}}, [&](NativeCallFrame& Call) {
+            return Value::Number(Type.Get(Call.Receiver()));
+        }, NativeCallMode::Replayable);
+        auto Receiver = Machine.AddToRoot(Type.New(41));
+        auto Read = Machine.GetGlobal("ReadNative");
+        auto& Fn = FunctionObject::FromObject(Read.AsObject())->Runtime;
+        Check(Machine.Call(Read, {Receiver.Get()}).AsNumber() == 41, "warm native class method");
+        Observe(Fn, 0, [&] { Check(Machine.Call(Read, {Receiver.Get()}).AsNumber() == 41, "native receiver"); });
+        Check(NativeFrameProbe::Exit < Fn.Body->Code.size() && Fn.Code[NativeFrameProbe::Exit].Code == Op::Return,
+              "cached native class method did not reach return");
+    }
+    {
+        auto Empty = Machine.AddToRoot(Machine.Call(Machine.GetGlobal("EmptyBoolArray"), {}));
+        auto Append = Machine.GetGlobal("AppendBool");
+        const auto& Fn = FunctionObject::FromObject(Append.AsObject())->Runtime;
+        static FeatherAotEntry Saved;
+        static unsigned Misses;
+        Saved = Fn.AotEntry;
+        Misses = 0;
+        Fn.AotEntry = [](const FeatherRuntimeAbi* Abi, const Codegen::SiteView* Sites, void* Slots, const bool* Pending,
+                         FeatherNativeActivation* A, const void* Constants, uint32_t Pc) {
+            auto WithMiss = *Abi;
+            WithMiss.TryGrowArray = [](FeatherNativeActivation*, uint64_t) -> uint32_t { ++Misses; return 0; };
+            return Saved(&WithMiss, Sites, Slots, Pending, A, Constants, Pc);
+        };
+        auto Result = Machine.Call(Append, {Empty.Get(), Value::Bool(true)});
+        Fn.AotEntry = Saved;
+        auto* Array = Empty.Get().AsScriptObject();
+        Check(Misses == 1 && !Result.IsError() && Array->GetArrayLength() == 1 &&
+              Array->GetArrayElement(0).AsBool(), "failed native growth must replay the append once");
+    }
     TestSiteOperations(Machine,Observe,false);
     TestNativeFrames(Machine,Reference,Observe);
     auto Open = Point.Get();
@@ -117,6 +192,8 @@ void Test(const std::filesystem::path& File) {
     Compare("Loop");
     Check(Entries > 0, "AOT entry never executed");
     Compare("Fib", {Value::Number(10)});
+    for (bool Start : {false, true})
+        for (double N : {0., 13., 40.}) Compare("Toggle", {Value::Number(N), Value::Bool(Start)});
     Compare("Caught");
     Compare("Apply", {Value::Number(5)});
     Reference.SetGlobal("twiceTarget", Reference.GetGlobal("Triple"));
@@ -155,7 +232,7 @@ void Test(const std::filesystem::path& File) {
     throw std::runtime_error("budget did not expire");
 }
 }
-int main(int Count, char** Args) {
+int RunAotTests(int Count, char** Args) {
     try {
         if (Count != 2) return 2;
         Test(Args[1]);
