@@ -99,6 +99,7 @@ std::unique_ptr<std::uint64_t[]> FunctionRuntime::AnalyzeRegisters(const Functio
         case Op::SetIndex:
         case Op::MinAssign:
         case Op::IsType:
+        case Op::Cast:
         case Op::IncrementBranchLessConst:
             if (!(Mask & (UINT64_C(1) << I.A))) {
                 return {};
@@ -1972,6 +1973,7 @@ void FunctionRuntime::BindSsaSites() const {
             if (!(I.Flags & Instruction::Proven) && ShapeCache.empty()) ShapeCache.resize(Count);
             break;
         case Op::CheckType:
+        case Op::Cast:
             if (Function->GetOwner()->Types[I.Bx].Kind == TypeKind::Primitive &&
                 PrimitiveTypeMask(Function->GetOwner()->Types[I.Bx].Name)) break;
             [[fallthrough]];
@@ -2426,7 +2428,7 @@ FEATHER_NOINLINE void Vm::Dispatch::Rare(const Instruction& I) {
         throw std::runtime_error("FFI is disabled");
 #endif
     }
-    case Op::BindFactory: case Op::IsType: case Op::CheckType:
+    case Op::BindFactory: case Op::IsType: case Op::CheckType: case Op::Cast:
     case Op::NewArray: case Op::NewTypedInstance: {
         const auto& Owner = *Context->Function->GetOwner();
         const auto* Environment = Current->Flags & Frame::HasTypeEnvironment ? Current->Cold->Environment : nullptr;
@@ -2457,8 +2459,65 @@ FEATHER_NOINLINE void Vm::Dispatch::Rare(const Instruction& I) {
             } else if (Instruction == Op::IsType) {
                 R[I.A] = VmValue::FromBool(Input.GetType() == ValueType::Null ? Type->Name == "null" :
                     Machine.Accepts(*Type, Input));
+            } else if (Instruction == Op::Cast && !Machine.Accepts(*Type, Input)) {
+                if (Type->Kind == TypeKind::Primitive) {
+                    if (Type->Name == "string") {
+                        switch (Input.GetType()) {
+                        case ValueType::Null: Store(I.A, Value::String("")); break;
+                        case ValueType::Bool: Store(I.A, Value::String(Input.AsBool() ? "true" : "false")); break;
+                        case ValueType::Byte: Store(I.A, Value::String(std::to_string(Input.AsByte()))); break;
+                        case ValueType::Number: {
+                            double Num = Input.AsNumber();
+                            if (std::isnan(Num)) Store(I.A, Value::String("NaN"));
+                            else if (std::isinf(Num)) Store(I.A, Value::String(Num < 0 ? "-Infinity" : "Infinity"));
+                            else {
+                                if (Num == 0.0) Num = 0.0;
+                                char Buf[64];
+                                auto [Ptr, Ec] = std::to_chars(Buf, Buf + sizeof Buf, Num);
+                                if (Ec != std::errc{}) Raise(Value::Error("cannot cast number to string"), DebugErrorOrigin::Operation);
+                                Store(I.A, Value::String(std::string(Buf, Ptr)));
+                            }
+                            break;
+                        }
+                        default:
+                            Raise(Value::Error("expected string"), DebugErrorOrigin::Operation);
+                        }
+                    } else if (Type->Name == "number") {
+                        if (Input.GetType() == ValueType::Byte)
+                            Store(I.A, Value::Number(static_cast<double>(Input.AsByte())));
+                        else if (Input.GetType() == ValueType::String) {
+                            if (auto Parsed = TextConversions::ParseDecimal(Input.AsString())) Store(I.A, *Parsed);
+                            else Raise(Value::Error("expected number"), DebugErrorOrigin::Operation);
+                        } else Raise(Value::Error("expected number"), DebugErrorOrigin::Operation);
+                    } else if (Type->Name == "byte") {
+                        if (Input.GetType() == ValueType::Number) {
+                            try { Store(I.A, Value::Byte(Input.AsNumber())); }
+                            catch (const std::invalid_argument& E) { Raise(Value::Error(E.what()), DebugErrorOrigin::Operation); }
+                        } else if (Input.GetType() == ValueType::String) {
+                            if (auto Parsed = TextConversions::ParseInteger(Input.AsString(), true, 10)) Store(I.A, *Parsed);
+                            else Raise(Value::Error("expected byte"), DebugErrorOrigin::Operation);
+                        } else Raise(Value::Error("expected byte"), DebugErrorOrigin::Operation);
+                    } else if (Type->Name == "bool") {
+                        switch (Input.GetType()) {
+                        case ValueType::Null: Store(I.A, Value::Bool(false)); break;
+                        case ValueType::Number: Store(I.A, Value::Bool(Input.AsNumber() != 0.0 && !std::isnan(Input.AsNumber()))); break;
+                        case ValueType::Byte: Store(I.A, Value::Bool(Input.AsByte() != 0)); break;
+                        case ValueType::String: {
+                            const auto& S = Input.AsString();
+                            Store(I.A, Value::Bool(!S.empty() && S != "false"));
+                            break;
+                        }
+                        case ValueType::Object: Store(I.A, Value::Bool(true)); break;
+                        default: Store(I.A, Value::Bool(false)); break;
+                        }
+                    } else {
+                        Raise(Value::Error("expected " + Type->Text()), DebugErrorOrigin::Operation);
+                    }
+                } else {
+                    Raise(Value::Error("expected " + Type->Text()), DebugErrorOrigin::Operation);
+                }
             } else {
-                if (!Machine.Accepts(*Type, Input))
+                if (Instruction != Op::Cast && !Machine.Accepts(*Type, Input))
                     Raise(Value::Error("expected " + Type->Text()), DebugErrorOrigin::Operation);
                 const auto& Expr = Owner.Types[I.Bx];
                 if (Expr.Kind == TypeKind::Apply) {
@@ -3195,7 +3254,8 @@ InterpretSite:
         case Op::Clear:
             for (unsigned N = I.A; N <= I.BC.B; ++N) Registers[N] = VmValue::Null();
             break;
-        case Op::CheckType: {
+        case Op::CheckType:
+        case Op::Cast: {
             auto Input = Checked(Registers[I.A]);
             if (!Runtime.ShapeCache.empty()) {
                 const auto& Site = Runtime.ShapeCache[SitePc()];

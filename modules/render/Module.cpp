@@ -13,4 +13,5 @@ extern "C" FEATHER_NATIVE_EXPORT void FeatherExportTypes(Feather::NativeRegistry
     ExportFont(R);
     ExportMesh(R);
     ExportTextures(R);
+    ExportCanvas2D(R);
 }

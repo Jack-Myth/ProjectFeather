@@ -40,10 +40,18 @@ GetWindowSurfaceV1 ResolveWindow(const Value& W) {
     return nullptr;
 }
 WindowSurfaceV1 Surface(Device& D) {
+    return QueryWindowSurface(D.Query, D.Window);
+}
+} // namespace
+GetWindowSurfaceV1 ResolveWindowSurface(const Value& W) {
+    return ResolveWindow(W);
+}
+WindowSurfaceV1 QueryWindowSurface(GetWindowSurfaceV1 Query, const Value& W) {
     WindowSurfaceV1 S{};
-    Check(D.Query && D.Query(&D.Window, &S, sizeof S) && S.Open, "expected open window.Window");
+    Check(Query && Query(&W, &S, sizeof S) && S.Open, "expected open window.Window");
     return S;
 }
+namespace {
 Value Create(Frame& F) {
     auto D = std::make_shared<Device>();
     D->Window = F.ArgumentOrDefault(0);

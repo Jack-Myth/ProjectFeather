@@ -102,7 +102,7 @@ void TestLayoutGuards(Vm& Machine, Enter RunNative) {
         auto& Binding = Read.ShapeCache.at(Pc);
         Require((Binding.AcceptedTypes == TypeBit(ValueType::Number)) == (Cell == &Typed), "exact field binding");
         if (Cell == &Typed) {
-            auto Cast = std::ranges::find(Read.Body->Code, Op::CheckType, &Instruction::Code);
+            auto Cast = std::ranges::find(Read.Body->Code, Op::Cast, &Instruction::Code);
             Require(Cast != Read.Body->Code.end(), "missing explicit field cast");
             auto At = static_cast<unsigned>(Cast - Read.Body->Code.begin());
             std::vector<VmValue> Slots(Read.RegisterCount);

@@ -155,10 +155,14 @@ struct Target : Resource {
     static constexpr auto Name = "RenderTarget";
     Ptr<Texture> Color, Depth;
     uint16_t Width{}, Height{};
+    Value Window;
+    GetWindowSurfaceV1 Query{};
     void Dispose() {
         Resource::Dispose();
         Color.reset();
         Depth.reset();
+        Window = {};
+        Query = nullptr;
     }
 };
 struct Bindings {
@@ -227,9 +231,15 @@ inline Ptr<Device> DeviceArg(Frame& F) {
     return D;
 }
 void ExportDevice(NativeRegistry&);
+GetWindowSurfaceV1 ResolveWindowSurface(const Value&);
+WindowSurfaceV1 QueryWindowSurface(GetWindowSurfaceV1, const Value&);
 uint32_t ParseColor(const Value&);
 void ExportText(Class<Device>&);
+void DrawTextWithArgs(Device&, Frame&);
+void SubmitQuadMesh(Device&, bgfx::TextureHandle, const void* Vertices, uint32_t VertexCount,
+                    const uint16_t* Indices, uint32_t IndexCount);
 void PruneText(Device&);
+void ExportCanvas2D(NativeRegistry&);
 void ExportDraw(Class<Device>&);
 void ExportBuffers(NativeRegistry&);
 void ExportPipeline(NativeRegistry&);

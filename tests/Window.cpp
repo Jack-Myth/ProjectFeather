@@ -15,8 +15,9 @@ void Check(bool Ok, const char* Message) {
     if (!Ok) throw std::runtime_error(Message);
 }
 struct State {
-    int Created{}, Destroyed{}, TextSteps{};
+    int Created{}, Destroyed{}, TextSteps{}, Wakes{}, GlobalWakes{};
     bool Renamed{}, FullscreenChanged{}, ResizableChanged{}, Captured{}, CursorHidden{};
+    bool CursorSet{}, InputAreaSet{}, DialogsCalled{};
     std::vector<int> Waits;
     std::string Clipboard;
 };
@@ -33,13 +34,33 @@ public:
     }
     std::optional<WindowEvent> NextEvent(int Timeout) override {
         using K = WindowEventKind;
-        constexpr K Sequence[] = {K::Quit, K::Resize, K::KeyDown, K::KeyUp, K::TextInput, K::MouseMove,
-                                  K::MouseDown, K::MouseUp, K::MouseWheel, K::FocusGained, K::FocusLost};
+        constexpr K Sequence[] = {K::Quit, K::Resize, K::KeyDown, K::KeyUp, K::TextInput, K::TextEditing,
+                                  K::MouseMove, K::MouseDown, K::MouseUp, K::MouseWheel, K::FocusGained,
+                                  K::FocusLost, K::DropFile, K::FileDialog, K::Wake};
         Calls.Waits.push_back(Timeout);
         if (Index == std::size(Sequence)) return {};
         auto Kind = Sequence[Index++];
-        return WindowEvent{Kind, Kind == K::TextInput ? "输入" : "Escape", Kind == K::KeyDown,
-                           12, 14, -1, 2, 3, Surface()};
+        WindowEvent Ev{};
+        Ev.Kind = Kind;
+        Ev.Text = Kind == K::TextInput ? "输入"
+                : Kind == K::TextEditing ? "shuru"
+                : Kind == K::DropFile ? "C:/demo.txt"
+                : Kind == K::FileDialog ? "" : "Escape";
+        Ev.Repeat = Kind == K::KeyDown;
+        Ev.Ctrl = Kind == K::KeyDown;
+        Ev.Shift = Kind == K::KeyUp;
+        Ev.Start = 1;
+        Ev.Length = 3;
+        Ev.X = 12;
+        Ev.Y = 14;
+        Ev.DeltaX = -1;
+        Ev.DeltaY = 2;
+        Ev.Button = 3;
+        Ev.Clicks = Kind == K::MouseDown ? 2 : 1;
+        Ev.RequestId = 7;
+        if (Kind == K::FileDialog) Ev.Paths = {"a.txt", "b.txt"};
+        Ev.Metrics = Surface();
+        return Ev;
     }
     void SetSize(int W, int H) override { Width = W; Height = H; }
     void SetTitle(const std::string& V) override { Calls.Renamed = V == "Updated"; }
@@ -47,10 +68,28 @@ public:
     void SetResizable(bool V) override { Calls.ResizableChanged = V; }
     void CaptureMouse(bool V) override { Calls.Captured = V; }
     void SetCursorVisible(bool V) override { Calls.CursorHidden = !V; }
+    void SetCursor(CursorKind K) override { Calls.CursorSet = K == CursorKind::Pointer; }
     void StartTextInput() override { Check(Calls.TextSteps++ == 0, "start text"); }
     void StopTextInput() override { Check(Calls.TextSteps++ == 1, "stop text"); }
+    void SetTextInputArea(int X, int Y, int W, int H, int Cursor) override {
+        Calls.InputAreaSet = X == 10 && Y == 20 && W == 100 && H == 24 && Cursor == 5;
+    }
     std::string GetClipboardText() override { return Calls.Clipboard; }
     void SetClipboardText(const std::string& S) override { Calls.Clipboard = S; }
+    std::uint64_t OpenFileDialog(const std::vector<FileDialogFilter>& F, const std::string& Dir, bool Many) override {
+        Check(F.size() == 1 && F[0].Name == "Text" && F[0].Pattern == "txt" && Dir == "." && Many, "open dialog");
+        Calls.DialogsCalled = true;
+        return 7;
+    }
+    std::uint64_t SaveFileDialog(const std::vector<FileDialogFilter>& F, const std::string& Dir) override {
+        Check(F.empty() && Dir == "out.txt", "save dialog");
+        return 8;
+    }
+    std::uint64_t OpenFolderDialog(const std::string& Dir, bool Many) override {
+        Check(Dir == "." && !Many, "folder dialog");
+        return 9;
+    }
+    void Wake() override { ++Calls.Wakes; }
 };
 class MockHost final : public WindowHost {
 public:
@@ -65,6 +104,7 @@ public:
         }
         return std::make_unique<MockWindow>(Calls, C);
     }
+    void WakeAll() override { ++Calls.GlobalWakes; }
 };
 }
 
@@ -101,8 +141,9 @@ int RunWindowTests(int Count, char** Args) {
         auto& S = Host->Calls;
         Check(Result.AsBool() && S.Created == 2 && S.Destroyed == 2 && S.Renamed &&
               S.FullscreenChanged && S.ResizableChanged && S.Captured && S.CursorHidden &&
+              S.CursorSet && S.InputAreaSet && S.DialogsCalled && S.Wakes == 1 && S.GlobalWakes == 1 &&
               S.TextSteps == 2, "host operations");
-        Check(S.Waits == std::vector<int>{-1,0,0,0,0,0,0,0,0,0,0,17,0}, "wait timeouts");
+        Check(S.Waits == std::vector<int>{-1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,17,0}, "wait timeouts");
         auto Factory = Module.AsNativeObject()->GetMember(Value::String("Create")).AsNativeObject();
         auto Window = Factory->Call({});
         WindowSurfaceV1 Snapshot{};

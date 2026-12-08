@@ -30,7 +30,7 @@ void ValidateDraw(Device& D) {
         D.Own(*Pair.first);
         D.Own(Pair.second->Handle());
         Check(!D.ActiveTarget ||
-                  (Pair.second->Storage != D.ActiveTarget->Color->Storage &&
+                  ((!D.ActiveTarget->Color || Pair.second->Storage != D.ActiveTarget->Color->Storage) &&
                    (!D.ActiveTarget->Depth || Pair.second->Storage != D.ActiveTarget->Depth->Storage)),
               "cannot sample an active framebuffer attachment");
     }

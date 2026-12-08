@@ -500,7 +500,7 @@ enum class Op : std::uint8_t {
     Mod, BitAnd, BitOr, BitXor, ShiftLeft, ShiftRight, MakeClosure, PublishDef, NewTypedInstance, BindFactory, NewArray,
     NumBin, NumCmp, NumNeg, ByteToNum, CheckNonNull, LoadSlot, StoreSlot, CallDirect, CallVirtual, ArrayGet, ArraySet, ArrayLength, ArrayAppend, BindImport, ResolveImport,
     StringLength, ByteBufferLength, CheckStringReceiver, IsBuiltinBuffer, ByteBufferGet, ByteBufferSet,
-    CallStringMethod, CallBufferMethod, StringByteAt, ConcatStrings
+    CallStringMethod, CallBufferMethod, StringByteAt, ConcatStrings, Cast
 };
 
 struct Instruction {

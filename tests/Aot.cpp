@@ -195,6 +195,7 @@ void Test(const std::filesystem::path& File) {
     for (bool Start : {false, true})
         for (double N : {0., 13., 40.}) Compare("Toggle", {Value::Number(N), Value::Bool(Start)});
     Compare("Caught");
+    Compare("CastConvert");
     Compare("Apply", {Value::Number(5)});
     Reference.SetGlobal("twiceTarget", Reference.GetGlobal("Triple"));
     Machine.SetGlobal("twiceTarget", Machine.GetGlobal("Triple"));

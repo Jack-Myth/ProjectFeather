@@ -1,13 +1,89 @@
 #include "Window.hpp"
 #include <SDL3/SDL.h>
 
+#include <array>
+#include <atomic>
 #include <deque>
+#include <mutex>
 #include <unordered_map>
 
 namespace Feather {
 namespace {
 void Check(bool Ok) {
     if (!Ok) throw std::runtime_error(SDL_GetError());
+}
+
+std::atomic<Uint32> WakeEventType{0};
+std::atomic<std::uint64_t> NextDialogRequestId{1};
+
+Uint32 EnsureWakeEventType() {
+    Uint32 Existing = WakeEventType.load(std::memory_order_acquire);
+    if (Existing != 0) return Existing;
+    Uint32 Registered = SDL_RegisterEvents(1);
+    if (Registered == 0) return 0;
+    Uint32 Expected = 0;
+    if (WakeEventType.compare_exchange_strong(Expected, Registered, std::memory_order_acq_rel))
+        return Registered;
+    return Expected;
+}
+
+void PushWakeEvent(SDL_WindowID WindowId = 0) {
+    Uint32 Type = EnsureWakeEventType();
+    if (Type == 0) return;
+    SDL_Event E{};
+    E.type = Type;
+    E.user.windowID = WindowId;
+    SDL_PushEvent(&E);
+}
+
+struct DialogInbox {
+    std::mutex Mutex;
+    std::deque<WindowEvent> Pending;
+};
+
+struct DialogCallbackContext {
+    std::weak_ptr<DialogInbox> Inbox;
+    SDL_WindowID WindowId{};
+    std::uint64_t RequestId{};
+};
+
+void SDLCALL OnDialogComplete(void* Userdata, const char* const* Filelist, int) {
+    std::unique_ptr<DialogCallbackContext> Ctx(static_cast<DialogCallbackContext*>(Userdata));
+    auto Inbox = Ctx->Inbox.lock();
+    if (!Inbox) return;
+    WindowEvent Ev{};
+    Ev.Kind = WindowEventKind::FileDialog;
+    Ev.RequestId = Ctx->RequestId;
+    if (!Filelist) {
+        const char* Err = SDL_GetError();
+        Ev.Text = (Err && *Err) ? Err : "file dialog failed";
+    } else {
+        for (const char* const* P = Filelist; *P; ++P)
+            Ev.Paths.emplace_back(*P);
+    }
+    {
+        std::lock_guard Lock(Inbox->Mutex);
+        Inbox->Pending.push_back(std::move(Ev));
+    }
+    PushWakeEvent(Ctx->WindowId);
+}
+
+SDL_SystemCursor ToSdlCursor(CursorKind Kind) {
+    switch (Kind) {
+    case CursorKind::Default: return SDL_SYSTEM_CURSOR_DEFAULT;
+    case CursorKind::Text: return SDL_SYSTEM_CURSOR_TEXT;
+    case CursorKind::Wait: return SDL_SYSTEM_CURSOR_WAIT;
+    case CursorKind::Crosshair: return SDL_SYSTEM_CURSOR_CROSSHAIR;
+    case CursorKind::Progress: return SDL_SYSTEM_CURSOR_PROGRESS;
+    case CursorKind::Pointer: return SDL_SYSTEM_CURSOR_POINTER;
+    case CursorKind::Move: return SDL_SYSTEM_CURSOR_MOVE;
+    case CursorKind::NotAllowed: return SDL_SYSTEM_CURSOR_NOT_ALLOWED;
+    case CursorKind::ResizeNWSE: return SDL_SYSTEM_CURSOR_NWSE_RESIZE;
+    case CursorKind::ResizeNESW: return SDL_SYSTEM_CURSOR_NESW_RESIZE;
+    case CursorKind::ResizeEW: return SDL_SYSTEM_CURSOR_EW_RESIZE;
+    case CursorKind::ResizeNS: return SDL_SYSTEM_CURSOR_NS_RESIZE;
+    }
+    return SDL_SYSTEM_CURSOR_DEFAULT;
 }
 
 struct VideoLease {
@@ -19,8 +95,18 @@ class SdlWindow final : public HostWindow {
     VideoLease Video;
     std::unique_ptr<SDL_Window, decltype(&SDL_DestroyWindow)> Handle{nullptr, SDL_DestroyWindow};
     std::deque<WindowEvent> Events;
+    std::shared_ptr<DialogInbox> Inbox = std::make_shared<DialogInbox>();
+    std::array<SDL_Cursor*, 12> Cursors{};
     // SDL has one event queue. Route events across module instances and VMs on the video thread.
     static inline std::unordered_map<SDL_Window*, SdlWindow*> Windows;
+
+    void DrainInbox() {
+        std::lock_guard Lock(Inbox->Mutex);
+        while (!Inbox->Pending.empty()) {
+            Events.push_back(std::move(Inbox->Pending.front()));
+            Inbox->Pending.pop_front();
+        }
+    }
 
     void Receive(const SDL_Event& E) {
         using K = WindowEventKind;
@@ -39,10 +125,20 @@ class SdlWindow final : public HostWindow {
             Result.Kind = E.type == SDL_EVENT_KEY_DOWN ? K::KeyDown : K::KeyUp;
             Result.Text = SDL_GetKeyName(E.key.key);
             Result.Repeat = E.key.repeat;
+            Result.Ctrl = (E.key.mod & SDL_KMOD_CTRL) != 0;
+            Result.Shift = (E.key.mod & SDL_KMOD_SHIFT) != 0;
+            Result.Alt = (E.key.mod & SDL_KMOD_ALT) != 0;
+            Result.Super = (E.key.mod & SDL_KMOD_GUI) != 0;
             break;
         case SDL_EVENT_TEXT_INPUT:
             Result.Kind = K::TextInput;
-            Result.Text = E.text.text;
+            Result.Text = E.text.text ? E.text.text : "";
+            break;
+        case SDL_EVENT_TEXT_EDITING:
+            Result.Kind = K::TextEditing;
+            Result.Text = E.edit.text ? E.edit.text : "";
+            Result.Start = E.edit.start;
+            Result.Length = E.edit.length;
             break;
         case SDL_EVENT_MOUSE_MOTION:
             Result.Kind = K::MouseMove;
@@ -54,6 +150,7 @@ class SdlWindow final : public HostWindow {
         case SDL_EVENT_MOUSE_BUTTON_DOWN: case SDL_EVENT_MOUSE_BUTTON_UP:
             Result.Kind = E.type == SDL_EVENT_MOUSE_BUTTON_DOWN ? K::MouseDown : K::MouseUp;
             Result.Button = E.button.button;
+            Result.Clicks = E.button.clicks;
             Result.X = E.button.x;
             Result.Y = E.button.y;
             break;
@@ -66,6 +163,12 @@ class SdlWindow final : public HostWindow {
             Result.DeltaY = Sign * E.wheel.y;
             break;
         }
+        case SDL_EVENT_DROP_FILE:
+            Result.Kind = K::DropFile;
+            Result.Text = E.drop.data ? E.drop.data : "";
+            Result.X = E.drop.x;
+            Result.Y = E.drop.y;
+            break;
         default: return;
         }
         Events.push_back(std::move(Result));
@@ -73,6 +176,7 @@ class SdlWindow final : public HostWindow {
 
 public:
     explicit SdlWindow(const WindowConfig& C) {
+        EnsureWakeEventType();
         SDL_WindowFlags Flags = 0;
         if (C.Resizable) Flags |= SDL_WINDOW_RESIZABLE;
         if (C.Fullscreen) Flags |= SDL_WINDOW_FULLSCREEN;
@@ -81,7 +185,11 @@ public:
         Check(Handle != nullptr);
         Windows.emplace(Handle.get(), this);
     }
-    ~SdlWindow() override { Windows.erase(Handle.get()); }
+    ~SdlWindow() override {
+        for (SDL_Cursor* C : Cursors)
+            if (C) SDL_DestroyCursor(C);
+        Windows.erase(Handle.get());
+    }
 
     WindowSurfaceV1 Surface() override {
         WindowSurfaceV1 S{};
@@ -108,7 +216,62 @@ public:
         return S;
     }
 
+    static void RouteSdlEvent(const SDL_Event& E) {
+        const Uint32 WakeType = WakeEventType.load(std::memory_order_acquire);
+        if (E.type == SDL_EVENT_QUIT) {
+            for (auto& Entry : Windows) Entry.second->Events.push_back({WindowEventKind::Quit});
+        } else if (WakeType != 0 && E.type == WakeType) {
+            if (E.user.windowID == 0) {
+                for (auto& Entry : Windows) {
+                    Entry.second->DrainInbox();
+                    if (Entry.second->Events.empty())
+                        Entry.second->Events.push_back({WindowEventKind::Wake});
+                }
+            } else if (auto* Target = SDL_GetWindowFromID(E.user.windowID)) {
+                if (auto It = Windows.find(Target); It != Windows.end()) {
+                    It->second->DrainInbox();
+                    if (It->second->Events.empty())
+                        It->second->Events.push_back({WindowEventKind::Wake});
+                }
+            }
+        } else if (auto It = Windows.find(SDL_GetWindowFromEvent(&E)); It != Windows.end()) {
+            It->second->Receive(E);
+        }
+    }
+
+    static bool HasAnyPendingEvents() {
+        for (auto& Entry : Windows) {
+            Entry.second->DrainInbox();
+            if (!Entry.second->Events.empty()) return true;
+        }
+        return false;
+    }
+
+    static bool WaitAnyEvent(int Timeout) {
+        if (HasAnyPendingEvents()) return true;
+        const auto Start = SDL_GetTicks();
+        int Remaining = Timeout;
+        while (!HasAnyPendingEvents()) {
+            SDL_Event E;
+            if (Timeout == 0) {
+                if (!SDL_PollEvent(&E)) return false;
+            } else if (Timeout < 0) {
+                Check(SDL_WaitEvent(&E));
+            } else if (!SDL_WaitEventTimeout(&E, Remaining)) {
+                return HasAnyPendingEvents();
+            }
+            RouteSdlEvent(E);
+            if (Timeout > 0 && !HasAnyPendingEvents()) {
+                auto Elapsed = SDL_GetTicks() - Start;
+                if (Elapsed >= static_cast<Uint64>(Timeout)) return false;
+                Remaining = Timeout - static_cast<int>(Elapsed);
+            }
+        }
+        return true;
+    }
+
     std::optional<WindowEvent> NextEvent(int Timeout) override {
+        DrainInbox();
         const auto Start = SDL_GetTicks();
         int Remaining = Timeout;
         while (Events.empty()) {
@@ -118,13 +281,12 @@ public:
             } else if (Timeout < 0) {
                 Check(SDL_WaitEvent(&E));
             } else if (!SDL_WaitEventTimeout(&E, Remaining)) {
+                DrainInbox();
+                if (!Events.empty()) break;
                 return {};
             }
-            if (E.type == SDL_EVENT_QUIT) {
-                for (auto& Entry : Windows) Entry.second->Events.push_back({WindowEventKind::Quit});
-            } else if (auto It = Windows.find(SDL_GetWindowFromEvent(&E)); It != Windows.end()) {
-                It->second->Receive(E);
-            }
+            RouteSdlEvent(E);
+            DrainInbox();
             if (Timeout > 0 && Events.empty()) {
                 auto Elapsed = SDL_GetTicks() - Start;
                 if (Elapsed >= static_cast<Uint64>(Timeout)) return {};
@@ -142,14 +304,67 @@ public:
     void SetResizable(bool V) override { Check(SDL_SetWindowResizable(Handle.get(), V)); }
     void CaptureMouse(bool V) override { Check(SDL_CaptureMouse(V)); }
     void SetCursorVisible(bool V) override { Check(V ? SDL_ShowCursor() : SDL_HideCursor()); }
+    void SetCursor(CursorKind Kind) override {
+        auto Index = static_cast<std::size_t>(Kind);
+        if (Index >= Cursors.size()) throw std::invalid_argument("invalid cursor kind");
+        if (!Cursors[Index]) {
+            Cursors[Index] = SDL_CreateSystemCursor(ToSdlCursor(Kind));
+            Check(Cursors[Index] != nullptr);
+        }
+        Check(SDL_SetCursor(Cursors[Index]));
+    }
     void StartTextInput() override { Check(SDL_StartTextInput(Handle.get())); }
     void StopTextInput() override { Check(SDL_StopTextInput(Handle.get())); }
+    void SetTextInputArea(int X, int Y, int W, int H, int Cursor) override {
+        SDL_Rect Rect{X, Y, W, H};
+        Check(SDL_SetTextInputArea(Handle.get(), &Rect, Cursor));
+    }
     std::string GetClipboardText() override {
         std::unique_ptr<char, decltype(&SDL_free)> Text(SDL_GetClipboardText(), SDL_free);
         Check(Text != nullptr);
         return Text.get();
     }
     void SetClipboardText(const std::string& S) override { Check(SDL_SetClipboardText(S.c_str())); }
+
+    std::uint64_t OpenFileDialog(const std::vector<FileDialogFilter>& Filters,
+                                 const std::string& DefaultLocation, bool AllowMany) override {
+        auto Id = NextDialogRequestId.fetch_add(1, std::memory_order_relaxed);
+        std::vector<SDL_DialogFileFilter> SdlFilters;
+        SdlFilters.reserve(Filters.size());
+        for (const auto& F : Filters)
+            SdlFilters.push_back({F.Name.c_str(), F.Pattern.c_str()});
+        auto* Ctx = new DialogCallbackContext{Inbox, SDL_GetWindowID(Handle.get()), Id};
+        SDL_ShowOpenFileDialog(OnDialogComplete, Ctx, Handle.get(),
+                               SdlFilters.empty() ? nullptr : SdlFilters.data(),
+                               static_cast<int>(SdlFilters.size()),
+                               DefaultLocation.empty() ? nullptr : DefaultLocation.c_str(), AllowMany);
+        return Id;
+    }
+
+    std::uint64_t SaveFileDialog(const std::vector<FileDialogFilter>& Filters,
+                                 const std::string& DefaultLocation) override {
+        auto Id = NextDialogRequestId.fetch_add(1, std::memory_order_relaxed);
+        std::vector<SDL_DialogFileFilter> SdlFilters;
+        SdlFilters.reserve(Filters.size());
+        for (const auto& F : Filters)
+            SdlFilters.push_back({F.Name.c_str(), F.Pattern.c_str()});
+        auto* Ctx = new DialogCallbackContext{Inbox, SDL_GetWindowID(Handle.get()), Id};
+        SDL_ShowSaveFileDialog(OnDialogComplete, Ctx, Handle.get(),
+                               SdlFilters.empty() ? nullptr : SdlFilters.data(),
+                               static_cast<int>(SdlFilters.size()),
+                               DefaultLocation.empty() ? nullptr : DefaultLocation.c_str());
+        return Id;
+    }
+
+    std::uint64_t OpenFolderDialog(const std::string& DefaultLocation, bool AllowMany) override {
+        auto Id = NextDialogRequestId.fetch_add(1, std::memory_order_relaxed);
+        auto* Ctx = new DialogCallbackContext{Inbox, SDL_GetWindowID(Handle.get()), Id};
+        SDL_ShowOpenFolderDialog(OnDialogComplete, Ctx, Handle.get(),
+                                 DefaultLocation.empty() ? nullptr : DefaultLocation.c_str(), AllowMany);
+        return Id;
+    }
+
+    void Wake() override { PushWakeEvent(SDL_GetWindowID(Handle.get())); }
 };
 
 class SdlWindowHost final : public WindowHost {
@@ -157,6 +372,8 @@ public:
     std::unique_ptr<HostWindow> Create(const WindowConfig& C) override {
         return std::make_unique<SdlWindow>(C);
     }
+    bool WaitEvents(int Timeout) override { return SdlWindow::WaitAnyEvent(Timeout); }
+    void WakeAll() override { PushWakeEvent(0); }
 };
 }
 

@@ -585,7 +585,8 @@ struct Analysis {
             if (I.Flags & Instruction::ReleaseB) Release(B, L);
             return;
         }
-        case Op::CheckType: {
+        case Op::CheckType:
+        case Op::Cast: {
             auto Required = Contract(M, static_cast<TypeId>(I.Bx));
             const bool Projection = Required.Tag == Kind::Contract && V.Tag == Kind::Contract &&
                 M.Types[V.Id].Kind == TypeKind::Apply && M.Types[V.Id].Children.front() == Required.Id;

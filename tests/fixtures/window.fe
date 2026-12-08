@@ -11,12 +11,16 @@ def KindName(ev: window.WindowEvent): string {
         case window.WindowEvent.Kind.KeyDown: "KeyDown";
         case window.WindowEvent.Kind.KeyUp: "KeyUp";
         case window.WindowEvent.Kind.TextInput: "TextInput";
+        case window.WindowEvent.Kind.TextEditing: "TextEditing";
         case window.WindowEvent.Kind.MouseMove: "MouseMove";
         case window.WindowEvent.Kind.MouseDown: "MouseDown";
         case window.WindowEvent.Kind.MouseUp: "MouseUp";
         case window.WindowEvent.Kind.MouseWheel: "MouseWheel";
         case window.WindowEvent.Kind.FocusGained: "FocusGained";
         case window.WindowEvent.Kind.FocusLost: "FocusLost";
+        case window.WindowEvent.Kind.DropFile: "DropFile";
+        case window.WindowEvent.Kind.FileDialog: "FileDialog";
+        case window.WindowEvent.Kind.Wake: "Wake";
     };
 }
 
@@ -38,8 +42,16 @@ def Exercise() {
     w.SetResizable(true);
     w.CaptureMouse(true);
     w.SetCursorVisible(false);
+    w.SetCursor(window.Window.Cursor.Pointer);
     w.StartTextInput();
+    w.SetTextInputArea(10, 20, 100, 24, 5);
     w.StopTextInput();
+    var filters = [{ Name: "Text", Pattern: "txt" }];
+    Check(w.OpenFileDialog(filters, ".", true) == 7, "open file dialog");
+    Check(w.SaveFileDialog(null, "out.txt") == 8, "save file dialog");
+    Check(w.OpenFolderDialog(".", false) == 9, "open folder dialog");
+    w.Wake();
+    window.Wake();
     w.SetClipboardText("clipboard");
     Check(w.GetClipboardText() == "clipboard", "clipboard");
     var m: window.WindowMetrics = w.GetMetrics();
@@ -66,12 +78,18 @@ def Exercise() {
     Check(rejected && e.Type == window.WindowEvent.Kind.KeyDown, "read-only event type");
     Check((e as window.KeyEvent).Key == "Escape", "key down");
     Check((e as window.KeyEvent).Repeat, "key down");
+    Check((e as window.KeyEvent).Ctrl && !(e as window.KeyEvent).Shift, "key down mods");
     e = w.PollEvent();
     Check(KindName(e) == "KeyUp", "key up");
     Check((e as window.KeyEvent).Repeat == false, "key up");
+    Check(!(e as window.KeyEvent).Ctrl && (e as window.KeyEvent).Shift, "key up mods");
     e = w.PollEvent();
     Check(KindName(e) == "TextInput", "text input");
     Check((e as window.TextInputEvent).Text == "输入", "text input");
+    e = w.PollEvent();
+    Check(KindName(e) == "TextEditing", "text editing");
+    var edit = e as window.TextEditingEvent;
+    Check(edit.Text == "shuru" && edit.Start == 1 && edit.Length == 3, "text editing fields");
     e = w.PollEvent();
     Check(KindName(e) == "MouseMove", "motion");
     Check((e as window.MouseEvent).X == 12, "motion");
@@ -81,6 +99,7 @@ def Exercise() {
     e = w.PollEvent();
     Check(KindName(e) == "MouseDown", "button down");
     Check((e as window.MouseEvent).Button == 3, "button down");
+    Check((e as window.MouseEvent).Clicks == 2, "double click");
     Check((e as window.MouseEvent).X == 12, "button down");
     e = w.PollEvent();
     Check(KindName(e) == "MouseUp", "button up");
@@ -92,6 +111,16 @@ def Exercise() {
     Check((e as window.MouseEvent).DeltaY == 2, "wheel");
     Check(KindName(w.PollEvent()) == "FocusGained", "focus gained");
     Check(KindName(w.PollEvent()) == "FocusLost", "focus lost");
+    e = w.PollEvent();
+    Check(KindName(e) == "DropFile", "drop file");
+    var drop = e as window.DropFileEvent;
+    Check(drop.Path == "C:/demo.txt" && drop.X == 12 && drop.Y == 14, "drop file fields");
+    e = w.PollEvent();
+    Check(KindName(e) == "FileDialog", "file dialog");
+    var dlg = e as window.FileDialogEvent;
+    var paths: Array<string> = dlg.GetPaths();
+    Check(dlg.RequestId == 7 && dlg.Error == "" && paths.Length == 2 && paths[0] == "a.txt" && paths[1] == "b.txt", "file dialog fields");
+    Check(KindName(w.PollEvent()) == "Wake", "wake event");
     Check(w.WaitEvent(17) == null, "wait timeout");
     Check(w.PollEvent() == null, "queue empty");
     w.Close();

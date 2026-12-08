@@ -48,7 +48,7 @@ if RenderModuleAvailable
   RenderNativeModule = shared_module('render.felib',
     'render/Module.cpp', 'render/Device.cpp', 'render/Draw.cpp', 'render/Buffers.cpp',
     'render/Pipeline.cpp', 'render/Textures.cpp', 'render/Image.cpp', 'render/Font.cpp', 'render/Text.cpp',
-    'render/Mesh.cpp', 'render/Gltf.cpp',
+    'render/Canvas2D.cpp', 'render/Mesh.cpp', 'render/Gltf.cpp',
     include_directories : RenderModuleIncludes,
     cpp_args : RenderModuleCppArgs,
     name_prefix : '', name_suffix : NativeModuleSuffix,

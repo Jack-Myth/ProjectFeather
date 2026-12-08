@@ -106,6 +106,29 @@ Value CreateTarget(Frame& F) {
     P->Adopt(*D, bgfx::createFrameBuffer(Count, Attachments, false));
     return Wrap(F, P);
 }
+Value CreateWindowTarget(Frame& F) {
+    auto D = DeviceArg(F);
+    Check(!D->FrameOpen, "create window render target between frames");
+    auto Win = F.Argument(1);
+    auto Query = ResolveWindowSurface(Win);
+    auto S = QueryWindowSurface(Query, Win);
+    Check(S.Window || bgfx::getRendererType() == bgfx::RendererType::Noop, "window has no native surface");
+    uint32_t W = std::max(1, S.PixelWidth);
+    uint32_t H = std::max(1, S.PixelHeight);
+    Check(W <= UINT16_MAX && H <= UINT16_MAX, "surface too large");
+    bgfx::SwapChain Desc{};
+    Desc.ndt = reinterpret_cast<void*>(S.Display);
+    Desc.nwh = reinterpret_cast<void*>(S.Window);
+    Desc.width = W;
+    Desc.height = H;
+    auto P = std::make_shared<Target>();
+    P->Width = static_cast<uint16_t>(W);
+    P->Height = static_cast<uint16_t>(H);
+    P->Window = Win;
+    P->Query = Query;
+    P->Adopt(*D, bgfx::createFrameBuffer(Desc));
+    return Wrap(F, P);
+}
 template <class S> void Dimensions(Class<S>& C) {
     C.Property("Width", T::Number, [](auto& P) { return Value::Number(P->Width); });
     C.Property("Height", T::Number, [](auto& P) { return Value::Number(P->Height); });
@@ -163,11 +186,32 @@ void ExportTextures(NativeRegistry& R) {
                       {"colorFormat", T::String, Value::String("RGBA8")},
                       {"hasDepth", T::Bool, Value::Bool(true)}}},
                     CreateTarget);
+    RT.StaticMethod("CreateForWindow",
+                    {RT.Key.Id, {{"device", Key<Device>().Id}, {"win", T::Dynamic}}},
+                    CreateWindowTarget);
     Lifetime(RT);
     Dimensions(RT);
+    Method(RT, "Resize", {T::Void, {{"width", T::Number}, {"height", T::Number}}}, [](Target& P, Frame& F) {
+        P.Require();
+        Check(P.Query != nullptr, "only window render targets can be resized");
+        auto& D = *P.Owner;
+        Check(!D.FrameOpen, "resize between frames");
+        auto S = QueryWindowSurface(P.Query, P.Window);
+        Check(S.Window || bgfx::getRendererType() == bgfx::RendererType::Noop, "window has no native surface");
+        auto W = Dimension(F.Argument(0)), H = Dimension(F.Argument(1));
+        bgfx::SwapChain Desc{};
+        Desc.ndt = reinterpret_cast<void*>(S.Display);
+        Desc.nwh = reinterpret_cast<void*>(S.Window);
+        Desc.width = W;
+        Desc.height = H;
+        P.Width = W;
+        P.Height = H;
+        if (bgfx::getRendererType() != bgfx::RendererType::Noop)
+            bgfx::updateSwapChain({P.Id}, Desc);
+    });
     Method(RT, "GetColorTexture", {C.Key.Id, {}}, [](Target& P, Frame& F) {
         P.Require();
-        return Wrap(F, std::make_shared<Texture>(*P.Color));
+        return P.Color ? Wrap(F, std::make_shared<Texture>(*P.Color)) : Value{};
     });
     Method(RT, "GetDepthTexture", {C.Key.Id, {}}, [](Target& P, Frame& F) {
         P.Require();

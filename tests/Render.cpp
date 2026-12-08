@@ -204,6 +204,11 @@ int main(int Count, char** Args) {
         };
         Check(SetMatrix(Elements).IsError(), "matrix outside pass");
         Method(M, D, "BeginFrame");
+        auto Canvas = Checked(Factory(R, "Canvas2D", {D}));
+        auto ColorArr = M.CreateArray();
+        for (double C : {0.2, 0.4, 0.8, 1.0}) ColorArr->AppendArray(Value::Number(C));
+        auto ColorVal = Value::FromScript(ColorArr);
+        auto SampleTex = Checked(Factory(R, "Texture", {D, Value::Number(8), Value::Number(8), Value::String("RGBA8")}));
         for (auto PassTarget : {Target, Value{}}) {
             Method(M, D, "BeginPass", {PassTarget});
             std::array<float, 16> Invalid{};
@@ -216,13 +221,29 @@ int main(int Count, char** Args) {
             Method(M, D, "Draw");
             Method(M, D, "DrawInstanced",
                    {Value::Number(2), Value::Number(16), Buffers.Create(std::string(32, 0))});
+            Method(M, Canvas, "PushClip", {Value::Number(0), Value::Number(0), Value::Number(32), Value::Number(16)});
+            Method(M, Canvas, "PushClip", {Value::Number(4), Value::Number(4), Value::Number(20), Value::Number(10)});
+            Method(M, Canvas, "FillRect", {Value::Number(2), Value::Number(2), Value::Number(10), Value::Number(8), ColorVal});
+            Method(M, Canvas, "StrokeRect", {Value::Number(2), Value::Number(2), Value::Number(10), Value::Number(8), ColorVal, Value::Number(2)});
+            Method(M, Canvas, "FillRoundedRect", {Value::Number(2), Value::Number(2), Value::Number(12), Value::Number(10), Value::Number(3), ColorVal});
+            Method(M, Canvas, "StrokeRoundedRect", {Value::Number(2), Value::Number(2), Value::Number(12), Value::Number(10), Value::Number(3), ColorVal, Value::Number(1.5)});
+            Method(M, Canvas, "FillCircle", {Value::Number(8), Value::Number(8), Value::Number(5), ColorVal});
+            Method(M, Canvas, "StrokeCircle", {Value::Number(8), Value::Number(8), Value::Number(5), ColorVal, Value::Number(1)});
+            Method(M, Canvas, "DrawLine", {Value::Number(0), Value::Number(0), Value::Number(16), Value::Number(12), ColorVal, Value::Number(2)});
+            Method(M, Canvas, "DrawTexture", {SampleTex, Value::Number(0), Value::Number(0), Value::Number(8), Value::Number(8)});
+            Method(M, Canvas, "PopClip");
+            Method(M, Canvas, "ClearClip");
+            Check(Canvas.AsNativeObject()->GetInstanceClass()->GetMethods().at("PopClip").Call(M, Canvas, {}).IsError(),
+                  "pop empty clip stack");
             Method(M, D, "EndPass");
         }
         Method(M, D, "EndFrame");
+        Method(M, SampleTex, "Dispose");
         Method(M, Target, "Dispose");
         Check(!Method(M, Color, "IsDisposed").AsBool(), "retained attachment lifetime");
         Method(M, D, "Close");
-        Check(Method(M, Color, "IsDisposed").AsBool() && Method(M, Shader, "IsDisposed").AsBool(),
+        Check(Method(M, Color, "IsDisposed").AsBool() && Method(M, Shader, "IsDisposed").AsBool() &&
+              Method(M, Canvas, "IsDisposed").AsBool(),
               "device invalidation");
         auto Second = Checked(Factory(OtherR, "Device"));
         Check(Method(Other, Second, "GetBackend").AsString() == "noop", "second VM device");

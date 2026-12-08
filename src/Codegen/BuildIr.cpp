@@ -246,9 +246,10 @@ struct Builder {
             Write(A, Box(Num(B)));
             break;
         case Op::CheckType:
+        case Op::Cast:
         case Op::CheckNonNull:
-            Write(A, Emit(O == Op::CheckType ? K::GuardType : K::GuardNonNull, Repr::Boxed, {Read(A)},
-                          O == Op::CheckType ? Inst.Bx : 0, Out));
+            Write(A, Emit(O == Op::CheckNonNull ? K::GuardNonNull : K::GuardType, Repr::Boxed, {Read(A)},
+                          O == Op::CheckNonNull ? 0 : Inst.Bx, Out));
             break;
         case Op::LoadSlot:
         case Op::StoreSlot:
@@ -459,7 +460,7 @@ struct Builder {
         default: {
             const auto& D = Describe(O);
             std::vector<ValueId> Args;
-            if (D.A == Role::Register || O == Op::MinAssign || O == Op::IsType || O == Op::SetIndex)
+            if (D.A == Role::Register || O == Op::MinAssign || O == Op::IsType || O == Op::Cast || O == Op::SetIndex)
                 Args.push_back(Read(A));
             if (D.B == Role::Register) Args.push_back(Read(B));
             if (D.C == Role::Register) Args.push_back(Read(C));

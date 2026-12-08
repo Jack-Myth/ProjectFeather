@@ -11,20 +11,44 @@ Visibility Access(const ClassLayout& C, const std::string& Name) {
     auto I = C.Access.find(Name);
     return I == C.Access.end() ? Visibility::Public : I->second.Level;
 }
+bool SameDecl(const Module& M, std::string_view A, std::string_view B) {
+    if (A == B) return true;
+    auto FindClass = [&](std::string_view Name) -> const ClassLayout* {
+        for (const auto& C : M.Classes)
+            if (C.Name == Name) return &C;
+        return nullptr;
+    };
+    if (auto* L = FindClass(A), *R = FindClass(B); L && R) {
+        if (L->NativeModule || R->NativeModule)
+            return L->NativeModule == R->NativeModule && L->DefinitionName == R->DefinitionName;
+        return !L->DefinitionPath.empty() && L->DefinitionPath == R->DefinitionPath &&
+               L->DefinitionName == R->DefinitionName;
+    }
+    auto FindEnum = [&](std::string_view Name) -> const EnumLayout* {
+        for (const auto& E : M.Enums)
+            if (E.Name == Name) return &E;
+        return nullptr;
+    };
+    if (auto* L = FindEnum(A), *R = FindEnum(B); L && R)
+        return !L->DefinitionPath.empty() && L->DefinitionPath == R->DefinitionPath &&
+               L->DefinitionName == R->DefinitionName;
+    return false;
+}
 // Compare the inherited declaration in the environment of the derived class.
 bool SameContract(const Module& M, const ClassLayout& C, const ClassLayout& Base, TypeId Actual, TypeId Required) {
     const TypeExpression* Projection = nullptr;
     for (auto Id : C.BaseContracts) {
         const auto& E = M.Types.at(Id);
-        if (E.Kind == TypeKind::Apply && M.Types.at(E.Children.front()).Name == Base.Name) Projection = &E;
+        if (E.Kind == TypeKind::Apply && SameDecl(M, M.Types.at(E.Children.front()).Name, Base.Name)) Projection = &E;
     }
     auto Equal = [&](auto&& Self, TypeId A, TypeId B) -> bool {
         const auto& L = M.Types.at(A);
         const auto& R = M.Types.at(B);
         if (R.Kind == TypeKind::TypeParam && R.Name == Base.Name)
-            return Projection ? A == Projection->Children.at(1u + R.Parameter) : L.Kind == TypeKind::Dynamic;
+            return Projection ? Self(Self, A, Projection->Children.at(1u + R.Parameter)) : L.Kind == TypeKind::Dynamic;
         if (!Projection && A == B) return true;
-        if (L.Kind != R.Kind || L.Name != R.Name || L.Parameter != R.Parameter || L.Children.size() != R.Children.size()) return false;
+        if (L.Kind != R.Kind || L.Parameter != R.Parameter || L.Children.size() != R.Children.size()) return false;
+        if (L.Kind == TypeKind::DeclRef ? !SameDecl(M, L.Name, R.Name) : L.Name != R.Name) return false;
         for (size_t I = 0; I < L.Children.size(); ++I)
             if (!Self(Self, L.Children[I], R.Children[I])) return false;
         return true;

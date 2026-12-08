@@ -532,9 +532,11 @@ def main() {
 | `GetMetrics() -> window.WindowMetrics` | 返回只读快照，`Minimized` 为 bool，其余字段为 number：`WindowWidth`、`WindowHeight`、`PixelWidth`、`PixelHeight`、`PixelDensity`、`DisplayScale`、`Minimized`。关闭后尺寸和缩放为零。 |
 | `SetTitle(title)`、`SetSize(width, height)`、`SetFullscreen(enabled)`、`SetResizable(enabled)` | 更新标题、逻辑尺寸、全屏和可调整大小状态。窗口系统可能异步应用调整，可在 Resize 后重读指标。 |
 | `PollEvent() -> window.WindowEvent`、`WaitEvent(timeoutMs: number = -1) -> window.WindowEvent` | 返回此窗口的下一个事件对象。队列为空时 Poll 返回 null。Wait 接受整数毫秒，-1 无限等待，0 轮询，超时返回 null。 |
-| `CaptureMouse(captured)`、`SetCursorVisible(visible)` | 捕获鼠标到 SDL 当前具有鼠标焦点的窗口，或更改 SDL 光标可见性。参数为 bool。 |
-| `StartTextInput()`、`StopTextInput()` | 启停此窗口的文本输入。 |
+| `CaptureMouse(captured)`、`SetCursorVisible(visible)`、`SetCursor(cursor)` | 捕获鼠标、切换光标可见性或设置系统光标样式（`window.Window.Cursor` 枚举：`Default`、`Text`、`Wait`、`Crosshair`、`Progress`、`Pointer`、`Move`、`NotAllowed`、`ResizeNWSE`、`ResizeNESW`、`ResizeEW`、`ResizeNS`）。 |
+| `StartTextInput()`、`StopTextInput()`、`SetTextInputArea(x, y, width, height, cursor = 0)` | 启停此窗口的文本输入，并设置 IME 候选框的输入矩形和光标偏移。 |
 | `GetClipboardText() -> string`、`SetClipboardText(text)` | 读取或写入系统剪贴板的 UTF-8 文本。 |
+| `OpenFileDialog(filters = null, defaultLocation = "", allowMany = false) -> number`、`SaveFileDialog(filters = null, defaultLocation = "") -> number`、`OpenFolderDialog(defaultLocation = "", allowMany = false) -> number` | 异步打开系统原生文件或目录选择框，返回请求 ID；结果以 `FileDialogEvent` 投递到事件队列。`filters` 为 `{ Name, Pattern }` 对象数组。 |
+| `Wake()` / `window.Wake()` / `window.WaitEvents(timeoutMs = -1) -> bool` | 线程安全地唤醒主循环；`window.WaitEvents` 等待任意已打开窗口的事件或唤醒通知，用于多窗口事件循环。 |
 
 设置方法均返回 void。窗口操作和事件泵应在视频主线程执行。关闭后仅可查询指标、查询打开状态或重复关闭。
 
@@ -544,12 +546,16 @@ def main() {
 |---|---|
 | Quit | 系统请求退出时分发给所有窗口，单个窗口的关闭请求只发给该窗口。脚本决定何时 Close。 |
 | Resize | `ResizeEvent.Metrics: WindowMetrics` 为处理尺寸、像素密度、显示缩放或最小化状态变化时取得的指标。 |
-| KeyDown、KeyUp | `KeyEvent.Key: string` 为 SDL 键名，`Repeat: bool` 为重复标志。 |
+| KeyDown、KeyUp | `KeyEvent.Key: string` 为 SDL 键名，`Repeat`、`Ctrl`、`Shift`、`Alt`、`Super` 为 bool。 |
 | TextInput | `TextInputEvent.Text: string` 为已提交的 UTF-8 文本。 |
+| TextEditing | `TextEditingEvent` 包含 IME 预编辑串 `Text` 及选区 `Start`、`Length`。 |
 | MouseMove | `X`、`Y` 为窗口逻辑坐标，`DeltaX`、`DeltaY` 为相对移动量。 |
-| MouseDown、MouseUp | `X`、`Y`、`Button`。按钮编号 1、2、3 分别为左、中、右键。 |
+| MouseDown、MouseUp | `X`、`Y`、`Button`、`Clicks`。按钮编号 1、2、3 分别为左、中、右键，`Clicks` 为连击次数。 |
 | MouseWheel | `X`、`Y` 为鼠标位置，`DeltaX`、`DeltaY` 为滚轮量，正方向为右和上。 |
 | FocusGained、FocusLost | 键盘焦点进入或离开此窗口。 |
+| DropFile | `DropFileEvent` 包含拖入的文件路径 `Path` 及落点 `X`、`Y`。 |
+| FileDialog | `FileDialogEvent` 包含 `RequestId`、`Error`（无错为空串）及 `GetPaths() -> Array<string>`（取消时为空数组）。 |
+| Wake | 由 `Wake()` 投递的唤醒事件，使用基类 `WindowEvent`。 |
 
 鼠标事件均为 `window.MouseEvent`，五个字段均为 number。所有事件字段均为只读。检查 `ev is window.MouseEvent` 后，可用 `(ev as window.MouseEvent).X` 读取逻辑坐标。
 
@@ -572,7 +578,8 @@ def main() {
 | `Pipeline` | `Create(device,config)`。必填 `Shader`。可选 `Blend`（none、alpha、additive、premultiplied）、`DepthTest`（none、less、lequal、greater、gequal、equal、notequal、always）、`Cull`（none、cw、ccw）、`Topology`（triangles、triangle_strip、lines、line_strip、points）、`ColorWrite`、`DepthWrite`、`AlphaWrite`。 |
 | `Uniform` | `Create(device,name,type,count=1)`，属性为 `Name`、`Type`、`Count`。Vec4、Mat3、Mat4 分别需要每项 4、9、16 个浮点分量，可传数组或 float32 ByteBuffer。Sampler 通过 `SetTexture` 绑定。 |
 | `Texture` | `Create(device,width,height,format="RGBA8",pixels=null,flags=null)`、`CreateFromImage(device,image,flags=null)`、`Update(x,y,width,height,pixels)`。属性为 `Width`、`Height`、`Format`。支持后端可用的 R8、RG8、RGB8、RGBA8、BGRA8、RGBA16F、D24S8、D32F。可指定 `Mipmaps`、`MinFilter` / `MagFilter`（linear、point）、`WrapU` / `WrapV`（repeat、clamp、mirror）。 |
-| `RenderTarget` | `Create(device,width,height,colorFormat="RGBA8",hasDepth=true)`、`GetColorTexture()`、`GetDepthTexture()`，属性为 `Width`、`Height`。关闭深度附件时后者返回 null。获取的纹理视图各自持有附件。 |
+| `RenderTarget` | `Create(device,width,height,colorFormat="RGBA8",hasDepth=true)`、`CreateForWindow(device,win)`、`Resize(width,height)`（仅窗口目标）、`GetColorTexture()`、`GetDepthTexture()`，属性为 `Width`、`Height`。关闭深度附件或使用窗口目标时对应纹理返回 null。获取的纹理视图各自持有附件。 |
+| `Canvas2D` | `Create(device)`、`Dispose()`、`IsDisposed()`。复用内置 2D 着色器在当前 pass 内绘制 2D 图元与嵌套裁切：`PushClip(x,y,width,height)`、`PopClip()`、`ClearClip()`、`FillRect(x,y,width,height,color)`、`StrokeRect(x,y,width,height,color,thickness=1)`、`FillRoundedRect(x,y,width,height,radius,color)`、`StrokeRoundedRect(x,y,width,height,radius,color,thickness=1)`、`FillCircle(cx,cy,radius,color)`、`StrokeCircle(cx,cy,radius,color,thickness=1)`、`DrawLine(x1,y1,x2,y2,color,thickness=1)`、`DrawTexture(texture,x,y,width,height,color=null,srcX=0,srcY=0,srcWidth=-1,srcHeight=-1)`、`DrawText(font,text,x,y,size,color=null)`。 |
 
 `SetViewTransform` 设置整个 pass 的 bgfx view/projection，建议在首次绘制前调用。两个参数分别接受 null（单位矩阵）、列主序的 16 个有限数值、64 字节 float32 ByteBuffer 或具有 ToArray 方法的对象（例如 math.Mat4）。也可显式传入 `ortho.ToArray()`。
 

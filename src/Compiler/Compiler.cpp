@@ -2343,7 +2343,7 @@ private:
             EmitExpr(*N.Children[0], Temp);
             if (N.At.Kind != TokenKind::Is && N.Type.starts_with("callback("))
                 ABx(Op::MakeCallback, Temp, StringConstant(N.Type));
-            else ABx(N.At.Kind == TokenKind::Is ? Op::IsType : Op::CheckType, Temp, *N.AppliedType);
+            else ABx(N.At.Kind == TokenKind::Is ? Op::IsType : Op::Cast, Temp, *N.AppliedType);
             const bool Owns =
                 N.At.Kind != TokenKind::Is && N.Type != "number" && N.Type != "bool" && N.Type != "byte";
             Owning[Temp] = Owns;

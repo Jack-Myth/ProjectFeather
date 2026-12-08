@@ -13,14 +13,31 @@ struct WindowConfig {
     bool Resizable = true, Fullscreen = false, HighDpi = true;
 };
 
-enum class WindowEventKind { Quit, Resize, KeyDown, KeyUp, TextInput, MouseMove, MouseDown,
-                             MouseUp, MouseWheel, FocusGained, FocusLost };
+enum class CursorKind {
+    Default, Text, Wait, Crosshair, Progress, Pointer, Move, NotAllowed,
+    ResizeNWSE, ResizeNESW, ResizeEW, ResizeNS
+};
+
+struct FileDialogFilter {
+    std::string Name;
+    std::string Pattern;
+};
+
+enum class WindowEventKind {
+    Quit, Resize, KeyDown, KeyUp, TextInput, TextEditing,
+    MouseMove, MouseDown, MouseUp, MouseWheel, FocusGained, FocusLost,
+    DropFile, FileDialog, Wake
+};
 struct WindowEvent {
-    WindowEventKind Kind;
-    std::string Text; // Key name or input text
+    WindowEventKind Kind{};
+    std::string Text; // Key name, input text, preedit text, drop path, or dialog error
     bool Repeat{};
+    bool Ctrl{}, Shift{}, Alt{}, Super{};
+    int Start{}, Length{}; // IME composition range
     float X{}, Y{}, DeltaX{}, DeltaY{};
-    int Button{};
+    int Button{}, Clicks{};
+    std::uint64_t RequestId{};
+    std::vector<std::string> Paths;
     WindowSurfaceV1 Metrics{};
 };
 
@@ -36,16 +53,25 @@ public:
     virtual void SetResizable(bool) = 0;
     virtual void CaptureMouse(bool) = 0;
     virtual void SetCursorVisible(bool) = 0;
+    virtual void SetCursor(CursorKind) = 0;
     virtual void StartTextInput() = 0;
     virtual void StopTextInput() = 0;
+    virtual void SetTextInputArea(int x, int y, int width, int height, int cursor) = 0;
     virtual std::string GetClipboardText() = 0;
     virtual void SetClipboardText(const std::string&) = 0;
+    virtual std::uint64_t OpenFileDialog(const std::vector<FileDialogFilter>&, const std::string& defaultLocation,
+                                         bool allowMany) = 0;
+    virtual std::uint64_t SaveFileDialog(const std::vector<FileDialogFilter>&, const std::string& defaultLocation) = 0;
+    virtual std::uint64_t OpenFolderDialog(const std::string& defaultLocation, bool allowMany) = 0;
+    virtual void Wake() = 0;
 };
 
 class WindowHost {
 public:
     virtual ~WindowHost() = default;
     virtual std::unique_ptr<HostWindow> Create(const WindowConfig&) = 0;
+    virtual bool WaitEvents(int timeoutMs) { (void)timeoutMs; return false; }
+    virtual void WakeAll() {}
 };
 
 std::shared_ptr<WindowHost> CreateSdlWindowHost();

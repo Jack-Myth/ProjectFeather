@@ -250,9 +250,61 @@ void Execution() {
     Derived.DeclaredMethods.front().Override = false;
     Reject([&] { Invalid.Validate(); });
 }
+void CastConversions() {
+    auto P = DeserializeProgram(SerializeProgram(Compile(R"(
+        class Widget {}
+        def Test(): bool {
+            if ((123 as string) != "123") { return false; }
+            if ((3.5 as string) != "3.5") { return false; }
+            if ((byte(65) as string) != "65") { return false; }
+            if ((true as string) != "true") { return false; }
+            if ((false as string) != "false") { return false; }
+            if ((null as string) != "") { return false; }
+
+            if ((byte(42) as number) != 42) { return false; }
+            if (("12.5" as number) != 12.5) { return false; }
+            if ((42 as byte) != byte(42)) { return false; }
+            if (("255" as byte) != byte(255)) { return false; }
+
+            if ((null as bool) != false) { return false; }
+            if ((0 as bool) != false) { return false; }
+            if ((1 as bool) != true) { return false; }
+            if ((-5 as bool) != true) { return false; }
+            if ((byte(0) as bool) != false) { return false; }
+            if ((byte(1) as bool) != true) { return false; }
+            if ((Widget() as bool) != true) { return false; }
+            if (("" as bool) != false) { return false; }
+            if (("false" as bool) != false) { return false; }
+            if (("ok" as bool) != true) { return false; }
+
+            var badNum = false;
+            try { var x = "abc" as number; } catch (e) { badNum = true; }
+            if (!badNum) { return false; }
+
+            var badByte = false;
+            try { var b = 300 as byte; } catch (e) { badByte = true; }
+            if (!badByte) { return false; }
+
+            var badStr = false;
+            try { var s = Widget() as string; } catch (e) { badStr = true; }
+            if (!badStr) { return false; }
+
+            var badClass = false;
+            var d: dynamic = 123;
+            try { var w = d as Widget; } catch (e) { badClass = true; }
+            return badClass;
+        }
+    )")));
+    Vm M(P.Program);
+    Check(!P.Initialize(M).IsError(), "cast test init failed");
+    for (int I = 0; I < 100; ++I) {
+        auto Result = M.Run(P.Functions.at("Test"));
+        Check(!Result.IsError() && Result.AsBool(), "explicit as cast conversions failed");
+    }
+}
 }
 int RunTypedBytecodeTests(int, char**) {
-    try { InvalidPrograms(); Execution(); Imports(); }
+    try { InvalidPrograms(); Execution(); Imports(); CastConversions(); }
     catch (const std::exception& E) { std::cerr << E.what() << '\n'; return 1; }
     return 0;
 }

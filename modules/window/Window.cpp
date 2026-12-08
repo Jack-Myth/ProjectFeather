@@ -14,6 +14,35 @@ int Integer(const Value& V, int Minimum) {
     return static_cast<int>(N);
 }
 
+int SignedInteger(const Value& V) {
+    if (!V.IsNumeric()) throw std::invalid_argument("expected an integer");
+    double N = V.AsNumber();
+    if (!(N >= std::numeric_limits<int>::min() && N <= std::numeric_limits<int>::max() && std::trunc(N) == N))
+        throw std::invalid_argument("window coordinate is out of range");
+    return static_cast<int>(N);
+}
+
+std::vector<FileDialogFilter> ParseFilters(const Value& V) {
+    std::vector<FileDialogFilter> Out;
+    if (V.GetType() == ValueType::Null) return Out;
+    if (!V.IsScriptObject() || !V.AsScriptObject()->IsArray())
+        throw std::invalid_argument("expected array of file dialog filters");
+    auto* Arr = V.AsScriptObject();
+    auto Len = Arr->GetArrayLength();
+    Out.reserve(Len);
+    for (std::size_t I = 0; I < Len; ++I) {
+        auto Item = Arr->GetArrayElement(I);
+        if (!Item.IsScriptObject() || Item.AsScriptObject()->IsArray())
+            throw std::invalid_argument("expected filter object with Name and Pattern");
+        auto Name = Item.AsScriptObject()->GetRaw(Value::String("Name"));
+        auto Pattern = Item.AsScriptObject()->GetRaw(Value::String("Pattern"));
+        if (!Name || !Pattern)
+            throw std::invalid_argument("filter object requires Name and Pattern");
+        Out.push_back({Name->AsString(), Pattern->AsString()});
+    }
+    return Out;
+}
+
 WindowConfig ParseConfig(const Value& V) {
     WindowConfig C;
     if (V.GetType() == ValueType::Null) return C;
@@ -88,12 +117,16 @@ void ExportWindow(NativeRegistry& Registry, std::shared_ptr<WindowHost> Host) {
         {"KeyDown", static_cast<int>(K::KeyDown)},
         {"KeyUp", static_cast<int>(K::KeyUp)},
         {"TextInput", static_cast<int>(K::TextInput)},
+        {"TextEditing", static_cast<int>(K::TextEditing)},
         {"MouseMove", static_cast<int>(K::MouseMove)},
         {"MouseDown", static_cast<int>(K::MouseDown)},
         {"MouseUp", static_cast<int>(K::MouseUp)},
         {"MouseWheel", static_cast<int>(K::MouseWheel)},
         {"FocusGained", static_cast<int>(K::FocusGained)},
         {"FocusLost", static_cast<int>(K::FocusLost)},
+        {"DropFile", static_cast<int>(K::DropFile)},
+        {"FileDialog", static_cast<int>(K::FileDialog)},
+        {"Wake", static_cast<int>(K::Wake)},
     });
     Base.Property("Type", Kind, [](const EventSnapshot& S) { return Value::Number(static_cast<int>(S.Event.Kind)); });
     auto Resize = Registry.DerivedClass("ResizeEvent", Base.Key);
@@ -101,21 +134,47 @@ void ExportWindow(NativeRegistry& Registry, std::shared_ptr<WindowHost> Host) {
     auto Key = Registry.DerivedClass("KeyEvent", Base.Key);
     Key.Property("Key", T::String, [](const EventSnapshot& S) { return Value::String(S.Event.Text); });
     Key.Property("Repeat", T::Bool, [](const EventSnapshot& S) { return Value::Bool(S.Event.Repeat); });
+    Key.Property("Ctrl", T::Bool, [](const EventSnapshot& S) { return Value::Bool(S.Event.Ctrl); });
+    Key.Property("Shift", T::Bool, [](const EventSnapshot& S) { return Value::Bool(S.Event.Shift); });
+    Key.Property("Alt", T::Bool, [](const EventSnapshot& S) { return Value::Bool(S.Event.Alt); });
+    Key.Property("Super", T::Bool, [](const EventSnapshot& S) { return Value::Bool(S.Event.Super); });
     auto TextInput = Registry.DerivedClass("TextInputEvent", Base.Key);
     TextInput.Property("Text", T::String, [](const EventSnapshot& S) { return Value::String(S.Event.Text); });
+    auto TextEditing = Registry.DerivedClass("TextEditingEvent", Base.Key);
+    TextEditing.Property("Text", T::String, [](const EventSnapshot& S) { return Value::String(S.Event.Text); });
+    TextEditing.Property("Start", T::Number, [](const EventSnapshot& S) { return Value::Number(S.Event.Start); });
+    TextEditing.Property("Length", T::Number, [](const EventSnapshot& S) { return Value::Number(S.Event.Length); });
     auto Mouse = Registry.DerivedClass("MouseEvent", Base.Key);
     Mouse.Property("X", T::Number, [](const EventSnapshot& S) { return Value::Number(S.Event.X); });
     Mouse.Property("Y", T::Number, [](const EventSnapshot& S) { return Value::Number(S.Event.Y); });
     Mouse.Property("DeltaX", T::Number, [](const EventSnapshot& S) { return Value::Number(S.Event.DeltaX); });
     Mouse.Property("DeltaY", T::Number, [](const EventSnapshot& S) { return Value::Number(S.Event.DeltaY); });
     Mouse.Property("Button", T::Number, [](const EventSnapshot& S) { return Value::Number(S.Event.Button); });
+    Mouse.Property("Clicks", T::Number, [](const EventSnapshot& S) { return Value::Number(S.Event.Clicks); });
+    auto DropFile = Registry.DerivedClass("DropFileEvent", Base.Key);
+    DropFile.Property("Path", T::String, [](const EventSnapshot& S) { return Value::String(S.Event.Text); });
+    DropFile.Property("X", T::Number, [](const EventSnapshot& S) { return Value::Number(S.Event.X); });
+    DropFile.Property("Y", T::Number, [](const EventSnapshot& S) { return Value::Number(S.Event.Y); });
+    auto FileDialog = Registry.DerivedClass("FileDialogEvent", Base.Key);
+    FileDialog.Property("RequestId", T::Number, [](const EventSnapshot& S) {
+        return Value::Number(static_cast<double>(S.Event.RequestId));
+    });
+    FileDialog.Property("Error", T::String, [](const EventSnapshot& S) { return Value::String(S.Event.Text); });
+    FileDialog.Method("GetPaths", {FileDialog.Type("Array<string>"), {}}, [DialogKey = FileDialog.Key](NativeCallFrame& F) {
+        const auto& S = DialogKey.In(F.Machine()).Get(F.Receiver());
+        auto* Arr = F.Machine().CreateArray(F.Machine().PrimitiveDescriptor(ValueType::String));
+        for (const auto& P : S.Event.Paths)
+            Arr->AppendArray(Value::String(P));
+        return Value::FromScript(Arr);
+    });
 
     auto EventValue = [Base = Base.Key, Resize = Resize.Key, Key = Key.Key, Text = TextInput.Key,
-                       Mouse = Mouse.Key, Metrics = Metrics.Key](Vm& M, std::optional<WindowEvent> E) -> Value {
+                       Editing = TextEditing.Key, Mouse = Mouse.Key, Drop = DropFile.Key,
+                       Dialog = FileDialog.Key, Metrics = Metrics.Key](Vm& M, std::optional<WindowEvent> E) -> Value {
         if (!E) return {};
         EventSnapshot S{std::move(*E), {}};
         switch (S.Event.Kind) {
-        case K::Quit: case K::FocusGained: case K::FocusLost:
+        case K::Quit: case K::FocusGained: case K::FocusLost: case K::Wake:
             return Base.In(M).New(std::move(S));
         case K::Resize:
             S.Metrics = Metrics.In(M).New(S.Event.Metrics);
@@ -124,15 +183,42 @@ void ExportWindow(NativeRegistry& Registry, std::shared_ptr<WindowHost> Host) {
             return Key.In(M).New(std::move(S));
         case K::TextInput:
             return Text.In(M).New(std::move(S));
+        case K::TextEditing:
+            return Editing.In(M).New(std::move(S));
         case K::MouseMove: case K::MouseWheel: case K::MouseDown: case K::MouseUp:
             return Mouse.In(M).New(std::move(S));
+        case K::DropFile:
+            return Drop.In(M).New(std::move(S));
+        case K::FileDialog:
+            return Dialog.In(M).New(std::move(S));
         }
         throw std::logic_error("invalid window event");
     };
     auto W = Registry.Class<Window>("Window");
+    auto Cursor = W.Enum("Cursor", {
+        {"Default", static_cast<int>(CursorKind::Default)},
+        {"Text", static_cast<int>(CursorKind::Text)},
+        {"Wait", static_cast<int>(CursorKind::Wait)},
+        {"Crosshair", static_cast<int>(CursorKind::Crosshair)},
+        {"Progress", static_cast<int>(CursorKind::Progress)},
+        {"Pointer", static_cast<int>(CursorKind::Pointer)},
+        {"Move", static_cast<int>(CursorKind::Move)},
+        {"NotAllowed", static_cast<int>(CursorKind::NotAllowed)},
+        {"ResizeNWSE", static_cast<int>(CursorKind::ResizeNWSE)},
+        {"ResizeNESW", static_cast<int>(CursorKind::ResizeNESW)},
+        {"ResizeEW", static_cast<int>(CursorKind::ResizeEW)},
+        {"ResizeNS", static_cast<int>(CursorKind::ResizeNS)},
+    });
     auto WindowKey = W.Key;
     Registry.Function("Create", {WindowKey.Id, {{"config", T::Dynamic, Value{}}}}, [WindowKey, Host](NativeCallFrame& F) {
         return WindowKey.In(F.Machine()).New(Host->Create(ParseConfig(F.ArgumentOrDefault(0))));
+    });
+    Registry.Function("WaitEvents", {T::Bool, {{"timeoutMs", T::Number, Value::Number(-1)}}}, [Host](NativeCallFrame& F) {
+        return Value::Bool(Host->WaitEvents(Integer(F.ArgumentOrDefault(0), -1)));
+    });
+    Registry.Function("Wake", {T::Void, {}}, [Host](NativeCallFrame&) {
+        Host->WakeAll();
+        return Value{};
     });
     W.Method<&Window::IsOpen>("IsOpen");
     W.Method<&Window::Close>("Close");
@@ -174,6 +260,13 @@ void ExportWindow(NativeRegistry& Registry, std::shared_ptr<WindowHost> Host) {
         W.Require().SetCursorVisible(F.Argument(0).AsBool());
         return Value{};
     });
+    Method("SetCursor", {T::Void, {{"cursor", Cursor}}}, [](Window& W, NativeCallFrame& F) {
+        int Raw = Integer(F.Argument(0), 0);
+        if (Raw > static_cast<int>(CursorKind::ResizeNS))
+            throw std::invalid_argument("invalid cursor kind");
+        W.Require().SetCursor(static_cast<CursorKind>(Raw));
+        return Value{};
+    });
     Method("StartTextInput", {T::Void, {}}, [](Window& W, NativeCallFrame&) {
         W.Require().StartTextInput();
         return Value{};
@@ -182,11 +275,57 @@ void ExportWindow(NativeRegistry& Registry, std::shared_ptr<WindowHost> Host) {
         W.Require().StopTextInput();
         return Value{};
     });
+    Method("SetTextInputArea",
+           {T::Void,
+            {{"x", T::Number},
+             {"y", T::Number},
+             {"width", T::Number},
+             {"height", T::Number},
+             {"cursor", T::Number, Value::Number(0)}}},
+           [](Window& W, NativeCallFrame& F) {
+               W.Require().SetTextInputArea(SignedInteger(F.Argument(0)), SignedInteger(F.Argument(1)),
+                                            Integer(F.Argument(2), 0), Integer(F.Argument(3), 0),
+                                            SignedInteger(F.ArgumentOrDefault(4)));
+               return Value{};
+           });
     Method("GetClipboardText", {T::String, {}}, [](Window& W, NativeCallFrame&) {
         return Value::String(W.Require().GetClipboardText());
     });
     Method("SetClipboardText", {T::Void, {{"text", T::String}}}, [](Window& W, NativeCallFrame& F) {
         W.Require().SetClipboardText(F.Argument(0).AsString());
+        return Value{};
+    });
+    Method("OpenFileDialog",
+           {T::Number,
+            {{"filters", T::Dynamic, Value{}},
+             {"defaultLocation", T::String, Value::String("")},
+             {"allowMany", T::Bool, Value::Bool(false)}}},
+           [](Window& W, NativeCallFrame& F) {
+               auto Id = W.Require().OpenFileDialog(ParseFilters(F.ArgumentOrDefault(0)),
+                                                    F.ArgumentOrDefault(1).AsString(),
+                                                    F.ArgumentOrDefault(2).AsBool());
+               return Value::Number(static_cast<double>(Id));
+           });
+    Method("SaveFileDialog",
+           {T::Number,
+            {{"filters", T::Dynamic, Value{}},
+             {"defaultLocation", T::String, Value::String("")}}},
+           [](Window& W, NativeCallFrame& F) {
+               auto Id = W.Require().SaveFileDialog(ParseFilters(F.ArgumentOrDefault(0)),
+                                                    F.ArgumentOrDefault(1).AsString());
+               return Value::Number(static_cast<double>(Id));
+           });
+    Method("OpenFolderDialog",
+           {T::Number,
+            {{"defaultLocation", T::String, Value::String("")},
+             {"allowMany", T::Bool, Value::Bool(false)}}},
+           [](Window& W, NativeCallFrame& F) {
+               auto Id = W.Require().OpenFolderDialog(F.ArgumentOrDefault(0).AsString(),
+                                                      F.ArgumentOrDefault(1).AsBool());
+               return Value::Number(static_cast<double>(Id));
+           });
+    Method("Wake", {T::Void, {}}, [](Window& W, NativeCallFrame&) {
+        W.Require().Wake();
         return Value{};
     });
 }

@@ -241,6 +241,42 @@ void DrawText(Device& D, Frame& F) {
         SubmitText(D, Quads, Ratio, Color);
 }
 } // namespace
+void DrawTextWithArgs(Device& D, Frame& F) {
+    DrawText(D, F);
+}
+void SubmitQuadMesh(Device& D, bgfx::TextureHandle Texture, const void* VertexData, uint32_t VertexCount,
+                    const uint16_t* IndexData, uint32_t IndexCount) {
+    if (!VertexCount || !IndexCount)
+        return;
+    if (!D.Text)
+        D.Text = std::make_shared<TextRenderer>(D);
+    if (bgfx::getRendererType() == bgfx::RendererType::Noop) {
+        bgfx::touch(D.View);
+        return;
+    }
+    auto& R = *D.Text;
+    bgfx::TransientVertexBuffer Vertices;
+    bgfx::TransientIndexBuffer Indices;
+    Check(bgfx::allocTransientBuffers(&Vertices, R.Layout, VertexCount, &Indices, IndexCount),
+          "insufficient transient 2D buffers");
+    std::memcpy(Vertices.data, VertexData, size_t(VertexCount) * sizeof(Vertex));
+    std::memcpy(Indices.data, IndexData, size_t(IndexCount) * sizeof(uint16_t));
+    float Ortho[16];
+    if (!D.HasViewTransform) {
+        bx::mtxOrtho(Ortho, 0.f, float(D.ViewWidth), float(D.ViewHeight), 0.f, 0.f, 1.f, 0.f,
+                     bgfx::getCaps()->homogeneousDepth);
+        bgfx::setTransform(Ortho);
+    }
+    if (D.Bound.Scissor) {
+        auto [X, Y, W, H] = *D.Bound.Scissor;
+        bgfx::setScissor(X, Y, W, H);
+    }
+    bgfx::setVertexBuffer(0, &Vertices, 0, VertexCount);
+    bgfx::setIndexBuffer(&Indices, 0, IndexCount);
+    bgfx::setState(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A | BGFX_STATE_BLEND_ALPHA);
+    bgfx::setTexture(0, {R.Sampler.Id}, Texture);
+    bgfx::submit(D.View, {R.Program.Id});
+}
 void ExportText(Class<Device>& C) {
     Method(C, "DrawText",
            {T::Void,

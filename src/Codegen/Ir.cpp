@@ -792,7 +792,7 @@ void VerifyIr(const FunctionIR& IR) {
             Signature(IR, N);
             if (N.Type == Repr::F64) Require(N.Fact.Tag == Bytecode::Kind::Number, "floating point type fact");
             if (N.Op == K::GuardType)
-                Require(N.Key == I.Bx && I.Code == Op::CheckType && N.Key < IR.Owner->Types.size(), "type guard");
+                Require(N.Key == I.Bx && (I.Code == Op::CheckType || I.Code == Op::Cast) && N.Key < IR.Owner->Types.size(), "type guard");
             if (N.Guarded && (N.Op == K::LoadDynField || N.Op == K::StoreDynField || N.Op == K::CheckStore)) {
                 auto A = N.Inputs.front();
                 Require(IR.Nodes[A].Op == K::GuardShape && IR.Nodes[A].Key == N.Binding &&

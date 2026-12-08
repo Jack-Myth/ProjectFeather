@@ -449,3 +449,10 @@ var localDepth = LocalDepth();
 var publicDepth = PublicDepth();
 def LocalMethodDepth(n:number, octet:number = 1):number { return 1 + localDepth.CountLocal(n, octet); }
 def PublicMethodDepth(n:number, octet:number = 1):number { return 1 + publicDepth.CountPublic(n, octet); }
+def CastConvert(): bool {
+    if ((123 as string) != "123" || (byte(42) as number) != 42 || ("12.5" as number) != 12.5) { return false; }
+    if ((0 as bool) != false || ("ok" as bool) != true) { return false; }
+    var caught = false;
+    try { var bad = "abc" as number; } catch (e) { caught = true; }
+    return caught;
+}

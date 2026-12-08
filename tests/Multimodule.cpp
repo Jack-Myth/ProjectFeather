@@ -45,6 +45,68 @@ int RunMultimoduleTests(int, char**) {
         });
         Check(!Client.Initialize(Linked).IsError(), "class import failed");
         Check(Linked.Run(Client.Functions.at("main")).Equals(Value::Number(15)), "imported constructor or super dispatch failed");
+
+        // Transitive imports: leaf imports shared types under a different alias and overrides base methods.
+        auto SharedTypes = DeserializeProgram(SerializeProgram(Compile(R"(
+            export enum Mode { Fast, Exact }
+            export class Size {
+                var W: number = 0;
+                def Size(w: number) { this.W = w; }
+            }
+        )")));
+        DeclarationResolver ResolveShared = [&](std::string_view Name) -> std::optional<CompiledProgram> {
+            if (Name == "shared") return SharedTypes;
+            return {};
+        };
+        auto BaseMod = DeserializeProgram(SerializeProgram(Compile(R"(
+            import shared;
+            export class Widget {
+                def Measure(mode: shared.Mode): shared.Size { return shared.Size(1); }
+            }
+            export class Holder<T> {
+                def Echo(v: T): T { return v; }
+            }
+        )", ResolveShared)));
+        DeclarationResolver ResolveTransitive = [&](std::string_view Name) -> std::optional<CompiledProgram> {
+            if (Name == "shared") return SharedTypes;
+            if (Name == "base") return BaseMod;
+            return {};
+        };
+        auto LeafMod = DeserializeProgram(SerializeProgram(Compile(R"(
+            import t from "shared";
+            import base;
+            class Panel extend base.Widget {
+                override def Measure(mode: t.Mode): t.Size {
+                    if (mode == t.Mode.Exact) { return t.Size(42); }
+                    return super.Measure(mode);
+                }
+            }
+            class SizeHolder extend base.Holder<t.Size> {
+                override def Echo(v: t.Size): t.Size { return t.Size(v.W + 1); }
+            }
+            def main(): number {
+                var w: base.Widget = Panel();
+                var h: base.Holder<t.Size> = SizeHolder();
+                return h.Echo(w.Measure(t.Mode.Exact)).W;
+            }
+        )", ResolveTransitive)));
+        Vm TransitiveVm(LeafMod.Program);
+        SharedTypes.LoadInto(TransitiveVm, "shared");
+        BaseMod.LoadInto(TransitiveVm, "base");
+        RegisterModuleImport(TransitiveVm, [&](std::string_view, std::string_view Name) -> Value {
+            if (Name == "shared") {
+                SharedTypes.InitializeModule(TransitiveVm, "shared");
+                return TransitiveVm.GetModuleNamespace("shared");
+            }
+            if (Name == "base") {
+                BaseMod.InitializeModule(TransitiveVm, "base");
+                return TransitiveVm.GetModuleNamespace("base");
+            }
+            return Value::Error("unknown module");
+        });
+        Check(!LeafMod.Initialize(TransitiveVm).IsError(), "transitive override init failed");
+        Check(TransitiveVm.Run(LeafMod.Functions.at("main")).Equals(Value::Number(43)),
+              "transitive override dispatch failed");
         for (const char* Source : {"var x=m.Outer.Box<number>(false);", "var x=m.Outer.Box<number>(1).item;",
                                    "var x=m.Outer.Box.Hidden();", "var x:m.Outer.Secret;"}) {
             try { Compile(std::string("import m; ") + Source, Contracts); }
