@@ -3116,11 +3116,14 @@ VmValue* Vm::Dispatch::FrameCall(uint32_t Budget) {
         return nullptr;
     }
     FeatherNativeActivation Child{this, Budget - 1};
+    const auto CalleeDepth = Frames.size();
     uint32_t At = 0;
     for (;;) {
         const auto Exit = Context->NativeEntries[At] ? RunNative(Child, At) : At;
         if (Exit == FEATHER_NATIVE_TRANSFER) {
-            if (!NativeTail) break;
+            // A stepped call can materialize inline frames before tail-calling.
+            // Only drive a replacement of our own frame to its return here.
+            if (!NativeTail || Frames.size() != CalleeDepth) break;
             NativeTail = false;
             At = 0;
             continue;

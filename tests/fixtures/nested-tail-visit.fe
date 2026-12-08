@@ -1,0 +1,32 @@
+class Node {
+    def Visit(): void {}
+}
+class Leaf extend Node {
+    var Count: number = 0;
+    override def Visit(): void { this.Count += 1; }
+}
+class Branch extend Node {
+    var Children: dynamic = null;
+    var Filtered: dynamic = null;
+    def Branch(children: Array<Node>) { this.Children = children; }
+    // The handler keeps this target on the physical-frame call path.
+    def All(): Array<Node> {
+        try { return this.Children as Array<Node>; }
+        catch (e) { throw e; }
+    }
+    def Items(): Array<Node> {
+        if (!(this.Filtered is null)) { return this.Filtered as Array<Node>; }
+        return this.All();
+    }
+    override def Visit(): void {
+        var children = this.Items();
+        for (var i = 0; i < children.Length; i += 1) { children[i].Visit(); }
+    }
+}
+def main() {
+    var leaf = Leaf();
+    var row = Branch([leaf]);
+    var root = Branch([row]);
+    for (var i = 0; i < 64; i += 1) { root.Visit(); }
+    if (leaf.Count != 64) { throw Error("visit count " + (leaf.Count as string)); }
+}

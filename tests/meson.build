@@ -300,6 +300,8 @@ test('exception-bytecode', FeatherVmCli, args : [ExceptionBytecode])
 if JitEnabled
   test('jit-equivalence', FeatherTests, args : ['Jit'] + files('fixtures/aot.fe'))
   foreach Mode : ['off', 'auto', 'eager']
+    test('nested-tail-visit-' + Mode, FeatherCli,
+      args : ['run', '--jit=' + Mode, files('fixtures/nested-tail-visit.fe')])
     test('jit-source-' + Mode, FeatherCli, args : ['run', '--jit=' + Mode, ExceptionSource])
     test('jit-bytecode-' + Mode, FeatherVmCli, args : ['--jit=' + Mode, ExceptionBytecode])
     test('jit-import-' + Mode, FeatherCli,
