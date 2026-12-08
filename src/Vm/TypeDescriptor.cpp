@@ -120,7 +120,22 @@ bool Vm::Accepts(const TypeDescriptor& Type, const Value& Input) {
         auto* Fn = CallablePrototype(Input.AsObject());
         if (Fn && Fn->GetBody().DeclaredType && Fn->GetBody().RestType.empty()) {
             const auto* Closure = ClosureObject::FromObject(Input.AsObject());
-            return BindType(*Fn->GetOwner(), *Fn->GetBody().DeclaredType, Closure ? Closure->Environment : nullptr) == &Type;
+            const auto& Body = Fn->GetBody();
+            const auto* Actual = BindType(*Fn->GetOwner(), *Body.DeclaredType, Closure ? Closure->Environment : nullptr);
+            if (Actual == &Type) return true;
+            if (!Body.CaptureCount || Body.Defaults.empty() || !Body.Defaults.back() ||
+                Type.Children.size() > Actual->Children.size() || Type.Children.back() != Actual->Children.back())
+                return false;
+            const auto Count = Type.Children.size() - 1;
+            for (size_t I = 0; I < Count; ++I) {
+                auto* Expected = Type.Children[I];
+                if (Expected->Kind == TypeKind::Qualified && Expected->Name == "?") {
+                    if (!Body.Defaults[I]) return false;
+                    Expected = Expected->Children.front();
+                }
+                if (Expected != Actual->Children[I]) return false;
+            }
+            return std::all_of(Body.Defaults.begin() + Count, Body.Defaults.end(), [](const auto& D) { return D.has_value(); });
         }
     }
     if (Type.Native) {
@@ -129,7 +144,7 @@ bool Vm::Accepts(const TypeDescriptor& Type, const Value& Input) {
             ? Input.AsNativeObject()->GetInstanceClass() : nullptr;
         return Instance && Instance->IsA(Type.Native->GetId());
     }
-    return (Type.Owner ? Type.Owner : Program.get())->Accepts(Type.Text(), Input);
+    return (Type.Owner ? Type.Owner : Program.get())->Accepts(Type.Text(), Input, true);
 }
 
 } // namespace Feather

@@ -20,6 +20,8 @@ def KindName(ev: window.WindowEvent): string {
         case window.WindowEvent.Kind.FocusLost: "FocusLost";
         case window.WindowEvent.Kind.DropFile: "DropFile";
         case window.WindowEvent.Kind.FileDialog: "FileDialog";
+        case window.WindowEvent.Kind.MouseEnter: "MouseEnter";
+        case window.WindowEvent.Kind.MouseLeave: "MouseLeave";
         case window.WindowEvent.Kind.Wake: "Wake";
     };
 }
@@ -36,6 +38,11 @@ def Exercise() {
     c.HighDpi = false;
     var w = window.Create(c);
     Check(w.IsOpen(), "created window");
+    window.ShowMessageBox("Title", "Message");
+    w.ShowMessageBox("Title", "Message", "warning");
+    var badKind = false;
+    try { window.ShowMessageBox("", "", "other"); } catch (err) { badKind = true; }
+    Check(badKind, "invalid message box kind");
     w.SetTitle("Updated");
     w.SetSize(120, 90);
     w.SetFullscreen(false);

@@ -13,7 +13,7 @@ namespace Feather {
 namespace {
 
 constexpr std::uint8_t Magic[8] = {'F', 'T', 'H', 'R', 'R', 'G', 0, 0};
-constexpr std::uint16_t FormatVersion = 25;
+constexpr std::uint16_t FormatVersion = 26;
 constexpr std::size_t HeaderSize = 16;
 constexpr std::uint32_t MaxEntries = 65'536;
 
@@ -179,8 +179,9 @@ std::vector<std::uint8_t> SerializeProgram(const CompiledProgram& Input, std::si
             Output.U8(0); Output.U64(std::bit_cast<std::uint64_t>(Item.Numeric)); break;
         case Constant::Kind::String:
             Output.U8(1); Output.String(Item.Text); break;
+        case Constant::Kind::ImportedMethod:
         case Constant::Kind::Function:
-            Output.U8(2);
+            Output.U8(Item.Type == Constant::Kind::Function ? 2 : 4);
             Output.U32(Item.Function->ParameterCount);
             Output.U32(Item.Function->CaptureCount);
             Output.U32(Item.Function->LocalCount);
@@ -235,7 +236,8 @@ std::vector<std::uint8_t> SerializeProgram(const CompiledProgram& Input, std::si
         Output.String(Type.DirectParent); Output.U32(Type.InheritedFields);
         Output.U32(static_cast<std::uint32_t>(Type.DeclaredMethods.size()));
         for (const auto& M : Type.DeclaredMethods) { Output.String(M.Name); Output.U8(M.Override); }
-        Output.String(Type.DefinitionPath); Output.String(Type.DefinitionName);
+        Output.String(Type.DefinitionPath); Output.String(Type.DefinitionName); Output.U64(Type.DefinitionFingerprint);
+        Output.U8(Type.PartialImport);
         Output.U32(static_cast<std::uint32_t>(Type.Supertypes.size()));
         for (const auto& Name : Type.Supertypes) Output.String(Name);
         Output.U32(static_cast<std::uint32_t>(Type.Fields.size()));
@@ -269,8 +271,17 @@ std::vector<std::uint8_t> SerializeProgram(const CompiledProgram& Input, std::si
             Output.U32(static_cast<std::uint32_t>(S.Methods.size()));
             for (const auto& [Name, M] : S.Methods) {
                 Output.String(Name); Strings(M.Parameters); Output.String(M.Result); Output.String(M.Rest);
+                if (Type.NativeModule || Type.Interface) {
+                    Output.U8(M.Static);
+                    if (M.Defaults.size() != M.Parameters.size()) Invalid("invalid native method defaults");
+                    for (const auto& D : M.Defaults) WriteDefault(Output, D);
+                }
             }
         }
+    }
+    Output.U32(static_cast<std::uint32_t>(Input.Program->ClassAliases.size()));
+    for (const auto& [Name, Route] : Input.Program->ClassAliases) {
+        Output.String(Name); Output.String(Route.first); Output.U64(Route.second);
     }
     Output.U32(static_cast<std::uint32_t>(Input.Program->Enums.size()));
     for (const auto& E : Input.Program->Enums) {
@@ -335,10 +346,12 @@ CompiledProgram DeserializeProgram(std::span<const std::uint8_t> Bytes, std::siz
     if (ConstantCount > MaxEntries) Invalid("too many bytecode constants");
     Result.Program->Constants.reserve(ConstantCount);
     for (std::uint32_t I = 0; I < ConstantCount; ++I) {
-        switch (Input.U8()) {
+        auto Tag = Input.U8();
+        switch (Tag) {
         case 3: Result.Program->AddByte(Input.U8()); break;
         case 0: Result.Program->AddNumber(std::bit_cast<double>(Input.U64())); break;
         case 1: Result.Program->AddString(Input.String()); break;
+        case 4:
         case 2: {
             auto Function = std::make_shared<FunctionPrototype>();
             Function->ParameterCount = Input.U32();
@@ -354,7 +367,7 @@ CompiledProgram DeserializeProgram(std::span<const std::uint8_t> Bytes, std::siz
             for (std::uint32_t J = 0; J < DefaultCount; ++J)
                 Function->Defaults.push_back(ReadDefault(Input));
             auto Count = Input.U32();
-            if (!Count || Count > 131072) Invalid("invalid instruction count");
+            if ((Tag == 4) != (Count == 0) || Count > 131072) Invalid("invalid instruction count");
             Reader Code(Input.Raw(std::size_t(Count) * 8));
             Function->Code.reserve(Count);
             while (Count--) {
@@ -379,6 +392,7 @@ CompiledProgram DeserializeProgram(std::span<const std::uint8_t> Bytes, std::siz
             Function->DeclaredType = OptionalType(); Function->DeclaredRest = OptionalType();
             Function->ReturnType = Input.String(); Function->RestType = Input.String();
             Result.Program->AddFunction(std::move(Function));
+            if (Tag == 4) Result.Program->Constants.back().Type = Constant::Kind::ImportedMethod;
             break;
         }
         default: Invalid("invalid bytecode constant tag");
@@ -422,7 +436,10 @@ CompiledProgram DeserializeProgram(std::span<const std::uint8_t> Bytes, std::siz
             if (Override > 1) Invalid("invalid override flag");
             Type.DeclaredMethods.push_back({std::move(Name), Override != 0});
         }
-        Type.DefinitionPath = Input.String(); Type.DefinitionName = Input.String();
+        Type.DefinitionPath = Input.String(); Type.DefinitionName = Input.String(); Type.DefinitionFingerprint = Input.U64();
+        auto Partial = Input.U8();
+        if (Partial > 1) Invalid("invalid imported class projection");
+        Type.PartialImport = Partial != 0;
         for (auto N = CountEntries(); N; --N) Type.Supertypes.push_back(Input.String());
         for (auto N = CountEntries(); N; --N) {
             auto Name = Input.String();
@@ -467,8 +484,19 @@ CompiledProgram DeserializeProgram(std::span<const std::uint8_t> Bytes, std::siz
             for (auto N = CountEntries(); N; --N) {
                 auto& M = S.Methods[Input.String()];
                 Strings(M.Parameters); M.Result = Input.String(); M.Rest = Input.String();
+                if (Type.NativeModule || Type.Interface) {
+                    auto Flag = Input.U8();
+                    if (Flag > 1) Invalid("invalid native method flag");
+                    M.Static = Flag != 0;
+                    for (size_t I = 0; I < M.Parameters.size(); ++I) M.Defaults.push_back(ReadDefault(Input));
+                }
             }
         }
+    }
+    for (auto N = CountEntries(); N; --N) {
+        auto Name = Input.String(); auto Target = Input.String(); auto Fingerprint = Input.U64();
+        if (!Result.Program->ClassAliases.emplace(Name, std::pair{Target, Fingerprint}).second)
+            Invalid("duplicate imported class alias");
     }
     for (auto N = CountEntries(); N; --N) {
         auto& E = Result.Program->Enums.emplace_back();

@@ -26,6 +26,7 @@ Value Run(NativeCallFrame& Frame, NativeRegistry::ClassKey<Process::Result> Key)
     if (Options.GetType() != ValueType::Null) {
         for (const auto& [Key, Item] : Fields(Options).GetOwnEntries()) {
             if (Key.AsString() == "Cwd") Command.Cwd = SystemStrings::Checked(Item.AsString());
+            else if (Key.AsString() == "HideWindow") Command.HideWindow = Item.AsBool();
             else if (Key.AsString() == "Env") {
                 for (const auto& [Name, Text] : Fields(Item).GetOwnEntries())
                     Command.Env.emplace(SystemStrings::EnvName(Name.AsString()), SystemStrings::Checked(Text.AsString()));

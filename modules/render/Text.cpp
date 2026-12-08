@@ -76,7 +76,8 @@ struct Page {
     Page(Device& D, int Side) : Size(Side) {
         Texture.Adopt(D, bgfx::createTexture2D(uint16_t(Side), uint16_t(Side), false, 1,
                                                bgfx::TextureFormat::RGBA8,
-                                               BGFX_SAMPLER_U_CLAMP | BGFX_SAMPLER_V_CLAMP));
+                                               BGFX_SAMPLER_U_CLAMP | BGFX_SAMPLER_V_CLAMP |
+                                               BGFX_SAMPLER_MIN_POINT | BGFX_SAMPLER_MAG_POINT));
     }
 };
 struct Entry {
@@ -128,6 +129,7 @@ struct Quad {
 struct TextRenderer {
     bgfx::VertexLayout Layout;
     Resource Program, Sampler;
+    std::vector<Quad> Quads;
     using FontKey = std::weak_ptr<Font>;
     std::map<FontKey, std::map<int, Atlas>, std::owner_less<FontKey>> Fonts;
     explicit TextRenderer(Device& D) {
@@ -221,7 +223,8 @@ void DrawText(Device& D, Frame& F) {
     auto& A = D.Text->Fonts[Face][SizeKey];
     float Pen = X, Baseline = Y + M.Ascent;
     int Prev = -1;
-    std::vector<Quad> Quads;
+    auto& Quads = D.Text->Quads;
+    Quads.clear();
     for (int Cp : Points) {
         if (Cp == '\n') {
             Pen = X;
@@ -233,7 +236,8 @@ void DrawText(Device& D, Frame& F) {
         if (Prev >= 0)
             Pen += Kern(*Face, Prev, E.Shape.Id, M.Scale);
         if (E.Sheet)
-            Quads.push_back({&E, Pen + E.Shape.X * Ratio, Baseline + E.Shape.Y * Ratio});
+            Quads.push_back({&E, std::round(Pen + E.Shape.X * Ratio),
+                             std::round(std::round(Baseline) + E.Shape.Y * Ratio)});
         Pen += float(E.Shape.Advance * Ratio);
         Prev = E.Shape.Id;
     }

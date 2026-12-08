@@ -1,4 +1,5 @@
 #include "../FunctionType.hpp"
+#include "../TypeParameters.hpp"
 #include "../Bytecode/Verifier.h"
 #include <Feather/Config.h>
 #ifdef FEATHER_ENABLE_FFI
@@ -379,15 +380,25 @@ Value ConstructClass(Vm& Machine, const std::shared_ptr<const Module>& Owner, st
     return Self;
 }
 
+Value InvokeScriptMember(Vm& Machine, const Module& Owner, const ClassLayout& Decl,
+                        const std::string& Name, const std::vector<Value>& Args) {
+    if (Args.empty() || !Args.front().IsScriptObject() || !Owner.Accepts(Decl.Name, Args.front()))
+        return Value::Error("invalid method receiver");
+    const Module* Target = &Owner;
+    const ClassLayout* Class = &Decl;
+    auto Access = Decl.Access.find(Name);
+    if (Access == Decl.Access.end() || Access->second.Level != Visibility::Private) {
+        auto* Object = Args.front().AsScriptObject();
+        Target = Object->GetClassModule();
+        Class = &Target->Classes.at(Object->GetClassIndex());
+    }
+    return Machine.Call(Machine.GetFunctionConstant(*Target, Class->Methods.at(Name)), Args);
+}
+
 class ScriptClassValue final : public NativeObject {
 public:
-    ScriptClassValue(NativeObjectType& Type, std::shared_ptr<const Module> Owner, std::uint32_t Index, const VmValue* Constants)
-        : NativeObject(Type), Owner(std::move(Owner)), Index(Index) {
-        const auto& Class = this->Owner->Classes[Index];
-        for (const auto& [Name, Id] : Class.StaticMethods) Members.emplace(Name, Vm::ExportValue(Constants[Id]));
-        for (const auto& [Name, Id] : Class.MethodReferences)
-            Members.emplace(Name, Value::FromObject(std::make_shared<MethodReference>(Vm::ExportValue(Constants[Id]))));
-    }
+    ScriptClassValue(NativeObjectType& Type, std::shared_ptr<const Module> Owner, std::uint32_t Index)
+        : NativeObject(Type), Owner(std::move(Owner)), Index(Index) {}
     ObjectType GetObjectType() const override { return ObjectType::Host; }
     bool IsCallable() const override { return !Owner->Classes[Index].Interface; }
     Value Call(const std::vector<Value>& Args) override {
@@ -396,6 +407,17 @@ public:
     Value GetMember(const Value& Key) override {
         if (Key.GetType() == ValueType::String) {
             if (auto It = Members.find(Key.AsString()); It != Members.end()) return It->second;
+            const auto& C = Owner->Classes[Index];
+            if (auto It = C.StaticMethods.find(Key.AsString()); It != C.StaticMethods.end())
+                return GetNativeObjectType()->GetVm().GetFunctionConstant(*Owner, It->second);
+            if (C.Methods.contains(Key.AsString()) || (C.Interface && C.Signature && C.Signature->Methods.contains(Key.AsString()))) {
+                auto Wrapper = C.MethodReferences.find(Key.AsString());
+                auto Target = Wrapper == C.MethodReferences.end()
+                    ? Value::FromObject(std::make_shared<ScriptMemberInvoker>(*GetNativeObjectType(), Owner, Index, Key.AsString()))
+                    : GetNativeObjectType()->GetVm().GetFunctionConstant(*Owner, Wrapper->second);
+                auto Ref = Value::FromObject(std::make_shared<MethodReference>(std::move(Target)));
+                return Members.emplace(Key.AsString(), std::move(Ref)).first->second;
+            }
             if (auto* Nested = FindGcVisibleMember(Key.AsString())) return *Nested;
         }
         return Value::Error("unknown class member");
@@ -647,6 +669,20 @@ bool IsIdentifier(std::string_view Name) {
 }
 } // namespace
 
+ScriptMemberInvoker::ScriptMemberInvoker(NativeObjectType& Type, std::shared_ptr<const Module> Owner,
+                                         unsigned Index, std::string Name)
+    : NativeObject(Type), Owner(std::move(Owner)), Index(Index), Name(std::move(Name)) {
+    if (this->Owner->Classes[Index].Interface)
+        MethodPrototype(*this->Owner, this->Owner->Classes[Index], this->Name, InterfaceSignature);
+}
+const FunctionPrototype& ScriptMemberInvoker::Signature() const {
+    const auto& C = Owner->Classes[Index];
+    return C.Interface ? InterfaceSignature : *Owner->Constants.at(C.Methods.at(Name)).Function;
+}
+Value ScriptMemberInvoker::Call(const std::vector<Value>& Args) {
+    return InvokeScriptMember(GetNativeObjectType()->GetVm(), *Owner, Owner->Classes[Index], Name, Args);
+}
+
 bool AcceptsReflectionType(std::string_view Type, const Value& Input) {
     if (Input.GetType() == ValueType::Null) return true;
     if (Input.GetType() != ValueType::Object || Input.GetObjectType() != ObjectType::Host) return false;
@@ -829,12 +865,30 @@ void Vm::BindImport(const Module& Importer, const std::string& Alias, VmValue Va
     };
     auto Qualify = [&](const std::string& Text) {
         return MapTypeNames(Text, [&](const std::string& Part) {
-            return std::ranges::find(Source.Classes,Part,&Feather::ClassLayout::Name) != Source.Classes.end() ||
-                   std::ranges::find(Source.Enums,Part,&EnumLayout::Name) != Source.Enums.end() ? Alias + "." + Part : Part;
+            if (std::ranges::find(Source.Classes,Part,&Feather::ClassLayout::Name) == Source.Classes.end() &&
+                std::ranges::find(Source.Enums,Part,&EnumLayout::Name) == Source.Enums.end()) return Part;
+            auto Path = Alias + "." + Part;
+            auto Route = Importer.ClassAliases.find(Path);
+            return Route == Importer.ClassAliases.end() ? Path : Route->second.first;
         });
     };
     std::vector<unsigned> Functions;
     decltype(Module::LinkedTypes) Types, Enums;
+    std::vector<std::pair<unsigned, VmValue>> Methods;
+    for (const auto& [Path, Route] : Importer.ClassAliases) {
+        if (!Path.starts_with(Alias + ".")) continue;
+        Match(Route.second);
+        auto Name = Path.substr(Alias.size() + 1);
+        if (auto It = Source.ClassAliases.find(Name); It != Source.ClassAliases.end()) Name = It->second.first;
+        auto It = std::ranges::find(Source.Classes, Name, &Feather::ClassLayout::Name);
+        if (It == Source.Classes.end()) throw std::runtime_error("missing imported class " + Path);
+        auto Canonical = std::ranges::find(Importer.Classes, Route.first, &Feather::ClassLayout::Name);
+        auto Origin = It->ImportAlias.empty() ? *Fingerprint : It->DefinitionFingerprint;
+        if (Canonical == Importer.Classes.end() || Canonical->NativeModule != It->NativeModule ||
+            Canonical->DefinitionName != (It->DefinitionName.empty() ? It->Name : It->DefinitionName) ||
+            (!It->NativeModule && Canonical->DefinitionFingerprint != Origin))
+            throw std::runtime_error("imported class identity mismatch: " + Path);
+    }
     for (unsigned I = 0; I < Importer.ImportedFunctions.size(); ++I) {
         const auto& Ref = Importer.ImportedFunctions[I];
         if (Ref.Alias != Alias) continue;
@@ -871,14 +925,25 @@ void Vm::BindImport(const Module& Importer, const std::string& Alias, VmValue Va
             Require(L.Name == R.Name && L.Type == Qualify(R.Type) && L.Contract.has_value() == R.Contract.has_value());
             if (L.Contract) Require(Importer.TypeName(*L.Contract) == Qualify(Source.TypeName(*R.Contract)));
         }
-        Require(C.MemberContracts.size() == It->MemberContracts.size());
-        for (const auto& [Name, T] : It->MemberContracts)
-            Require(C.MemberContracts.contains(Name) && Importer.TypeName(C.MemberContracts.at(Name)) == Qualify(Source.TypeName(T)));
+        Require(C.PartialImport || C.MemberContracts.size() == It->MemberContracts.size());
+        for (const auto& [Name, T] : C.MemberContracts)
+            Require(It->MemberContracts.contains(Name) && Importer.TypeName(T) == Qualify(Source.TypeName(It->MemberContracts.at(Name))));
+        auto LinkMethod = [&](unsigned Slot, unsigned Target) {
+            Require(Importer.Constants.at(Slot).Type == Constant::Kind::ImportedMethod);
+            auto Fn = Dependency.ConstantValues.at(Target);
+            Require(Fn.IsNativeObject() && Fn.NativeBox()->Script);
+            Methods.emplace_back(Slot, Fn);
+        };
+        for (const auto& [Name, Slot] : C.Methods) LinkMethod(Slot, It->Methods.at(Name));
+        for (const auto& [Name, Slot] : C.StaticMethods) LinkMethod(Slot, It->StaticMethods.at(Name));
+        if (C.Constructor) LinkMethod(*C.Constructor, It->Constructor.value());
         Types[C.Name] = {Dependency.Program,Id};
     }
     for (auto& [Name, Link] : Enums) Importer.LinkedEnums.insert_or_assign(Name, Link);
     for (auto& [Name, Link] : Types) Importer.LinkedTypes.insert_or_assign(Name, Link);
     for (auto I : Functions) Importer.FunctionImports[I] = Found->second;
+    auto& Slots = &Importer == Program.get() ? ConstantValues : ModuleByProgram.at(&Importer)->ConstantValues;
+    for (const auto& [Slot, Target] : Methods) Slots[Slot] = Target;
 }
 
 void Vm::BindConstants(const std::shared_ptr<const Module>& Owner, bool Rooted, ModuleInstance* Instance) {
@@ -886,6 +951,7 @@ void Vm::BindConstants(const std::shared_ptr<const Module>& Owner, bool Rooted, 
     Values.reserve(Owner->Constants.size());
     for (const auto& Item : Owner->Constants) {
         switch (Item.Type) {
+        case Constant::Kind::ImportedMethod: Values.emplace_back(); break;
         case Constant::Kind::Number: Values.push_back(VmValue::FromNumber(Item.Numeric)); break;
         case Constant::Kind::Byte: Values.push_back(VmValue::FromByte(Item.ByteValue)); break;
         case Constant::Kind::String: Values.push_back(ImportValue(Value::String(Item.Text))); break;
@@ -1553,6 +1619,14 @@ bool Vm::OwnsScript(const Value& Input) const {
     const auto& Reference = Input.Data.Script;
     const auto& Heap = !OldScriptHeap.empty() && Reference.AllocationId <= OldScriptHeap.back()->AllocationId
         ? OldScriptHeap : YoungScriptHeap;
+    if (Heap.empty() || Reference.AllocationId > Heap.back()->AllocationId) return false;
+    // Objects allocated together have consecutive IDs. Check their position
+    // from the end first; an earlier sweep may have left gaps farther back.
+    const auto Distance = Heap.back()->AllocationId - Reference.AllocationId;
+    if (Distance < Heap.size()) {
+        const auto& Candidate = Heap[Heap.size() - 1 - Distance];
+        if (Candidate->AllocationId == Reference.AllocationId) return Candidate.get() == Reference.Pointer;
+    }
     auto It = std::lower_bound(Heap.begin(), Heap.end(), Reference.AllocationId,
         [](const auto& Object, std::size_t Id) { return Object->AllocationId < Id; });
     return It != Heap.end() && (*It)->AllocationId == Reference.AllocationId && It->get() == Reference.Pointer;
@@ -1574,6 +1648,7 @@ void Vm::ValidateOwnedValue(const Value& Input) const {
         throw std::invalid_argument("native object belongs to another VM");
     if (Input.GetObjectType() == ObjectType::Function) {
         auto* Function = CallablePrototype(Input.AsObject());
+        if (!Function && dynamic_cast<const ScriptMemberInvoker*>(Input.AsObject())) return;
         if (!Function || (Function->GetOwner() != Program &&
                           !ModuleByProgram.contains(Function->GetOwner().get())))
             throw std::invalid_argument("function belongs to another VM module");
@@ -1652,7 +1727,7 @@ NativeObjectType* Vm::FindNativeObjectType(const NativeTypeId& Id) const {
 }
 Value Vm::GetFunctionConstant(const Module& Owner, std::uint32_t Index) const {
     const auto& Values = &Owner == Program.get() ? ConstantValues : ModuleByProgram.at(&Owner)->ConstantValues;
-    if (Owner.Constants.at(Index).Type != Constant::Kind::Function) throw std::invalid_argument("expected function constant");
+    if (!Owner.Constants.at(Index).Function) throw std::invalid_argument("expected function constant");
     return ExportValue(Values.at(Index));
 }
 
@@ -2557,7 +2632,7 @@ FEATHER_NOINLINE void Vm::Dispatch::Rare(const Instruction& I) {
         const auto& Name = Enum ? Owner->Enums[Id].Name : Owner->Classes[Id].Name;
         auto& Type = *Machine.BuiltinVmModule.AsNativeObject()->GetNativeObjectType();
         Value Object = Enum ? Machine.CreateEnumNamespace(Owner, Id)
-                            : Value::FromObject(std::make_shared<ScriptClassValue>(Type, Owner, Id, Context->Constants));
+                            : Value::FromObject(std::make_shared<ScriptClassValue>(Type, Owner, Id));
         auto Dot = Name.rfind('.');
         if (Dot != Name.npos) {
             auto Parent = Context->Globals->find(Name.substr(0, Dot));

@@ -127,6 +127,7 @@ endforeach
 test('cli-class-modules', FeatherCli, args : ['run', '--jit=off', meson.current_source_dir() / 'fixtures/oop-main.fe'])
 if JitEnabled
   test('class-calls-jit-import', FeatherCli, args : ['run', '--jit=eager', meson.current_source_dir() / 'fixtures/oop-main.fe'])
+  test('class-calls-jit-import-profile', FeatherCli, args : ['run', '--jit=auto', files('fixtures/import-method-profile.fe')])
 endif
 test('cli-class-bytecode-modules', FeatherVmCli, args : [ClassArtifacts[1]], depends : ClassArtifacts)
 if AotEnabled
@@ -196,6 +197,8 @@ if BuildModules and RenderModuleAvailable
     dependencies : [FeatherDependency, NativeLoaderSystemDependency])
   FontFixture = meson.project_source_root() / 'subprojects/bgfx-cmake/bgfx/examples/runtime/font/droidsans.ttf'
   test('render-host', RenderHostTests, args : [meson.project_build_root() / 'modules', FontFixture], depends : NativeDeclarationFiles)
+  test('image-export', FeatherCli, args : ['run', files('fixtures/image-export.fe'), '--',
+    meson.current_build_dir() / 'image-export.png'], depends : NativeDeclarationFiles)
   RenderSource = files('fixtures/render.fe')
   RenderBytecode = custom_target('render-bytecode', input : RenderSource, output : 'render.fbc',
     command : [FeatherCompilerCli, '@INPUT@', '-o', '@OUTPUT@'], depends : NativeDeclarationFiles, build_by_default : true)
@@ -405,13 +408,6 @@ test('cli-anonymous-function', FeatherCli, args : ['run', files('fixtures/anonym
 AnonymousFunctionBytecode = custom_target('anonymous-function-bytecode', depends : NativeDeclarationFiles, input : 'fixtures/anonymous-function.fe', output : 'anonymous-function.fbc', command : [FeatherCompilerCli, '@INPUT@', '-o', '@OUTPUT@'], build_by_default : true)
 test('cli-anonymous-function-bytecode', FeatherVmCli, args : [AnonymousFunctionBytecode], depends : [StdioNativeModule, AnonymousFunctionBytecode])
 
-DelegateTestSource = files('fixtures/delegate.fe')
-test('cli-delegate', FeatherCli, args : ['run', DelegateTestSource])
-DelegateTestBytecode = custom_target('delegate-test-bytecode',
-  input : DelegateTestSource, output : 'delegate-test.fbc',
-  command : [FeatherCompilerCli, '@INPUT@', '-o', '@OUTPUT@'], build_by_default : true)
-test('cli-delegate-bytecode', FeatherVmCli, args : [DelegateTestBytecode], depends : DelegateModuleBytecode)
-
 if JitEnabled
   test('jit-workers-eager', FeatherVmCli, args : ['--jit=eager', ThreadArtifacts[0]],
     depends : ThreadArtifacts + [ThreadsNativeModule, StdioNativeModule])
@@ -436,7 +432,7 @@ AudioTestBytecode = custom_target('audio-test-bytecode',
 AudioTestEnv = {'SDL_AUDIO_DRIVER': 'dummy'}
 test('cli-audio-bytecode', FeatherVmCli, args : [AudioTestBytecode],
   env : AudioTestEnv, workdir : meson.current_build_dir(),
-  depends : [AudioNativeModule, StdioNativeModule, TimeNativeModule, DelegateModuleBytecode])
+  depends : [AudioNativeModule, StdioNativeModule, TimeNativeModule])
 
 ViewSource = files('fixtures/stdio-view.fe')
 test('stdio-view-interpreter', FeatherCli, args : ['run', '--jit=off', ViewSource], depends : NativeDeclarationFiles)

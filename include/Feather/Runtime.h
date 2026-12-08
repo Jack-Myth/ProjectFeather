@@ -231,6 +231,7 @@ public:
     ObjectType GetObjectType() const override { return ObjectType::Script; }
     std::optional<Value> GetRaw(const Value& Key) const;
     Value SetRaw(const Value& Key, const Value& Input);
+    Value SetRawString(std::string_view Key, const Value& Input);
     void AppendArray(const Value& Input);
     bool RemoveArrayAt(std::size_t Index);
     void SwapArrayElements(std::size_t First, std::size_t Second);
@@ -276,6 +277,7 @@ private:
     struct LookupKey {
         explicit LookupKey(const Value& Input);
         explicit LookupKey(VmValue Input);
+        explicit LookupKey(std::string_view Input) : Type(ValueType::String), Text(Input), Number(0) {}
         std::optional<Key> ToKey() const;
         ValueType Type;
         std::string_view Text;
@@ -562,7 +564,7 @@ struct FunctionPrototype {
 };
 
 struct FEATHER_API Constant {
-    enum class Kind { Number, String, Function, Byte } Type;
+    enum class Kind { Number, String, Function, Byte, ImportedMethod } Type;
     double Numeric = 0;
     std::uint8_t ByteValue = 0;
     std::string Text;
@@ -600,6 +602,9 @@ struct ClassSignature {
     struct Method {
         std::vector<std::string> Parameters;
         std::string Result, Rest;
+        // Native members have a declaration and no script function target.
+        bool Static = false;
+        std::vector<std::optional<Value>> Defaults;
     };
     std::vector<std::string> Parameters, Supertypes;
     std::map<std::string, std::string> Fields;
@@ -618,6 +623,8 @@ struct ClassLayout {
     std::optional<NativeModuleGuid> NativeModule;
     std::uint64_t ImportFingerprint = 0;
     std::vector<ClassField> Fields;
+    std::uint64_t DefinitionFingerprint = 0;
+    bool PartialImport = false; // Runtime projection, outside this module's declaration API.
     std::map<std::string, std::uint32_t> Methods;
     std::map<std::string, std::uint32_t> StaticMethods, MethodReferences;
     std::optional<std::uint32_t> Constructor;
@@ -666,6 +673,8 @@ public:
     std::vector<ImportedFunctionRef> ImportedFunctions;
     std::vector<EnumLayout> Enums;
     std::vector<ClassLayout> Classes;
+    // Additional import paths to a canonical class, with the immediate dependency fingerprint.
+    std::map<std::string, std::pair<std::string, std::uint64_t>, std::less<>> ClassAliases;
     std::optional<std::uint64_t> SourceIdentity;
     const auto& GetTypeLinks(bool Enum) const { return Enum ? LinkedEnums : LinkedTypes; }
     std::vector<Constant> Constants;
@@ -852,7 +861,7 @@ private:
     enum class Collection { Minor, Major };
     std::size_t CollectGarbageImpl(Collection Kind);
     std::size_t Sweep(Collection Kind, std::size_t Promotions, std::span<ScriptObject* const> NextRemembered);
-    void UpdateCollectionThresholds(Collection Kind, std::size_t YoungLive = 0);
+    void UpdateCollectionThresholds(Collection Kind, std::size_t NurseryDemand = 0);
     void Remember(ScriptObject* Object) noexcept;
     void RemoveFromRoot(std::uint64_t Token);
     void RegisterNativeObjectType(std::shared_ptr<NativeObjectType> Input);

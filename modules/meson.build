@@ -93,14 +93,9 @@ foreach Entry : [['math', ['math/Math.cpp', 'math/Random.cpp', 'math/LinearAlgeb
   SystemModuleTargets += Target
 endforeach
 
-DelegateSource = configure_file(input : '../script_modules/delegate.fe', output : 'delegate.fe',
-  copy : true, install : true, install_dir : get_option('bindir') / 'modules')
 if not (CompilerEnabled and get_option('build_cli'))
   subdir_done()
 endif
-DelegateModuleBytecode = custom_target('script-module-delegate', input : DelegateSource, output : 'delegate.fbc',
-  command : [FeatherCompilerCli, '@INPUT@', '-o', '@OUTPUT@'],
-  build_by_default : true, install : true, install_dir : get_option('bindir') / 'modules')
 
 if get_option('build_tests')
   configure_file(input : '../tests/fixtures/helper.fe', output : 'helper.fe', copy : true)

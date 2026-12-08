@@ -492,11 +492,14 @@ private:
                 }
                 return Machine.Call(T.Native->FindMethod(Name), std::move(Args));
             }
-            const auto& F = *T.Owner->Constants[Index].Function;
+            FunctionPrototype Signature;
+            const auto& C = T.Owner->Classes[T.Index];
+            const auto& F = Static ? *T.Owner->Constants[Index].Function : MethodPrototype(*T.Owner, C, Name, Signature);
             if ((Args.size() > F.ParameterCount && F.RestType.empty()) ||
                 (Args.size() < F.ParameterCount && !F.Defaults[Args.size()])) {
                 return Value::Error("wrong reflected method argument count");
             }
+            if (!Static) return InvokeScriptMember(Machine, *T.Owner, C, Name, Args);
             return Machine.Call(Machine.GetFunctionConstant(*T.Owner, Index), std::move(Args));
         });
         return Value::FromObject(M);
@@ -548,15 +551,19 @@ private:
                 }
             } else {
                 bool Static = Category == "StaticMethods";
-                for (const auto& [N, I] : Static ? C.StaticMethods : C.MethodReferences) {
-                    const auto& F = *T.Owner->Constants[I].Function;
+                auto AddMethod = [&](const std::string& N, unsigned I) {
+                    FunctionPrototype Signature;
+                    const auto& F = Static ? *T.Owner->Constants[I].Function : MethodPrototype(*T.Owner, C, N, Signature);
                     auto Params = F.ParameterTypes;
                     Params.resize(F.ParameterCount);
                     if (!Static && !Params.empty()) {
                         Params.erase(Params.begin());
                     }
                     Entries.emplace_back(N, MethodInfo(T, N, Static, std::move(Params), F.ReturnType, I));
-                }
+                };
+                if (!Static && C.Interface && C.Signature) {
+                    for (const auto& [N, Sig] : C.Signature->Methods) AddMethod(N, 0);
+                } else for (const auto& [N, I] : Static ? C.StaticMethods : C.Methods) AddMethod(N, I);
             }
         }
         return T.Metadata.emplace(Category, std::move(Entries)).first->second;

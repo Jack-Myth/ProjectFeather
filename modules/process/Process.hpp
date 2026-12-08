@@ -9,6 +9,7 @@ struct Command {
     std::vector<std::string> Arguments;
     std::optional<std::string> Cwd;
     std::map<std::string, std::string> Env;
+    bool HideWindow = false;
 };
 struct Result {
     double ExitCode;

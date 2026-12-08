@@ -1,5 +1,4 @@
 import audio;
-import delegate;
 import time;
 import stdio;
 
@@ -13,10 +12,10 @@ def Exercise(path: string) {
     var receiver = object();
     receiver.Sound = sound;
     receiver.Events = "";
-    sound.onPlay = delegate.Create(Record, receiver, "P");
-    sound.OnPaused = delegate.Create(Record, receiver, "A");
-    sound.OnStoped = delegate.Create(Record, receiver, "S");
-    sound.OnFinished = delegate.Create(Record, receiver, "F");
+    sound.onPlay = @[receiver](s) { return Record(receiver, "P", s); };
+    sound.OnPaused = @[receiver](s) { return Record(receiver, "A", s); };
+    sound.OnStoped = @[receiver](s) { return Record(receiver, "S", s); };
+    sound.OnFinished = @[receiver](s) { return Record(receiver, "F", s); };
     {
         var caught = false;
         try { sound.OnPlay = 42; } catch (err) { caught = true; }

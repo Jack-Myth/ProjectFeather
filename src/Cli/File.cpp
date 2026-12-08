@@ -141,8 +141,8 @@ CompiledProgram LoadSourceProgram(const std::filesystem::path& SourcePath) {
             try {
                 const auto Size = std::filesystem::file_size(SourcePath);
                 auto Cached = DeserializeProgram(ReadFile(BytecodePath), MaxFileBytes, Size);
-                if (std::none_of(Cached.Program->Classes.begin(), Cached.Program->Classes.end(),
-                    [](const auto& T){ return !T.ImportAlias.empty(); })) return Cached;
+                if (std::ranges::none_of(Cached.Program->Bindings,
+                    [](const auto& Entry){ return Entry.second.Kind == BindingKind::Import; })) return Cached;
             } catch (const std::exception&) {
                 // A cache is only an optimization. Compile the authoritative source below.
             }

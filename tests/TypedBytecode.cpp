@@ -67,8 +67,7 @@ void InvalidPrograms() {
     {
         auto M = *Source.Program;
         auto& Box = M.Classes.front();
-        for (auto Id : {Box.Methods.at("Hit"), Box.MethodReferences.at("Hit")})
-            M.Constants[Id].EditFunction().ParameterTypes[1] = "bool";
+        M.Constants[Box.Methods.at("Hit")].EditFunction().ParameterTypes[1] = "bool";
         Reject([&] { M.Validate(); });
     }
     auto Bytes = SerializeProgram(Source);
@@ -133,9 +132,58 @@ void Imports() {
     Object.Get().AsScriptObject()->SetRaw(Value::String("update"),Proxy.GetGlobal("replacement"));
     Check(Proxy.Run(Loaded.Functions.at("proxy")).AsNumber()==41,"dynamic import proxy call");
 }
+void DiamondImports() {
+    auto D = Compile(R"(
+        export class Item { def Hit():number {return 7;} def Other():Unused {return null;} }
+        export class Unused {}
+        export def unused():number {return 0;}
+    )");
+    DeclarationResolver Leaf = [&](auto) { return D; };
+    auto B = Compile(R"(import d from "./d"; export def make():d.Item {return d.Item();})", Leaf);
+    auto C = Compile(R"(import d from "./d"; export def read(x:d.Item):number {return x.Hit();})", Leaf);
+    auto Root = Compile(R"(
+        import b from "./b"; import c from "./c";
+        import one from "./d"; import two from "./d";
+        def use(f:(two.Item)->number, x:one.Item):number { return f(x); }
+        def check():number {
+            var x:one.Item = b.make();
+            var callback = two.Item.Hit;
+            if (!(x is two.Item)) {return 0;}
+            return callback.Invoke(x as two.Item) + c.read(x);
+        }
+    )", [&](auto Path) {return Path == "./b" ? B : Path == "./c" ? C : D;});
+    Check(Root.Program->Classes.size() == 1 && Root.Program->Classes[0].DefinitionName == "Item",
+          "diamond retained duplicate or unused classes");
+    Check(Root.Program->ImportedFunctions.size() == 2 && Root.Program->Classes[0].MethodReferences.size() == 1,
+          "imported function or method reference was not demand driven");
+    Check(!Root.Program->Classes[0].Methods.contains("Other"), "unused imported method retained");
+    for (const auto& [Name, Id] : Root.Program->Classes[0].Methods)
+        Check(Root.Program->Constants.at(Id).Type == Constant::Kind::ImportedMethod &&
+              Root.Program->Constants.at(Id).Function->Code.empty(), "executable import forwarder");
+    auto Loaded = DeserializeProgram(SerializeProgram(Root));
+    auto Symbols = SerializeSymbols(Loaded);
+    Check(Symbols.size() == 36, "empty symbol table grew with the function count");
+    AttachSymbols(Loaded, Symbols);
+    Vm M(Loaded.Program);
+    D.LoadInto(M, "./d"); B.LoadInto(M, "./b"); C.LoadInto(M, "./c");
+    RegisterModuleImport(M, [&](auto, auto Path) {return M.GetModuleNamespace(std::string(Path));});
+    Check(!D.InitializeModule(M, "./d").IsError() && !B.InitializeModule(M, "./b").IsError() &&
+          !C.InitializeModule(M, "./c").IsError() && !Loaded.Initialize(M).IsError(), "diamond linking");
+    Check(M.Run(Loaded.Functions.at("check")).AsNumber() == 14, "diamond method reference or virtual dispatch");
+    auto Class = M.GetModuleNamespace("./d").AsNativeObject()->GetMember(Value::String("Item"));
+    auto Invoke = Class.AsNativeObject()->GetMember(Value::String("Hit")).AsNativeObject()->GetMember(Value::String("Invoke"));
+    auto X = M.AddToRoot(M.Call(Class, {}));
+    Check(M.Run(Loaded.Functions.at("use"), {Invoke, X.Get()}).AsNumber() == 7,
+          "dynamically acquired method reference lost its callback signature");
+    auto Native = CompileNativeDeclarations("// Feather native 00112233445566778899aabbccddeeff\nexport class Box { def Get():number {} }");
+    Check(Native.Program->Classes.front().Signature->Methods.contains("Get") &&
+          std::ranges::count(Native.Program->Constants, Constant::Kind::Function, &Constant::Type) == 1,
+          "native method emitted executable code");
+}
 void Execution() {
     auto P = Compile(R"(
         interface I { def Hit(n:number):number; }
+        def reference(x:I):number { return I.Hit.Invoke(x, 2); }
         class Base : I {
             var z:number;
             def Z():number {return 1;}
@@ -304,7 +352,7 @@ void CastConversions() {
 }
 }
 int RunTypedBytecodeTests(int, char**) {
-    try { InvalidPrograms(); Execution(); Imports(); CastConversions(); }
+    try { InvalidPrograms(); Execution(); Imports(); DiamondImports(); CastConversions(); }
     catch (const std::exception& E) { std::cerr << E.what() << '\n'; return 1; }
     return 0;
 }

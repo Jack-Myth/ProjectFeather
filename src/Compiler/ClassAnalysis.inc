@@ -3,7 +3,6 @@ class ClassAnalysis {
     struct Method {
         FunctionAst* Ast;
         std::uint32_t Body;
-        std::uint32_t Reference;
         std::string Owner;
     };
     struct Type {
@@ -23,11 +22,72 @@ class ClassAnalysis {
     ProgramAst& Ast;
     Module& Program;
     std::map<std::string, Type> Types;
+    using DefinitionKey = std::tuple<bool, std::array<std::uint8_t,16>, std::string, std::string, std::uint64_t>;
+    std::map<DefinitionKey, std::string> Definitions;
+    decltype(Module::ClassAliases) Aliases;
+    std::set<std::pair<std::string, std::string>> UsedMethods;
+    std::set<std::string> Complete;
+    std::set<std::string> UsedEnums;
+    std::vector<Type*> ApiTypes;
+    std::string Canonical(const std::string& Name) const {
+        auto It = Aliases.find(Name);
+        return It == Aliases.end() ? Name : It->second.first;
+    }
+    void Normalize(std::string& Text) const {
+        Text = MapTypeNames(Text, [&](const std::string& Name) {
+            if (Name.ends_with('?')) return Canonical(Name.substr(0, Name.size()-1)) + "?";
+            return Canonical(Name);
+        });
+    }
+    void NormalizeFunction(FunctionAst& F) {
+        for (auto& P : F.ParameterTypes) Normalize(P);
+        Normalize(F.ReturnType); Normalize(F.RestType);
+        if (F.Body) NormalizeNode(*F.Body);
+    }
+    void NormalizeNode(Node& N) {
+        if (Aliases.empty()) return;
+        DepthGuard Guard(Depth, N.At);
+        Normalize(N.Type); Normalize(N.TypeArguments);
+        if (N.Function) NormalizeFunction(*N.Function);
+        for (auto& Child : N.Children) NormalizeNode(*Child);
+    }
+    void Allocate(Type& T) {
+        if (T.Index != UINT32_MAX) return;
+        if (Program.Classes.size() > UINT16_MAX) Fail(T.Ast->At, "too many class records");
+        T.Index = static_cast<unsigned>(Program.Classes.size());
+        auto& C = Program.Classes.emplace_back();
+        C.Name = T.Ast->At.Text; C.Interface = T.Ast->Interface;
+        C.Signature.emplace().Parameters = T.Ast->TypeParameters;
+    }
+    void Retain(const std::string& Text, bool Api = false) {
+        std::string_view Rest(Text);
+        while (!Rest.empty()) {
+            auto Part = TakeTypeToken(Rest);
+            if (Part.ends_with('?')) Part.remove_suffix(1);
+            std::string Name(Part);
+            if (Enums.contains(Name)) UsedEnums.insert(Name);
+            auto It = Types.find(Name);
+            if (It != Types.end()) {
+                Allocate(It->second);
+                if (Api && Complete.insert(It->first).second) ApiTypes.push_back(&It->second);
+            }
+        }
+    }
+    void RetainSignature(const FunctionAst& F, bool Api = false) {
+        for (const auto& P : F.ParameterTypes) Retain(P, Api);
+        Retain(F.RestType, Api); Retain(F.ReturnType, Api);
+    }
     std::set<std::string> OpenClasses;
     std::set<std::pair<std::string, std::string>> Overridden;
     std::unordered_map<std::string, FunctionAst*> Functions;
     std::map<std::string, FunctionAst> ImportedFunctions;
-    std::map<std::string, std::uint16_t> ImportRefs;
+    struct FunctionImport {
+        std::string Alias, Name;
+        std::uint16_t Target;
+        std::uint64_t Fingerprint;
+        std::optional<std::uint16_t> Slot;
+    };
+    std::map<std::string, FunctionImport> ImportRefs;
     std::map<std::string, const EnumLayout*> Enums;
     Scope Globals, ImportedValues;
     std::unordered_set<std::string> PublicTypes, TypeAliases;
@@ -78,9 +138,27 @@ class ClassAnalysis {
         }
         Fail(At, Access.Level == Visibility::Private ? "private member access" : "protected member access");
     }
-    void CheckMember(const Token& At, const Type& T, const std::string& Name) const {
+    void UseMethod(Type& T, const std::string& Name) {
+        auto It = T.Methods.find(Name);
+        if (It == T.Methods.end()) return;
+        auto& Owner = Types.at(It->second.Owner);
+        if (Owner.Ast->Alias.empty()) return;
+        RetainSignature(*It->second.Ast);
+        UsedMethods.emplace(Owner.Ast->At.Text, Name);
+        auto& M = Owner.Methods.at(Name);
+        if (!Owner.Ast->NativeModule && !Owner.Ast->Interface && M.Body == UINT32_MAX) {
+            M.Body = Prototype();
+            Program.Constants[M.Body].Type = Constant::Kind::ImportedMethod;
+            auto& Layout = Program.Classes[Owner.Index];
+            if (Name == "#ctor") Layout.Constructor = M.Body;
+            else (M.Ast->Static ? Layout.StaticMethods : Layout.Methods)[Name] = M.Body;
+        }
+        It->second.Body = M.Body;
+    }
+    void CheckMember(const Token& At, Type& T, const std::string& Name) {
         const auto& Access = Program.Classes[T.Index].Access;
         if (auto It = Access.find(Name); It != Access.end()) CheckAccess(At, It->second);
+        UseMethod(T, Name);
     }
     void CheckNested(const Token& At, std::string Name) const {
         for (auto Dot = Name.rfind('.'); Dot != Name.npos; Dot = Name.rfind('.')) {
@@ -163,8 +241,8 @@ class ClassAnalysis {
     }
     std::string Read(Node& N, const std::string& Type, bool Checked) {
         if (Checked && !Type.empty() && Type != "dynamic" && Type != "void") {
-            auto Runtime = EraseType(Type, Parameters);
-            if (Runtime != "dynamic") N.ReadContract = Runtime;
+            auto Runtime = Type.starts_with("(") ? Type : EraseType(Type, Parameters);
+            if (Runtime != "dynamic") N.ReadContract = Contract(Runtime);
         }
         return Type;
     }
@@ -204,7 +282,7 @@ class ClassAnalysis {
         const auto& Right = *R->second.Ast;
         if (Left.NativeModule || Right.NativeModule) return Left.NativeModule == Right.NativeModule && Left.DefinitionName == Right.DefinitionName;
         return !Left.DefinitionPath.empty() && Left.DefinitionPath == Right.DefinitionPath &&
-            Left.DefinitionName == Right.DefinitionName;
+            Left.DefinitionName == Right.DefinitionName && Left.DefinitionFingerprint == Right.DefinitionFingerprint;
     }
     bool SameSignature(const FunctionAst& A, const FunctionAst& B) const {
         if (A.ParameterTypes.size() != B.ParameterTypes.size() || !SameType(A.ReturnType, B.ReturnType) ||
@@ -253,6 +331,7 @@ class ClassAnalysis {
     }
     void Build(Type& T) {
         if (T.State == Type::Ready) return;
+        Allocate(T);
         auto& Decl = *T.Ast;
         auto* Enclosing = std::exchange(CurrentClass, &Decl);
         DepthGuard Guard(Depth, Decl.At);
@@ -270,18 +349,19 @@ class ClassAnalysis {
             if (P.find('<') != P.npos) T.Erased = true;
         }
         Layout.DefinitionPath = Decl.DefinitionPath; Layout.DefinitionName = Decl.DefinitionName;
+        Layout.DefinitionFingerprint = Decl.DefinitionFingerprint;
         Layout.ImportAlias = Decl.Alias; Layout.ImportName = Decl.ImportedName; Layout.ImportFingerprint = Decl.Fingerprint;
         if (!Decl.Parent.empty()) {
             auto It = Types.find(BaseName(Decl.Parent));
             if (It == Types.end() || It->second.Ast->Interface || It->second.Ast->NativeModule != Decl.NativeModule) Fail(Decl.At, "expected parent class");
             Build(It->second);
+            for (const auto& [Name, M] : It->second.Methods) UseMethod(It->second, Name);
             const auto& Base = Program.Classes[It->second.Index];
             Layout.Access = Base.Access;
             Layout.Access.erase("#ctor");
             Layout.Fields = Base.Fields;
             Layout.InheritedFields = static_cast<unsigned>(Base.Fields.size());
             Layout.Methods = Base.Methods;
-            Layout.MethodReferences = Base.MethodReferences;
             Layout.StaticMethods = Base.StaticMethods;
             Layout.Supertypes = Base.Supertypes;
             Layout.Supertypes.push_back(BaseName(Decl.Parent));
@@ -349,22 +429,6 @@ class ClassAnalysis {
                 Layout.Fields.push_back({F->Name, EraseType(Name, Decl.TypeParameters), std::move(Default), {}, F->Children.empty()});
         }
         for (auto& M : Decl.Methods) {
-            if (auto Foreign = Decl.ImportedBodies.find(M.Name); Foreign != Decl.ImportedBodies.end()) {
-                auto Call = Make(NodeKind::Call, M.At);
-                auto Fn = Make(NodeKind::ForeignFunction, M.At);
-                Fn->OwnerIndex = T.Index;
-                Fn->Index = Foreign->second;
-                Call->Children.push_back(std::move(Fn));
-                auto Add = [&](const std::string& Name) {
-                    auto N = Make(NodeKind::Name, M.At); N->Name = Name; N->ByRef = N->CheckedRef = M.ReferenceParameters.contains(Name); Call->Children.push_back(std::move(N));
-                };
-                if (!M.Static) Add("this");
-                for (const auto& Name : M.Parameters) Add(Name);
-                auto Return = Make(NodeKind::Return, M.At);
-                Return->Children.push_back(std::move(Call));
-                M.Body = Make(NodeKind::Block, M.At); M.Body->Children.push_back(std::move(Return));
-            }
-            if (Decl.NativeModule && !M.Body) M.Body = Make(NodeKind::Block, M.At);
             if (M.Name == "this") Fail(M.At, "reserved member name");
             if (T.Fields.contains(M.Name)) Fail(M.At, "method conflicts with field");
             auto Base = T.Methods.find(M.Name);
@@ -388,17 +452,16 @@ class ClassAnalysis {
                 Fail(M.At, "override signature mismatch");
             if (std::find(M.Parameters.begin(), M.Parameters.end(), "this") != M.Parameters.end())
                 Fail(M.At, "this is reserved for the receiver");
-            Method Info{&M, Decl.Interface ? 0 : Prototype(), 0, Decl.At.Text};
+            Method Info{&M, Decl.Interface || Decl.NativeModule || !Decl.Alias.empty() ? UINT32_MAX : Prototype(), Decl.At.Text};
             if (Decl.Alias.empty()) Layout.DeclaredMethods.push_back({M.Name, M.Override});
-            if (!M.Static && M.Name != "#ctor") {
-                bool Private = Layout.Access.contains(M.Name) && Layout.Access.at(M.Name).Level == Visibility::Private;
-                Info.Reference = Private ? Info.Body : MakeWrapper(Decl, M);
+            if (Decl.NativeModule || !Decl.Alias.empty()) {
+                T.Methods.insert_or_assign(M.Name, Info);
+                continue;
             }
             T.Methods.insert_or_assign(M.Name, Info);
             if (M.Name == "#ctor") Layout.Constructor = Info.Body;
             else if (M.Static) Layout.StaticMethods[M.Name] = Info.Body;
             else {
-                Layout.MethodReferences[M.Name] = Info.Reference;
                 if (!Decl.Interface) Layout.Methods[M.Name] = Info.Body;
             }
         }
@@ -552,7 +615,8 @@ class ClassAnalysis {
         // A zero-argument callable may be an erased bound Array<T>.Pop.
         return Read(Call, Type.Result, Type.Parameters.empty());
     }
-    void ValidateType(const Token& At, const std::string& Name, bool AllowVoid = false) const {
+    void ValidateType(const Token& At, const std::string& Name, bool AllowVoid = false) {
+        Retain(Name);
         if (!Name.starts_with("(") && (!CurrentClass || CurrentClass->Alias.empty())) CheckNested(At, BaseName(Name));
         if (std::ranges::find(Parameters, Name) != Parameters.end()) return;
         if (!Name.starts_with("(") && Name.find('<') != Name.npos) {
@@ -672,6 +736,7 @@ class ClassAnalysis {
         return Actual;
     }
     TypeId Contract(const std::string& Name) {
+        Retain(Name);
         return Program.AddType(Name, CurrentClass ? CurrentClass->At.Text : "");
     }
     std::string ApplyArguments(const Node& N, std::string Target) {
@@ -681,6 +746,7 @@ class ClassAnalysis {
         return Target + N.TypeArguments;
     }
     std::string ClassExpression(Node& N, const std::string& Applied, bool Call) {
+        Retain(Applied.substr(1));
         CheckNested(N.At, BaseName(Applied.substr(1)));
         if (!Call) return Applied;
         auto Instance = Applied.substr(1);
@@ -977,31 +1043,43 @@ class ClassAnalysis {
                     }
                     if (!Member->TypeArguments.empty() && !PublicTypes.contains(Qualified))
                         Fail(Key.At, "type arguments require a class name");
-                    if (Call && ImportRefs.contains(Qualified)) N.ImportRef = ImportRefs.at(Qualified);
+                    if (auto It = ImportRefs.find(Qualified); Call && It != ImportRefs.end()) {
+                        auto& Ref = It->second;
+                        if (!Ref.Slot) {
+                            auto K = Program.AddString(Ref.Name);
+                            if (K > UINT16_MAX || Program.ImportedFunctions.size() > UINT16_MAX)
+                                Fail(Key.At, "too many import references");
+                            Ref.Slot = static_cast<std::uint16_t>(Program.ImportedFunctions.size());
+                            Program.ImportedFunctions.push_back({Ref.Alias, static_cast<std::uint16_t>(K), Ref.Target, Ref.Fingerprint});
+                        }
+                        N.ImportRef = Ref.Slot;
+                    }
                     if (auto Fn = ImportedFunctions.find(Qualified); Fn != ImportedFunctions.end() && (Typed(Fn->second) || Reflection)) {
+                        RetainSignature(Fn->second);
                         if (Writing) Fail(Key.At, "cannot assign to a method");
                         if (!Call) return Signature(Fn->second);
                         CheckArgs(N, Fn->second);
                         return Fn->second.ReturnType;
                     }
                     if (auto V = ImportedValues.find(Qualified); V != ImportedValues.end()) {
+                        Retain(V->second);
                         if (Writing || GetterType) Fail(Key.At, "cannot assign to a read-only member");
                         if (Call) Fail(Key.At, "native constant is not callable");
                         return V->second;
                     }
                     if (Reflection) Fail(Key.At, "unknown reflection member");
                     if (GcClass) Fail(Key.At, "unknown vm.GC member");
-                    if (Types.contains(Qualified) || Enums.contains(Qualified)) {
+                    if (Types.contains(Canonical(Qualified)) || Enums.contains(Qualified)) {
                         if (!PublicTypes.contains(Qualified) || Key.Literal.AsString().find('.') != std::string::npos)
                             Fail(Key.At, "type is not exported: " + Qualified);
-                        return ClassExpression(N, ApplyArguments(*Member, "#" + Qualified), Call);
+                        return ClassExpression(N, ApplyArguments(*Member, "#" + Canonical(Qualified)), Call);
                     }
                 }
             }
             if (Owner.starts_with("#")) {
                 auto& Key = *Member->Children[1];
                 if (Key.Kind == NodeKind::Literal && Key.Literal.GetType() == ValueType::String) {
-                    auto Name = Owner.substr(1) + "." + Key.Literal.AsString();
+                    auto Name = Canonical(Owner.substr(1) + "." + Key.Literal.AsString());
                     if (Key.Literal.AsString().find('.') == Name.npos && (Types.contains(Name) || Enums.contains(Name))) {
                         if (Writing) Fail(Key.At, "cannot assign to a nested type");
                         return ClassExpression(N, ApplyArguments(*Member, "#" + Name), Call);
@@ -1026,7 +1104,7 @@ class ClassAnalysis {
                 ArrayMethod->Name == "Remove" || ArrayMethod->Name == "RemoveAt");
             if (ArrayMethod && !Writing && !LegacyCall &&
                 (Owner == "Array" || Owner == "dynamic" || Owner.starts_with("Array<"))) {
-                if (Owner == "dynamic") Member->Children[0]->ReadContract = "Array";
+                if (Owner == "dynamic") Member->Children[0]->ReadContract = Contract("Array");
                 auto Args = Arguments(Owner);
                 auto Params = TypeParametersOf(Program, "Array");
                 auto Resolve = [&](std::string_view Type) {
@@ -1160,11 +1238,11 @@ class ClassAnalysis {
             }
             if (It != Types.end()) {
                 bool Known = Key.Kind == NodeKind::Literal && Key.Literal.GetType() == ValueType::String;
-                const bool NativeIndex = It->second.Ast->NativeModule && Member->At.Kind == TokenKind::LeftBracket &&
-                    It->second.Methods.contains(Writing ? "meta:index_set" : "meta:index");
+                auto& T = View(Instance);
+                const bool NativeIndex = T.Ast->NativeModule && Member->At.Kind == TokenKind::LeftBracket &&
+                    T.Methods.contains(Writing ? "meta:index_set" : "meta:index");
                 auto Name = Known && !NativeIndex ? Key.Literal.AsString() : std::string{};
                 if (Name.starts_with("meta:")) Fail(Key.At, "metamethods require operator syntax");
-                auto& T = View(Instance);
                 if (Name == "#ctor") Fail(Key.At, "constructor requires class name");
                 CheckMember(Key.At, T, Name);
                 bool Checked = T.Erased;
@@ -1204,13 +1282,6 @@ class ClassAnalysis {
                     return Call ? CallResult(N, Result) : Read(N, Result, Checked);
                 }
                 auto& M = Method->second;
-                if (Call && Checked && M.Ast->ReturnType.starts_with("(")) {
-                    const auto& Base = Types.at(M.Owner);
-                    const auto& Decl = *Base.Methods.at(Name).Ast;
-                    auto Erased = EraseType(Decl.ReturnType, Base.Ast->TypeParameters);
-                    if (Erased.starts_with("(") && Erased != EraseType(M.Ast->ReturnType, Parameters))
-                        N.ErasedCallable = std::move(Erased);
-                }
                 if (Writing) Fail(Key.At, "cannot assign to a method");
                 if (M.Ast->Static && !Qualified) Fail(Key.At, "static method requires class name");
                 if (!M.Ast->Static && Qualified && Call) Fail(Key.At, "member method requires Invoke");
@@ -1229,7 +1300,17 @@ class ClassAnalysis {
                     if (!T.Ast->NativeModule) N.FixedOwner = static_cast<std::uint16_t>(T.Index);
                 } else if (!T.Ast->NativeModule) {
                     Member->Kind = M.Ast->Static ? NodeKind::FunctionRef : NodeKind::MethodRef;
-                    Member->Index = M.Ast->Static ? M.Body : M.Reference;
+                    Member->Index = M.Body;
+                    if (!M.Ast->Static) {
+                        auto& Declaring = Types.at(M.Owner);
+                        auto& Layout = Program.Classes[Declaring.Index];
+                        bool Private = Layout.Access.contains(Name) && Layout.Access.at(Name).Level == Visibility::Private;
+                        if (!Private) {
+                            auto [It, New] = Layout.MethodReferences.try_emplace(Name);
+                            if (New) It->second = MakeWrapper(*Declaring.Ast, *Declaring.Methods.at(Name).Ast);
+                            Member->Index = It->second;
+                        }
+                    }
                 }
                 return Call ? Read(N, M.Ast->ReturnType, Checked) : (M.Ast->Static ? Signature(*M.Ast) : "&" + Instance + "." + Name);
             }
@@ -1277,6 +1358,9 @@ class ClassAnalysis {
                 Self.back() = '>';
                 N.FactoryType = Contract(Self);
             }
+            auto ScopeName = CurrentClass ? CurrentClass->At.Text : "";
+            N.Function->DeclaredType = DeclarationType(Program, *N.Function, ScopeName);
+            if (!N.Function->RestType.empty()) N.Function->DeclaredRest = Program.AddType(N.Function->RestType, ScopeName);
             EraseSignature(*N.Function, Parameters);
             ReturnType = Ret;
             Scopes = std::move(Saved);
@@ -1472,6 +1556,7 @@ public:
                 Run.Defaults.resize(1);
                 Run.ReturnType = "dynamic";
                 ImportedFunctions["builtin:vm.GC.Collect"].ReturnType = "void";
+                continue;
             }
             if (Import.Name == "type") {
                 for (std::string Name : {"Of", "From", "Is"}) {
@@ -1494,19 +1579,33 @@ public:
             auto Exported = [&](const std::string& Name) {
                 return std::ranges::find(Dependency->Exports, Name.substr(0, Name.find('.'))) != Dependency->Exports.end();
             };
+            std::unordered_map<std::string, std::string> QualifiedNames;
+            for (const auto& E : Module.Enums) QualifiedNames.emplace(E.Name, S->Name + "." + E.Name);
+            for (const auto& T : Module.Classes) {
+                if (T.PartialImport) continue;
+                auto Path = FileModulePath::FromUtf8(Import.Name);
+                if (!T.DefinitionPath.empty()) Path = Path.parent_path() / FileModulePath::FromUtf8(T.DefinitionPath);
+                if (FileModulePath::IsScriptFile(Path)) Path.replace_extension();
+                auto Name = S->Name + "." + T.Name;
+                DefinitionKey Key{T.NativeModule.has_value(), T.NativeModule.value_or(NativeModuleGuid{}).Bytes,
+                    T.NativeModule ? "" : FileModulePath::ToUtf8(Path.lexically_normal()),
+                    T.DefinitionName.empty() ? T.Name : T.DefinitionName,
+                    T.NativeModule ? 0 : T.ImportAlias.empty() ? Fingerprint : T.DefinitionFingerprint};
+                auto [It, New] = Definitions.emplace(std::move(Key), Name);
+                if (!New) Aliases.emplace(Name, std::pair{It->second, Fingerprint});
+                QualifiedNames.emplace(T.Name, It->second);
+                if (Exported(T.Name)) PublicTypes.insert(Name);
+            }
+            for (const auto& [Name, Route] : Module.ClassAliases) {
+                if (!Exported(Name)) continue;
+                auto Path = S->Name + "." + Name;
+                Aliases.emplace(Path, std::pair{Canonical(S->Name + "." + Route.first), Fingerprint});
+                PublicTypes.insert(Path);
+            }
             auto Qualify = [&](const std::string& Name) {
                 return MapTypeNames(Name, [&](const std::string& Part) {
-                    for (const auto& E : Module.Enums) {
-                        if (E.Name == Part) {
-                            return S->Name + "." + Part;
-                        }
-                    }
-                    for (const auto& T : Module.Classes) {
-                        if (T.Name == Part) {
-                            return S->Name + "." + Part;
-                        }
-                    }
-                    return Part;
+                    auto It = QualifiedNames.find(Part);
+                    return It == QualifiedNames.end() ? Part : It->second;
                 });
             };
             for (const auto& [Name, Type] : Dependency->NativeValueTypes)
@@ -1518,12 +1617,7 @@ public:
                 auto& F = ImportedFunctions[S->Name + "." + Name];
                 if (!Dependency->NativeDeclaration && Module.Bindings.contains(Name) &&
                     Module.Bindings.at(Name).Kind == BindingKind::Def) {
-                    auto& Refs = Program.ImportedFunctions;
-                    if (Refs.size() >= 65536) Fail(S->At, "too many imported functions");
-                    ImportRefs.emplace(S->Name + "." + Name, static_cast<std::uint16_t>(Refs.size()));
-                    auto K = Program.AddString(Name);
-                    if (K > UINT16_MAX) Fail(S->At, "too many constants");
-                    Refs.push_back({S->Name, static_cast<std::uint16_t>(K), Module.Bindings.at(Name).Target, Fingerprint});
+                    ImportRefs.emplace(S->Name + "." + Name, FunctionImport{S->Name, Name, Module.Bindings.at(Name).Target, Fingerprint});
                 }
                 F.NativeParameters = Dependency->NativeDeclaration;
                 F.RestType = Qualify(Proto.RestType); F.ReturnType = Qualify(Proto.ReturnType); F.Defaults = Proto.Defaults;
@@ -1577,7 +1671,8 @@ public:
                 Ast.Enums.emplace_back(S->At, std::move(E));
             }
             for (const auto& T : Module.Classes) {
-                if (Ast.Classes.size() >= 65536) Fail(S->At, "too many imported types");
+                if (T.PartialImport) continue;
+                if (Aliases.contains(S->Name + "." + T.Name)) continue;
                 auto& C = Ast.Classes.emplace_back();
                 C.At = S->At; C.At.Text = S->Name + "." + T.Name; C.Interface = T.Interface;
                 const auto* Schema = T.Signature ? &*T.Signature : nullptr;
@@ -1589,6 +1684,7 @@ public:
                 C.ImportedMethodOrder = T.DeclaredMethods;
                 C.NativeModule = T.NativeModule;
                 C.Alias = S->Name; C.ImportedName = T.Name; C.Fingerprint = Fingerprint;
+                C.DefinitionFingerprint = T.ImportAlias.empty() ? Fingerprint : T.DefinitionFingerprint;
                 auto Origin = FileModulePath::FromUtf8(Import.Name);
                 if (!T.NativeModule && !T.DefinitionPath.empty()) Origin = Origin.parent_path() / FileModulePath::FromUtf8(T.DefinitionPath);
                 if (FileModulePath::IsScriptFile(Origin)) Origin.replace_extension();
@@ -1608,7 +1704,22 @@ public:
                     C.ImportedFields.push_back({F.Name, Qualify(F.Type), F.Default, {}, F.ImplicitDefault});
                     C.Fields.push_back(std::move(Field));
                 }
-                auto References = T.MethodReferences;
+                if ((T.NativeModule || T.Interface) && Schema) {
+                    for (const auto& [Name, Sig] : Schema->Methods) {
+                        auto& M = C.Methods.emplace_back();
+                        M.At = C.At; M.Name = Name; M.Static = Sig.Static; M.NativeParameters = T.NativeModule.has_value();
+                        M.ReturnType = Qualify(Sig.Result); M.RestType = Qualify(Sig.Rest);
+                        M.Defaults = Sig.Defaults;
+                        for (const auto& P : Sig.Parameters) {
+                            auto Arg = "arg" + std::to_string(M.Parameters.size());
+                            if (P.starts_with("byref ")) M.ReferenceParameters.insert(Arg);
+                            M.ParameterTypes.push_back(Qualify(P.starts_with("byref ") ? P.substr(6) : P));
+                            M.Parameters.push_back(std::move(Arg));
+                        }
+                    }
+                    continue;
+                }
+                auto References = T.Methods;
                 if (T.Constructor) References.emplace("#ctor", *T.Constructor);
                 for (const auto* Table : {&T.StaticMethods, &std::as_const(References)}) {
                     bool Static = Table == &T.StaticMethods;
@@ -1632,7 +1743,6 @@ public:
                             for (size_t I = 0; I < M.ParameterTypes.size(); ++I)
                                 M.ParameterTypes[I] = Qualify(Sig.Parameters.at(I));
                         }
-                        if (!C.Interface && !C.NativeModule) C.ImportedBodies[Name] = Static || Name == "#ctor" ? Index : T.Methods.at(Name);
                     }
                 }
             }
@@ -1654,22 +1764,32 @@ public:
         F.RestType = EraseType(F.RestType, Params);
     }
     void Run(ConstantIndices& Indices, const GlobalDeclarations& HostGlobals) {
+        Program.Classes.reserve(Ast.Classes.size());
+        for (auto& F : Ast.Functions) NormalizeFunction(F);
+        for (auto& S : Ast.Statements) NormalizeNode(*S);
+        for (auto& [At, Name] : Ast.Aliases) Normalize(Name);
         for (const auto& [At, E] : Ast.Enums) {
             if (E.Name == "number" || E.Name == "bool" || E.Name == "string" || E.Name == "Function" ||
                 E.Name == "Array" || E.Name == "Error" || E.Name == "void" || E.Name == "ByteBuffer" || E.Name == "this")
                 Fail(At, "reserved type name");
             Enums.emplace(E.Name, &E);
-            Program.Enums.push_back(E);
+            if (E.ImportAlias.empty()) Program.Enums.push_back(E);
         }
         for (const auto& S : Ast.Statements)
             if (S->Kind == NodeKind::Var && !S->Children.empty() && S->Children.front()->Kind == NodeKind::Import)
                 Globals.emplace(S->Name, "module:" + S->Name);
 
         for (auto& C : Ast.Classes) {
-            auto Index = static_cast<std::uint32_t>(Program.Classes.size());
-            Types.emplace(C.At.Text, Type{&C, Index});
-            Program.Classes.push_back({C.At.Text, C.Interface});
-            Program.Classes.back().Signature.emplace().Parameters = C.TypeParameters;
+            auto& T = Types.emplace(C.At.Text, Type{&C, UINT32_MAX}).first->second;
+            T.Supertypes = C.ImportedSupers;
+            if (C.Alias.empty()) {
+                Allocate(T);
+                Normalize(C.Parent);
+                for (auto& Base : C.ColonBases) Normalize(Base);
+                for (auto& Base : C.Interfaces) Normalize(Base);
+                for (auto& F : C.Fields) NormalizeNode(*F);
+                for (auto& M : C.Methods) NormalizeFunction(M);
+            }
         }
         for (auto& C : Ast.Classes) {
             for (auto& Base : C.ColonBases) {
@@ -1680,11 +1800,13 @@ public:
             }
         }
         for (const auto& Name : Ast.QualifiedTypeReferences) {
+            Retain(Canonical(Name.Text));
             if (Globals.contains(Name.Text.substr(0, Name.Text.find('.')))) {
                 if (!PublicTypes.contains(Name.Text)) Fail(Name, "type is not exported: " + Name.Text);
             } else if (!Types.contains(Name.Text) && !Enums.contains(Name.Text)) Fail(Name, "unknown type " + Name.Text);
         }
         for (auto& C : Ast.Classes) {
+            if (!C.Alias.empty()) continue;
             if (C.At.Text == "Function" || C.At.Text == "Array" || C.At.Text == "Error" || C.At.Text == "ByteBuffer" || C.At.Text == "this" || C.At.Text == "pointer" || C.At.Text == "dynamic" || C.At.Text == "number" ||
                 C.At.Text == "string" || C.At.Text == "bool" || C.At.Text == "void") Fail(C.At, "reserved type name");
             CurrentClass = &C;
@@ -1708,7 +1830,9 @@ public:
             ValidateType(Name, Type, true);
             TypeAliases.insert(Name.Text);
         }
-        for (const auto& [Name, Type] : HostGlobals) {
+        for (const auto& [Name, Spelling] : HostGlobals) {
+            auto Type = Spelling;
+            Normalize(Type);
             Token At{TokenKind::Name, Name, 0, 1, 1};
             if (Name.empty() || Type.empty()) Fail(At, "empty host global declaration");
             auto Tokens = Lexer(Name).Scan();
@@ -1724,7 +1848,7 @@ public:
             Program.DeclareBinding(Name, BindingKind::Var, Program.AddType(Type));
             Globals.emplace(Name, Type);
         }
-        for (auto& [_, T] : Types) Build(T);
+        for (auto& [_, T] : Types) if (T.Ast->Alias.empty()) Build(T);
         AnalyzeDispatch();
         for (auto& F : Ast.Functions) Functions[F.Name] = &F;
         for (auto& S : Ast.Statements)
@@ -1742,7 +1866,7 @@ public:
         }
         for (auto& F : Ast.Functions) AnalyzeNamed(F);
         for (auto& C : Ast.Classes) {
-            if (C.Interface) continue;
+            if (C.Interface || !C.Alias.empty()) continue;
             Parameters = C.TypeParameters;
             CurrentClass = &C;
             auto Self = C.At.Text;
@@ -1752,7 +1876,7 @@ public:
                 Self.back() = '>';
             }
             for (auto& M : C.Methods) {
-                if (C.ImportedBodies.contains(M.Name) || C.NativeModule) continue;
+                if (C.NativeModule) continue;
                 Scopes.emplace_back();
                 if (!M.Static) Scopes.back()["this"] = Self;
                 if (M.Name == "#ctor" && !C.Parent.empty()) {
@@ -1780,9 +1904,56 @@ public:
             }
         }
         Parameters.clear();
+        // Consumers compiling against this image need complete schemas for types in its API.
+        for (const auto& C : Ast.Classes) if (C.Alias.empty()) {
+            if (std::ranges::find(Ast.Exports, C.At.Text.substr(0, C.At.Text.find('.'))) != Ast.Exports.end())
+                Retain(C.At.Text, true);
+            for (const auto& Base : Types.at(C.At.Text).Supertypes) Retain(Base, true);
+        }
+        for (const auto& Name : Ast.Exports) {
+            if (auto F = Functions.find(Name); F != Functions.end()) RetainSignature(*F->second, true);
+            if (auto V = Globals.find(Name); V != Globals.end()) Retain(V->second, true);
+        }
+        for (size_t I = 0; I < ApiTypes.size(); ++I) {
+            auto& T = *ApiTypes[I];
+            Build(T);
+            for (const auto& P : T.Supertypes) Retain(P, true);
+            for (const auto& [_, F] : T.Fields) Retain(F, true);
+            for (const auto& [Name, M] : T.Methods) {
+                UseMethod(T, Name);
+                RetainSignature(*M.Ast, true);
+            }
+        }
+        // The worklist grows as retained declarations expose additional signature dependencies.
+        for (size_t I = 0; I < Program.Classes.size(); ++I) {
+            auto& T = Types.at(Program.Classes[I].Name);
+            Build(T);
+            // The VM can request any member contract of an applied native type by name.
+            if (T.Ast->NativeModule && T.Erased)
+                for (const auto& [Name, M] : T.Methods) UseMethod(T, Name);
+            Retain(T.Ast->ImportedParent);
+            for (const auto& P : T.Supertypes) Retain(P);
+            for (const auto& [_, F] : T.Fields) Retain(F);
+            for (const auto& [Name, M] : T.Methods)
+                if (T.Ast->Alias.empty() || UsedMethods.contains({T.Ast->At.Text, Name})) RetainSignature(*M.Ast);
+            for (const auto& [_, A] : T.Ast->Access) Retain(A.Owner);
+        }
+        for (const auto& [Name, Route] : Aliases)
+            if (Types.at(Route.first).Index != UINT32_MAX) Program.ClassAliases.emplace(Name, Route);
+        for (const auto& [At, E] : Ast.Enums)
+            if (!E.ImportAlias.empty() && UsedEnums.contains(E.Name)) Program.Enums.push_back(E);
         for (auto& C : Ast.Classes) {
             auto& T = Types.at(C.At.Text);
+            if (T.Index == UINT32_MAX) continue;
             auto& Layout = Program.Classes[T.Index];
+            Layout.PartialImport = !C.Alias.empty() && !Complete.contains(C.At.Text);
+            if (Layout.PartialImport) {
+                // Preserve the full virtual slot order even for methods never called here.
+                std::erase_if(Layout.DeclaredMethods, [&](const auto& D) {
+                    return C.NativeModule || D.Name == "#ctor" || T.Methods.at(D.Name).Ast->Static ||
+                        (Layout.Access.contains(D.Name) && Layout.Access.at(D.Name).Level == Visibility::Private);
+                });
+            }
             auto& Schema = *Layout.Signature;
             Schema.Parameters = C.TypeParameters;
             Schema.Supertypes = T.Supertypes;
@@ -1793,15 +1964,25 @@ public:
             for (auto& F : Layout.Fields) F.Contract = Layout.MemberContracts.at(F.Name);
             for (auto& Base : T.Supertypes) Layout.BaseContracts.push_back(Program.AddType(Base, C.At.Text));
             for (auto& [Name, M] : T.Methods) {
+                if (Layout.PartialImport && !UsedMethods.contains({C.At.Text, Name})) continue;
                 Schema.Methods[Name] = {M.Ast->ParameterTypes, M.Ast->ReturnType, M.Ast->RestType};
+                if (C.NativeModule || C.Interface) {
+                    auto& Sig = Schema.Methods.at(Name);
+                    Sig.Static = M.Ast->Static;
+                    Sig.Defaults = M.Ast->Defaults;
+                    for (size_t I = 0; I < Sig.Parameters.size(); ++I)
+                        if (M.Ast->ReferenceParameters.contains(M.Ast->Parameters[I]))
+                            Sig.Parameters[I] = "byref " + Sig.Parameters[I];
+                }
                 Layout.MemberContracts.emplace(Name, DeclarationType(Program, *M.Ast, C.At.Text));
             }
         }
         for (auto& W : Wrappers) W.Body.ReturnType = W.Method->ReturnType;
         for (auto& C : Ast.Classes) {
-            if (C.Interface) continue;
+            if (C.Interface || C.NativeModule || Types.at(C.At.Text).Index == UINT32_MAX) continue;
             for (auto& M : C.Methods) {
                 auto Id = Types.at(C.At.Text).Methods.at(M.Name).Body;
+                if (Id == UINT32_MAX) continue;
                 if (!M.Static) {
                     M.Parameters.insert(M.Parameters.begin(), "this"); M.ParameterTypes.insert(M.ParameterTypes.begin(), C.At.Text);
                     M.Defaults.insert(M.Defaults.begin(), std::nullopt);
@@ -1811,7 +1992,8 @@ public:
                 if (!M.RestType.empty()) Body.DeclaredRest = Program.AddType(M.RestType, C.At.Text);
                 EraseSignature(M, C.TypeParameters);
                 M.Name = C.At.Text + "." + M.Name;
-                Emitter::CompileFunction(Program, Indices, M, Program.Constants[Id].EditFunction());
+                if (C.Alias.empty()) Emitter::CompileFunction(Program, Indices, M, Body);
+                else Emitter::SetSignature(M, Body);
             }
         }
         for (auto& [Id, Wrapper, Method, Dispatch] : Wrappers) {

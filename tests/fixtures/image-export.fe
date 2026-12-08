@@ -1,0 +1,53 @@
+import render;
+import os;
+import stdio;
+
+def Check(ok: bool, message: string) {
+    if (!ok) { throw Error(message); }
+}
+
+def CheckPixel(image: render.Image, x: number, y: number, r: number, g: number, b: number, a: number) {
+    var p = image.GetPixel(x, y);
+    Check(p[0] == r && p[1] == g && p[2] == b && p[3] == a, "unexpected RGBA pixel");
+}
+
+def main() {
+    var image = render.Image.Create(2, 2);
+    image.SetPixel(0, 0, 240, 0, 0);
+    image.SetPixel(1, 0, 0, 240, 0);
+    image.SetPixel(0, 1, 0, 0, 240);
+    image.SetPixel(1, 1, 17, 18, 19, 0);
+    var copy = image.SampleRect(-1, -1, 3, 3, 3, 3);
+    Check(copy.Width == 3 && copy.Height == 3, "destination dimensions");
+    CheckPixel(copy, 0, 0, 0, 0, 0, 0);
+    CheckPixel(copy, 1, 1, 240, 0, 0, 255);
+    CheckPixel(copy, 2, 2, 17, 18, 19, 0);
+    CheckPixel(image.SampleRect(0, 0, 2, 2, 1, 1), 0, 0, 80, 80, 80, 191);
+    CheckPixel(image.SampleRect(-0.5, 0, 1, 1, 1, 1), 0, 0, 240, 0, 0, 128);
+    CheckPixel(image.SampleRect(99, 99, 1, 1, 2, 2), 1, 1, 0, 0, 0, 0);
+    var rejected = false;
+    try { image.SampleRect(0, 0, 1, 1, 1.5, 1); } catch (err) { rejected = true; }
+    Check(rejected, "fractional destination");
+
+    var encoded: ByteBuffer = image.EncodePng();
+    Check(encoded.Get(0) == 137 && encoded.Get(1) == 80, "PNG signature");
+    var decoded = render.Image.Decode(encoded);
+    CheckPixel(decoded, 0, 1, 0, 0, 240, 255);
+    CheckPixel(decoded, 1, 1, 17, 18, 19, 0);
+    var rg = render.Image.Create(1, 1, 2);
+    rg.SetPixel(0, 0, 32, 64);
+    CheckPixel(render.Image.Decode(rg.EncodePng()), 0, 0, 32, 64, 0, 255);
+    var path = os.Args()[0];
+    image.SavePng(path);
+    var saved = stdio.IO.ReadAllBytes(path);
+    stdio.IO.RemoveFile(path);
+    Check(saved.Length == encoded.Length, "saved PNG size");
+    var i = 0;
+    while (i < saved.Length) {
+        Check(saved.Get(i) == encoded.Get(i), "saved PNG data");
+        i = i + 1;
+    }
+    rejected = false;
+    try { image.SavePng(path + "/missing.png"); } catch (err) { rejected = true; }
+    Check(rejected, "write error");
+}

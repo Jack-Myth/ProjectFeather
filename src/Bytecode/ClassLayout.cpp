@@ -22,7 +22,7 @@ bool SameDecl(const Module& M, std::string_view A, std::string_view B) {
         if (L->NativeModule || R->NativeModule)
             return L->NativeModule == R->NativeModule && L->DefinitionName == R->DefinitionName;
         return !L->DefinitionPath.empty() && L->DefinitionPath == R->DefinitionPath &&
-               L->DefinitionName == R->DefinitionName;
+               L->DefinitionName == R->DefinitionName && L->DefinitionFingerprint == R->DefinitionFingerprint;
     }
     auto FindEnum = [&](std::string_view Name) -> const EnumLayout* {
         for (const auto& E : M.Enums)
@@ -59,9 +59,9 @@ bool SameMethod(const Module& M, const ClassLayout& C, const ClassLayout& Base, 
     auto It = C.MemberContracts.find(Name), Parent = Base.MemberContracts.find(Name);
     if (It == C.MemberContracts.end() || Parent == Base.MemberContracts.end() ||
         !SameContract(M, C, Base, It->second, Parent->second)) return false;
-    if (!C.MethodReferences.contains(Name) || !Base.MethodReferences.contains(Name)) return false;
-    const auto& L = *M.Constants.at(C.MethodReferences.at(Name)).Function;
-    const auto& R = *M.Constants.at(Base.MethodReferences.at(Name)).Function;
+    FunctionPrototype Left, Right;
+    const auto& L = MethodPrototype(M, C, Name, Left);
+    const auto& R = MethodPrototype(M, Base, Name, Right);
     if (L.Defaults.size() != R.Defaults.size() || L.RestType != R.RestType) return false;
     for (size_t I = 0; I < L.Defaults.size(); ++I) {
         if (L.Defaults[I].has_value() != R.Defaults[I].has_value() ||
@@ -84,6 +84,7 @@ BoundLayouts BindLayouts(const Module& M) {
         else {
             auto P = Names.find(C.DirectParent);
             if (P == Names.end() || C.Interface || M.Classes[P->second].Interface ||
+                (!C.PartialImport && M.Classes[P->second].PartialImport) ||
                 C.NativeModule != M.Classes[P->second].NativeModule) Invalid("invalid direct parent of " + C.Name);
             Children[P->second].push_back(I);
         }
@@ -109,7 +110,7 @@ BoundLayouts BindLayouts(const Module& M) {
         for (unsigned F = 0; F < C.InheritedFields; ++F) {
             const auto& Field = C.Fields[F];
             if (Field.Contract.has_value() != Parent->Fields[F].Contract.has_value() ||
-                Field.Name != Parent->Fields[F].Name || Field.Type != Parent->Fields[F].Type ||
+                Field.Name != Parent->Fields[F].Name || !SameDecl(M, Field.Type, Parent->Fields[F].Type) ||
                 (Field.Contract && !SameContract(M, C, *Parent, *Field.Contract, *Parent->Fields[F].Contract))) Invalid("invalid inherited field " + C.Name + "." + Field.Name);
         }
         TotalSlots += C.Fields.size() - C.InheritedFields;
@@ -131,18 +132,28 @@ BoundLayouts BindLayouts(const Module& M) {
         std::set<std::string_view> Declared;
         for (const auto& D : C.DeclaredMethods) {
             if (!Declared.insert(D.Name).second) Invalid("duplicate method declaration " + D.Name);
+            if (C.PartialImport) {
+                auto [Slot, Added] = Layout.MethodSlots.emplace(D.Name, static_cast<unsigned>(Layout.Targets.size()));
+                if (D.Override == Added) Invalid("invalid imported virtual slot " + D.Name);
+                if (Added) {
+                    if (++TotalSlots > (2u << 20)) Invalid("class layout size limit exceeded");
+                    Layout.Targets.push_back(UINT32_MAX);
+                }
+                continue;
+            }
             if ((D.Name == "#ctor" && C.Constructor) || C.StaticMethods.contains(D.Name) ||
-                (C.MethodReferences.contains(D.Name) && Access(C, D.Name) == Visibility::Private) || C.NativeModule) {
+                (C.Methods.contains(D.Name) && Access(C, D.Name) == Visibility::Private) || C.NativeModule) {
                 if (D.Override || Layout.MethodSlots.contains(D.Name)) Invalid("invalid direct method override " + D.Name);
                 continue;
             }
-            if (!C.MethodReferences.contains(D.Name) || (!C.Interface && !C.Methods.contains(D.Name)))
+            if (!C.Interface && !C.Methods.contains(D.Name))
                 Invalid("invalid virtual declaration " + C.Name + "." + D.Name);
             auto [Slot, Added] = Layout.MethodSlots.emplace(D.Name, static_cast<unsigned>(Layout.Targets.size()));
             if (D.Override == Added || (!Added && (Access(C, D.Name) > Access(*Parent, D.Name) ||
                 !SameMethod(M, C, *Parent, D.Name)))) Invalid("invalid override " + C.Name + "." + D.Name);
-            auto Target = C.Interface ? C.MethodReferences.at(D.Name) : C.Methods.at(D.Name);
-            const auto& Reference = *M.Constants.at(C.MethodReferences.at(D.Name)).Function;
+            auto Target = C.Interface ? UINT32_MAX : C.Methods.at(D.Name);
+            FunctionPrototype Declaration;
+            const auto& Reference = MethodPrototype(M, C, D.Name, Declaration);
             const auto Member = C.MemberContracts.find(D.Name);
             if (Member == C.MemberContracts.end()) Invalid("missing method signature " + C.Name + "." + D.Name);
             const auto& Signature = M.Types.at(Member->second);
@@ -156,10 +167,6 @@ BoundLayouts BindLayouts(const Module& M) {
             }
             if (!C.Interface) {
                 const auto& Body = *M.Constants.at(Target).Function;
-                if (!Body.ParameterCount || Body.ParameterCount != Reference.ParameterCount ||
-                    Body.ParameterTypes != Reference.ParameterTypes || Body.RestType != Reference.RestType ||
-                    Body.ReturnType != Reference.ReturnType)
-                    Invalid("inconsistent method target " + C.Name + "." + D.Name);
                 if (Body.DeclaredType) {
                     if (*Body.DeclaredType >= M.Types.size()) Invalid("invalid method signature");
                     const auto& BodyType = M.Types[*Body.DeclaredType];
@@ -175,6 +182,12 @@ BoundLayouts BindLayouts(const Module& M) {
         if (!C.NativeModule) for (auto& [Name, Target] : C.MethodReferences) {
             if (Access(C, Name) != Visibility::Private && !Layout.MethodSlots.contains(Name))
                 Invalid("missing virtual declaration " + C.Name + "." + Name);
+            FunctionPrototype Declaration;
+            const auto& Method = MethodPrototype(M, C, Name, Declaration);
+            const auto& Wrapper = *M.Constants.at(Target).Function;
+            if (M.Constants[Target].Type != Constant::Kind::Function || Method.ParameterTypes != Wrapper.ParameterTypes ||
+                Method.ReturnType != Wrapper.ReturnType || Method.RestType != Wrapper.RestType)
+                Invalid("inconsistent method reference " + C.Name + "." + Name);
         }
         if (Parent && !C.NativeModule) {
             for (auto& [Name, Slot] : Result.Classes[Names.at(C.DirectParent)].MethodSlots) {
@@ -183,10 +196,13 @@ BoundLayouts BindLayouts(const Module& M) {
                     Invalid("inconsistent inherited method " + C.Name + "." + Name);
             }
         }
-        // Imported prototypes have forwarding functions local to this image.
+        // Imported targets are indices in this instance's constant slots.
         if (!C.Interface && !C.ImportAlias.empty())
             for (auto& [Name, Slot] : Layout.MethodSlots) {
-                if (!C.Methods.contains(Name)) Invalid("missing imported method " + Name);
+                if (!C.Methods.contains(Name)) {
+                    if (C.PartialImport) continue;
+                    Invalid("missing imported method " + Name);
+                }
                 Layout.Targets[Slot] = C.Methods.at(Name);
             }
     }
@@ -199,13 +215,14 @@ BoundLayouts BindLayouts(const Module& M) {
             auto S = Names.find(Super);
             if (S == Names.end() || !M.Classes[S->second].Interface) continue;
             const auto& Interface = Result.Classes[S->second];
+            if (!C.PartialImport && M.Classes[S->second].PartialImport) Invalid("incomplete interface of " + C.Name);
             auto& Mapping = Layout.Interfaces[S->second];
             TotalSlots += Interface.Targets.size();
             if (TotalSlots > (2u << 20)) Invalid("interface layout size limit exceeded");
             Mapping.resize(Interface.Targets.size());
             for (const auto& [Name, Slot] : Interface.MethodSlots) {
                 if (!Layout.MethodSlots.contains(Name) || Access(C, Name) != Visibility::Public ||
-                    !SameMethod(M, C, M.Classes[S->second], Name)) Invalid("invalid interface method " + C.Name + "." + Name);
+                    (!C.PartialImport && !SameMethod(M, C, M.Classes[S->second], Name))) Invalid("invalid interface method " + C.Name + "." + Name);
                 Mapping[Slot] = Layout.MethodSlots.at(Name);
             }
         }

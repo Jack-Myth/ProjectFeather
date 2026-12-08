@@ -80,7 +80,13 @@ std::uint64_t Module::Fingerprint(std::span<const std::uint8_t> Bytes) {
 }
 
 bool Module::Accepts(std::string_view Type, const Value& Input) const {
-    return Accepts(Type, Input, true);
+    if (Accepts(Type, Input, true)) return true;
+    if (ClassAliases.empty() || Type.find('.') == Type.npos) return false;
+    auto Canonical = MapTypeNames(Type, [&](const auto& Part) {
+        auto Alias = ClassAliases.find(Part);
+        return Alias == ClassAliases.end() ? Part : Alias->second.first;
+    });
+    return Canonical != Type && Accepts(Canonical, Input, true);
 }
 
 bool Module::Accepts(std::string_view Type, const Value& Input, bool ResolveImports) const {
@@ -148,10 +154,9 @@ bool Module::Accepts(std::string_view Type, const Value& Input, bool ResolveImpo
             return false;
         }
         auto* Function = CallablePrototype(Input.AsObject());
-        if (!Function) {
-            return false;
-        }
-        const auto& Body = Function->GetBody();
+        auto* Member = Function ? nullptr : dynamic_cast<const ScriptMemberInvoker*>(Input.AsObject());
+        if (!Function && !Member) return false;
+        const auto& Body = Function ? Function->GetBody() : Member->Signature();
         if (!Body.RestType.empty()) {
             return false;
         }
@@ -193,7 +198,7 @@ bool Module::Accepts(std::string_view Type, const Value& Input, bool ResolveImpo
             Type = RequiredSignature;
         }
         auto ActualType = Actual.Text();
-        const Module* Owner = Function->GetOwner().get();
+        const Module* Owner = Function ? Function->GetOwner().get() : Member->Owner.get();
         if (Owner == this && Type == ActualType) {
             return true;
         }
@@ -320,6 +325,8 @@ TypeId Module::AddType(std::string_view Text, std::string_view Scope) {
             T = {TypeKind::TypeParam, C->Name, {}, static_cast<TypeId>(Index)};
         } else if (S == "number" || S == "bool" || S == "byte" || S == "string" || S == "null" || S == "void") {
             T.Kind = TypeKind::Primitive;
+        } else if (auto Alias = ClassAliases.find(S); Alias != ClassAliases.end()) {
+            T.Name = Alias->second.first;
         }
         auto It = std::ranges::find(Types, T);
         if (It != Types.end()) return static_cast<TypeId>(It - Types.begin());
@@ -390,7 +397,7 @@ void Module::Validate(Module* Snapshot) const {
         ValidateUtf8(Name);
         if (Name.empty() || Binding.Kind > BindingKind::Type) Invalid("invalid declaration binding");
         if (Binding.Kind == BindingKind::Def) {
-            if (Binding.Target >= Constants.size() || !Constants[Binding.Target].Function ||
+            if (Binding.Target >= Constants.size() || Constants[Binding.Target].Type != Constant::Kind::Function || !Constants[Binding.Target].Function ||
                 Constants[Binding.Target].Function->CaptureCount) Invalid("invalid def target");
         } else if (Binding.Kind == BindingKind::Import) {
             if (Binding.Target) Invalid("unexpected import target");
@@ -428,19 +435,21 @@ void Module::Validate(Module* Snapshot) const {
         for (const auto& F : Type.Fields)
             if (F.Contract && *F.Contract >= Types.size()) Invalid("invalid field type reference");
         ValidateUtf8(Type.DirectParent);
+        if (Type.PartialImport && Type.ImportAlias.empty()) Invalid("local class has a partial layout");
         if (Type.DeclaredMethods.size() > MaxConstants) Invalid("too many method declarations");
         for (const auto& D : Type.DeclaredMethods) ValidateUtf8(D.Name);
         for (const auto& Base : Type.Supertypes) ValidateUtf8(Base);
         if (FindBuiltinGeneric(Type.Name) || PrimitiveTypeMask(Type.Name) || !Names.insert(Type.Name).second || Type.ImportName.empty() != Type.ImportAlias.empty()) Invalid("invalid class declaration");
         if (Type.Fields.size() > MaxConstants || Type.Supertypes.size() > MaxConstants) Invalid("oversized class declaration");
         if (Type.Constructor && (Type.Interface || *Type.Constructor >= Constants.size() ||
-            Constants[*Type.Constructor].Type != Constant::Kind::Function ||
+            (Constants[*Type.Constructor].Type != Constant::Kind::Function && Constants[*Type.Constructor].Type != Constant::Kind::ImportedMethod) ||
             !Constants[*Type.Constructor].Function || Constants[*Type.Constructor].Function->CaptureCount ||
             !Constants[*Type.Constructor].Function->ParameterCount)) Invalid("invalid constructor");
         for (const auto* Table : {&Type.Methods, &Type.StaticMethods, &Type.MethodReferences})
             for (const auto& [Name, Function] : *Table) {
                 ValidateUtf8(Name);
-                if (Function >= Constants.size() || Constants[Function].Type != Constant::Kind::Function ||
+                if (Function >= Constants.size() || (Constants[Function].Type != Constant::Kind::Function &&
+                    Constants[Function].Type != Constant::Kind::ImportedMethod) ||
                     !Constants[Function].Function || Constants[Function].Function->CaptureCount)
                     Invalid("invalid method function");
             }
@@ -461,6 +470,15 @@ void Module::Validate(Module* Snapshot) const {
                 throw std::invalid_argument("invalid default for " + Type.Name + "." + F.Name + ": expected " + F.Type);
         }
     }
+    if (ClassAliases.size() > MaxConstants) Invalid("too many imported class aliases");
+    for (const auto& [Name, Route] : ClassAliases) {
+        auto Dot = Name.find('.');
+        auto B = Bindings.find(Name.substr(0, Dot));
+        if (Dot == Name.npos || B == Bindings.end() || B->second.Kind != BindingKind::Import ||
+            Names.contains(Name) || std::ranges::none_of(Classes, [&](const auto& C) {
+                return C.Name == Route.first && !C.ImportAlias.empty();
+            })) Invalid("invalid imported class alias");
+    }
     if (ImportedFunctions.size() > MaxConstants) Invalid("too many imported functions");
     for (auto& R : ImportedFunctions) {
         auto B = Bindings.find(R.Alias);
@@ -476,7 +494,10 @@ void Module::Validate(Module* Snapshot) const {
     }
     if (Constants.size() > MaxConstants) Invalid("too many constants");
     for (const auto& Item : Constants) {
-        if (static_cast<unsigned>(Item.Type) > static_cast<unsigned>(Constant::Kind::Byte)) Invalid("invalid constant kind");
+        if (static_cast<unsigned>(Item.Type) > static_cast<unsigned>(Constant::Kind::ImportedMethod)) Invalid("invalid constant kind");
+        if (Item.Type == Constant::Kind::ImportedMethod && (!Item.Function || !Item.Function->Code.empty() ||
+            Item.Function->CaptureCount || Item.Function->Defaults.size() != Item.Function->ParameterCount ||
+            Item.Function->ParameterTypes.size() != Item.Function->ParameterCount)) Invalid("invalid imported method signature");
         if (Item.Type == Constant::Kind::String) ValidateUtf8(Item.Text);
         if (Item.Type == Constant::Kind::Function) {
             if (!Item.Function) Invalid("null function prototype");

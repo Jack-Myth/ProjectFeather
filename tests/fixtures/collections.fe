@@ -12,7 +12,42 @@ def FailLater(a, b) {
     return a - b;
 }
 
+def NamedCallback(paths: Array<string>, err: string): void {
+    Check(paths[0] == "selected" && err == "", "named callback arguments");
+}
+
+def StoreCallback(map, callback) { map.Set(1, callback); }
+
+def CheckCallbacks() {
+    var callbacks = collections.Map<number, (Array<string>, string) -> void>.Create();
+    var state = Enemy();
+    var closure = @[state](paths: Array<string>, err: string): void {
+        NamedCallback(paths, err);
+        state.HP = paths.Length;
+    };
+    callbacks.Set(1, closure);
+    callbacks[2] = NamedCallback;
+    var paths: Array<string> = ["selected"];
+    var first = callbacks.Get(1);
+    first(paths, "");
+    var second = callbacks[2];
+    second(paths, "");
+    Check(state.HP == 1, "captured state");
+    var handlers = collections.Set<(Array<string>, string) -> void>.Create();
+    Check(handlers.Add(closure) && handlers.Has(closure), "typed callback set");
+    var value: dynamic = closure;
+    Check(value is (Array<string>, string) -> void, "matching callback");
+    Check(!(value is (Array<number>, string) -> void), "mismatched element type");
+    var rejected = false;
+    try { StoreCallback(callbacks, @(paths: Array<number>, err: string): void {}); }
+    catch (e) { rejected = e.message == "value expects (Array<string>,string)->void"; }
+    Check(rejected && callbacks.Get(1) == closure, "reject mismatched callback before overwrite");
+    var cast = value as (Array<string>, string) -> void;
+    cast(paths, "");
+}
+
 def main() {
+    CheckCallbacks();
     var m = collections.Map<string, Enemy>.Create();
     var boss = Enemy(); boss.HP = 2;
     var pet = Enemy(); pet.HP = 1;

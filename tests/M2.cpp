@@ -83,9 +83,15 @@ void FlatDictionary() {
     for (unsigned N = 0; Keys.size() < 180; ++N) {
         auto Text = std::string(80, 'k') + std::to_string(N);
         if ((std::hash<std::string_view>{}(Text) & 255) != 255) continue;
-        Dict->SetRaw(Value::String(Text), Value::Number(static_cast<double>(Keys.size())));
+        auto Index = Value::Number(static_cast<double>(Keys.size()));
+        if (Keys.size() % 2) Dict->SetRaw(Value::String(Text), Index);
+        else Dict->SetRawString(Text, Index);
         Keys.push_back(std::move(Text));
     }
+    bool Rejected = false;
+    try { Dict->SetRawString(std::string(1, char(0xff)), Value{}); }
+    catch (const std::invalid_argument&) { Rejected = true; }
+    Check(Rejected, "invalid UTF-8 field name accepted");
     for (int I = 0; I < 600; ++I) Dict->SetRaw(Value::Number(I), Value::Number(I));
     Dict->SetRaw(Value::Number(-0.0), Value{});
     Dict->SetRaw(Value::Byte(7), Value::String("seven"));

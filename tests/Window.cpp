@@ -15,7 +15,7 @@ void Check(bool Ok, const char* Message) {
     if (!Ok) throw std::runtime_error(Message);
 }
 struct State {
-    int Created{}, Destroyed{}, TextSteps{}, Wakes{}, GlobalWakes{};
+    int MessageBoxes{}, Created{}, Destroyed{}, TextSteps{}, Wakes{}, GlobalWakes{};
     bool Renamed{}, FullscreenChanged{}, ResizableChanged{}, Captured{}, CursorHidden{};
     bool CursorSet{}, InputAreaSet{}, DialogsCalled{};
     std::vector<int> Waits;
@@ -63,6 +63,10 @@ public:
         return Ev;
     }
     void SetSize(int W, int H) override { Width = W; Height = H; }
+    void ShowMessageBox(const std::string& Title, const std::string& Message, MessageBoxKind Kind) override {
+        Check(Title == "Title" && Message == "Message" && Kind == MessageBoxKind::Warning, "message box arguments");
+        ++Calls.MessageBoxes;
+    }
     void SetTitle(const std::string& V) override { Calls.Renamed = V == "Updated"; }
     void SetFullscreen(bool V) override { Calls.FullscreenChanged = !V; }
     void SetResizable(bool V) override { Calls.ResizableChanged = V; }
@@ -104,6 +108,10 @@ public:
         }
         return std::make_unique<MockWindow>(Calls, C);
     }
+    void ShowMessageBox(const std::string& Title, const std::string& Message, MessageBoxKind Kind) override {
+        Check(Title == "Title" && Message == "Message" && Kind == MessageBoxKind::Info, "message box arguments");
+        ++Calls.MessageBoxes;
+    }
     void WakeAll() override { ++Calls.GlobalWakes; }
 };
 }
@@ -142,7 +150,7 @@ int RunWindowTests(int Count, char** Args) {
         Check(Result.AsBool() && S.Created == 2 && S.Destroyed == 2 && S.Renamed &&
               S.FullscreenChanged && S.ResizableChanged && S.Captured && S.CursorHidden &&
               S.CursorSet && S.InputAreaSet && S.DialogsCalled && S.Wakes == 1 && S.GlobalWakes == 1 &&
-              S.TextSteps == 2, "host operations");
+              S.MessageBoxes == 2 && S.TextSteps == 2, "host operations");
         Check(S.Waits == std::vector<int>{-1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,17,0}, "wait timeouts");
         auto Factory = Module.AsNativeObject()->GetMember(Value::String("Create")).AsNativeObject();
         auto Window = Factory->Call({});

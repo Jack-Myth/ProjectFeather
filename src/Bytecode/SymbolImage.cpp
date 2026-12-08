@@ -1,6 +1,7 @@
 #include <Feather/Program.h>
 #include <Feather/Utf8.hpp>
 
+#include <algorithm>
 #include <limits>
 #include <stdexcept>
 #include <utility>
@@ -104,14 +105,22 @@ std::vector<std::uint32_t> FunctionIndices(const Module& Program) {
 
 } // namespace
 
+bool CompiledProgram::HasDebugSymbols() const {
+    return std::ranges::any_of(Program->Constants, [](const auto& C) {
+        return C.Type == Constant::Kind::Function && (!C.Function->DebugName.empty() ||
+               !C.Function->Locations.empty() || !C.Function->LocalVariables.empty());
+    });
+}
+
 std::vector<std::uint8_t> SerializeSymbols(const CompiledProgram& Input,
                                            std::size_t MaxBytes) {
     auto ProgramBytes = SerializeProgram(Input);
-    auto Functions = FunctionIndices(*Input.Program);
+    const bool Empty = !Input.HasDebugSymbols();
+    auto Functions = Empty ? std::vector<std::uint32_t>{} : FunctionIndices(*Input.Program);
     Writer Output(MaxBytes);
     Output.MagicBytes();
     Output.U16(FormatVersion);
-    Output.U16(0);
+    Output.U16(Empty ? 1 : 0);
     Output.U32(0); // Payload size, including the final checksum.
     Output.U32(Narrow(ProgramBytes.size()));
     Output.U64(Module::Fingerprint(ProgramBytes));
@@ -152,11 +161,27 @@ void AttachSymbols(CompiledProgram& Input, std::span<const std::uint8_t> Bytes,
     for (auto Byte : Magic) if (Source.U8() != Byte) Invalid("invalid symbol magic");
     if (Source.U16() != FormatVersion) Invalid("unsupported symbol format version");
     auto ProgramBytes = SerializeProgram(Input);
-    if (Source.U16() != 0)
-        Invalid("invalid symbol reserved field");
+    auto Flags = Source.U16();
+    if (Flags > 1)
+        Invalid("invalid symbol flags");
     if (Source.U32() != Bytes.size() - 16) Invalid("invalid symbol payload size");
     if (Source.U32() != ProgramBytes.size() || Source.U64() != Module::Fingerprint(ProgramBytes))
         Invalid("symbols do not match bytecode");
+    if (Flags == 1) {
+        if (Source.U32() != 0 || !Source.Done()) Invalid("invalid empty symbol table");
+        std::vector<std::pair<size_t, std::shared_ptr<FunctionPrototype>>> Cleared;
+        for (size_t I = 0; I < Input.Program->Constants.size(); ++I) {
+            const auto& Item = Input.Program->Constants[I];
+            if (Item.Type != Constant::Kind::Function) continue;
+            const auto& F = *Item.Function;
+            if (F.DebugName.empty() && F.Locations.empty() && F.LocalVariables.empty()) continue;
+            auto Copy = std::make_shared<FunctionPrototype>(F);
+            Copy->DebugName.clear(); Copy->Locations.clear(); Copy->LocalVariables.clear();
+            Cleared.emplace_back(I, std::move(Copy));
+        }
+        for (auto& [Index, F] : Cleared) Input.Program->Constants[Index].Function = std::move(F);
+        return;
+    }
     auto Indices = FunctionIndices(*Input.Program);
     if (Source.U32() != Indices.size()) Invalid("symbol function count mismatch");
     struct FunctionSymbols {

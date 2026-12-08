@@ -22,6 +22,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <unordered_set>
 #include <utility>
 
@@ -260,7 +261,7 @@ private:
 };
 
 struct FunctionAst;
-enum class NodeKind { Import, AnonymousFunction, Literal, Name, Byte, Object, ArrayLiteral, Member, Call, Construct, VirtualCall, Cast, ForeignFunction, FunctionRef, MethodRef, Unary, Binary, Assign,
+enum class NodeKind { Import, AnonymousFunction, Literal, Name, Byte, Object, ArrayLiteral, Member, Call, Construct, VirtualCall, Cast, FunctionRef, MethodRef, Unary, Binary, Assign,
     Try, Throw, MakeError, Var, Return, If, While, For, Select, SelectValue, Out, Case, Break, Continue, Block, QuickLine, Expression };
 struct Node {
     NodeKind Kind;
@@ -276,11 +277,11 @@ struct Node {
     std::vector<std::string> Keys;
     bool Exhaustive = false;
     bool ByRef = false, CheckedRef = false;
-    std::optional<TypeId> AppliedType, FactoryType, CallContract, RefContract, ArrayReceiver;
+    std::optional<TypeId> AppliedType, FactoryType, CallContract, RefContract, ArrayReceiver, ReadContract;
     std::optional<std::uint16_t> FixedOwner, DirectTarget, ImportRef;
     bool StringAddition = false;
-    std::string Type, CallbackType, TypeArguments, ReadContract, ErasedCallable;
-    std::uint32_t Index = 0, OwnerIndex = 0;
+    std::string Type, CallbackType, TypeArguments;
+    std::uint32_t Index = 0;
     TokenKind Operator = TokenKind::End;
     std::vector<std::unique_ptr<Node>> Children;
 };
@@ -289,6 +290,7 @@ NodePtr Make(NodeKind Kind, const Token& At) {
     auto Result = std::make_unique<Node>(); Result->Kind = Kind; Result->At = At; return Result;
 }
 struct FunctionAst {
+    std::optional<TypeId> DeclaredType, DeclaredRest;
     Token At;
     std::string Name;
     std::vector<std::string> Parameters;
@@ -315,12 +317,12 @@ struct ClassAst {
     std::string Alias, ImportedName;
     std::string DefinitionPath, DefinitionName;
     std::uint64_t Fingerprint = 0;
+    std::uint64_t DefinitionFingerprint = 0;
     std::vector<std::string> ImportedSupers;
     std::vector<ClassField> ImportedFields;
     std::string ImportedParent;
     unsigned ImportedPrefix = 0;
     std::vector<MethodDeclaration> ImportedMethodOrder;
-    std::map<std::string, std::uint32_t> ImportedBodies;
     std::map<std::string, MemberAccess> Access;
     std::string Parent;
     std::vector<std::string> Interfaces, TypeParameters, ColonBases;
@@ -1271,7 +1273,11 @@ public:
         Emitter Output(Program, Indices, Function.At);
         Output.AddParameters(Function);
         Output.EmitFunctionBody(Function);
+        SetSignature(Function, Prototype);
         Prototype.DebugName = Function.Name.empty() ? "<anonymous>" : Function.Name;
+        Output.FinishFrame(Prototype);
+    }
+    static void SetSignature(const FunctionAst& Function, FunctionPrototype& Prototype) {
         Prototype.ParameterCount = static_cast<std::uint32_t>(Function.Parameters.size());
         Prototype.CaptureCount = static_cast<unsigned>(Function.Captures.size());
         Prototype.Defaults = Function.Defaults;
@@ -1282,7 +1288,6 @@ public:
             if (Function.ReferenceParameters.contains(Function.Parameters[I])) Prototype.ParameterTypes[I] = "byref " + Function.ParameterTypes[I];
         Prototype.ReturnType = Function.ReturnType;
         Prototype.RestType = Function.RestType;
-        Output.FinishFrame(Prototype);
     }
     void AddParameters(const FunctionAst& Function) {
         if (Function.Parameters.size() + Function.Captures.size() > 65'536) Fail(Function.At, "too many parameters");
@@ -1336,7 +1341,7 @@ public:
         // A pending handler needs this frame. Keep the Return for calls the VM cannot reuse.
         const bool CanTailCall = Expression->Kind == NodeKind::Call ||
                                  (Expression->Kind == NodeKind::VirtualCall && Expression->FixedOwner);
-        if (!TryDepth && CanTailCall && Expression->CallbackType.empty() && Expression->ReadContract.empty()) {
+        if (!TryDepth && CanTailCall && Expression->CallbackType.empty() && !Expression->ReadContract) {
             auto Result = Reserve();
             EmitCall(*Expression, Result, false, true);
             ABC(Op::Return, Result);
@@ -1523,7 +1528,7 @@ private:
     void ABx(Op O, unsigned A, unsigned B) { RecordLocation(); Code.ABx(O, A, B); }
     std::size_t Jump(Op O = Op::Jump, unsigned A = 0) { RecordLocation(); return Code.AsBx(O, A); }
     std::optional<unsigned> PlainLocal(const Node& N) const {
-        if (N.Kind != NodeKind::Name || !N.CallbackType.empty() || !N.ReadContract.empty()) return {};
+        if (N.Kind != NodeKind::Name || !N.CallbackType.empty() || N.ReadContract) return {};
         auto Slot = FindLocal(N.Name);
         return Slot && !RefSlots.contains(*Slot) ? Slot : std::nullopt;
     }
@@ -1744,8 +1749,8 @@ private:
             if (E.Kind == NodeKind::Assign && E.Operator == TokenKind::Plus) {
                 const auto Local = PlainLocal(*E.Children[0]);
                 const auto& Rhs = *E.Children[1];
-                if (Local && E.Children[0]->ReadContract.empty() && Rhs.Kind == NodeKind::Literal &&
-                    Rhs.CallbackType.empty() && Rhs.ReadContract.empty() && Rhs.Literal.GetType() == ValueType::Number) {
+                if (Local && !E.Children[0]->ReadContract && Rhs.Kind == NodeKind::Literal &&
+                    Rhs.CallbackType.empty() && !Rhs.ReadContract && Rhs.Literal.GetType() == ValueType::Number) {
                     SourceGuard At(CurrentAt, E.At);
                     ABC(Op::AddConst, *Local, *Local, ConstantFor(Rhs.Literal, Rhs.At));
                     break;
@@ -1759,7 +1764,7 @@ private:
                 EmitMemberStore(*E.Children[0], *E.Children[1], std::nullopt);
                 break;
             }
-            if ((E.Kind == NodeKind::Call || E.Kind == NodeKind::VirtualCall) && E.ReadContract.empty()) EmitCall(E, 0, true);
+            if ((E.Kind == NodeKind::Call || E.Kind == NodeKind::VirtualCall) && !E.ReadContract) EmitCall(E, 0, true);
             else EmitExpr(E, Reserve());
             break;
         }
@@ -1926,6 +1931,20 @@ private:
         const auto Flags = Discard ? Instruction::Discard : Tail && (!Method || (Virtual && N.FixedOwner)) ? Instruction::Tail : 0;
         auto Direct = N.DirectTarget;
         if (Target.Kind == NodeKind::FunctionRef && !Target.FactoryType) Direct = static_cast<std::uint16_t>(Target.Index);
+        if (Direct && Program.Constants[*Direct].Type == Constant::Kind::ImportedMethod) {
+            if (!Reuse) Reserve();
+            ABx(Op::LoadConst, Base, *Direct);
+            if (Virtual) {
+                auto Self = Reserve();
+                EmitExpr(Target, Self);
+                GuardReceiver(Self, *N.FixedOwner);
+            }
+            for (unsigned I = 0; I < Count; ++I) EmitArgument(*N.Children[I + 1], Reserve());
+            CheckCallArguments(N, Base + 1 + unsigned(Virtual));
+            ABC(Op::Call, Discard ? 0 : Dst, Base, Count + unsigned(Virtual), Flags);
+            Release(Mark, false);
+            return;
+        }
         if (N.ImportRef) {
             Reserve(2 - unsigned(Reuse));
             EmitExpr(*Target.Children[0], Base + 1);
@@ -2027,36 +2046,6 @@ private:
         ABC(Method ? Op::CallMethod : Op::Call, Dst, Base, Count, Flags);
         Release(Mark, false);
     }
-    // A generic method has one erased body. At a concrete use site, forward through
-    // a typed function when the returned callable still has its erased signature.
-    void RefineCallable(const Node& N, unsigned Target) {
-        auto Test = Reserve();
-        ABC(Op::Move, Test, Target);
-        ABx(Op::IsType, Test, Program.AddType(N.ReadContract));
-        auto Ready = Jump(Op::JumpIfTrue, Test);
-        ABx(Op::CheckType, Target, Program.AddType(N.ErasedCallable));
-
-        auto Type = FunctionType::Parse(N.ReadContract);
-        auto F = std::make_shared<FunctionPrototype>();
-        F->CaptureCount = 1;
-        F->ParameterCount = static_cast<unsigned>(Type.Parameters.size());
-        F->ParameterTypes = Type.Parameters;
-        F->ReturnType = Type.Result;
-        F->Defaults.resize(F->ParameterCount);
-        F->DebugName = "<generic callable>";
-        Emitter Adapter(Program, Indices, N.At);
-        Adapter.LocalCount = Adapter.FreeReg = 1 + F->ParameterCount;
-        auto Base = Adapter.Reserve(Adapter.LocalCount);
-        for (unsigned I = 0; I < Adapter.LocalCount; ++I) Adapter.ABC(Op::Move, Base + I, I);
-        Adapter.ABC(Op::Call, Base, Base, F->ParameterCount);
-        if (Type.Result != "void" && Type.Result != "dynamic")
-            Adapter.ABx(Op::CheckType, Base, Program.AddType(Type.Result));
-        Adapter.ABC(Op::Return, Base);
-        Adapter.FinishFrame(*F);
-        if (Program.Constants.size() >= 65536) Fail(N.At, "too many constants");
-        ABC(Op::MakeClosure, Target, Program.AddFunction(std::move(F)), Target);
-        Code.PatchJump(Ready, Code.Offset());
-    }
     void EmitExpr(const Node& N, unsigned Dst, bool ClearTemps = true) {
         DepthGuard Guard(Depth, N.At);
         SourceGuard Source(CurrentAt, N.At);
@@ -2068,12 +2057,11 @@ private:
             ABx(Op::MakeCallback, Temp, StringConstant(N.CallbackType));
             ABC(Op::Move, Dst, Temp);
             Owning[Temp] = true;
-        } else if (!N.ReadContract.empty()) {
+        } else if (N.ReadContract) {
             // A failed read must leave an assignment destination untouched.
             auto Temp = Dst >= LocalCount ? Dst : Reserve();
             Owns = EmitValue(N, Temp);
-            if (N.ErasedCallable.empty()) ABx(Op::CheckType, Temp, Program.AddType(N.ReadContract));
-            else RefineCallable(N, Temp);
+            ABx(Op::CheckType, Temp, *N.ReadContract);
             if (Temp != Dst) ABC(Op::Move, Dst, Temp);
         } else Owns = EmitValue(N, Dst);
         if (N.FactoryType) ABx(Op::BindFactory, Dst, *N.FactoryType);
@@ -2189,7 +2177,7 @@ private:
             Receiver = Operand(*Target.Children[0], false);
             Key = Named ? ConstantFor(Target.Children[1]->Literal, Target.At) : Operand(*Target.Children[1], false);
             FieldOp(Target, false, Named, Value, Receiver, Key);
-            if (!Target.ReadContract.empty()) ABx(Op::CheckType, Value, Program.AddType(Target.ReadContract));
+            if (Target.ReadContract) ABx(Op::CheckType, Value, *Target.ReadContract);
         } else EmitExpr(Target, Value);
         Owning[Value] = true;
         ABC(ArithmeticOp(N.Operator), Value, Value, Operand(*N.Children[1]));
@@ -2245,6 +2233,8 @@ private:
         }
         case NodeKind::AnonymousFunction: {
             auto F = std::make_shared<FunctionPrototype>();
+            F->DeclaredType = N.Function->DeclaredType;
+            F->DeclaredRest = N.Function->DeclaredRest;
             CompileFunction(Program, Indices, *N.Function, *F);
             if (Program.Constants.size() >= 65536) Fail(N.At, "too many constants");
             auto Index = Program.AddFunction(std::move(F));
@@ -2267,16 +2257,20 @@ private:
             ABx(N.AppliedType ? Op::NewTypedInstance : Op::NewInstance, Instance, N.AppliedType ? *N.AppliedType : N.Index);
             Owning[Instance] = true;
             auto Base = Reserve();
-            ABC(Op::Move, Base, Instance);
+            auto Id = N.Children.front()->Index;
+            bool Imported = Program.Constants[Id].Type == Constant::Kind::ImportedMethod;
+            if (Imported) ABx(Op::LoadConst, Base, Id);
+            auto Self = Imported ? Reserve() : Base;
+            ABC(Op::Move, Self, Instance);
             for (size_t I = 1; I < N.Children.size(); ++I)
                 EmitArgument(*N.Children[I], Reserve());
-            CheckCallArguments(N, Base + 1);
-            ABC(Op::CallDirect, Base, N.Children.front()->Index, static_cast<unsigned>(N.Children.size()), Instruction::Discard);
+            CheckCallArguments(N, Self + 1);
+            if (Imported) ABC(Op::Call, 0, Base, static_cast<unsigned>(N.Children.size()), Instruction::Discard);
+            else ABC(Op::CallDirect, Base, Id, static_cast<unsigned>(N.Children.size()), Instruction::Discard);
             ABC(Op::Move, Dst, Instance);
             break;
         }
         case NodeKind::MethodRef: ABx(Op::MethodRef, Dst, N.Index); break;
-        case NodeKind::ForeignFunction: ABC(Op::ForeignFunction, Dst, N.OwnerIndex, N.Index); break;
         case NodeKind::ArrayLiteral: case NodeKind::Object: {
             const bool Array = N.Kind == NodeKind::ArrayLiteral;
             if (!Array && N.Children.empty()) {
@@ -2566,7 +2560,7 @@ static CompiledProgram CompileUnit(std::string_view Source, const DeclarationRes
     Output.FinishFrame(*Initializer);
     try {
         for (auto& Item : Result.Program->Constants)
-            if (Item.Function) Bytecode::SpecializeNumeric(*Result.Program, Item.EditFunction());
+            if (Item.Type == Constant::Kind::Function) Bytecode::SpecializeNumeric(*Result.Program, Item.EditFunction());
         Result.Program->Validate();
     }
     catch (const std::exception& Error) { Fail(Start, std::string("generated bytecode invalid: ") + Error.what()); }

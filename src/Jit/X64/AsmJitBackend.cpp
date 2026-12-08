@@ -2006,7 +2006,9 @@ class X64Backend final : public Backend {
         std::vector<const FunctionRuntime*> Functions(Owner->Constants.size());
         unsigned Id = NoId;
         for (unsigned J = 0; J < Functions.size(); ++J) {
-            if (!Owner->Constants[J].Function) continue;
+            // Imported slots hold another module's runtime. Only local bodies
+            // have bytecode, verification and cache PCs in this IR namespace.
+            if (Owner->Constants[J].Type != Constant::Kind::Function) continue;
             if (Owner->Constants[J].Function.get() == Function.Body) {
                 Id = J;
                 Functions[J] = &Function;
@@ -2042,10 +2044,10 @@ class X64Backend final : public Backend {
                     else if (Fn->Code[Pc].Code != Op::CallVirtual)
                         continue;
                     auto Key = std::pair{J, CallPc};
-                    if (Entries[1].Receiver) {
-                        Profile.erase(Key);
-                        continue;
-                    }
+                    // An observed foreign or polymorphic target also supersedes
+                    // a static prediction, even when it has no local IR body.
+                    Profile.erase(Key);
+                    if (Entries[1].Receiver) continue;
                     auto Target = Entries[0].Target;
                     if (!Target.IsNativeObject()) continue;
                     auto It = std::ranges::find(Functions, Target.NativeBox()->Script);

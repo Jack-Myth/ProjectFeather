@@ -3,6 +3,11 @@
 #include <Feather/ByteBuffer.h>
 #include <iostream>
 #include <limits>
+#ifdef _WIN32
+#define NOMINMAX
+#include <windows.h>
+#undef GetMessage
+#endif
 #include <stdexcept>
 
 using namespace Feather;
@@ -20,6 +25,10 @@ Value Call(const Value& Module, const char* Name, const std::vector<Value>& Args
 
 int main(int Count, char** Args) {
     try {
+#ifdef _WIN32
+        if (Count == 2 && std::string_view(Args[1]) == "--check-hidden-console")
+            return GetConsoleWindow() == nullptr ? 0 : 1;
+#endif
         Check(Count == 2, "expected native module directory");
         Cli::NativeModules Modules(std::cin, std::cout);
         Vm Machine(Compile("").Program);
@@ -44,6 +53,15 @@ int main(int Count, char** Args) {
         }
         auto Os = Modules.Resolve(Machine, "os", Paths).value();
         auto Process = Modules.Resolve(Machine, "process", Paths).value();
+#ifdef _WIN32
+        auto* ProbeArgs = Machine.CreateArray();
+        ProbeArgs->AppendArray(Value::String("--check-hidden-console"));
+        auto* Options = Machine.CreateScriptObject();
+        Options->SetRaw(Value::String("HideWindow"), Value::Bool(true));
+        auto Probe = Call(Process, "Run", {Value::String(Args[0]), Value::FromScript(ProbeArgs), Value::FromScript(Options)});
+        Check(Probe.AsNativeObject()->GetMember(Value::String("ExitCode")).AsNumber() == 0,
+              "hidden child owns a console window");
+#endif
         auto* BadArgs = Machine.CreateArray();
         BadArgs->AppendArray(Value::Bool(false));
         auto BadArgument = Call(Process, "Run", {Value::String("unused"), Value::FromScript(BadArgs)});

@@ -654,7 +654,7 @@ unsigned CallDepth(const FunctionIR& F, StateId S) {
     return Depth;
 }
 bool HasDirectEntry(const Module& Owner, unsigned Id) {
-    if (Id >= Owner.Constants.size() || !Owner.Constants[Id].Function) return false;
+    if (Id >= Owner.Constants.size() || Owner.Constants[Id].Type != Constant::Kind::Function) return false;
     const auto& Body = *Owner.Constants[Id].Function;
     return !Body.CaptureCount && Body.Handlers.empty() && Body.RestType.empty() &&
            Owner.Verification(Body).AddressTaken.empty();
@@ -690,11 +690,17 @@ bool CanCallDirect(const FunctionIR& F, const IrNode& N) {
 IrProfile PredictIrSites(const Module& Owner) {
     IrProfile Profile;
     std::map<std::string, unsigned, std::less<>> Methods;
-    for (const auto& Class : Owner.Classes)
+    for (const auto& Class : Owner.Classes) {
+        // Partial imports retain the virtual declarations even when no
+        // statically typed call in this module needs a link slot.
+        if (Class.PartialImport && !Class.Interface)
+            for (const auto& Method : Class.DeclaredMethods) Methods[Method.Name] = NoId;
         for (const auto& [Name, Target] : Class.Methods) {
-            auto [It, Inserted] = Methods.emplace(Name, Target);
-            if (!Inserted && It->second != Target) It->second = NoId;
+            const auto Candidate = Owner.Constants[Target].Type == Constant::Kind::ImportedMethod ? NoId : Target;
+            auto [It, Inserted] = Methods.emplace(Name, Candidate);
+            if (!Inserted && It->second != Candidate) It->second = NoId;
         }
+    }
     for (unsigned F = 0; F < Owner.Constants.size(); ++F) {
         const auto& Body = Owner.Constants[F].Function;
         if (!Body) continue;

@@ -21,7 +21,7 @@ Value Decode(Vm& Machine, const Json& Input) {
     }
     auto* Object = Machine.CreateScriptObject();
     for (const auto& [Name, Item] : Input.Members())
-        Object->SetRaw(Value::String(Name), Decode(Machine, Item));
+        Object->SetRawString(Name, Decode(Machine, Item));
     return Value::FromScript(Object);
 }
 

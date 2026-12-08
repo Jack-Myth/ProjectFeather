@@ -112,8 +112,10 @@ Result Execute(const Command& Input) {
     Start.lpAttributeList = Attr.List;
     PROCESS_INFORMATION Info{};
     auto ReadError = std::async(std::launch::async, Drain, std::move(Err.Read));
+    DWORD Flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT;
+    if (Input.HideWindow) Flags |= CREATE_NO_WINDOW;
     BOOL Ok = CreateProcessW(nullptr, Line.data(), nullptr, nullptr, TRUE,
-        EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT, Input.Env.empty() ? nullptr : Env.data(),
+        Flags, Input.Env.empty() ? nullptr : Env.data(),
         Input.Cwd ? Cwd.c_str() : nullptr, &Start.StartupInfo, &Info);
     auto Error = GetLastError();
     Out.Write.reset();

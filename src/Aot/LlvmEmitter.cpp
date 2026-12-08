@@ -1592,7 +1592,7 @@ void BuildModule(llvm::Module& M, const CompiledProgram& Program, std::string_vi
         }
     };
     for (unsigned N = 0; N < Functions.size(); ++N) {
-        if (!Owner->Constants[N].Function) continue;
+        if (Owner->Constants[N].Type != Constant::Kind::Function) continue;
         Functions[N] = Graph(N, false);
         if (HasDirectEntry(*Owner, N)) Workers[N] = CreateWorker(M, B, *Owner->Constants[N].Function, Name(N));
     }
@@ -1640,13 +1640,14 @@ void BuildModule(llvm::Module& M, const CompiledProgram& Program, std::string_vi
     if (!Target.TuneCpu.empty())
         for (auto& Fn : M) Fn.addFnAttr("tune-cpu", Target.TuneCpu);
     auto Bytes = SerializeProgram(Program);
-    auto Symbols = SerializeSymbols(Program);
+    auto Symbols = Program.HasDebugSymbols() ? SerializeSymbols(Program) : std::vector<uint8_t>{};
     auto Blob = [&](const auto& S) {
         return Data(M, llvm::ConstantDataArray::get(M.getContext(), llvm::ArrayRef<uint8_t>(S)));
     };
     auto Path = Data(M, llvm::ConstantDataArray::getString(M.getContext(), ModuleName));
     auto Module =
-        Data(M, llvm::ConstantStruct::get(Image, Path, llvm::ConstantPointerNull::get(P), Blob(Bytes), Blob(Symbols),
+        Data(M, llvm::ConstantStruct::get(Image, Path, llvm::ConstantPointerNull::get(P), Blob(Bytes),
+                                          Symbols.empty() ? static_cast<C*>(llvm::ConstantPointerNull::get(P)) : Blob(Symbols),
                                           Array(M, Binding, Table), B.getInt32(static_cast<uint32_t>(Bytes.size())),
                                           B.getInt32(static_cast<uint32_t>(Symbols.size())),
                                           B.getInt32(static_cast<uint32_t>(Table.size()))));

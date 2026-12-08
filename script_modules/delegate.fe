@@ -1,5 +1,0 @@
-import vm;
-
-export def Create(fn, self, context = null) {
-    return vm.Bind(fn, self, context);
-}

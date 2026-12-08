@@ -34,4 +34,26 @@ inline std::span<const std::string> TypeParametersOf(const Module& Owner, std::s
     auto* Core = FindBuiltinGeneric(Name);
     return Core ? std::span<const std::string>(Core->Parameters) : std::span<const std::string>{};
 }
+
+// Concrete members carry their calling convention on their executable body.
+// Interface members expose the same shape to verification without a function constant.
+inline const FunctionPrototype& MethodPrototype(const Module& Owner, const ClassLayout& C,
+        const std::string& Name, FunctionPrototype& Declaration) {
+    if (!C.Interface) {
+        auto It = C.Methods.find(Name);
+        if (It == C.Methods.end()) throw std::invalid_argument("missing method signature " + C.Name + "." + Name);
+        return *Owner.Constants.at(It->second).Function;
+    }
+    if (!C.Signature || !C.Signature->Methods.contains(Name))
+        throw std::invalid_argument("missing interface signature " + C.Name + "." + Name);
+    const auto& Sig = C.Signature->Methods.at(Name);
+    Declaration.ParameterTypes.push_back(C.Name);
+    for (const auto& P : Sig.Parameters) Declaration.ParameterTypes.push_back(EraseType(P, C.Signature->Parameters));
+    Declaration.ParameterCount = static_cast<unsigned>(Declaration.ParameterTypes.size());
+    Declaration.ReturnType = EraseType(Sig.Result, C.Signature->Parameters);
+    Declaration.RestType = EraseType(Sig.Rest, C.Signature->Parameters);
+    Declaration.Defaults.emplace_back();
+    Declaration.Defaults.insert(Declaration.Defaults.end(), Sig.Defaults.begin(), Sig.Defaults.end());
+    return Declaration;
+}
 }

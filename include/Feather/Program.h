@@ -30,6 +30,7 @@ struct FEATHER_API CompiledProgram {
     Value Initialize(Vm& Machine) const;
     void LoadInto(Vm& Machine, std::string Id) const;
     Value InitializeModule(Vm& Machine, std::string_view Id) const;
+    bool HasDebugSymbols() const;
 };
 
 // SourceBytes is cache metadata. Omit it for canonical module and symbol identity.

@@ -16,11 +16,10 @@ std::size_t NextSweepSize(std::size_t Live, std::size_t MinimumGrowth = MinimumC
 }
 }
 
-void Vm::UpdateCollectionThresholds(Collection Kind, std::size_t YoungLive) {
+void Vm::UpdateCollectionThresholds(Collection Kind, std::size_t NurseryDemand) {
     // The young allocation limit also schedules a full collection at the combined heap limit.
-    // Include promotions in nursery demand. Repeatedly tracing a full nursery should increase its allocation window.
-    const auto Nursery = Kind == Collection::Minor ? std::max(NextSweepSize(YoungLive), NextMinorCollectionCount / 2)
-                                                   : std::max(MinimumCollectionGrowth, NextMinorCollectionCount);
+    const auto Nursery = std::max(NurseryDemand, Kind == Collection::Minor ? NextMinorCollectionCount / 2
+                                                : std::max(MinimumCollectionGrowth, NextMinorCollectionCount));
     NextMinorCollectionCount = std::min(Nursery, ScriptObjectLimit - OldScriptHeap.size());
     if (Kind == Collection::Major) {
         NextMajorCollectionCount = NextSweepSize(OldScriptHeap.size(), 2048);
@@ -251,6 +250,7 @@ std::size_t Vm::CollectGarbageImpl(Collection Kind) {
 
 std::size_t Vm::Sweep(Collection Kind, std::size_t Promotions, std::span<ScriptObject* const> NextRemembered) {
     const bool Major = Kind == Collection::Major;
+    const bool WrapperPressure = StringHeap.size() + NativeHeap.size() >= NextWrapperSweep;
     // Reserve before sweeping so allocation failure leaves the heap and its remembered edges intact.
     const auto Required = OldScriptHeap.size() + Promotions;
     if (Required > OldScriptHeap.capacity()) {
@@ -291,7 +291,14 @@ std::size_t Vm::Sweep(Collection Kind, std::size_t Promotions, std::span<ScriptO
     if (Major) ++MajorCollectionCount;
     else ++MinorCollectionCount;
     TotalCollectedScriptObjects += Collected;
-    UpdateCollectionThresholds(Kind, YoungScriptHeap.size() + Promotions);
+    // A native call can fill both heaps before its first safepoint. A major
+    // then does the nursery's work too. Budget for similar surviving batches
+    // alongside ordinary allocations, just as a minor accounts for survivors.
+    size_t NurseryDemand = 0;
+    if (!Major) NurseryDemand = NextSweepSize(YoungScriptHeap.size() + Promotions);
+    else if (WrapperPressure && Promotions >= NextMinorCollectionCount)
+        NurseryDemand = NextSweepSize(Promotions, Promotions + MinimumCollectionGrowth);
+    UpdateCollectionThresholds(Kind, NurseryDemand);
     return Collected;
 }
 

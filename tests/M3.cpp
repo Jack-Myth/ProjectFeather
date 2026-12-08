@@ -377,6 +377,44 @@ void GenerationalCollection() {
           After.MinorCollectionCount == Before.MinorCollectionCount + 1, "old-generation growth missed the major threshold");
 }
 
+void MajorCollectionAfterBatch() {
+    auto Source = Compile("def idle() {}");
+    Vm Machine(Source.Program);
+    auto Graph = Machine.AddToRoot(Value::FromScript(Machine.CreateArray()));
+    const auto Batch = Machine.GetGcStatistics().NextCollectionObjectCount + 100;
+    for (size_t I = 0; I < Batch; ++I) {
+        Graph.Get().AsScriptObject()->AppendArray(Value::FromScript(Machine.CreateScriptObject()));
+        Machine.ImportValue(Value::String(std::string(64, 'x')));
+    }
+    Machine.Run(Source.Functions.at("idle"));
+    const auto Before = Machine.GetGcStatistics();
+    Check(Before.MajorCollectionCount == 1 && Before.OldScriptObjectCount >= Batch, "expected batch promotion");
+    for (int Round = 0; Round < 2; ++Round) {
+        Machine.CreateScriptObject();
+        for (size_t I = 0; I < Batch; ++I) Machine.CreateScriptObject();
+        Machine.Run(Source.Functions.at("idle"));
+    }
+    Check(Machine.GetGcStatistics().CollectionCount == Before.CollectionCount,
+          "major promotion discarded the live batch's nursery growth");
+    Graph.Reset();
+    Machine.CollectGarbage();
+    Check(Machine.GetScriptObjectCount() == 0, "released batch survived collection");
+}
+void SparseOwnershipAfterCollection() {
+    Vm Machine(Program());
+    auto Keep = [&] { return Machine.AddToRoot(Value::FromScript(Machine.CreateScriptObject())); };
+    auto First = Keep();
+    auto Middle = Keep();
+    auto Gap = Value::FromScript(Machine.CreateScriptObject());
+    auto Last = Keep();
+    Machine.CollectGarbage();
+    Machine.ValidateOwnedValue(First.Get());
+    Machine.ValidateOwnedValue(Middle.Get());
+    Machine.ValidateOwnedValue(Last.Get());
+    auto Fresh = Keep();
+    Machine.ValidateOwnedValue(Fresh.Get());
+    Reject([&] { Machine.ValidateOwnedValue(Gap); }, "collected ID in a compacted heap passed validation");
+}
 void LargeOldGeneration() {
     auto Source = Compile("def idle() { return 0; }");
     auto Measure = [&](bool ForceMajor) {
@@ -534,7 +572,8 @@ void FatalAllocationPath() {
 int RunM3Tests(int, char**) {
     try {
         CyclesAndRoots(); NativeVisibilityAndBoundaries(); GlobalRoots();
-        GenerationalCollection(); LargeOldGeneration(); CompactArrayAccounting();
+        GenerationalCollection(); MajorCollectionAfterBatch(); SparseOwnershipAfterCollection();
+        LargeOldGeneration(); CompactArrayAccounting();
         AutomaticCollection(); CollectionPendingAtThreshold(); NativeCollectionDeferral();
         CollectionAfterWindowReuse(JitMode::Off); SparseRegisterRoots(JitMode::Off);
 #if FEATHER_ENABLE_JIT

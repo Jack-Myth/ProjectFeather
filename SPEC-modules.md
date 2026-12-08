@@ -1,6 +1,6 @@
 # 模块与标准库
 
-[导入与模块搜索路径](#导入) · [delegate](#delegate) · [文件模块](#文件模块) · [Native 动态库](#native-动态库) · [stdio](#stdio) · [json](#json) · [os](#os) · [process](#process) · [time](#time) · [text](#text) · [network](#network) · [audio](#audio) · [window](#window) · [render](#render)
+[导入与模块搜索路径](#导入) · [文件模块](#文件模块) · [Native 动态库](#native-动态库) · [stdio](#stdio) · [json](#json) · [os](#os) · [process](#process) · [time](#time) · [text](#text) · [network](#network) · [audio](#audio) · [window](#window) · [render](#render)
 
 ## 导入
 
@@ -85,20 +85,6 @@ def Forward(fn) {
 抑制范围可以嵌套。范围内推迟由年轻代、老年代或字符串与 Native 包装对象数量触发的常规回收。达到脚本对象硬上限时，VM 仍会在安全点执行紧急完整回收。如果存活对象已占满上限，分配仍可能失败。最外层调用正常返回或因 Error 退出时，若仍达到常规阈值，VM 会在安全点立即回收。外部 Native 调用尚未返回时，待处理的回收延至安全点。
 
 `vm.GC.Collect(): void` 显式执行一次完整回收，在抑制范围内也生效。它不接受实参。从外部 C 回调或其他阻止回收的 Native 调用中重入脚本时，调用会产生 Error。
-
-## delegate
-
-`delegate.Create(fn, self, context = null)` 返回可调用对象。每次调用先传入绑定的 `self`，随后传入非空的 `context`（若有），最后按顺序追加调用时提供的实参，并返回 `fn` 的结果。
-
-```feather
-import delegate;
-def Report(self, context, sound) {
-    return self.Name + context;
-}
-var owner = object();
-owner.Name = "player";
-var listener = delegate.Create(Report, owner, ": finished");
-```
 
 ## 文件模块
 
@@ -326,7 +312,7 @@ byte 控制台输出为十进制 0～255，不作为字符打印。IO 的整数�
 
 `process.Run(executable: string, args: Array<string> = null, options = null): process.ProcessResult` 同步执行命令名或可执行文件路径。参数以字符串数组逐项传递，空格和引号属于参数内容。Windows 使用 CreateProcessW，POSIX 使用 fork/execvp。标准输入为 EOF。
 
-`options.Cwd` 指定子进程工作目录。`options.Env` 是字符串键值对象，在继承的进程环境上追加或覆盖变量。执行完成后返回只读的 `process.ProcessResult`，其中 `ExitCode` 为 number，`Stdout` 和 `Stderr` 为 string。两个输出流并发读取，分别保留原始 UTF-8 文本。子进程的非零退出码保留在结果中。启动失败、参数类型错误或输出包含非法 UTF-8 时产生 Error。POSIX 信号终止记作 128 加信号编号。
+`options.HideWindow: bool` 默认为 `false`。设为 `true` 时 Windows 控制台子程序以无控制台模式启动，POSIX 忽略该值。`options.Cwd` 指定子进程工作目录。`options.Env` 是字符串键值对象，在继承的进程环境上追加或覆盖变量。执行完成后返回只读的 `process.ProcessResult`，其中 `ExitCode` 为 number，`Stdout` 和 `Stderr` 为 string。两个输出流并发读取，分别保留原始 UTF-8 文本。子进程的非零退出码保留在结果中。启动失败、参数类型错误或输出包含非法 UTF-8 时产生 Error。POSIX 信号终止记作 128 加信号编号。
 
 ## math
 
@@ -503,18 +489,16 @@ Socket 和 idle 注册属于进程内资源，由模块负责关闭和释放；�
 
 ```feather
 import audio;
-import delegate;
 import time;
 import stdio;
-
-def Finished(self, sound) {
-    stdio.Console.PrintLine(self);
-}
 
 def main() {
     var sound = audio.Open("music.opus");
     if (sound is Error) { return sound; }
-    sound.OnFinished = delegate.Create(Finished, "播放结束");
+    var tag = "播放结束";
+    sound.OnFinished = @[tag](s) {
+        stdio.Console.PrintLine(tag);
+    };
     var result = sound.Play();
     if (result is Error) { return result; }
     time.Sleep(sound.Duration + 0.2);
@@ -535,6 +519,7 @@ def main() {
 | `CaptureMouse(captured)`、`SetCursorVisible(visible)`、`SetCursor(cursor)` | 捕获鼠标、切换光标可见性或设置系统光标样式（`window.Window.Cursor` 枚举：`Default`、`Text`、`Wait`、`Crosshair`、`Progress`、`Pointer`、`Move`、`NotAllowed`、`ResizeNWSE`、`ResizeNESW`、`ResizeEW`、`ResizeNS`）。 |
 | `StartTextInput()`、`StopTextInput()`、`SetTextInputArea(x, y, width, height, cursor = 0)` | 启停此窗口的文本输入，并设置 IME 候选框的输入矩形和光标偏移。 |
 | `GetClipboardText() -> string`、`SetClipboardText(text)` | 读取或写入系统剪贴板的 UTF-8 文本。 |
+| `ShowMessageBox(title: string, message: string, kind: string = "info") → void` | 同步显示消息框。实例方法使用当前窗口作为父窗口，同签名的模块函数 `window.ShowMessageBox` 无父窗口。类型可取 `info`、`warning`、`error`。 |
 | `OpenFileDialog(filters = null, defaultLocation = "", allowMany = false) -> number`、`SaveFileDialog(filters = null, defaultLocation = "") -> number`、`OpenFolderDialog(defaultLocation = "", allowMany = false) -> number` | 异步打开系统原生文件或目录选择框，返回请求 ID；结果以 `FileDialogEvent` 投递到事件队列。`filters` 为 `{ Name, Pattern }` 对象数组。 |
 | `Wake()` / `window.Wake()` / `window.WaitEvents(timeoutMs = -1) -> bool` | 线程安全地唤醒主循环；`window.WaitEvents` 等待任意已打开窗口的事件或唤醒通知，用于多窗口事件循环。 |
 
@@ -595,6 +580,8 @@ def main() {
 |---|---|
 | `Image.Load(path, desiredChannels=4)`、`Image.Decode(bytes, desiredChannels=4)` | 返回 Image。stb_image 支持 PNG、JPEG、BMP、TGA 等。1、2、4 分别请求灰度、灰度加 alpha、RGBA。0 保留解码器报告的通道数，三通道对应 RGB8。 |
 | `Image.Create(width,height,channels=4,pixels=null)` | 返回 Image。宽高为正整数，channels 为 1、2 或 4。省略像素时填零，给定 ByteBuffer 时复制恰好 width × height × channels 字节。 |
+| `Image.EncodePng() → ByteBuffer`、`Image.SavePng(path: string) → void` | 将非空图像编码为 PNG 字节或写入文件。R8、RG8 按 Blit 的通道规则扩展。写入失败抛错。 |
+| `Image.SampleRect(srcX: number, srcY: number, srcW: number, srcH: number, dstW: number, dstH: number) → Image` | 生成独立 RGBA8 图像。源矩形使用有限浮点数，宽高为正，目标宽高为正整数。按像素中心对齐，使用预乘 alpha 双线性插值，源图外按透明黑处理。整数对齐的等尺寸采样保留像素值。 |
 | `Image.GetPixels() → ByteBuffer` | 每次返回独立拷贝。行自上而下、行间无填充，可直接传给同格式的 Texture.Create 或 Update。只读属性为 `Width`、`Height`、`Channels`、`Format`。 |
 | `Image.Clone() → Image`、`Crop(x,y,width,height) → Image` | 深拷贝整图或正宽高子矩形。坐标原点在左上角。 |
 | `Image.Blit(src,dstX,dstY,srcX=0,srcY=0,width=-1,height=-1) → void` | -1 取源区间剩余宽或高，支持自拷贝和重叠。跨格式依次复制 R、G、B、A，缺失 G/B 填 0，缺失 A 填 255，多余通道舍弃。 |

@@ -1,5 +1,10 @@
 #include "Assets.hpp"
 #include <cstring>
+#include <cstdlib>
+#define LODEPNG_NO_COMPILE_DECODER
+#define LODEPNG_NO_COMPILE_DISK
+#define LODEPNG_NO_COMPILE_CPP
+#include <lodepng/lodepng.cpp>
 #define STB_IMAGE_STATIC
 #define STBI_NO_STDIO
 #define STB_IMAGE_IMPLEMENTATION
@@ -60,6 +65,70 @@ void CopyRect(Image& Dst, int DX, int DY, const Image& Src, int SX, int SY, int 
         }
     }
 }
+Color RgbaAt(const Image& P, int X, int Y) {
+    if (X < 0 || Y < 0 || X >= P.Width || Y >= P.Height) return {};
+    Color Pixel{0, 0, 0, 255};
+    std::memcpy(Pixel.data(), P.Pixels.data() + P.PixelOffset(X, Y), P.Channels);
+    return Pixel;
+}
+
+Color Sample(const Image& P, double X, double Y) {
+    if (!(X > -1 && Y > -1 && X < P.Width && Y < P.Height)) return {};
+    int Left = static_cast<int>(std::floor(X)), Top = static_cast<int>(std::floor(Y));
+    double Fx = X - Left, Fy = Y - Top;
+    if (Fx == 0 && Fy == 0) return RgbaAt(P, Left, Top);
+
+    double Alpha = 0;
+    std::array<double, 3> Rgb{};
+    for (int J = 0; J < 2; ++J) {
+        for (int I = 0; I < 2; ++I) {
+            auto Pixel = RgbaAt(P, Left + I, Top + J);
+            double Weight = (I ? Fx : 1 - Fx) * (J ? Fy : 1 - Fy) * Pixel[3];
+            Alpha += Weight;
+            for (int C = 0; C < 3; ++C) Rgb[C] += Weight * Pixel[C];
+        }
+    }
+    Color Out{};
+    Out[3] = static_cast<unsigned char>(std::lround(Alpha));
+    if (Out[3]) {
+        for (int C = 0; C < 3; ++C) Out[C] = static_cast<unsigned char>(std::lround(Rgb[C] / Alpha));
+    }
+    return Out;
+}
+
+Ptr<Image> SampleRect(const Image& P, double X, double Y, double W, double H, int DW, int DH) {
+    Check(std::isfinite(X) && std::isfinite(Y) && std::isfinite(W) && std::isfinite(H) && W > 0 && H > 0,
+          "expected finite source rectangle with positive dimensions");
+    auto Out = BlankImage(DW, DH, 4);
+    double StepX = W / DW, StepY = H / DH;
+    for (int Row = 0; Row < DH; ++Row) {
+        double SY = Y + (Row + 0.5) * StepY - 0.5;
+        for (int Col = 0; Col < DW; ++Col) {
+            auto Pixel = Sample(P, X + (Col + 0.5) * StepX - 0.5, SY);
+            std::memcpy(Out->Pixels.data() + Out->PixelOffset(Col, Row), Pixel.data(), Pixel.size());
+        }
+    }
+    return Out;
+}
+
+std::string EncodePng(const Image& P) {
+    Check(P.Width > 0 && P.Height > 0, "cannot encode an empty image");
+    const Image* Source = &P;
+    Ptr<Image> Expanded;
+    if (P.Channels < 3) {
+        Expanded = BlankImage(P.Width, P.Height, 4);
+        CopyRect(*Expanded, 0, 0, P, 0, 0, P.Width, P.Height);
+        Source = Expanded.get();
+    }
+    unsigned char* Data = nullptr;
+    size_t Size = 0;
+    unsigned Error = lodepng_encode_memory(&Data, &Size,
+        reinterpret_cast<const unsigned char*>(Source->Pixels.data()), P.Width, P.Height,
+        Source->Channels == 3 ? LCT_RGB : LCT_RGBA, 8);
+    std::unique_ptr<unsigned char, decltype(&std::free)> Buffer(Data, std::free);
+    Check(!Error, lodepng_error_text(Error));
+    return std::string(reinterpret_cast<const char*>(Buffer.get()), Size);
+}
 } // namespace
 void ExportImage(NativeRegistry& R) {
     auto C = R.Class<Ptr<Image>>(Image::Name);
@@ -89,6 +158,24 @@ void ExportImage(NativeRegistry& R) {
     C.Property("Channels", T::Number, [](auto& P) { return N(P->Channels); });
     C.Property("Format", T::String, [](auto& P) { return Value::String(P->Format()); });
     Method(C, "Clone", {C.Key.Id, {}}, [](Image& P, Frame& F) { return Wrap(F, std::make_shared<Image>(P)); });
+    Method(C, "EncodePng", {T::Buffer, {}}, [](Image& P, Frame& F) {
+        return ByteBufferLibrary(F.Machine()).Create(EncodePng(P));
+    });
+    Method(C, "SavePng", {T::Void, {{"path", T::String}}}, [](Image& P, Frame& F) {
+        auto Path = AssetPath(F.Argument(0).AsString());
+        auto Data = EncodePng(P);
+        std::ofstream File(Path, std::ios::binary);
+        Check(bool(File.write(Data.data(), Data.size())), "unable to write PNG");
+        File.close();
+        Check(bool(File), "unable to finish PNG write");
+    });
+    Method(C, "SampleRect", {C.Key.Id, {{"srcX", T::Number}, {"srcY", T::Number}, {"srcW", T::Number},
+                                        {"srcH", T::Number}, {"dstW", T::Number}, {"dstH", T::Number}}},
+        [](Image& P, Frame& F) {
+            return Wrap(F, SampleRect(P, F.Argument(0).AsNumber(), F.Argument(1).AsNumber(),
+                F.Argument(2).AsNumber(), F.Argument(3).AsNumber(), UInt(F.Argument(4), 1, INT_MAX),
+                UInt(F.Argument(5), 1, INT_MAX)));
+        });
     Method(C, "Crop", {C.Key.Id, {{"x", T::Number},{"y", T::Number},{"width", T::Number},{"height", T::Number}}},
         [](Image& P, Frame& F) {
             int X = UInt(F.Argument(0), 0, P.Width), Y = UInt(F.Argument(1), 0, P.Height);

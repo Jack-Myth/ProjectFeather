@@ -25,6 +25,7 @@ def Reject(which, executable: string) {
         if (which == 9) { process.Run("feather-missing-executable-7a93c7"); }
         if (which == 11) { o.Cwd = 3; process.Run(executable, null, o); }
         if (which == 12) { o.Env = o; o.bad = 7; process.Run(executable, null, o); }
+        if (which == 14) { o.HideWindow = 1; process.Run(executable, null, o); }
         if (which == 13) { os.SetEnv("BAD=NAME", "x"); }
         if (which == 10) { json.Stringify(stdio.IO); }
     } catch (err) { return; }
@@ -75,7 +76,7 @@ def main() {
     }
     var i = 0;
     var executable = stdio.Paths.RealPath(args[1]);
-    while (i < 14) { Reject(i, executable); i = i + 1; }
+    while (i < 15) { Reject(i, executable); i = i + 1; }
     var usage = process.Run(executable);
     Check(usage.ExitCode == 2, "default child arguments");
     Check(usage.Stderr.Length > 0, "captured usage message");
@@ -127,6 +128,7 @@ def main() {
     env.FEATHER_P0_NEW = "追加";
     env.FEATHER_P0_ENV = "覆盖";
     var options = object();
+    options.HideWindow = true;
     options.Env = env;
     options.Cwd = dir;
     var launch: Array<string> = array();

@@ -13,6 +13,13 @@ void Check(bool Ok) {
     if (!Ok) throw std::runtime_error(SDL_GetError());
 }
 
+void ShowSdlMessageBox(SDL_Window* Parent, const std::string& Title, const std::string& Message, MessageBoxKind Kind) {
+    SDL_MessageBoxFlags Flags = SDL_MESSAGEBOX_INFORMATION;
+    if (Kind == MessageBoxKind::Warning) Flags = SDL_MESSAGEBOX_WARNING;
+    if (Kind == MessageBoxKind::Error) Flags = SDL_MESSAGEBOX_ERROR;
+    Check(SDL_ShowSimpleMessageBox(Flags, Title.c_str(), Message.c_str(), Parent));
+}
+
 std::atomic<Uint32> WakeEventType{0};
 std::atomic<std::uint64_t> NextDialogRequestId{1};
 
@@ -119,6 +126,8 @@ class SdlWindow final : public HostWindow {
             Result.Kind = K::Resize;
             Result.Metrics = Surface();
             break;
+        case SDL_EVENT_WINDOW_MOUSE_ENTER: Result.Kind = K::MouseEnter; break;
+        case SDL_EVENT_WINDOW_MOUSE_LEAVE: Result.Kind = K::MouseLeave; break;
         case SDL_EVENT_WINDOW_FOCUS_GAINED: Result.Kind = K::FocusGained; break;
         case SDL_EVENT_WINDOW_FOCUS_LOST: Result.Kind = K::FocusLost; break;
         case SDL_EVENT_KEY_DOWN: case SDL_EVENT_KEY_UP:
@@ -141,6 +150,14 @@ class SdlWindow final : public HostWindow {
             Result.Length = E.edit.length;
             break;
         case SDL_EVENT_MOUSE_MOTION:
+            if (!Events.empty() && Events.back().Kind == K::MouseMove) {
+                auto& Last = Events.back();
+                Last.X = E.motion.x;
+                Last.Y = E.motion.y;
+                Last.DeltaX += E.motion.xrel;
+                Last.DeltaY += E.motion.yrel;
+                return;
+            }
             Result.Kind = K::MouseMove;
             Result.X = E.motion.x;
             Result.Y = E.motion.y;
@@ -293,11 +310,21 @@ public:
                 Remaining = Timeout - static_cast<int>(Elapsed);
             }
         }
+        // NextEvent normally stops after one SDL event. Read ahead through a bounded
+        // motion burst so even the active window benefits from queue coalescing.
+        if (Events.front().Kind == WindowEventKind::MouseMove) {
+            SDL_Event Next;
+            for (int I = 0; I < 64 && Events.size() == 1 && SDL_PollEvent(&Next); ++I)
+                RouteSdlEvent(Next);
+        }
         auto E = std::move(Events.front());
         Events.pop_front();
         return E;
     }
 
+    void ShowMessageBox(const std::string& Title, const std::string& Message, MessageBoxKind Kind) override {
+        ShowSdlMessageBox(Handle.get(), Title, Message, Kind);
+    }
     void SetTitle(const std::string& S) override { Check(SDL_SetWindowTitle(Handle.get(), S.c_str())); }
     void SetSize(int W, int H) override { Check(SDL_SetWindowSize(Handle.get(), W, H)); }
     void SetFullscreen(bool V) override { Check(SDL_SetWindowFullscreen(Handle.get(), V)); }
@@ -373,6 +400,9 @@ public:
         return std::make_unique<SdlWindow>(C);
     }
     bool WaitEvents(int Timeout) override { return SdlWindow::WaitAnyEvent(Timeout); }
+    void ShowMessageBox(const std::string& Title, const std::string& Message, MessageBoxKind Kind) override {
+        ShowSdlMessageBox(nullptr, Title, Message, Kind);
+    }
     void WakeAll() override { PushWakeEvent(0); }
 };
 }

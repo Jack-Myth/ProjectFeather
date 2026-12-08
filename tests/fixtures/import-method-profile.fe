@@ -1,0 +1,23 @@
+import combat from "./oop-base";
+
+class Child : combat.Enemy {
+    override def Hit(n:number):number { return 0; }
+}
+
+def warm():number {
+    var sum = 0;
+    for (var i = 0; i < 64; i += 1) { sum += i; }
+    return sum;
+}
+
+def hit():number {
+    var receiver:combat.Enemy = combat.Enemy();
+    var sum = 0;
+    for (var i = 0; i < 1000; i += 1) { sum += receiver.Hit(0); }
+    return sum;
+}
+
+def main() {
+    warm();
+    if (hit() != 20000) { throw Error("imported virtual method"); }
+}

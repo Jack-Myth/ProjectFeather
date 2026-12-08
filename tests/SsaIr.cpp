@@ -224,6 +224,39 @@ void ArithmeticCallback() {
     Check(ReplayableCallback(IR), "arithmetic callback needs VM frame");
 }
 
+void ImportedMethodPredictions() {
+    auto Library = Compile("export class Base { def Hit():number { return 1; } }");
+    auto P = Compile(R"(
+        import lib from "./lib";
+        class Child : lib.Base { override def Hit():number { return 2; } }
+        def typed(x:lib.Base):number { return x.Hit(); }
+        def untyped(x) { return x.Hit(); }
+    )", [&](std::string_view) { return Library; });
+    auto M = P.Program->FreezeModule();
+    auto Profile = PredictIrSites(*M);
+    for (auto Name : {"typed", "untyped"}) {
+        auto Id = P.Functions.at(Name);
+        auto& Code = M->Constants[Id].Function->Code;
+        auto OpCode = Name == std::string_view("typed") ? Op::CallVirtual : Op::CallMethod;
+        auto Call = std::ranges::find(Code, OpCode, &Instruction::Code);
+        Check(Call != Code.end() && !Profile.contains({Id, unsigned(Call - Code.begin())}),
+              "imported implementation must prevent a unique local method prediction");
+    }
+    auto Dynamic = Compile(R"(
+        import lib from "./lib";
+        class Other { def Hit():number { return 2; } }
+        def invoke(x) { return x.Hit(); }
+        def main() { return invoke(lib.Base()); }
+    )", [&](std::string_view) { return Library; });
+    auto Partial = Dynamic.Program->FreezeModule();
+    auto Base = std::ranges::find_if(Partial->Classes, [](const auto& C) { return C.PartialImport; });
+    Check(Base != Partial->Classes.end() && !Base->Methods.contains("Hit"), "expected a pruned import slot");
+    auto Id = Dynamic.Functions.at("invoke");
+    auto& Code = Partial->Constants[Id].Function->Code;
+    auto Call = std::ranges::find(Code, Op::CallMethod, &Instruction::Code);
+    Check(Call != Code.end() && !PredictIrSites(*Partial).contains({Id, unsigned(Call - Code.begin())}),
+          "pruned external declaration must prevent a unique local method prediction");
+}
 void ClassCalls() {
     auto P = Compile(R"(
         class Pair {
@@ -494,6 +527,7 @@ int RunSsaIrTests(int argc, char** argv) {
                   (N->Effects & (MayGC | MayThrow)) == (MayGC | MayThrow), "five-part concatenation state");
         }
         ClassCalls();
+        ImportedMethodPredictions();
 #if FEATHER_ENABLE_FFI
         ForeignLoop();
 #endif

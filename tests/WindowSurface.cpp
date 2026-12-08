@@ -50,16 +50,51 @@ int main(int Count, char** Args) {
               S.PixelHeight == 60, "resized surface");
 #ifdef _WIN32
         // On Windows the executable and felib share one SDL event queue.
+        int WindowCount{};
+        auto* OpenWindows = SDL_GetWindows(&WindowCount);
+        Check(OpenWindows && WindowCount == 2, "two SDL windows");
+        auto Id = SDL_GetWindowID(OpenWindows[0]);
+        SDL_free(OpenWindows);
+        SDL_Event Motion{};
+        Motion.type = SDL_EVENT_MOUSE_MOTION;
+        Motion.motion.windowID = Id;
+        Motion.motion.xrel = 2;
+        Motion.motion.yrel = -3;
+        auto PushMove = [&](float X) {
+            Motion.motion.x = X;
+            Motion.motion.y = X + 1;
+            Check(SDL_PushEvent(&Motion), SDL_GetError());
+        };
+        PushMove(40);
+        PushMove(42);
+        SDL_Event Leave{};
+        Leave.type = SDL_EVENT_WINDOW_MOUSE_LEAVE;
+        Leave.window.windowID = Id;
+        Check(SDL_PushEvent(&Leave), SDL_GetError());
+        PushMove(44);
         SDL_Event Quit{};
         Quit.type = SDL_EVENT_QUIT;
         Check(SDL_PushEvent(&Quit), SDL_GetError());
+        int Moves = 0;
+        bool SawLeave = false;
         for (auto* Target : {&W, &Second}) {
             for (;;) {
                 auto E = Method(M, *Target, "WaitEvent", {Value::Number(100)});
                 Check(E.GetType() == ValueType::Object && !E.IsScriptObject(), "missing broadcast quit");
-                if (E.AsNativeObject()->GetMember(Value::String("Type")).AsNumber() == static_cast<int>(WindowEventKind::Quit)) break;
+                auto Field = [&](const char* Name) { return E.AsNativeObject()->GetMember(Value::String(Name)).AsNumber(); };
+                auto Kind = static_cast<WindowEventKind>(static_cast<int>(Field("Type")));
+                if (Kind == WindowEventKind::Quit) break;
+                if (Kind == WindowEventKind::MouseLeave && Moves == 1) SawLeave = true;
+                if (Kind == WindowEventKind::MouseMove) {
+                    bool First = Moves++ == 0;
+                    Check(First || SawLeave, "leave must separate motion batches");
+                    Check(Field("X") == (First ? 42 : 44) && Field("Y") == (First ? 43 : 45) &&
+                          Field("DeltaX") == (First ? 4 : 2) && Field("DeltaY") == (First ? -6 : -3),
+                          "coalesced mouse position and deltas");
+                }
             }
         }
+        Check(Moves == 2 && SawLeave, "expected two motion batches");
 #endif
         auto BeforeClose = S.Version;
         Method(M, W, "Close");

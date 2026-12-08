@@ -13,6 +13,8 @@ struct WindowConfig {
     bool Resizable = true, Fullscreen = false, HighDpi = true;
 };
 
+enum class MessageBoxKind { Info, Warning, Error };
+
 enum class CursorKind {
     Default, Text, Wait, Crosshair, Progress, Pointer, Move, NotAllowed,
     ResizeNWSE, ResizeNESW, ResizeEW, ResizeNS
@@ -26,7 +28,7 @@ struct FileDialogFilter {
 enum class WindowEventKind {
     Quit, Resize, KeyDown, KeyUp, TextInput, TextEditing,
     MouseMove, MouseDown, MouseUp, MouseWheel, FocusGained, FocusLost,
-    DropFile, FileDialog, Wake
+    DropFile, FileDialog, Wake, MouseEnter, MouseLeave
 };
 struct WindowEvent {
     WindowEventKind Kind{};
@@ -45,6 +47,7 @@ struct WindowEvent {
 class HostWindow {
 public:
     virtual ~HostWindow() = default;
+    virtual void ShowMessageBox(const std::string& Title, const std::string& Message, MessageBoxKind Kind) = 0;
     virtual WindowSurfaceV1 Surface() = 0;
     virtual std::optional<WindowEvent> NextEvent(int timeoutMs) = 0;
     virtual void SetTitle(const std::string&) = 0;
@@ -69,6 +72,7 @@ public:
 class WindowHost {
 public:
     virtual ~WindowHost() = default;
+    virtual void ShowMessageBox(const std::string& Title, const std::string& Message, MessageBoxKind Kind) = 0;
     virtual std::unique_ptr<HostWindow> Create(const WindowConfig&) = 0;
     virtual bool WaitEvents(int timeoutMs) { (void)timeoutMs; return false; }
     virtual void WakeAll() {}

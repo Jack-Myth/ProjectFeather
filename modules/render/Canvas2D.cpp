@@ -35,6 +35,13 @@ struct Canvas2D : Resource {
     static constexpr auto Name = "Canvas2D";
     Ptr<Device> OwnerDevice;
     std::vector<ClipRect> Clips;
+    std::vector<Vertex2D> Vertices;
+    std::vector<uint16_t> Indices;
+
+    void ResetGeometry() {
+        Vertices.clear();
+        Indices.clear();
+    }
 
     Device& RequirePass() const {
         Require();
@@ -114,8 +121,9 @@ void FillRectImpl(Canvas2D& C, float X, float Y, float W, float H, uint32_t Colo
     C.RequirePass();
     if (W <= 0.f || H <= 0.f || C.ClippedOut())
         return;
-    std::vector<Vertex2D> Verts;
-    std::vector<uint16_t> Idxs;
+    C.ResetGeometry();
+    auto& Verts = C.Vertices;
+    auto& Idxs = C.Indices;
     AppendQuad(Verts, Idxs, X, Y, X + W, Y + H, Color);
     C.SubmitSolid(Verts, Idxs);
 }
@@ -133,8 +141,9 @@ void FillRoundedRectImpl(Canvas2D& C, float X, float Y, float W, float H, float 
     std::vector<std::pair<float, float>> Ring;
     Ring.reserve(size_t(Segs + 1) * 4);
     BuildRoundedPerimeter(Ring, X, Y, W, H, R, Segs);
-    std::vector<Vertex2D> Verts;
-    std::vector<uint16_t> Idxs;
+    C.ResetGeometry();
+    auto& Verts = C.Vertices;
+    auto& Idxs = C.Indices;
     Verts.reserve(Ring.size() + 1);
     Idxs.reserve(Ring.size() * 3);
     Verts.push_back({X + W * 0.5f, Y + H * 0.5f, 0.f, Color, 0.5f, 0.5f});
@@ -152,8 +161,9 @@ void FillRoundedRectImpl(Canvas2D& C, float X, float Y, float W, float H, float 
 void SubmitRingStrip(Canvas2D& C, const std::vector<std::pair<float, float>>& Outer,
                      const std::vector<std::pair<float, float>>& Inner, uint32_t Color) {
     auto N = uint16_t(Outer.size());
-    std::vector<Vertex2D> Verts;
-    std::vector<uint16_t> Idxs;
+    C.ResetGeometry();
+    auto& Verts = C.Vertices;
+    auto& Idxs = C.Indices;
     Verts.reserve(size_t(N) * 2);
     Idxs.reserve(size_t(N) * 6);
     for (uint16_t I = 0; I < N; ++I) {
@@ -250,8 +260,9 @@ void ExportCanvas2D(NativeRegistry& R) {
                    FillRectImpl(Self, X, Y, W, H, Color);
                    return;
                }
-               std::vector<Vertex2D> Verts;
-               std::vector<uint16_t> Idxs;
+               Self.ResetGeometry();
+               auto& Verts = Self.Vertices;
+               auto& Idxs = Self.Indices;
                Verts.reserve(16);
                Idxs.reserve(24);
                AppendQuad(Verts, Idxs, X, Y, X + W, Y + Thick, Color);
@@ -299,8 +310,9 @@ void ExportCanvas2D(NativeRegistry& R) {
                    return;
                }
                if (R <= 0.f) {
-                   std::vector<Vertex2D> Verts;
-                   std::vector<uint16_t> Idxs;
+                   Self.ResetGeometry();
+                   auto& Verts = Self.Vertices;
+                   auto& Idxs = Self.Indices;
                    AppendQuad(Verts, Idxs, X, Y, X + W, Y + Thick, Color);
                    AppendQuad(Verts, Idxs, X, Y + H - Thick, X + W, Y + H, Color);
                    AppendQuad(Verts, Idxs, X, Y + Thick, X + Thick, Y + H - Thick, Color);
@@ -339,8 +351,9 @@ void ExportCanvas2D(NativeRegistry& R) {
                if (R <= 0.f || Self.ClippedOut())
                    return;
                int Segs = std::clamp(int(std::ceil(R * 0.75f)), 16, 64);
-               std::vector<Vertex2D> Verts;
-               std::vector<uint16_t> Idxs;
+               Self.ResetGeometry();
+               auto& Verts = Self.Vertices;
+               auto& Idxs = Self.Indices;
                Verts.reserve(size_t(Segs) + 1);
                Idxs.reserve(size_t(Segs) * 3);
                Verts.push_back({Cx, Cy, 0.f, Color, 0.5f, 0.5f});
@@ -451,8 +464,9 @@ void ExportCanvas2D(NativeRegistry& R) {
                      "source texture rectangle out of bounds");
                if (Sw == 0.f || Sh == 0.f)
                    return;
-               std::vector<Vertex2D> Verts;
-               std::vector<uint16_t> Idxs;
+               Self.ResetGeometry();
+               auto& Verts = Self.Vertices;
+               auto& Idxs = Self.Indices;
                AppendQuad(Verts, Idxs, X, Y, X + W, Y + H, Color, Sx / Tw, Sy / Th, (Sx + Sw) / Tw, (Sy + Sh) / Th);
                SubmitQuadMesh(D, bgfx::TextureHandle{Tex->Handle().Id}, Verts.data(), uint32_t(Verts.size()),
                               Idxs.data(), uint32_t(Idxs.size()));

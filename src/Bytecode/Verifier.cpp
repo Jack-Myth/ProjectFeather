@@ -489,14 +489,13 @@ struct Analysis {
                 return;
             }
             const FunctionPrototype* Target;
+            FunctionPrototype Declaration;
             bool StableParameters = true;
             if (O == Op::CallVirtual) {
                 const auto& Ref = M.MethodRefs[B];
                 Receiver(V, Ref);
                 const auto& Owner = M.Classes[Ref.Owner];
-                auto It = Owner.MethodReferences.find(Ref.Name);
-                Require(It != Owner.MethodReferences.end() && It->second < M.Constants.size());
-                Target = M.Constants[It->second].Function.get();
+                Target = &MethodPrototype(M, Owner, Ref.Name, Declaration);
                 // An override may specialize an erased type parameter. Its entry
                 // contract can be stronger than the wrapper's erased signature.
                 auto Decl = Owner.MemberContracts.find(Ref.Name);

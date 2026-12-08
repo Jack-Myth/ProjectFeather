@@ -181,6 +181,10 @@ std::optional<VmValue> ScriptObject::GetFieldValue(const LookupKey& Input) const
 Value ScriptObject::SetRaw(const Value& InputKey, const Value& Input) {
     return Vm::ExportValue(SetFieldValue(LookupKey(InputKey), Owner->ImportValue(Input)));
 }
+Value ScriptObject::SetRawString(std::string_view Key, const Value& Input) {
+    ValidateUtf8(Key);
+    return Vm::ExportValue(SetFieldValue(LookupKey(Key), Owner->ImportValue(Input)));
+}
 VmValue ScriptObject::StoreClassSlot(unsigned Slot, VmValue Input) {
     const auto& Field = ClassModule->Classes[ClassIndex].Fields[Slot];
     auto* Contract = (*FieldContracts)[Slot];
@@ -257,7 +261,8 @@ VmValue ScriptObject::SetFieldValue(const LookupKey& InputKey, VmValue Input) {
 void ScriptObject::SetDictionaryField(const LookupKey& Key, VmValue Input) {
     Members->Set(Key, Input, [&] {
         if (Key.Type != ValueType::String) return VmValue::FromNumber(Key.Number);
-        return Key.Box ? VmValue::FromString(Key.Box) : Owner->ImportValue(*Key.Public);
+        if (Key.Box) return VmValue::FromString(Key.Box);
+        return Key.Public ? Owner->ImportValue(*Key.Public) : Owner->BoxString(Key.Text);
     });
 }
 

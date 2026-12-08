@@ -126,6 +126,8 @@ void ExportWindow(NativeRegistry& Registry, std::shared_ptr<WindowHost> Host) {
         {"FocusLost", static_cast<int>(K::FocusLost)},
         {"DropFile", static_cast<int>(K::DropFile)},
         {"FileDialog", static_cast<int>(K::FileDialog)},
+        {"MouseEnter", static_cast<int>(K::MouseEnter)},
+        {"MouseLeave", static_cast<int>(K::MouseLeave)},
         {"Wake", static_cast<int>(K::Wake)},
     });
     Base.Property("Type", Kind, [](const EventSnapshot& S) { return Value::Number(static_cast<int>(S.Event.Kind)); });
@@ -174,6 +176,7 @@ void ExportWindow(NativeRegistry& Registry, std::shared_ptr<WindowHost> Host) {
         if (!E) return {};
         EventSnapshot S{std::move(*E), {}};
         switch (S.Event.Kind) {
+        case K::MouseEnter: case K::MouseLeave:
         case K::Quit: case K::FocusGained: case K::FocusLost: case K::Wake:
             return Base.In(M).New(std::move(S));
         case K::Resize:
@@ -227,6 +230,24 @@ void ExportWindow(NativeRegistry& Registry, std::shared_ptr<WindowHost> Host) {
             return Body(WindowKey.In(F.Machine()).Get(F.Receiver()), F);
         });
     };
+    NativeSignature MessageBoxSignature{T::Void, {{"title", T::String}, {"message", T::String},
+                                                   {"kind", T::String, Value::String("info")}}};
+    auto ShowMessageBox = [](auto& Target, NativeCallFrame& F) {
+        auto& Name = F.ArgumentOrDefault(2).AsString();
+        MessageBoxKind Kind;
+        if (Name == "info") Kind = MessageBoxKind::Info;
+        else if (Name == "warning") Kind = MessageBoxKind::Warning;
+        else if (Name == "error") Kind = MessageBoxKind::Error;
+        else throw std::invalid_argument("expected message box kind info, warning or error");
+        Target.ShowMessageBox(F.Argument(0).AsString(), F.Argument(1).AsString(), Kind);
+        return Value{};
+    };
+    Registry.Function("ShowMessageBox", MessageBoxSignature, [Host, ShowMessageBox](NativeCallFrame& F) {
+        return ShowMessageBox(*Host, F);
+    });
+    Method("ShowMessageBox", MessageBoxSignature, [ShowMessageBox](Window& W, NativeCallFrame& F) {
+        return ShowMessageBox(W.Require(), F);
+    });
     Method("GetMetrics", {Metrics.Key.Id, {}}, [Key = Metrics.Key](Window& W, NativeCallFrame& F) {
         return Key.In(F.Machine()).New(W.Snapshot());
     });

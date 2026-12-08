@@ -171,6 +171,22 @@ inline FunctionObject* CallablePrototype(Object* Input) {
     return FunctionObject::FromObject(Input);
 }
 
+// A class value can be indexed by a name supplied at runtime. Expose the same
+// callable signature as a compiled method reference without generating code.
+class ScriptMemberInvoker final : public NativeObject {
+public:
+    ScriptMemberInvoker(NativeObjectType& Type, std::shared_ptr<const Module> Owner, unsigned Index, std::string Name);
+    ObjectType GetObjectType() const override { return ObjectType::Function; }
+    bool IsCallable() const override { return true; }
+    Value Call(const std::vector<Value>& Args) override;
+    const std::shared_ptr<const Module> Owner;
+    const unsigned Index;
+    const std::string Name;
+    const FunctionPrototype& Signature() const;
+private:
+    FunctionPrototype InterfaceSignature;
+};
+
 struct ModuleInstance {
     std::vector<Codegen::ForeignSite> ForeignSites;
     enum class State { Loaded, Initializing, Initialized, Failed };
