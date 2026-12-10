@@ -14,7 +14,7 @@ public:
     explicit Observer(Vm& Machine) : Machine(Machine) {}
     ObjectType GetObjectType() const override { return ObjectType::Host; }
     bool IsCallable() const override { return true; }
-    Value Call(const std::vector<Value>&) override {
+    Value Call(std::span<const Value>) override {
         Counts.push_back(Machine.GetGcStatistics().CollectionCount);
         return Value::Number(17);
     }

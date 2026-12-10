@@ -25,7 +25,7 @@ public:
     explicit CaptureCall(std::string& Text) : Text(Text) {}
     ObjectType GetObjectType() const override { return ObjectType::Host; }
     bool IsCallable() const override { return true; }
-    Value Call(const std::vector<Value>& Arguments) override {
+    Value Call(std::span<const Value> Arguments) override {
         if (Arguments.size() != 1 || Arguments[0].GetType() != ValueType::String)
             throw std::runtime_error("invalid quick operator arguments");
         Text = Arguments[0].AsString();

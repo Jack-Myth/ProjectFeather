@@ -36,7 +36,7 @@ public:
         : Machine(Machine), Lifetime(std::move(Lifetime)), Receiver(std::move(Receiver)), M(M) {}
     ObjectType GetObjectType() const override { return ObjectType::Host; }
     bool IsCallable() const override { return true; }
-    Value Call(const std::vector<Value>& Args) override {
+    Value Call(std::span<const Value> Args) override {
         if (Lifetime.expired()) return Value::Error("string method VM is no longer available");
         return Invoke(Machine, Receiver, M, Args);
     }

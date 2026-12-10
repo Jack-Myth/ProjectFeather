@@ -34,7 +34,7 @@ void NativeObjectType::RegisterObject(const std::shared_ptr<NativeObject>& Input
         Machine.NativeInstanceTypes.insert_or_assign(Input.get(), Vm::NativeTypeEntry{Input, Env});
 }
 
-Value NativeObject::Call(const std::vector<Value>&) { return Value::Error("object is not callable"); }
+Value NativeObject::Call(std::span<const Value>) { return Value::Error("object is not callable"); }
 Value NativeObject::GetMember(const Value&) { return Value::Error("member does not exist"); }
 Value NativeObject::SetMember(const Value&, const Value&) { return Value::Error("member is not writable"); }
 void NativeObject::SetGcVisibleMember(std::string Name, Value Input) {

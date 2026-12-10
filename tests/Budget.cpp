@@ -31,7 +31,7 @@ public:
     NestedCall(Vm& Machine, std::uint32_t Entry) : Machine(Machine), Entry(Entry) {}
     ObjectType GetObjectType() const override { return ObjectType::Host; }
     bool IsCallable() const override { return true; }
-    Value Call(const std::vector<Value>& Arguments) override {
+    Value Call(std::span<const Value> Arguments) override {
         if (!Arguments.empty()) return Value::Error("no arguments expected");
         return Machine.Run(Entry);
     }
@@ -323,7 +323,7 @@ class EchoArgument final : public NativeObject {
 public:
     ObjectType GetObjectType() const override { return ObjectType::Host; }
     bool IsCallable() const override { return true; }
-    Value Call(const std::vector<Value>& Arguments) override { return Arguments.at(0); }
+    Value Call(std::span<const Value> Arguments) override { return Arguments[0]; }
 };
 
 void CheckIndexedCalls() {
@@ -383,7 +383,7 @@ public:
     explicit FrameLifetimeProbe(Vm& Machine) : Machine(Machine) {}
     ObjectType GetObjectType() const override { return ObjectType::Host; }
     bool IsCallable() const override { return true; }
-    Value Call(const std::vector<Value>&) override {
+    Value Call(std::span<const Value>) override {
         Machine.SetGlobal("target", {});
         Check(Active.use_count() == 1, "active function has unexpected owners after unbinding");
         auto Result = Machine.Call(Machine.GetGlobal("answer"), {});

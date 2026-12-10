@@ -287,6 +287,57 @@ struct ActiveRunGuard {
     std::uint32_t& Count;
     std::function<void()> Finish;
 };
+template<std::size_t InlineCapacity = 8>
+class InlineValueBuffer final {
+public:
+    explicit InlineValueBuffer(std::size_t Capacity = 0) {
+        if (Capacity > InlineCapacity) {
+            UseOverflow = true;
+            Overflow.reserve(Capacity);
+        }
+    }
+    InlineValueBuffer(const InlineValueBuffer&) = delete;
+    InlineValueBuffer& operator=(const InlineValueBuffer&) = delete;
+    ~InlineValueBuffer() { std::destroy_n(InlineData(), InlineCount); }
+
+    void Push(Value Input) {
+        if (UseOverflow) {
+            Overflow.push_back(std::move(Input));
+            return;
+        }
+        if (InlineCount < InlineCapacity) {
+            std::construct_at(InlineData() + InlineCount, std::move(Input));
+            ++InlineCount;
+            return;
+        }
+        UseOverflow = true;
+        Overflow.reserve(InlineCount + 1);
+        for (std::size_t I = 0; I < InlineCount; ++I)
+            Overflow.push_back(std::move(InlineData()[I]));
+        std::destroy_n(InlineData(), InlineCount);
+        InlineCount = 0;
+        Overflow.push_back(std::move(Input));
+    }
+
+    std::span<const Value> Span() const noexcept {
+        return UseOverflow ? std::span<const Value>(Overflow)
+                           : std::span<const Value>(InlineData(), InlineCount);
+    }
+
+    const Value& Back() const noexcept {
+        return UseOverflow ? Overflow.back() : InlineData()[InlineCount - 1];
+    }
+
+private:
+    Value* InlineData() noexcept { return std::launder(reinterpret_cast<Value*>(Storage)); }
+    const Value* InlineData() const noexcept { return std::launder(reinterpret_cast<const Value*>(Storage)); }
+
+    alignas(Value) std::byte Storage[InlineCapacity * sizeof(Value)];
+    std::size_t InlineCount = 0;
+    bool UseOverflow = false;
+    std::vector<Value> Overflow;
+};
+
 // Core builtin type identities belong to this VM.
 constexpr NativeModuleGuid CoreBuiltinsGuid{{0x46,0x65,0x61,0x74,0x68,0x65,0x72,0x00,
                                              0xb1,0x17,0x49,0x81,0x96,0x27,0xa5,0x01}};
@@ -295,7 +346,7 @@ public:
     ByteBufferConstructor(NativeObjectType& Type, Vm& Machine) : NativeObject(Type), Buffers(Machine) {}
     ObjectType GetObjectType() const override { return ObjectType::Host; }
     bool IsCallable() const override { return true; }
-    Value Call(const std::vector<Value>& Args) override {
+    Value Call(std::span<const Value> Args) override {
         if (Args.size() != 1 || !Args[0].IsNumeric()) return Value::Error("ByteBuffer expects a byte count");
         double Size = Args[0].AsNumber();
         if (!(Size >= 0 && Size <= UINT32_MAX && std::trunc(Size) == Size))
@@ -311,7 +362,7 @@ public:
     ArrayFunction(NativeObjectType& Type, Vm& Machine) : NativeObject(Type), Machine(Machine) {}
     ObjectType GetObjectType() const override { return ObjectType::Host; }
     bool IsCallable() const override { return true; }
-    Value Call(const std::vector<Value>& Arguments) override {
+    Value Call(std::span<const Value> Arguments) override {
         if (!Arguments.empty()) return Value::Error("array expects no arguments");
         return Value::FromScript(Machine.CreateArray());
     }
@@ -329,8 +380,8 @@ public:
     bool IsCallable() const override { return true; }
     const Value& Target() const { return *FindGcVisibleMember("target"); }
     const TypeDescriptor& Environment() const { return Type; }
-    Value Call(const std::vector<Value>& Args) override {
-        return Machine.CallFactory(Target(), Args, Type);
+    Value Call(std::span<const Value> Args) override {
+        return Machine.CallFactory(Target(), std::vector<Value>(Args.begin(), Args.end()), Type);
     }
 private:
     Vm& Machine;
@@ -366,7 +417,7 @@ private:
 };
 
 Value ConstructClass(Vm& Machine, const std::shared_ptr<const Module>& Owner, std::uint32_t Index,
-                     const std::vector<Value>& Args) {
+                     std::span<const Value> Args) {
     const auto& Type = Owner->Classes[Index];
     if (Type.Interface || Type.NativeModule || Type.Access.contains("#ctor") || (!Type.Constructor && !Args.empty()))
         return Value::Error("invalid class construction");
@@ -381,7 +432,7 @@ Value ConstructClass(Vm& Machine, const std::shared_ptr<const Module>& Owner, st
 }
 
 Value InvokeScriptMember(Vm& Machine, const Module& Owner, const ClassLayout& Decl,
-                        const std::string& Name, const std::vector<Value>& Args) {
+                        const std::string& Name, std::span<const Value> Args) {
     if (Args.empty() || !Args.front().IsScriptObject() || !Owner.Accepts(Decl.Name, Args.front()))
         return Value::Error("invalid method receiver");
     const Module* Target = &Owner;
@@ -392,7 +443,8 @@ Value InvokeScriptMember(Vm& Machine, const Module& Owner, const ClassLayout& De
         Target = Object->GetClassModule();
         Class = &Target->Classes.at(Object->GetClassIndex());
     }
-    return Machine.Call(Machine.GetFunctionConstant(*Target, Class->Methods.at(Name)), Args);
+    return Machine.Call(Machine.GetFunctionConstant(*Target, Class->Methods.at(Name)),
+                        std::vector<Value>(Args.begin(), Args.end()));
 }
 
 class ScriptClassValue final : public NativeObject {
@@ -401,7 +453,7 @@ public:
         : NativeObject(Type), Owner(std::move(Owner)), Index(Index) {}
     ObjectType GetObjectType() const override { return ObjectType::Host; }
     bool IsCallable() const override { return !Owner->Classes[Index].Interface; }
-    Value Call(const std::vector<Value>& Args) override {
+    Value Call(std::span<const Value> Args) override {
         return ConstructClass(GetNativeObjectType()->GetVm(), Owner, Index, Args);
     }
     Value GetMember(const Value& Key) override {
@@ -457,7 +509,7 @@ public:
         : NativeObject(Type), Machine(Machine), Resolver(Resolver) {}
     ObjectType GetObjectType() const override { return ObjectType::Host; }
     bool IsCallable() const override { return true; }
-    Value Call(const std::vector<Value>& Arguments) override {
+    Value Call(std::span<const Value> Arguments) override {
         if (Arguments.size() != 1 || Arguments.front().GetType() != ValueType::String)
             return Value::Error("module import expects one module name");
         auto Callback = Resolver;
@@ -478,7 +530,7 @@ public:
         : NativeObject(Type), Machine(Machine), Write(Write) {}
     ObjectType GetObjectType() const override { return ObjectType::Host; }
     bool IsCallable() const override { return true; }
-    Value Call(const std::vector<Value>& Arguments) override {
+    Value Call(std::span<const Value> Arguments) override {
         if (!Write) {
             if (!Arguments.empty()) return Value::Error("GetModulePaths expects no arguments");
             const auto& Paths = Machine.GetModulePaths();
@@ -515,7 +567,7 @@ public:
         : NativeObject(Type), Execution(Execution), Count(Count) {}
     ObjectType GetObjectType() const override { return ObjectType::Host; }
     bool IsCallable() const override { return true; }
-    Value Call(const std::vector<Value>& Arguments) override {
+    Value Call(std::span<const Value> Arguments) override {
         if (!Execution || Execution->Frames.empty())
             return Value::Error("no active Feather function");
         const auto Values = Execution->Frames.back().OriginalArguments(Execution->Values);
@@ -543,14 +595,14 @@ public:
     InvokeFunction(NativeObjectType& Type, Vm& Machine) : NativeObject(Type), Machine(Machine) {}
     ObjectType GetObjectType() const override { return ObjectType::Host; }
     bool IsCallable() const override { return true; }
-    Value Call(const std::vector<Value>& Arguments) override {
+    Value Call(std::span<const Value> Arguments) override {
         Value Target;
         std::vector<Value> Expanded;
         if (auto Failure = Expand(Arguments, Target, Expanded); Failure.IsError()) return Failure;
         return Machine.Call(std::move(Target), std::move(Expanded));
     }
 
-    static Value Expand(const std::vector<Value>& Arguments, Value& Target, std::vector<Value>& Expanded) {
+    static Value Expand(std::span<const Value> Arguments, Value& Target, std::vector<Value>& Expanded) {
         if (Arguments.size() != 2 || !Arguments[1].IsScriptObject() ||
             !Arguments[1].AsScriptObject()->IsArray())
             return Value::Error("Invoke expects a callable and an array");
@@ -584,8 +636,8 @@ public:
         Args.insert(Args.begin(), Machine.ImportValue(Receiver));
         return Machine.ImportValue(Function);
     }
-    Value Call(const std::vector<Value>& Args) override {
-        auto Expanded = Args;
+    Value Call(std::span<const Value> Args) override {
+        std::vector<Value> Expanded(Args.begin(), Args.end());
         auto Target = Expand(Expanded);
         return GetNativeObjectType()->GetVm().Call(std::move(Target), std::move(Expanded));
     }
@@ -598,7 +650,7 @@ public:
     explicit BindFunction(NativeObjectType& Type) : NativeObject(Type) {}
     ObjectType GetObjectType() const override { return ObjectType::Host; }
     bool IsCallable() const override { return true; }
-    Value Call(const std::vector<Value>& Args) override {
+    Value Call(std::span<const Value> Args) override {
         if (Args.size() != 3 || !GetNativeObjectType()->GetVm().IsCallable(Args[0]))
             return Value::Error("Bind expects a callable, receiver and context");
         return Value::FromObject(std::make_shared<BoundFunction>(*GetNativeObjectType(), Args[0], Args[1], Args[2]));
@@ -610,7 +662,7 @@ public:
     explicit RawSetFunction(NativeObjectType& Type) : NativeObject(Type) {}
     ObjectType GetObjectType() const override { return ObjectType::Host; }
     bool IsCallable() const override { return true; }
-    Value Call(const std::vector<Value>& Arguments) override {
+    Value Call(std::span<const Value> Arguments) override {
         if (Arguments.size() != 3 || !Arguments[0].IsScriptObject())
             return Value::Error("RawSet expects a script object, key and value");
         return Arguments[0].AsScriptObject()->SetRaw(Arguments[1], Arguments[2]);
@@ -679,7 +731,7 @@ const FunctionPrototype& ScriptMemberInvoker::Signature() const {
     const auto& C = Owner->Classes[Index];
     return C.Interface ? InterfaceSignature : *Owner->Constants.at(C.Methods.at(Name)).Function;
 }
-Value ScriptMemberInvoker::Call(const std::vector<Value>& Args) {
+Value ScriptMemberInvoker::Call(std::span<const Value> Args) {
     return InvokeScriptMember(GetNativeObjectType()->GetVm(), *Owner, Owner->Classes[Index], Name, Args);
 }
 
@@ -706,7 +758,7 @@ public:
 
     ObjectType GetObjectType() const override { return ObjectType::Host; }
     bool IsCallable() const override { return true; }
-    Value Call(const std::vector<Value>& Arguments) override {
+    Value Call(std::span<const Value> Arguments) override {
         if (Arguments.size() > 2) return ArityError(Method);
         if (Lifetime.expired() || !Machine->OwnsScript(Receiver))
             return Value::Error("array receiver is no longer available");
@@ -723,7 +775,7 @@ public:
         Prepared(Vm& Owner, const ArrayMembers::Method& Method) : Machine(Owner), Lifetime(Owner.Lifetime), Method(Method) {}
         ObjectType GetObjectType() const override { return ObjectType::Host; }
         bool IsCallable() const override { return true; }
-        Value Call(const std::vector<Value>& Args) override {
+        Value Call(std::span<const Value> Args) override {
             if (Args.empty() || Args.size() > 3) return ArityError(Method);
             if (Lifetime.expired()) return Value::Error("array receiver is no longer available");
             VmValue Window[3];
@@ -1846,7 +1898,7 @@ Value Vm::RunGcSuppressed(const Value& Callable) {
     return Result;
 }
 
-Value Vm::CallNative(NativeObject& Target, const std::vector<Value>& Arguments) {
+Value Vm::CallNative(NativeObject& Target, std::span<const Value> Arguments) {
     if (&Target == GcCollect.get() || &Target == GcRunSuppressed.get()) return Target.Call(Arguments);
     ActiveRunGuard Guard(ActiveNativeCalls);
     return Target.Call(Arguments);
@@ -2716,11 +2768,17 @@ FEATHER_NOINLINE void Vm::Dispatch::CallSlow(const Instruction& I, std::size_t B
                 Current->EnsureExtras().Environment = Environment;
             }
         } else {
-            std::vector<Value> Arguments;
-            Arguments.reserve(CallArguments.size());
-            for (auto Arg : CallArguments) Arguments.push_back(Machine.ExportValue(Arg));
-            auto Result = Environment ? Machine.CallFactory(Machine.ExportValue(Target), Arguments, *Environment)
-                                      : Machine.CallNative(*Native, Arguments);
+            Value Result;
+            if (Environment) {
+                std::vector<Value> Arguments;
+                Arguments.reserve(CallArguments.size());
+                for (auto Arg : CallArguments) Arguments.push_back(Machine.ExportValue(Arg));
+                Result = Machine.CallFactory(Machine.ExportValue(Target), std::move(Arguments), *Environment);
+            } else {
+                InlineValueBuffer<8> Arguments(CallArguments.size());
+                for (auto Arg : CallArguments) Arguments.Push(Machine.ExportValue(Arg));
+                Result = Machine.CallNative(*Native, Arguments.Span());
+            }
             if (Result.IsError()) Raise(Result, DebugErrorOrigin::FunctionReturn);
             FrameStack::Clear(Values, Base, Current->Extent());
             R = Values.data() + Current->LocalsBase;
@@ -2837,10 +2895,12 @@ FEATHER_NOINLINE void Vm::Dispatch::MemberSlow(const Instruction& I) {
         const char* Hook = Set ? "meta:index_set" : "meta:index";
         Value Result;
         if (Class && Class->HasMethod(Hook)) {
-            std::vector<Value> Args{Machine.ExportValue(Receiver), SavedKey};
-            if (Set) Args.push_back(Machine.ExportValue(Checked(R[I.A])));
-            Result = Class->FindMethod(Hook).AsNativeObject()->Call(Args);
-            if (Set && !Result.IsError()) Result = Args.back();
+            InlineValueBuffer<3> Args(Set ? 3 : 2);
+            Args.Push(Machine.ExportValue(Receiver));
+            Args.Push(SavedKey);
+            if (Set) Args.Push(Machine.ExportValue(Checked(R[I.A])));
+            Result = Class->FindMethod(Hook).AsNativeObject()->Call(Args.Span());
+            if (Set && !Result.IsError()) Result = Args.Back();
         } else {
             Result = Set ? Native->SetMember(SavedKey, Machine.ExportValue(Checked(R[I.A]))) : Native->GetMember(SavedKey);
         }
@@ -3203,14 +3263,13 @@ uint64_t RuntimeBridge::TryCallNative(FeatherNativeActivation* A, const uint64_t
         Machine.MaybeCollectGarbage();
         auto* Target = Callable.AsNativeObject();
         if (Machine.CollectionPending || !Target->IsCallable()) return UINT64_MAX;
-        std::vector<Value> Args;
-        Args.reserve(Count - Head - 1);
+        InlineValueBuffer<8> Args(Count - Head - 1);
         for (unsigned J = Head + 1; J < Count; ++J) {
             VmValue Arg{Window[J]};
             if (Arg.IsRaised()) return UINT64_MAX;
-            Args.push_back(Machine.ExportValue(Arg));
+            Args.Push(Machine.ExportValue(Arg));
         }
-        auto Result = Machine.CallNative(*Target, Args);
+        auto Result = Machine.CallNative(*Target, Args.Span());
         return Result.IsError() ? UINT64_MAX : Machine.ImportValue(Result).Bits;
     });
 }

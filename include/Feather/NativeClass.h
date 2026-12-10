@@ -209,13 +209,15 @@ template<class T> class NativeClass final : public NativeClassBase {
             auto& Type = static_cast<NativeClass&>(*this->GetNativeObjectType());
             if (!Type.HasMethod("meta:index") || (Key.GetType() == ValueType::String && Type.FindProperty(Key.AsString())))
                 return Instance::GetMember(Key);
-            return Type.FindMethod("meta:index").AsNativeObject()->Call({Value::FromObject(this->shared_from_this()), Key});
+            Value Args[] = {Value::FromObject(this->shared_from_this()), Key};
+            return Type.FindMethod("meta:index").AsNativeObject()->Call(Args);
         }
         Value SetMember(const Value& Key, const Value& Input) override {
             auto& Type = static_cast<NativeClass&>(*this->GetNativeObjectType());
             if (!Type.HasMethod("meta:index_set") || (Key.GetType() == ValueType::String && Type.FindProperty(Key.AsString())))
                 return Instance::SetMember(Key, Input);
-            auto Result = Type.FindMethod("meta:index_set").AsNativeObject()->Call({Value::FromObject(this->shared_from_this()), Key, Input});
+            Value Args[] = {Value::FromObject(this->shared_from_this()), Key, Input};
+            auto Result = Type.FindMethod("meta:index_set").AsNativeObject()->Call(Args);
             return Result.IsError() ? Result : Input;
         }
     };

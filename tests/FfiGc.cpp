@@ -15,8 +15,8 @@ public:
     explicit Observer(Vm& Machine) : Machine(Machine) {}
     ObjectType GetObjectType() const override { return ObjectType::Host; }
     bool IsCallable() const override { return true; }
-    Value Call(const std::vector<Value>& Args) override {
-        auto Index = size_t(Args.at(0).AsNumber());
+    Value Call(std::span<const Value> Args) override {
+        auto Index = size_t(Args[0].AsNumber());
         Counts.at(Index) = Machine.GetGcStatistics().CollectionCount;
         if (Machine.GetNativeCallDepth() < 2) return Value::Error("missing outer FFI depth");
         if (!Index) {

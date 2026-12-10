@@ -35,7 +35,7 @@ public:
     explicit GcDuringCall(Vm& Owner) : Owner(Owner) {}
     ObjectType GetObjectType() const override { return ObjectType::Host; }
     bool IsCallable() const override { return true; }
-    Value Call(const std::vector<Value>&) override {
+    Value Call(std::span<const Value>) override {
         if (Owner.GetNativeCallDepth() != 1) return Value::Bool(false);
         try { Owner.CollectGarbage(); }
         catch (const std::logic_error&) { return Value::Bool(true); }
@@ -49,7 +49,7 @@ public:
     explicit AllocateDuringCall(Vm& Owner) : Owner(Owner) {}
     ObjectType GetObjectType() const override { return ObjectType::Host; }
     bool IsCallable() const override { return true; }
-    Value Call(const std::vector<Value>&) override {
+    Value Call(std::span<const Value>) override {
         Value Last;
         for (int I = 0; I < 7; ++I)
             Last = Value::FromScript(Owner.CreateScriptObject());

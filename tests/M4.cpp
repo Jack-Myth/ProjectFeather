@@ -38,7 +38,8 @@ void CheckStringMethodLifetime() {
         Machine.CollectGarbage();
         Check(Machine.GetScriptObjectCount() == Live, "Split result survived without a root");
     }
-    Check(Split.AsNativeObject()->Call({Value::String(",")}).IsError(), "bound Split used an expired VM");
+    std::array Comma{Value::String(",")};
+    Check(Split.AsNativeObject()->Call(Comma).IsError(), "bound Split used an expired VM");
 }
 
 #if FEATHER_ENABLE_DEBUGGER
@@ -60,8 +61,8 @@ class DoubleNative final : public NativeObject {
 public:
     ObjectType GetObjectType() const override { return ObjectType::Host; }
     bool IsCallable() const override { return true; }
-    Value Call(const std::vector<Value>& Arguments) override {
-        return Value::Number(Arguments.at(0).AsNumber() * 2);
+    Value Call(std::span<const Value> Arguments) override {
+        return Value::Number(Arguments[0].AsNumber() * 2);
     }
 };
 class UpdateArrayNative final : public NativeObject {
@@ -69,7 +70,7 @@ public:
     explicit UpdateArrayNative(Vm& Machine) : Machine(Machine) {}
     ObjectType GetObjectType() const override { return ObjectType::Host; }
     bool IsCallable() const override { return true; }
-    Value Call(const std::vector<Value>& Arguments) override {
+    Value Call(std::span<const Value> Arguments) override {
         if (Arguments.empty()) {
             auto* Array = Machine.CreateArray();
             Array->AppendArray(Value::Number(10));

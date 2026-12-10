@@ -17,7 +17,7 @@ public:
     explicit SharedErrorCall(Value Result) : Result(std::move(Result)) {}
     ObjectType GetObjectType() const override { return ObjectType::Host; }
     bool IsCallable() const override { return true; }
-    Value Call(const std::vector<Value>&) override { return Result; }
+    Value Call(std::span<const Value>) override { return Result; }
 private:
     Value Result;
 };
@@ -38,7 +38,7 @@ class ThrowCall final : public NativeObject {
 public:
     ObjectType GetObjectType() const override { return ObjectType::Host; }
     bool IsCallable() const override { return true; }
-    Value Call(const std::vector<Value>&) override { throw std::runtime_error("native failure"); }
+    Value Call(std::span<const Value>) override { throw std::runtime_error("native failure"); }
 };
 
 class NestedFaultCall final : public NativeObject {
@@ -47,7 +47,7 @@ public:
         : Machine(Machine), Entry(Entry), Replace(Replace) {}
     ObjectType GetObjectType() const override { return ObjectType::Host; }
     bool IsCallable() const override { return true; }
-    Value Call(const std::vector<Value>&) override {
+    Value Call(std::span<const Value>) override {
         if (!Replace) {
             try { return Machine.Run(Entry); }
             catch (...) {

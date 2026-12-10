@@ -155,7 +155,7 @@ public:
     virtual NativeClassBase* GetRepresentedClass() const { return nullptr; }
     NativeClassBase* GetInstanceClass() const noexcept;
     virtual bool IsCallable() const { return false; }
-    virtual Value Call(const std::vector<Value>& Arguments);
+    virtual Value Call(std::span<const Value> Arguments);
     virtual Value GetMember(const Value& Key);
     virtual Value SetMember(const Value& Key, const Value& Input);
     // A read of an existing data member without executing a getter or entering script.
@@ -857,7 +857,7 @@ private:
     bool CanCollectDuringRun() const;
     void RefreshCollectionPending();
     Value RunGcSuppressed(const Value& Callable);
-    Value CallNative(NativeObject& Target, const std::vector<Value>& Arguments);
+    Value CallNative(NativeObject& Target, std::span<const Value> Arguments);
     enum class Collection { Minor, Major };
     std::size_t CollectGarbageImpl(Collection Kind);
     std::size_t Sweep(Collection Kind, std::size_t Promotions, std::span<ScriptObject* const> NextRemembered);

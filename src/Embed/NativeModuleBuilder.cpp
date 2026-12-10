@@ -14,7 +14,7 @@ public:
 
     ObjectType GetObjectType() const override { return ObjectType::Host; }
     bool IsCallable() const override { return true; }
-    Value Call(const std::vector<Value>& Arguments) override {
+    Value Call(std::span<const Value> Arguments) override {
         try { return Body(Arguments); }
         catch (const IdleCallbackFault&) { throw; }
         catch (const std::exception& Failure) { return Value::Error(Failure.what()); }
@@ -79,7 +79,7 @@ void NativeModuleBuilder::AddFunction(std::string Name, Function Body, NativeCal
 }
 
 void NativeModuleBuilder::AddFunction(std::string Name, NativeSignature Signature, NativeBinding::Callback Body, NativeCallMode Mode) {
-    AddFunction(Name, [Binding = NativeBinding(Signature, std::move(Body)), Vm = &Machine](const std::vector<Value>& Args) {
+    AddFunction(Name, [Binding = NativeBinding(Signature, std::move(Body)), Vm = &Machine](std::span<const Value> Args) {
         return Binding.Call(*Vm, Value{}, Args);
     }, Mode);
     Module->Functions.emplace(std::move(Name), Signature);

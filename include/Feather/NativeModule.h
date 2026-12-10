@@ -27,7 +27,7 @@ struct NativeModuleDeclaration {
 
 class FEATHER_API NativeModuleBuilder final {
 public:
-    using Function = std::function<Value(const std::vector<Value>&)>;
+    using Function = std::function<Value(std::span<const Value>)>;
     NativeModuleBuilder(Vm& Machine, NativeModuleGuid Id, std::string Name);
     NativeModuleBuilder(Vm& Machine, const NativeModuleDeclaration& Declaration);
     NativeModuleBuilder(Vm&, NativeModuleDeclaration&&) = delete;

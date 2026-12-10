@@ -1,4 +1,4 @@
-using ReflectionArgs = const std::vector<Value>&;
+using ReflectionArgs = std::span<const Value>;
 
 class ReflectionFunction final : public NativeObject {
 public:

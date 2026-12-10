@@ -64,7 +64,7 @@ class Thrower final : public NativeObject {
 public:
     ObjectType GetObjectType() const override { return ObjectType::Host; }
     bool IsCallable() const override { return true; }
-    Value Call(const std::vector<Value>&) override { throw std::runtime_error("receiver exploded"); }
+    Value Call(std::span<const Value>) override { throw std::runtime_error("receiver exploded"); }
 };
 }
 int main() {

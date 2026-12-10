@@ -18,7 +18,7 @@ class DoubleNative final : public NativeObject {
 public:
     ObjectType GetObjectType() const override { return ObjectType::Host; }
     bool IsCallable() const override { return true; }
-    Value Call(const std::vector<Value>& Arguments) override {
+    Value Call(std::span<const Value> Arguments) override {
         if (Arguments.size() != 1 || Arguments[0].GetType() != ValueType::Number)
             return Value::Error("expected one number");
         return Value::Number(Arguments[0].AsNumber() * 2);
@@ -34,7 +34,7 @@ void CheckReentrantArguments() {
     Vm Machine(Program.Program);
     NativeModuleGuid Id{{1}};
     NativeModuleBuilder Host(Machine, Id, "host");
-    Host.AddFunction("reenter", [&](const std::vector<Value>& Args) {
+    Host.AddFunction("reenter", [&](std::span<const Value> Args) {
         Check(Args.size() == 4 && Args[0].AsNumber() == 3, "outer native arguments");
         Check(Machine.Call(Machine.GetGlobal("inner"), {Args[3]}).IsError(), "unchecked reentrant callback argument");
         auto Result = Machine.Run(Program.Functions.at("inner"), {Value::Number(42)});
@@ -46,6 +46,30 @@ void CheckReentrantArguments() {
     RegisterModuleImport(Machine, [&](std::string_view, std::string_view) { return Api; });
     Program.Initialize(Machine);
     Check(Machine.Run(Program.Functions.at("outer")).AsNumber() == 19, "reentrant return");
+}
+
+void CheckManyNativeArguments() {
+    auto Program = Compile(R"(
+        import host;
+        def run() {
+            var a = host.sum();
+            var b = host.sum(1, 2, 3, 4, 5, 6, 7, 8);
+            var c = host.sum(1, 2, 3, 4, 5, 6, 7, 8, 9, 10);
+            return a + b * 100 + c;
+        }
+    )");
+    Vm Machine(Program.Program);
+    NativeModuleGuid Id{{2}};
+    NativeModuleBuilder Host(Machine, Id, "host");
+    Host.AddFunction("sum", [](std::span<const Value> Args) {
+        double Total = 0;
+        for (const auto& Arg : Args) Total += Arg.AsNumber();
+        return Value::Number(Total);
+    }, NativeCallMode::Replayable);
+    auto Api = Host.Build();
+    RegisterModuleImport(Machine, [&](std::string_view, std::string_view) { return Api; });
+    Program.Initialize(Machine);
+    Check(Machine.Run(Program.Functions.at("run")).AsNumber() == 3655, "inline and overflow native arguments");
 }
 
 void CheckMessageArchive() {
@@ -143,6 +167,7 @@ int RunEmbedTests(int, char**) {
               dynamic_cast<ErrorObject*>(Missing.AsObject())->GetMessage() == "undefined global",
               "host can inspect language Error");
         CheckReentrantArguments();
+        CheckManyNativeArguments();
         CheckMessageArchive();
         std::cout << "Embedding tests passed\n";
         return 0;

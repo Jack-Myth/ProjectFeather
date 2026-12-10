@@ -126,11 +126,11 @@ public:
         : NativeObject(*Owner, Binding.CallMode()), Owner(std::move(Owner)), Binding(Binding), Name(std::move(Name)) {}
     ObjectType GetObjectType() const override { return ObjectType::Host; }
     bool IsCallable() const override { return true; }
-    Value Call(const std::vector<Value>& Args) override {
+    Value Call(std::span<const Value> Args) override {
         if (Args.empty() || Args[0].GetType() != ValueType::Object || Args[0].IsScriptObject() ||
             !Args[0].AsNativeObject()->GetInstanceClass() || !Args[0].AsNativeObject()->GetInstanceClass()->IsA(Owner->GetId()))
             return Value::Error("expected receiver of type " + Owner->GetId().Name);
-        return Binding.CallMember(Owner->GetVm(), Args.front(), std::span(Args).subspan(1), Name);
+        return Binding.CallMember(Owner->GetVm(), Args.front(), Args.subspan(1), Name);
     }
 private:
     std::shared_ptr<NativeClassBase> Owner;
@@ -159,7 +159,7 @@ public:
         return Result.Tag == NativeValueType::Instance && Result.Class->Module == Id.Module &&
                Result.Class->Name.substr(0, Result.Class->Name.find('<')) == Id.Name;
     }
-    Value Call(const std::vector<Value>& Args) override {
+    Value Call(std::span<const Value> Args) override {
         if (!IsCallable()) return Value::Error("native class has no constructor");
         return Owner->FindStaticMethod("New")->CallMember(Owner->GetVm(), {}, Args, "New");
     }
@@ -176,7 +176,7 @@ public:
                     : NativeObject(*Type), Type(std::move(Type)), Binding(Binding), Name(std::move(Name)) {}
                 ObjectType GetObjectType() const override { return ObjectType::Host; }
                 bool IsCallable() const override { return true; }
-                Value Call(const std::vector<Value>& Args) override { return Binding.CallMember(Type->GetVm(), {}, Args, Name); }
+                Value Call(std::span<const Value> Args) override { return Binding.CallMember(Type->GetVm(), {}, Args, Name); }
             private:
                 std::shared_ptr<NativeClassBase> Type;
                 const NativeBinding& Binding;

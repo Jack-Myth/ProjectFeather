@@ -18,10 +18,10 @@ public:
         : Child(std::move(Child)), Entry(Entry) {}
     ObjectType GetObjectType() const override { return ObjectType::Host; }
     bool IsCallable() const override { return true; }
-    Value Call(const std::vector<Value>& Arguments) override {
+    Value Call(std::span<const Value> Arguments) override {
         if (Arguments.size() != 1 || Arguments[0].GetType() != ValueType::Number)
             return Value::Error("proxy expects one number");
-        auto Result = Child->Run(Entry, Arguments);
+        auto Result = Child->Run(Entry, {Arguments.begin(), Arguments.end()});
         if (Result.GetType() == ValueType::Object)
             return Value::Error("proxy cannot transfer child VM objects");
         return Result;
@@ -50,7 +50,7 @@ public:
     ReturnValue(Vm& Owner, Value Result) : Owner(Owner), Result(std::move(Result)) {}
     ObjectType GetObjectType() const override { return ObjectType::Host; }
     bool IsCallable() const override { return true; }
-    Value Call(const std::vector<Value>&) override {
+    Value Call(std::span<const Value>) override {
         Owner.ValidateOwnedValue(Result);
         return Result;
     }

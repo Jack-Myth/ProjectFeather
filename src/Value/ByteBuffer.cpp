@@ -61,7 +61,7 @@ public:
         : NativeObject(Type), Owner(std::move(Owner)), Member(Member) {}
     ObjectType GetObjectType() const override { return ObjectType::Host; }
     bool IsCallable() const override { return true; }
-    Value Call(const std::vector<Value>& A) override {
+    Value Call(std::span<const Value> A) override {
         return BufferMembers::Invoke(*Owner, Member, A);
     }
 private:
