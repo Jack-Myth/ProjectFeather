@@ -1,5 +1,5 @@
 import math from "./nested/math";
 def main() {
     if (math.Sum(7) == 13) { return 0; }
-    return 1 + "wrong caller-relative import";
+    throw Error("wrong caller-relative import");
 }

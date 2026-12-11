@@ -40,18 +40,42 @@ private:
     std::uint32_t Entry;
 };
 
+// These probes exercise the generic bytecode instructions across scalar tags and
+// object layouts, including inputs a typed source-level entry would reject.
+void AddProbe(CompiledProgram& Program, std::string Name, unsigned Params, unsigned Registers, Builder Code) {
+    auto F = std::make_shared<FunctionPrototype>();
+    F->DebugName = Name;
+    F->ParameterCount = F->LocalCount = Params;
+    F->MaxRegisters = Registers;
+    F->ParameterTypes.assign(Params, "dynamic");
+    F->Defaults.resize(Params);
+    F->ReturnType = "dynamic";
+    F->Code = std::move(Code).Finish();
+    for (unsigned Pc = 0; Pc < F->Code.size(); ++Pc) F->Locations.push_back({Pc, {Pc, 1, Pc + 1}});
+    Program.Functions[Name] = Program.Program->AddFunction(F);
+}
+
 void CheckEqualityAndMoves() {
-    auto Program = Compile(R"(
-        def same(a,b) { if (a == b) { return true; } return false; }
-        def different(a,b) { if (a != b) { return true; } return false; }
-        def inverted(a,b) { if ((a == b) == false) { return true; } return false; }
-        def numeric(a) { if (a == 7) { return true; } return false; }
-        def isFalse(a) { if (a == false) { return true; } return false; }
-        def present(a) { if (a != null) { return true; } return false; }
-        def text(a) { if (a != "seven") { return true; } return false; }
-        def move(x,y) { x = y; return x; }
-        def indexed(a,i,b,j) { if ((a[i] == b[j]) == false) { return true; } return false; }
-    )");
+    auto Program = Compile("def move(x: dynamic, y: dynamic): dynamic { x = y; return x; }");
+    for (auto Name : {"same", "different", "inverted", "numeric", "isFalse", "present", "text", "indexed"}) {
+        const std::string_view Test = Name;
+        Builder B;
+        unsigned Left = 0, Right = 1, Params = 1;
+        if (Test == "indexed") {
+            B.ABC(Op::GetIndex, 4, 0, 1);
+            B.ABC(Op::GetIndex, 5, 2, 3);
+            Left = 4; Right = 5; Params = 4;
+        } else if (Test == "numeric") B.ABx(Op::LoadConst, 1, Program.Program->AddNumber(7));
+        else if (Test == "text") B.ABx(Op::LoadConst, 1, Program.Program->AddString("seven"));
+        else if (Test == "present") B.ABC(Op::LoadNull, 1);
+        else if (Test == "isFalse") B.ABC(Op::LoadBool, 1, 0);
+        else Params = 2;
+        bool Equal = Test == "same" || Test == "numeric" || Test == "isFalse";
+        B.ABC(Equal ? Op::BranchEqual : Op::BranchNotEqual, Left, Right, 2);
+        B.ABC(Op::LoadBool, 1, 0); B.ABC(Op::Return, 1);
+        B.ABC(Op::LoadBool, 1, 1); B.ABC(Op::Return, 1);
+        AddProbe(Program, Name, Params, Test == "indexed" ? 6 : 2, std::move(B));
+    }
     Vm Exact(Program.Program);
     auto Run = [&](const char* Name, std::vector<Value> Args) {
         return Exact.Run(Program.Functions.at(Name), Args);
@@ -105,8 +129,8 @@ struct CountSteps final : VmDebugController {
 
 void CheckLocalFields() {
     auto Program = Compile(R"(
-        def bump(p) { p.x = p.x + 1; return p.x; }
-        def rebind(p, q) { return p.x = (p = q).x; }
+        def bump(p: object): dynamic { p.x = (p.x as number) + 1; return p.x; }
+        def rebind(p: object, q: object): dynamic { return p.x = (p = q).x; }
     )");
     auto Key = Value::String("x");
     auto Bump = Program.Functions.at("bump");
@@ -128,21 +152,38 @@ void CheckLocalFields() {
 
 void CheckLocalIndices() {
     auto Program = Compile(R"(
-        def update(a,i) { a[i] = a[i-1]; return a[i]; }
-        def read(a,i) { return a[i]; }
-        def write(a,i,v) { return a[i+1] = v; }
-        def grow(a,i) { return a[i] = a.Add(9); }
-        def shrink(a,i) { return a[i] = a.RemoveAt(i); }
-        def rebind(a,i) { return a[i] = (i = 1); }
-        def load(a,i) { var x = a[i]; return x; }
-        def previous(a,i) { var x = a[i-1]; return x; }
-        def plus(a,i) { var x = a[i]+1; return x; }
-        def minus(a,i) { var x = a[i]-1; return x; }
-        def concat(a,i) { var x = a[i]+"1"; return x; }
-        def store(a,i,v) { a[i] = v; return a[i]; }
-        def chain(a,i,v) { var x = a[i] = v; return x; }
-        def copy(a,i,b,j) { a[i] = b[j]; return a[i]; }
+        def update(a: Array, i: number): dynamic { a[i] = a[i-1]; return a[i]; }
+        def grow(a: Array, i: byte) { return a[i] = a.Add(9); }
+        def shrink(a: Array, i: number) { return a[i] = a.RemoveAt(i); }
+        def rebind(a: Array, i: number) { return a[i] = (i = 1); }
+        def previous(a: Array, i: number): dynamic { return a[i-1]; }
     )");
+    auto OneConstant = Program.Program->AddNumber(1);
+    for (auto Name : {"read", "load", "write", "plus", "minus", "concat", "store", "chain", "copy"}) {
+        const std::string_view Test = Name;
+        Builder B;
+        unsigned Params = 2;
+        if (Test == "copy") {
+            Params = 4;
+            B.ABC(Op::GetIndex, 4, 2, 3);
+            B.ABC(Op::SetIndex, 4, 0, 1);
+        } else if (Test == "write" || Test == "store" || Test == "chain") {
+            Params = 3;
+            if (Test == "write") B.ABC(Op::AddConst, 1, 1, OneConstant);
+            B.ABC(Op::SetIndex, 2, 0, 1);
+            if (Test != "store") B.ABC(Op::Return, 2);
+        }
+        if (Test != "chain" && Test != "write") {
+            B.ABC(Op::GetIndex, 4, 0, 1);
+            if (Test == "plus" || Test == "minus") B.ABC(Test == "plus" ? Op::AddConst : Op::SubConst, 4, 4, OneConstant);
+            if (Test == "concat") {
+                B.ABx(Op::LoadConst, 5, Program.Program->AddString("1"));
+                B.ABC(Op::Add, 4, 4, 5);
+            }
+            B.ABC(Op::Return, 4);
+        }
+        AddProbe(Program, Name, Params, 6, std::move(B));
+    }
     Vm Machine(Program.Program);
     auto* Array = Machine.CreateArray();
     auto Run = [&](const char* Name, Value Index) {
@@ -212,9 +253,18 @@ void CheckFieldUpdates() {
         class Particle { var x: number = 10; var vx: number = 2; }
         class Octet { var x: byte = byte(10); var vx: number = 2; }
         var particle = Particle(); var octet = Octet();
-        def add(p) { p.x = p.x + p.vx; return p.x; }
-        def sub(p) { p.x = p.x - p.vx; return p.x; }
     )");
+    for (auto [Name, Operation] : {std::pair{"add", Op::Add}, {"sub", Op::Sub}}) {
+        Builder B;
+        auto X = Program.Program->AddString("x");
+        B.ABC(Op::GetField, 1, 0, X);
+        B.ABC(Op::GetField, 2, 0, Program.Program->AddString("vx"));
+        B.ABC(Operation, 1, 1, 2);
+        B.ABC(Op::SetField, 1, 0, X);
+        B.ABC(Op::GetField, 1, 0, X);
+        B.ABC(Op::Return, 1);
+        AddProbe(Program, Name, 1, 3, std::move(B));
+    }
     const auto Add = Program.Functions.at("add");
     const auto X = Value::String("x"), Vx = Value::String("vx");
     Vm Machine(Program.Program);
@@ -279,9 +329,16 @@ void CheckFieldBranches() {
     auto Program = Compile(R"(
         class Particle { var x: number = 0; }
         def make() { return Particle(); }
-        def low(p) { if (p.x < 0) { return true; } return false; }
-        def high(p) { if (255 < p.x) { return true; } return false; }
     )");
+    for (auto Name : {"low", "high"}) {
+        const bool Low = std::string_view(Name) == "low";
+        Builder B;
+        B.ABC(Op::GetField, 1, 0, Program.Program->AddString("x"));
+        B.ABx(Op::LoadConst, 2, Program.Program->AddNumber(Low ? 0 : 255));
+        B.ABC(Op::Less, 1, Low ? 1 : 2, Low ? 2 : 1);
+        B.ABC(Op::Return, 1);
+        AddProbe(Program, Name, 1, 3, std::move(B));
+    }
     const auto X = Value::String("x");
     Vm Machine(Program.Program);
     const auto Plain = Value::FromScript(Machine.CreateScriptObject());
@@ -328,15 +385,15 @@ public:
 
 void CheckIndexedCalls() {
     auto Program = Compile(R"(
-        def work(x) { return x; }
+        def work(x: dynamic): dynamic { return x; }
         var target = work;
-        def alternate(x) { return 19; }
-        def read(a,i) { return target(a[i]); }
-        def offset(a,i) { return target(a[i-1]); }
-        def fixed(a) { return target(a[0]); }
+        def alternate(x: dynamic): dynamic { return 19; }
+        def read(a: dynamic, i: number): dynamic { if (a is Array) { return target((a as Array)[i]); } return target((a as object)[i]); }
+        def offset(a: Array,i: number): dynamic { return target(a[i-1]); }
+        def fixed(a: Array): dynamic { return target(a[0]); }
         class Item {}
         def item() { return Item(); }
-        def checked(a) { return target(a[0] as Item); }
+        def checked(a: Array): dynamic { return target(a[0] as Item); }
     )");
     const auto Entry = Program.Functions.at("read");
     auto Zero = Value::Number(0), Answer = Value::Number(42);
@@ -429,33 +486,33 @@ void CheckFrameLifetimes() {
 
 void CheckRegisterLoops() {
     auto Source = Compile(R"(
-        def merge(v,s,a,b,middle,writeIndex,stop) {
+        def merge(v: Array,s: Array,a: number,b: number,middle: number,writeIndex: number,stop: number) {
             var start = writeIndex;
             while (writeIndex < stop) {
                 var take = false;
                 if (b == stop) { take = true; }
-                else { if (a < middle) { take = v[a] < v[b]; } }
+                else { if (a < middle) { take = (v[a] as number) < (v[b] as number); } }
                 if (take) { s[writeIndex] = v[a]; a = a + 1; }
                 else { s[writeIndex] = v[b]; b = b + 1; }
                 writeIndex = writeIndex + 1;
             }
             return writeIndex;
         }
-        def row(a,b,p,c,i,j,end) {
+        def row(a: Array,b: Array,p: Array,c: Array,i: number,j: number,end: number) {
             var start = j;
             while (j < end) {
-                var best = p[j-1];
-                if ((a[i] == b[j]) == false) { best = best + 1; }
-                var del = p[j] + 1;
+                var best = p[j-1] as number;
+                if (((a[i] as bool) == (b[j] as bool)) == false) { best = best + 1; }
+                var del = (p[j] as number) + 1;
                 if (del < best) { best = del; }
-                var ins = c[j-1] + 1;
+                var ins = (c[j-1] as number) + 1;
                 if (ins < best) { best = ins; }
                 c[j] = best;
                 j = j + 1;
             }
             return j;
         }
-        def protected_loop(i,n) {
+        def protected_loop(i: number,n: number): dynamic {
             try { while (i < n) { i = i + 1; } } catch (e) { return e; }
             return i;
         }
@@ -498,15 +555,22 @@ struct Trace final : VmDebugController {
 
 void CheckLoopInstructions() {
     auto Source = Compile(R"(
-        def count(i) { while (i < 3) { i = i + 1; } return i; }
-        def skip(i) {
+        def count(i: number) { while (i < 3) { i = i + 1; } return i; }
+        def skip(i: number) {
             var visits = 0;
             while (i < 5) { visits = visits + 1; if (i == 1) { i = 4; continue; } i = i + 1; }
             return visits;
         }
-        def min(a,b) { if (b < a) { a = b; } return a; }
-        def previous(a,i) { return a[i-1]; }
+        def min(a: number,b: number) { if (b < a) { a = b; } return a; }
+        def previous(a: object,i: byte): dynamic { return a[i-1]; }
     )");
+    for (auto Name : {"count", "min"}) {
+        auto& F = Source.Program->Constants.at(Source.Functions.at(Name)).EditFunction();
+        F.ParameterTypes.assign(F.ParameterCount, "dynamic");
+        F.DeclaredType.reset();
+        F.ProvenResult = false;
+        F.ReturnType = "dynamic";
+    }
     auto Image = DeserializeProgram(SerializeProgram(Source));
     const auto Count = Image.Functions.at("count");
     const auto& Code = Image.Program->Constants[Count].Function->Code;
@@ -539,7 +603,9 @@ void CheckLoopInstructions() {
           "offset lookup lost its numeric key on the generic path");
 
     auto Temps = std::make_shared<FunctionPrototype>();
+    Temps->ReturnType = "dynamic";
     Temps->ParameterCount = Temps->LocalCount = 2;
+    Temps->ParameterTypes.assign(2, "dynamic");
     Temps->Defaults.resize(2);
     Temps->MaxRegisters = 4;
     Builder Branch;
@@ -564,7 +630,9 @@ void CheckExactBudget() {
     auto One = P->AddNumber(1);
     auto X = P->AddString("x");
     auto Callee = std::make_shared<FunctionPrototype>();
+    Callee->ReturnType = "dynamic";
     Callee->ParameterCount = Callee->LocalCount = Callee->MaxRegisters = 1;
+    Callee->ParameterTypes.assign(1, "dynamic");
     Callee->Defaults.resize(1);
     Builder F;
     F.ABC(Op::AddConst, 0, 0, One);
@@ -572,7 +640,9 @@ void CheckExactBudget() {
     Callee->Code = std::move(F).Finish();
     auto Id = P->AddFunction(Callee);
     auto Caller = std::make_shared<FunctionPrototype>();
+    Caller->ReturnType = "dynamic";
     Caller->ParameterCount = Caller->LocalCount = 1;
+    Caller->ParameterTypes.assign(1, "dynamic");
     Caller->Defaults.resize(1);
     Caller->MaxRegisters = 5;
     Builder C;
@@ -611,7 +681,9 @@ void CheckExactBudget() {
 void CheckMethodAndIndexBudget() {
     auto Source = Compile("class Counter { def next(x: number): number { return x + 1; } }");
     auto Main = std::make_shared<FunctionPrototype>();
+    Main->ReturnType = "dynamic";
     Main->ParameterCount = Main->LocalCount = 1;
+    Main->ParameterTypes.assign(1, "dynamic");
     Main->MaxRegisters = 7;
     Main->Defaults.resize(1);
     auto Zero = Source.Program->AddNumber(0);
@@ -632,6 +704,7 @@ void CheckMethodAndIndexBudget() {
     Builder New;
     New.ABx(Op::NewInstance, 0, 0); New.ABC(Op::Return, 0);
     auto Factory = std::make_shared<FunctionPrototype>();
+    Factory->ReturnType = "Counter";
     Factory->MaxRegisters = 1; Factory->Code = std::move(New).Finish();
     auto Create = Source.Program->AddFunction(Factory);
     for (auto Budget : {Path.size() - 1, Path.size()}) {
@@ -653,7 +726,7 @@ void CheckMethodAndIndexBudget() {
 void CheckCallWindows() {
     auto Source = Compile(R"(
 
-        def combine(first, second, third) { return first * 100 + second * 10 + third; }
+        def combine(first: number, second: number, third: number) { return first * 100 + second * 10 + third; }
         def grow(depth: number, byref n: number): number {
             if (depth == 0) { n = 4; return 2; }
             return grow(depth - 1, byref n);
@@ -662,7 +735,7 @@ void CheckCallWindows() {
             var total = combine(x, grow(150, byref x), x) as number;
             return total + (originalArg(0) as number);
         }
-        def inspect(x) { return x + originalArg(0); }
+        def inspect(x: number) { return x + originalArg(0); }
     )", {}, {{"originalArg", "(number)->number"}});
     struct Edit final : VmDebugController {
         void OnSafePoint(const VmDebugContext& C) override {
@@ -685,17 +758,17 @@ void CheckPreparedLookup() {
     auto Source = Compile(R"(
         var calls = 0;
         var fail = false;
-        def original(x) { return x + 10; }
-        def changed(x) { return x + 20; }
+        def original(x: number) { return x + 10; }
+        def changed(x: number) { return x + 20; }
         var selected = original;
         class Proxy {
-            def meta:index(key) {
+            def meta:index(key: string): (number)->number {
                 if (fail) { throw Error("lookup"); }
                 return selected;
             }
         }
         def argument() { calls = calls + 1; selected = changed; return 2; }
-        def apply(receiver) { return receiver.member(argument()); }
+        def apply(receiver: Proxy) { return (receiver["member"])(argument()); }
         def proxy() { return Proxy(); }
     )");
     for (const auto& P : {Source, DeserializeProgram(SerializeProgram(Source))}) {
@@ -711,13 +784,24 @@ void CheckPreparedLookup() {
 
 void CheckPreparedArrayAdd() {
     auto Source = Compile(R"(
-        def append(a, x) { return a.Add(x); }
-        def discard(a, x) { a.Add(x); }
-        def missing(a) { return a.Add(); }
-        def extra(a) { return a.Add(1, 2); }
-        def echo(x) { return x; }
+        def echo(x: dynamic): dynamic { return x; }
         def field() { var o = object(); o.Add = echo; return o; }
     )");
+    for (auto Name : {"append", "discard", "missing", "extra"}) {
+        const std::string_view Test = Name;
+        const bool Passed = Test == "append" || Test == "discard";
+        Builder B;
+        B.ABC(Op::ResolveMethod, 2, 0, Source.Program->AddString("Add"));
+        if (Passed) B.ABC(Op::Move, 4, 1);
+        if (Test == "extra") {
+            B.ABx(Op::LoadConst, 4, Source.Program->AddNumber(1));
+            B.ABx(Op::LoadConst, 5, Source.Program->AddNumber(2));
+        }
+        B.ABC(Op::CallMethod, 1, 2, Passed ? 1 : Test == "extra" ? 2 : 0);
+        if (Test == "discard") B.ABC(Op::ReturnNull, 0);
+        else B.ABC(Op::Return, 1);
+        AddProbe(Source, Name, Passed ? 2 : 1, 6, std::move(B));
+    }
     Vm Machine(Source.Program);
     Source.Initialize(Machine);
     auto Array = Value::FromScript(Machine.CreateArray());
@@ -749,11 +833,12 @@ void CheckProtectedCall() {
         }
     )");
     auto F = std::make_shared<FunctionPrototype>();
+    F->ReturnType = "void";
     F->DebugName = "fault";
     F->LocalCount = 1; F->MaxRegisters = 2;
     Builder Code;
-    Code.ABC(Op::LocalRef, 1, 0);
-    Source.Program->DeclareBinding("escaped", BindingKind::Var);
+    Code.ABC(Op::LocalRef, 1, 0, Source.Program->AddType("dynamic"));
+    Source.Program->DeclareBinding("escaped", BindingKind::Var, Source.Program->AddType("dynamic"));
     Code.ABx(Op::SetGlobal, 1, Source.Program->AddString("escaped"));
     Code.ABx(Op::LoadConst, 1, Source.Program->AddString("original"));
     Code.ABC(Op::MakeError, 1, 1);
@@ -762,6 +847,7 @@ void CheckProtectedCall() {
     for (unsigned I = 0; I < F->Code.size(); ++I) F->Locations.push_back({I, {100 + I, 20 + I, 1}});
     auto Fault = Source.Program->AddFunction(F);
     auto Getter = std::make_shared<FunctionPrototype>();
+    Getter->ReturnType = "Function";
     Builder Load;
     Load.ABx(Op::LoadConst, 0, Fault); Load.ABC(Op::Return, 0);
     Getter->MaxRegisters = 1; Getter->Code = std::move(Load).Finish();
@@ -801,13 +887,13 @@ void CheckGlobalAndTailCalls() {
         def apply() { return target(swap()); }
         def direct() { return fixedMarker(); }
         def shadow() { var fixedMarker = replacement; return fixedMarker(); }
-        def invokeValue(fn) { return fn(); }
+        def invokeValue(fn: ()->number) { return fn(); }
         def mutableCall() { return marker(); }
-        def fail() { throw Error("caught"); }
+        def fail(): number { throw Error("caught"); }
         def protect() { try { return fail(); } catch (e) { return 7; } }
         def read(byref x: number): number { return x; }
         def reference(): number { var x = 9; return read(byref x); }
-        def recurse(n) {
+        def recurse(n: number): number {
             if (n < 1) { return 42; }
             return recurse(n - 1);
         }
@@ -883,7 +969,9 @@ void CheckWindowClobbers() {
     Builder B;
     B.ABC(Op::Return, 0);
     auto Callee = std::make_shared<FunctionPrototype>();
+    Callee->ReturnType = "dynamic";
     Callee->ParameterCount = Callee->LocalCount = Callee->MaxRegisters = 1;
+    Callee->ParameterTypes.assign(1, "dynamic");
     Callee->Defaults.resize(1);
     Callee->Code = std::move(B).Finish();
     auto Target = P.Program->AddFunction(Callee);
@@ -898,6 +986,7 @@ void CheckWindowClobbers() {
     C.ABC(Op::LoadBool, 0, 0);
     C.ABC(Op::Return, 0);
     auto F = std::make_shared<FunctionPrototype>();
+    F->ReturnType = "bool";
     F->LocalCount = 1; F->MaxRegisters = 4;
     F->Code = std::move(C).Finish();
     auto Id = P.Program->AddFunction(F);
@@ -905,12 +994,14 @@ void CheckWindowClobbers() {
     // The caller cannot see r4 of either callee. The second callee can legally
     // read it before writing it and must see null even at the same stack depth.
     auto Writer = std::make_shared<FunctionPrototype>();
+    Writer->ReturnType = "void";
     Writer->MaxRegisters = 5;
     Builder Write;
     Write.ABC(Op::NewObject, 4);
     Write.ABC(Op::ReturnNull, 0);
     Writer->Code = std::move(Write).Finish();
     auto Reader = std::make_shared<FunctionPrototype>();
+    Reader->ReturnType = "null";
     Reader->MaxRegisters = 5;
     Builder Read;
     Read.ABC(Op::Return, 4);
@@ -922,14 +1013,17 @@ void CheckWindowClobbers() {
     Calls.ABC(Op::Call, 0, 0, 0);
     Calls.ABC(Op::Return, 0);
     auto Reuse = std::make_shared<FunctionPrototype>();
+    Reuse->ReturnType = "null";
     Reuse->MaxRegisters = 1;
     Reuse->Code = std::move(Calls).Finish();
     auto ReuseId = P.Program->AddFunction(Reuse);
     // Only one predecessor writes r63. Reusing the writer's window on the
     // other path must still produce null, even without an intervening GC.
     auto Conditional = std::make_shared<FunctionPrototype>();
+    Conditional->ReturnType = "dynamic";
     Conditional->MaxRegisters = 64;
     Conditional->ParameterCount = Conditional->LocalCount = 1;
+    Conditional->ParameterTypes.assign(1, "dynamic");
     Conditional->Defaults.resize(1);
     Builder Branch;
     Branch.AsBx(Op::JumpIfFalse, 0, 1);
@@ -938,6 +1032,7 @@ void CheckWindowClobbers() {
     Conditional->Code = std::move(Branch).Finish();
     auto ConditionalId = P.Program->AddFunction(Conditional);
     auto Join = std::make_shared<FunctionPrototype>();
+    Join->ReturnType = "dynamic";
     Join->MaxRegisters = 2;
     Builder Repeat;
     for (bool Write : {true, false}) {
@@ -955,7 +1050,7 @@ void CheckWindowClobbers() {
 }
 
 void CheckWideRegisters() {
-    std::string Text = "def far(x,y) { if (x < y) {";
+    std::string Text = "def far(x: number,y: number) { if (x < y) {";
     for (unsigned I = 0; I < 32770; ++I) Text += "x=x+1;";
     Text += "} return x; }";
     auto Source = Compile(Text);
@@ -974,6 +1069,7 @@ void CheckWideRegisters() {
     C.PatchJump(Far, C.Offset());
     C.ABC(Op::Return, 65535);
     auto F = std::make_shared<FunctionPrototype>();
+    F->ReturnType = "dynamic";
     F->MaxRegisters = 65536;
     F->Code = std::move(C).Finish();
     auto Id = Source.Program->AddFunction(F);

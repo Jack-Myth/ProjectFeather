@@ -1,3 +1,5 @@
+import vm;
+import type;
 class Box { var n: number = 0; }
 def Loop() {
     var i = 0;
@@ -5,27 +7,28 @@ def Loop() {
     while (i < 120) { sum = sum + i; i = i + 1; }
     return sum;
 }
-def Fib(n) { if (n < 2) { return n; } return Fib(n - 1) + Fib(n - 2); }
+def Fib(n: number): number { if (n < 2) { return n; } return Fib(n - 1) + Fib(n - 2); }
 def Toggle(n: number, bit: bool): bool {
     if (n <= 0) { return bit; }
     if (n < 8) { return Toggle(n - 1, !bit); }
     return !Toggle(n - 1, bit);
 }
-def Add(a, b) { return a + b; }
-def Twice(n) { return n * 2; }
+def Add(a: dynamic, b: dynamic): dynamic { if (a is string && b is string) { return (a as string) + (b as string); } return (a as number) + (b as number); }
+def Twice(n: number) { return n * 2; }
 def ReadByteLeaf(buf: ByteBuffer, index: number): byte { return buf.Get(index); }
 def ReadByteNumber(buf: ByteBuffer, index: number): number { return ReadByteLeaf(buf, index) + 0; }
 def StoreAndReadByte(buf: ByteBuffer, index: number, value: number): byte {
     buf.Set(index, value);
     return buf.Get(index);
 }
-def BitAndLeaf(a,b) { return a & b; }
-def BitOrLeaf(a,b) { return a | b; }
-def BitXorLeaf(a,b) { return a ^ b; }
-def ShiftLeftLeaf(a,b) { return a << b; }
-def ShiftRightLeaf(a,b) { return a >> b; }
-def ModLeaf(a,b) { return a % b; }
-def ForBits(a,mask) {
+def BitAndLeaf(a: dynamic, b: number) { return (a as number) & b; }
+def BitOrLeaf(a: dynamic, b: number) { return (a as number) | b; }
+def BitXorLeaf(a: dynamic, b: number) { return (a as number) ^ b; }
+def ShiftLeftLeaf(a: dynamic, b: number) { return (a as number) << b; }
+def ShiftRightLeaf(a: dynamic, b: number) { return (a as number) >> b; }
+def ModLeaf(a: dynamic, b: number) { return (a as number) % b; }
+def ForBits(a: Array, input: dynamic) {
+    var mask = input as number;
     var sum = 0;
     for (var i = 0; i < 16; i += 1) {
         var v = (((a[i] as number) ^ i) | mask) as number;
@@ -33,31 +36,31 @@ def ForBits(a,mask) {
     }
     return sum;
 }
-def ForAssign(a) {
+def ForAssign(a: Array) {
     var sum = 0;
     for (var i = 0; i < 16; i = i + 1) { sum = sum + (a[i] as number); }
     return sum;
 }
-def ForBound(a,n) {
+def ForBound(a: Array, n: number) {
     var sum = 0;
     for (var i = 0; i < n; i += 1) { sum = sum + (a[i] as number); }
     return sum;
 }
-def WhileCompound(a) {
+def WhileCompound(a: Array) {
     var sum = 0;
     var i = 0;
     while (i < 16) { sum = sum + (a[i] as number); i += 1; }
     return sum;
 }
-def Triple(n) { return n * 3; }
+def Triple(n: number) { return n * 3; }
 var twiceTarget = Twice;
-def ApplyMutable(n) { return twiceTarget(n); }
-def Apply(n) { return Twice(n); }
-def Divide(a, b) { return a / b; }
+def ApplyMutable(n: number) { return twiceTarget(n); }
+def Apply(n: number) { return Twice(n); }
+def Divide(a: number, b: number) { return a / b; }
 def Fail() { throw Error("fault"); }
 def Caught() { try { Fail(); } catch (err) { return err.message; } return ""; }
 def Stress() {
-    var a = array();
+    var a: Array<Box> = [];
     var box = Box();
     a.Add(box);
     var n = 0;
@@ -88,97 +91,112 @@ class Base { def Pick() { return 1; } }
 class Second extend Base { override def Pick() { return 2; } }
 class Third extend Base { override def Pick() { return 3; } }
 class Fourth extend Base { override def Pick() { return 4; } }
+class Fifth extend Base { override def Pick() { return 5; } }
+class Sixth extend Base { override def Pick() { return 6; } }
+def MakeFifth() { return Fifth(); }
+def MakeSixth() { return Sixth(); }
+def ReadPick(x: Base): number { return x.Pick() + 10; }
+def NeedsCallback(fn: (number)->number): number { return fn(4); }
 def MakeBase() { return Base(); }
 def MakeSecond() { return Second(); }
 def MakeThird() { return Third(); }
 def MakeFourth() { return Fourth(); }
-def Dispatch(x) { return (x as Base).Pick(); }
+def Dispatch(x: dynamic) { return (x as Base).Pick(); }
 
-def CastNumber(x) { return x as number; }
-def CastBool(x) { return x as bool; }
-def CastNull(x) { return x as null; }
-def CastByte(x) { return x as byte; }
-def CastString(x) { return x as string; }
-def StoreAndRead(dict, key, value) { dict[key] = value; return dict[key]; }
-def StoreDictionary(dict, key: string, value) { dict[key] = value; return dict[key]; }
-def BumpDictionary(dict, key: string): number {
+def CastNumber(x: dynamic) { return x as number; }
+def CastBool(x: dynamic) { return x as bool; }
+def CastNull(x: dynamic): null { return x as null; }
+def CastByte(x: dynamic) { return x as byte; }
+def CastString(x: dynamic) { return x as string; }
+def StoreAndRead(receiver: dynamic, key: dynamic, value: dynamic): dynamic {
+    var dict = receiver as object;
+    dict[key] = value;
+    return dict[key];
+}
+def StoreDictionary(dict: object, key: string, value: dynamic): dynamic { dict[key] = value; return dict[key]; }
+def BumpDictionary(dict: object, key: string): number {
     var next = (dict[key] as number) + 1;
     dict[key] = next;
     return dict[key] as number;
 }
-def GrowDictionary(dict) {
+def GrowDictionary(dict: object) {
     var i = 0;
     while (i < 512) { dict[i] = i; i = i + 1; }
 }
-def AcrossDictionaryCall(dict, key: string, grow) {
+def AcrossDictionaryCall(dict: object, key: string, grow: (object)->void): dynamic {
     var before = dict[key] as number;
     grow(dict);
     dict[key] = before + 1;
     return dict[key];
 }
-def EqualValues(a, b) { return a == b; }
-def UnequalValues(a, b) { return a != b; }
-def EqualBranch(a, b) {
-    if (a[0] == b[0]) { return object(); }
+class Equality<T> {
+    static def Same(a: T, b: T): bool { return a == b; }
+    static def Different(a: T, b: T): bool { return a != b; }
+}
+def EqualValues(a: dynamic, b: dynamic) { return Equality<dynamic>.Same(a, b); }
+def UnequalValues(a: dynamic, b: dynamic) { return Equality<dynamic>.Different(a, b); }
+def EqualBranch(a: Array, b: Array): dynamic {
+    if (Equality<dynamic>.Same(a[0], b[0])) { return object(); }
     return;
 }
-def UnequalBranch(a, b) {
-    if (a[0] != b[0]) { return object(); }
+def UnequalBranch(a: Array, b: Array): dynamic {
+    if (!Equality<dynamic>.Same(a[0], b[0])) { return object(); }
     return;
 }
-def BorrowedBranch(a, b) {
-    if (a[0] == b) { return object(); }
+def BorrowedBranch(a: Array, b: dynamic): dynamic {
+    if (Equality<dynamic>.Same(a[0], b)) { return object(); }
     return;
 }
 
-def Tak(x, y, z) {
+def Tak(x: number, y: number, z: number): number {
     if (y < x) { return Tak(Tak(x - 1, y, z), Tak(y - 1, z, x), Tak(z - 1, x, y)); }
     return z;
 }
-def Even(n) { if (n < 1) { return true; } return Odd(n - 1); }
-def Odd(n) { if (n < 1) { return false; } return Even(n - 1); }
-def Sqrt(value) {
+def Even(n: number): bool { if (n < 1) { return true; } return Odd(n - 1); }
+def Odd(n: number): bool { if (n < 1) { return false; } return Even(n - 1); }
+def Sqrt(value: number) {
     var x = value as number;
     var r = 1;
     var i = 0;
     while (i < 5) { r = 0.5 * (r + x / r); i = i + 1; }
     return r;
 }
-def Deep(n) { if (n < 1) { return 0; } return 1 + Deep(n - 1); }
-def DefaultSum(x, y = 5) { return x + y; }
+def Deep(n: number): number { if (n < 1) { return 0; } return 1 + Deep(n - 1); }
+def DefaultSum(x: number, y: number = 5) { return x + y; }
+def AddFive(n: number) { return DefaultSum(n); }
 var current = Twice;
-def Forward(x) { return current(x); }
-def Rebind(next) {
+def Forward(x: number) { return current(x); }
+def Rebind(next: (number)->number) {
     var before = Forward(3);
     current = next;
     return before * 10 + Forward(3);
 }
-def BumpBox(box) { box.n = box.n + 1; }
-def CallThenRead(fn, box) { fn(box); return box.n; }
+def BumpBox(box: Box) { box.n = box.n + 1; }
+def CallThenRead(fn: (Box)->void, box: Box) { fn(box); return box.n; }
 def MakeBox() { return Box(); }
 
-def FrameDeep(n,a,b,c,d,e,f,g,h,i,j,k) {
+def FrameDeep(n: number, a: dynamic, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number): number {
     if (n < 1) {
         var count = 0;
         while (count < 192) {
             a = Box();
-            a.n = count;
+            (a as Box).n = count;
             count = count + 1;
         }
         return count + k;
     }
     return 1 + FrameDeep(n - 1,a,b,c,d,e,f,g,h,i,j,k);
 }
-def FrameOwner(n, keep = null) {
+def FrameOwner(n: number, keep: Box = null) {
     keep = Box();
     keep.n = 23;
     var result = FrameDeep(n,1,2,3,4,5,6,7,8,9,10,11);
     return keep.n + result;
 }
-def FrameThrowLeaf(err) { throw Error(err as string); }
-def FrameThrowMiddle(err) { return 1 + FrameThrowLeaf(err); }
-def FrameThrowOuter(err) { return 2 + FrameThrowMiddle(err); }
-def FrameCatch(err) {
+def FrameThrowLeaf(err: string): number { throw Error(err as string); }
+def FrameThrowMiddle(err: string): number { return 1 + FrameThrowLeaf(err); }
+def FrameThrowOuter(err: string): number { return 2 + FrameThrowMiddle(err); }
+def FrameCatch(err: string) {
     try { FrameThrowOuter(err); } catch (caught) { return caught.message; }
     return "";
 }
@@ -188,16 +206,16 @@ class FrameProperty {
     def Set(n: number) { var assigned = this.missing = n; return assigned + this.n; }
 }
 def FramePropertyCall(n: number) { return FrameProperty().Set(n); }
-def FramePair(box,n) { box.n = n; box.n = box.n + 1; return 2; }
+def FramePair(box: Box, n: number) { box.n = n; box.n = box.n + 1; return 2; }
 def FrameField() {
     var holder = object();
     holder.fn = FramePair;
     var box = Box();
-    var result = holder.fn(box,6);
-    holder.fn(box,result + box.n);
+    var result = (holder.fn as (Box,number)->number)(box,6);
+    (holder.fn as (Box,number)->number)(box,result + box.n);
     return box.n;
 }
-def FrameTail(box,n) {
+def FrameTail(box: Box, n: number): number {
     box.n = n;
     if (n < 1) { return box.n; }
     return FrameTail(box,n - 1);
@@ -205,32 +223,36 @@ def FrameTail(box,n) {
 
 class Holder { var child: Base; }
 def MakeHolder() { return Holder(); }
-def StoreChild(holder, value) { holder.child = value; return holder.child; }
-def RequireBase(value): Base { return value as Base; }
-def StoreFixedChild(holder: Holder, value) { holder.child = RequireBase(value); return holder.child; }
+def StoreChild(receiver: dynamic, value: dynamic): dynamic {
+    var holder = receiver as Holder;
+    holder.child = value as Base;
+    return holder.child;
+}
+def RequireBase(value: dynamic): Base { return value as Base; }
+def StoreFixedChild(holder: Holder, value: dynamic) { holder.child = RequireBase(value); return holder.child; }
 
-def FieldFacts(a, alias, other) {
+def FieldFacts(a: object, alias: object, other: object) {
     a.x = 2;
     alias.x = 5;
-    a.y = a.x + 3;
-    var first = a.y;
+    a.y = (a.x as number) + 3;
+    var first = (a.y as number);
     a = other;
     a.x = first + 2;
-    return first * 10 + alias.x + a.x;
+    return first * 10 + (alias.x as number) + (a.x as number);
 }
-def ArrayFacts(a, alias, k) {
+def ArrayFacts(a: Array, alias: Array, k: number) {
     a[k] = 4;
     alias[k] = 8;
-    return a[k] + alias[k];
+    return (a[k] as number) + (alias[k] as number);
 }
-def Grow(a, n) { a.Add(n); }
-def AcrossResize(a, grow, k) {
-    var first = a[k];
+def Grow(a: Array, n: number) { a.Add(n); }
+def AcrossResize(a: Array, grow: (Array,number)->void, k: number) {
+    var first = (a[k] as number);
     grow(a, first + 1);
     a[k] = first + 2;
-    return a[k] * 10 + a[k + 1];
+    return (a[k] as number) * 10 + (a[k + 1] as number);
 }
-def WideExit(a,b,c,d,e,f,g,h,i,j,k,l,divisor) {
+def WideExit(a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, divisor: number) {
     a = a + 1; b = b + 2; c = c + 3; d = d + 4;
     e = e + 5; f = f + 6; g = g + 7; h = h + 8;
     i = i + 9; j = j + 10; k = k + 11; l = l + 12;
@@ -239,43 +261,55 @@ def WideExit(a,b,c,d,e,f,g,h,i,j,k,l,divisor) {
 
 class SiteDefaults { var n: number = 37; var label: string = "initialized"; }
 def NewDefault() { return SiteDefaults(); }
-def ApplyClass(f) { return f(7); }
-def InvalidConstruction() { return ApplyClass(SiteDefaults); }
+def ApplyClass(f: dynamic): dynamic { return vm.Invoke(f, [7]); }
+def InvalidConstruction(): dynamic { return ApplyClass(SiteDefaults); }
 def JoinPair(a: string, b: string): string { return a + b; }
 def SliceBytes(s: string, start: number, count: number): string { return s.Substring(start, count); }
 def SliceSuffix(s: string, start: number): string { return s.Substring(start); }
-def IsBoolArray(value): bool { return value is Array<bool>; }
-def IsAnyArray(value): bool { return value is Array; }
+def IsBoolArray(value: dynamic): bool { return value is Array<bool>; }
+def IsAnyArray(value: dynamic): bool { return value is Array; }
 def EmptyBoolArray(): Array<bool> { return []; }
 def AppendBool(items: Array<bool>, value: bool) { items.Add(value); }
 class ArrayMaker<T> {
     def Fresh(): Array<Array<T>> { return []; }
+    def Copy(): ArrayMaker<T> { return ArrayMaker<T>(); }
+    def Allocator(marker: number) {
+        return @[marker](arg: dynamic): dynamic {
+            var cells: Array<T> = [];
+            if (marker < 0) { throw Error("allocator"); }
+            cells.Add(arg as T);
+            return cells;
+        };
+    }
 }
+def NumberAllocator() { return ArrayMaker<number>().Allocator(1); }
+def StringAllocator() { return ArrayMaker<string>().Allocator(2); }
 def CheckArrayEnvironments(): bool {
     var numbers = ArrayMaker<number>();
     var strings = ArrayMaker<string>();
     for (var i = 0; i < 4; i += 1) {
+        if (!(numbers.Copy() is ArrayMaker<number>) || !(strings.Copy() is ArrayMaker<string>)) { return false; }
         if (!(numbers.Fresh() is Array<Array<number>>) || !(strings.Fresh() is Array<Array<string>>)) {
             return false;
         }
     }
     return true;
 }
-def JoinThree(a,b,c) { return (a + b) + c; }
-def ReadKey(receiver,key) { return receiver[key]; }
-def StoreThenMiss(receiver,key,missing) { receiver[key] = 42; return receiver[missing]; }
-def AppendAt(a,k,v) {
-    var before = a[k];
+def JoinThree(a: string, b: string, c: string) { return (a + b) + c; }
+def ReadKey(receiver: object, key: dynamic): dynamic { return receiver[key]; }
+def StoreThenMiss(receiver: object, key: dynamic, missing: dynamic): dynamic { receiver[key] = 42; return receiver[missing]; }
+def AppendAt(a: Array, k: number, v: number) {
+    var before = (a[k] as number);
     a.Add(v);
-    return before + a[k + 1];
+    return before + (a[k + 1] as number);
 }
-def AddResult(receiver,v) { return receiver.Add(v); }
+def AddResult(receiver: dynamic, v: dynamic): dynamic { return (receiver as Array).Add(v); }
 class OtherAdd { var count: number = 0; def Add(v: number) { this.count = this.count + v; return this.count; } }
 def MakeOtherAdd() { return OtherAdd(); }
 
-def SquareValue(x) { return x * x; }
+def SquareValue(x: dynamic) { var n = x as number; return n * n; }
 // Exercise the framed straight-line binding proof even when guarded mutators are available.
-def UpdateField(a) { a.x = a.x + 1; return a.x / 1; }
+def UpdateField(a: object) { a.x = (a.x as number) + 1; return (a.x as number) / 1; }
 
 class NumericCell { var x: number; }
 class DynamicCell { var x: dynamic; }
@@ -284,17 +318,20 @@ def MakeImportedCell() { return ImportedCell(); }
 def MakeNumericCell() { return NumericCell(); }
 def MakeDynamicCell() { return DynamicCell(); }
 def IgnoreNumber(n: number) { return 42; }
-def IndirectIgnore(f, value) { return f(value); }
-def WriteCell(p, value) { p.x = value; return p.x; }
-def ReadCell(p) { return (p.x as number) * 2; }
-def ForwardCell(p,n,scale) { p.x = n * scale; return p.x + p.x; }
-def AliasCells(a,b,n) { var old = b.x; a.x = n; return old + b.x; }
-def ReplaceCell(p) { p.x = 11; }
-def AcrossIndex(p,key,n) { var old = p.x; p[key] = n; return old + p.x; }
-def AcrossCall(p) { p.x = 3; var old = p.x; ReplaceCell(p); return old + p.x; }
-def CommitThenDivide(p,n) { p.x = p.x + 1; var old = p.x; return (old + p.x) / n; }
+def IndirectIgnore(f: dynamic, value: dynamic): dynamic { return vm.Invoke(f, [value]); }
+def WriteCell(p: dynamic, value: dynamic): dynamic { var obj = p as object; obj.x = value; return obj.x; }
+def ReadCell(p: dynamic) { return ((p as object).x as number) * 2; }
+def ForwardCell(p: object, n: number, scale: number) { p.x = n * scale; return (p.x as number) + (p.x as number); }
+def AliasCells(a: object, b: object, n: number) { var old = (b.x as number); a.x = n; return old + (b.x as number); }
+def ReplaceCell(p: object) { p.x = 11; }
+def AcrossIndex(p: object, key: dynamic, n: number) { var old = (p.x as number); p[key] = n; return old + (p.x as number); }
+def AcrossCall(p: object) { p.x = 3; var old = (p.x as number); ReplaceCell(p); return old + (p.x as number); }
+def CommitThenDivide(p: object, n: number) { p.x = (p.x as number) + 1; var old = (p.x as number); return (old + (p.x as number)) / n; }
 
 def MakePoint() { var p = object(); p.x = 1; p.y = 2; return p; }
+def CastOpen(value: dynamic): dynamic { return value as object; }
+def ReadOpen(p: object): number { return p.x as number; }
+def ReadOpenAt(items: Array): number { return ReadOpen(items[0] as object) + 1; }
 class OtherPoint {
     var y: number = 2;
     var x: number = 1;
@@ -306,40 +343,40 @@ class OtherPoint {
 class TextPoint { var y: string = "initial"; }
 def MakeOtherPoint() { return OtherPoint(); }
 def MakeTextPoint() { return TextPoint(); }
-def Shift(a,b,d) {
-    a.x = a.x + d;
-    if (d < 0) { b.y = -b.x; } else { b.y = b.x + 1; }
-    return b.y;
+def Shift(a: object, b: object, d: number) {
+    a.x = (a.x as number) + d;
+    if (d < 0) { b.y = -(b.x as number); } else { b.y = (b.x as number) + 1; }
+    return (b.y as number);
 }
-def CallShift(a,b,d) { return 1 + Shift(a,b,d); }
-def CallStep(p,d) { p.Step(d); return p.y; }
-def WritePair(a,b,value) { a.x = a.x + 1; b.y = value; }
-def CallWritePair(a,b,value) { WritePair(a,b,value); return a.x; }
-def ScalarBranch(p,n) {
+def CallShift(a: object, b: object, d: number) { return 1 + Shift(a,b,d); }
+def CallStep(p: OtherPoint, d: number) { p.Step(d); return (p.y as number); }
+def WritePair(a: object, b: object, value: dynamic) { a.x = (a.x as number) + 1; b.y = value; }
+def CallWritePair(a: object, b: object, value: dynamic) { WritePair(a,b,value); return (a.x as number); }
+def ScalarBranch(p: object, n: number) {
     p.x = n;
-    if (n == p.x) { p.y = -n; } else { p.y = n * 2; }
-    if (n) { return p.y; }
-    return p.x;
+    if (n == (p.x as number)) { p.y = -n; } else { p.y = n * 2; }
+    if (n) { return (p.y as number); }
+    return (p.x as number);
 }
-def JoinedStore(p,n) {
-    var v = n;
+def JoinedStore(p: object, n: number) {
+    var v: dynamic = n;
     if (n < 0) { v = false; }
     p.x = 1;
     p.y = v;
 }
 
-def LoopField(p, i) {
+def LoopField(p: object, i: number) {
     while (i < 16) {
-        p.x = p.x + 1;
+        p.x = (p.x as number) + 1;
         i = i + 1;
     }
-    return p.x;
+    return (p.x as number);
 }
-def LoopIndex(a, i) {
-    while (i < 16) { a[i] = a[i] + 1; i = i + 1; }
+def LoopIndex(a: Array, i: number) {
+    while (i < 16) { a[i] = (a[i] as number) + 1; i = i + 1; }
     return i;
 }
-def LoopStride(a, i, step, n) {
+def LoopStride(a: Array, i: number, step: number, n: number) {
     while (n < 16) {
         if (i < 2) { a[i] = n; }
         i = i + step;
@@ -347,63 +384,63 @@ def LoopStride(a, i, step, n) {
     }
     return i;
 }
-def LoopGrow(a, grow) {
+def LoopGrow(a: Array, grow: (Array,number)->void) {
     var i = 0;
     while (i < 64) {
         a.Add(i);
         grow(a, i + 1);
-        a[i + i] = a[i + i + 1];
+        a[i + i] = (a[i + i + 1] as number);
         i = i + 1;
     }
-    return a[126];
+    return (a[126] as number);
 }
-def LoopLeaf(p) { p.x = p.x + 1; }
+def LoopLeaf(p: object) { p.x = (p.x as number) + 1; }
 var leafTarget = LoopLeaf;
-def LoopReplacement(p) { p.x = p.x + 2; }
-def LoopGlobal(p) {
+def LoopReplacement(p: object) { p.x = (p.x as number) + 2; }
+def LoopGlobal(p: object) {
     var i = 0;
     while (i < 16) { LoopLeaf(p); i = i + 1; }
-    return p.x;
+    return (p.x as number);
 }
-def LoopMutable(p) {
+def LoopMutable(p: object) {
     var i = 0;
     while (i < 16) { leafTarget(p); i = i + 1; }
-    return p.x;
+    return (p.x as number);
 }
-def LoopMethod(p) {
+def LoopMethod(p: DoubleStep) {
     var i = 0;
     while (i < 16) { p.Step(1); i = i + 1; }
-    return p.x;
+    return (p.x as number);
 }
 class DoubleStep { var x: number = 0; def Step(d: number) { this.x = this.x + d + d; } }
 def MakeDoubleStep() { return DoubleStep(); }
-def LoopTouch(a,i) { a[i] = i; }
+def LoopTouch(a: Array, i: number) { a[i] = i; }
 var touchTarget = LoopTouch;
-def LoopTouchGrow(a,i) { a.Add(i); }
-def LoopTouchCaller(a) {
+def LoopTouchGrow(a: Array, i: number) { a.Add(i); }
+def LoopTouchCaller(a: Array) {
     var i = 0;
     while (i < 16) {
         LoopTouch(a,i);
-        a[i] = a[i] + 1;
+        a[i] = (a[i] as number) + 1;
         i = i + 1;
     }
-    return a[15];
+    return (a[15] as number);
 }
-def LoopMutableTouch(a) {
+def LoopMutableTouch(a: Array) {
     var i = 0;
     while (i < 16) {
         touchTarget(a,i);
-        a[i] = a[i] + 1;
+        a[i] = (a[i] as number) + 1;
         i = i + 1;
     }
-    return a[15];
+    return (a[15] as number);
 }
-def LoopSum(a,i) {
+def LoopSum(a: Array, i: number) {
     var sum = 0;
     while (i < 16) { sum = sum + (a[i] as number); i = i + 1; }
     return sum;
 }
-def LoopToLimit(a,i,limit) {
+def LoopToLimit(a: Array, i: number, limit: number) {
     while (i < limit) { var v = -i; a[i] = v; i = i + 1; }
     return i;
 }
@@ -422,10 +459,10 @@ def BoolCells():Array<bool> {
     if (flags.Length != 1 || flags[0]) { throw Error("clear"); }
     return part;
 }
-def ParseScalar(types, input: string) { return types.Number.Parse(input); }
-def TailParse(types, input: string) { return ParseScalar(types, input); }
-def ParseWith(fn, input) { return fn(input); }
-def ReadNative(receiver) { return receiver.ReadValue(); }
+def ParseScalar(types: dynamic, input: string) { return type.Number.Parse(input); }
+def TailParse(types: dynamic, input: string) { return ParseScalar(types, input); }
+def ParseWith(fn: dynamic, input: string) { return vm.Invoke(fn, [input]) as number; }
+def ReadNative(receiver: dynamic) { return type.Of(receiver).GetMethod("ReadValue").Invoke(receiver, []) as number; }
 
 def ReadStringOctet(s: string, n: number): byte { return s.ByteAt(n); }
 def BoolIndex(flags:Array<bool>, index:number):bool { return flags[index]; }
@@ -456,3 +493,121 @@ def CastConvert(): bool {
     try { var bad = "abc" as number; } catch (e) { caught = true; }
     return caught;
 }
+
+def PlusOne(n:number):number { return n + 1; }
+def PlusThree(n:number):number { return n + 3; }
+def MakeOffset(bias:number) { return @[bias](n:number):number { return n + bias; }; }
+def AlternateCalls(a: (number)->number, b: (number)->number):number {
+    var total = 0;
+    for (var i = 0; i < 1000; i += 1) {
+        var fn = a;
+        if (i % 2 != 0) { fn = b; }
+        total += fn(i) as number;
+    }
+    return total;
+}
+def ReadCapturedCell(value:number) {
+    var cells:Array<number> = [value];
+    return @[cells](n:number):number { return cells[0] + n; };
+}
+def CallValue(fn: dynamic, n: dynamic): dynamic { return vm.Invoke(fn, [n]); }
+def MakeThrowingClosure(state:Array<number>) {
+    var error = Error("closure failure");
+    return @[state,error](n:number) {
+        state[0] = state[0] + n;
+        throw error;
+    };
+}
+def CatchValue(fn: dynamic, n: dynamic) {
+    try { CallValue(fn, n); } catch (err) { return err.message; }
+    return "";
+}
+def NumberCell():Array<number> { var cell:Array<number> = [0]; return cell; }
+
+var changingTarget = PlusOne;
+def ChangeTarget(n:number):number { changingTarget = PlusThree; return n; }
+def OrderedValue():number {
+    changingTarget = PlusOne;
+    return changingTarget(ChangeTarget(5)) as number;
+}
+def TailThroughValue(fn: dynamic, n:number) {
+    if (n == 0) { return 17; }
+    return vm.Invoke(fn, [fn, n-1]) as number;
+}
+def DefaultValue(n:number = 7):number { return n; }
+def CallZero(fn: dynamic): dynamic { return vm.Invoke(fn, []); }
+def CallTwo(fn: dynamic): dynamic { return vm.Invoke(fn, [5, 11]); }
+def MakeSlicingClosure(value:number) {
+    var cell:Array<number> = [value];
+    return @[cell](s:string):number { var part = s.Substring(1); return cell[0] + part.Length; };
+}
+def MakeCellWriter(owner:Array<dynamic>) {
+    return @[owner](child: dynamic): dynamic { owner[0] = child; return child; };
+}
+
+class PackedBase { var flag:bool; var octet:byte; var n:number; }
+class PackedChild : PackedBase { var child:dynamic; var tail:bool; }
+def NewPacked() { return PackedChild(); }
+def AssignNumber(byref dest:number, value:number) { dest = value; }
+def PackedNumber(p:PackedBase, a:Array<number>, x:number) {
+    var value = 0;
+    AssignNumber(byref value, x);
+    p.n = -value;
+    a[0] = -value;
+    return p.n;
+}
+def PackedRead(a:Array<number>) { return a[0]; }
+def UpdateNamedNumber(p: PackedBase) {
+    var old=p.n;
+    p.n=old+1;
+    return old;
+}
+
+def WindowProbe(base:number, stop:number, left:bool):number {
+    var a:Array<number> = [1, 1, 1, 1, 1, 1];
+    var p=base;
+    if(left) { p=2; }
+    var k=0;
+    while(k<4 && k<stop && a[p+k]>0) { k+=1; }
+    if(stop==0) { return p; }
+    return k;
+}
+def GrowWindow(base:number):number {
+    var a:Array<number>=[1];
+    var alias=a;
+    var k=0;
+    while(k<8 && a[base+k]>0) { alias.Add(1); k+=1; }
+    return a.Length+k;
+}
+def ShrinkWindow(a:Array<number>) { a.RemoveAt(a.Length-1); }
+def ReenteredWindow(a:Array<number>, base:number, callback: (Array<number>)->void):number {
+    var k=0;
+    while(k<4 && a[base+k]>0) { callback(a); k+=1; }
+    return k;
+}
+def JoinedBoundary(wide:bool, delta:number):number {
+    var p=9007199254740991;
+    if(wide) { p=9007199254740992; }
+    var n=p+1;
+    var a:Array<number>=[7];
+    if(delta==0) { return n; }
+    return a[n-p];
+}
+def ChangeReadField(p: PackedGeneric): dynamic {
+    var old: dynamic=p.data;
+    p.data=3;
+    return old;
+}
+
+class PackedGeneric<T> { var data:T; }
+class PackedByte : PackedGeneric<byte> { var flag:bool; }
+def MakePackedByte() { return PackedByte(); }
+def PackedBytes(x:byte):byte {
+    var bytes:Array<byte> = [byte(0), byte(0)];
+    var p = PackedByte();
+    p.data = x;
+    bytes[1] = p.data;
+    return bytes[1];
+}
+
+def NativeScalarProbe(moduleValue:dynamic, pick:bool, x:number):number { return x; }

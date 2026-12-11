@@ -106,7 +106,7 @@ def Quantize(x: number): number {
 
 def Nbody(): number {
     // Sun and four inner planets. AU, solar masses and G = 1.
-    var bodies = array();
+    var bodies: Array<Body> = [];
     bodies.Add(MakeBody(0, 0, 0, 0, 0, 0, 1));
     bodies.Add(MakeBody(0.39, 0, 0.01, 0, 1.60, 0.02, 0.000000166));
     bodies.Add(MakeBody(0, 0.72, 0.02, -1.18, 0, 0.01, 0.00000245));
@@ -116,10 +116,10 @@ def Nbody(): number {
     while (step < 2000) {
         var i = 0;
         while (i < 5) {
-            var a = bodies[i] as Body;
+            var a = bodies[i];
             var j = i + 1;
             while (j < 5) {
-                var b = bodies[j] as Body;
+                var b = bodies[j];
                 var dx = a.x - b.x;
                 var dy = a.y - b.y;
                 var dz = a.z - b.z;
@@ -139,7 +139,7 @@ def Nbody(): number {
         }
         i = 0;
         while (i < 5) {
-            var b = bodies[i] as Body;
+            var b = bodies[i];
             b.x = b.x + 0.001 * b.vx;
             b.y = b.y + 0.001 * b.vy;
             b.z = b.z + 0.001 * b.vz;
@@ -150,7 +150,7 @@ def Nbody(): number {
     var checksum = 0;
     var i = 0;
     while (i < 5) {
-        var b = bodies[i] as Body;
+        var b = bodies[i];
         var pos = Quantize(b.x) + 3 * Quantize(b.y) + 5 * Quantize(b.z);
         var vel = Quantize(b.vx) + 7 * Quantize(b.vy) + 11 * Quantize(b.vz);
         checksum = checksum + (i + 1) * (pos + 13 * vel);
@@ -160,7 +160,7 @@ def Nbody(): number {
 }
 
 def Sieve(): number {
-    var prime = array();
+    var prime: Array<bool> = [];
     var i = 0;
     while (i < 50001) {
         prime.Add(true);
@@ -238,7 +238,7 @@ class Rhombus extend Shape implement Scorable {
 }
 
 def PolyDispatch(): number {
-    var items = array();
+    var items: Array<Scorable> = [];
     var group = 0;
     while (group < 64) {
         items.Add(Circle());
@@ -252,7 +252,7 @@ def PolyDispatch(): number {
     while (frame < 128) {
         var i = 0;
         while (i < 256) {
-            var shape = items[i] as Scorable;
+            var shape = items[i];
             shape.Advance();
             total = total + shape.Score();
             i = i + 1;
@@ -263,7 +263,7 @@ def PolyDispatch(): number {
 }
 
 def StringDict(): number {
-    var suffixes = array();
+    var suffixes: Array<string> = [];
     var counts = object();
     var hi = 0;
     while (hi < 16) {
@@ -281,7 +281,7 @@ def StringDict(): number {
     var index = 0;
     var op = 0;
     while (op < 16384) {
-        var key = "k_" + (suffixes[index] as string);
+        var key = "k_" + suffixes[index];
         var value = (counts[key] as number) + 1;
         counts[key] = value;
         total = total + value;

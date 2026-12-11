@@ -59,7 +59,7 @@ Json Encode(const Value& Input, std::unordered_set<const ScriptObject*>& Active)
 }
 
 void Export(NativeRegistry& Module) {
-    Module.Function("Parse", {T::Unspecified, {{"text", T::String}}}, [](NativeCallFrame& Frame) {
+    Module.Function("Parse", {T::Dynamic, {{"text", T::String}}}, [](NativeCallFrame& Frame) {
         return Decode(Frame.Machine(), Protocol::ParseJson(Frame.Argument(0).AsString()));
     });
     Module.Function("Stringify", {T::String, {{"value", T::Dynamic}, {"indent", T::Number, Value::Number(0)}}}, [](NativeCallFrame& Frame) {

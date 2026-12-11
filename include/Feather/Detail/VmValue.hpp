@@ -3,6 +3,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <cstring>
+#include <string_view>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -31,11 +33,37 @@ struct VmString {
 };
 struct ByteBufferStorage;
 struct FunctionRuntime;
+struct VmValue;
+namespace Codegen { struct SiteView; }
+// The high bit terminates the signature. Bit 0 describes the result and
+// subsequent bits describe the arguments (zero = double, one = bool).
+struct NativeScalarAbi {
+    static constexpr unsigned MaxArguments = 14;
+    static constexpr uint16_t Encode(unsigned Count, unsigned BoolMask) {
+        return static_cast<uint16_t>((2u << Count) | BoolMask);
+    }
+    static constexpr bool IsBool(unsigned Signature, unsigned Position) {
+        return (Signature & (1u << Position)) != 0;
+    }
+};
+struct FastNativeTarget {
+    using Pointer = void (*)() noexcept;
+    Pointer Entry = nullptr;
+    uint16_t Signature = 0;
+    bool (*TryInvoke)(Pointer, const VmValue*, size_t, VmValue&) noexcept = nullptr;
+};
 struct VmNativeBox {
+    // The callable owns its immutable target for the lifetime of this box.
     std::shared_ptr<NativeObject> Object;
+    const struct TypeDescriptor* VerifiedSignature = nullptr;
+    const FastNativeTarget* FastNative = nullptr;
     const FunctionRuntime* Script = nullptr;
     const ByteBufferStorage* Buffer = nullptr;
     void* const* ForeignAddress = nullptr;
+    // Only ordinary script callables have a worker binding. Captures belong to this box's object.
+    const Codegen::SiteView* CallableSites = nullptr;
+    const VmValue* Captures = nullptr;
+    const struct TypeDescriptor* ClosureEnvironment = nullptr;
     bool PreparedArrayAdd = false;
     bool Marked = false;
 };
@@ -153,4 +181,30 @@ inline VmValue VmValue::Pointer(std::uint64_t Tag, const void* P) {
 
 static_assert(sizeof(void*) == 8 && std::numeric_limits<double>::is_iec559);
 
+// Physical storage is selected from a verified, non-nullable primitive contract.
+enum class StorageKind : uint8_t { Boxed, Bool8, Byte8, Float64, Runtime };
+constexpr StorageKind PrimitiveStorage(std::string_view Name) {
+    if (Name == "number") return StorageKind::Float64;
+    if (Name == "bool") return StorageKind::Bool8;
+    if (Name == "byte") return StorageKind::Byte8;
+    return StorageKind::Boxed;
+}
+constexpr unsigned StorageWidth(StorageKind Kind) {
+    return Kind == StorageKind::Bool8 || Kind == StorageKind::Byte8 ? 1 : sizeof(VmValue);
+}
+inline VmValue ReadStorage(const std::byte* Address, StorageKind Kind) {
+    if (Kind == StorageKind::Bool8) return VmValue::FromBool(*Address != std::byte{});
+    if (Kind == StorageKind::Byte8) return VmValue::FromByte(static_cast<uint8_t>(*Address));
+    VmValue Word;
+    std::memcpy(&Word, Address, sizeof(Word));
+    return Kind == StorageKind::Float64 ? VmValue::FromNumber(Word.AsNumber()) : Word;
+}
+inline void WriteStorage(std::byte* Address, StorageKind Kind, VmValue Value) {
+    if (StorageWidth(Kind) == 1) *Address = static_cast<std::byte>(Value.AsByte());
+    else std::memcpy(Address, &Value, sizeof(Value));
+}
+struct FieldLocation {
+    uint32_t Offset;
+    StorageKind Kind;
+};
 } // namespace Feather

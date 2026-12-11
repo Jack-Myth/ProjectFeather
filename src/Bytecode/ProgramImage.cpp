@@ -13,7 +13,7 @@ namespace Feather {
 namespace {
 
 constexpr std::uint8_t Magic[8] = {'F', 'T', 'H', 'R', 'R', 'G', 0, 0};
-constexpr std::uint16_t FormatVersion = 26;
+constexpr std::uint16_t FormatVersion = 28;
 constexpr std::size_t HeaderSize = 16;
 constexpr std::uint32_t MaxEntries = 65'536;
 
@@ -208,6 +208,7 @@ std::vector<std::uint8_t> SerializeProgram(const CompiledProgram& Input, std::si
             for (const auto& T : Item.Function->ParameterTypes) Output.String(T);
             Output.U32(Item.Function->DeclaredType ? *Item.Function->DeclaredType : UINT32_MAX);
             Output.U32(Item.Function->DeclaredRest ? *Item.Function->DeclaredRest : UINT32_MAX);
+            Output.U8(Item.Function->ProvenResult);
             Output.String(Item.Function->ReturnType); Output.String(Item.Function->RestType);
             break;
         }
@@ -243,7 +244,7 @@ std::vector<std::uint8_t> SerializeProgram(const CompiledProgram& Input, std::si
         Output.U32(static_cast<std::uint32_t>(Type.Fields.size()));
         for (const auto& F : Type.Fields) {
             Output.String(F.Name); Output.String(F.Type); WriteDefault(Output, F.Default);
-            Output.U32(F.Contract ? *F.Contract : UINT32_MAX); Output.U8(F.ImplicitDefault);
+            Output.U16(F.Contract); Output.U8(F.ImplicitDefault);
         }
         Output.U32(static_cast<std::uint32_t>(Type.BaseContracts.size()));
         for (auto Id : Type.BaseContracts) Output.U16(Id);
@@ -387,9 +388,12 @@ CompiledProgram DeserializeProgram(std::span<const std::uint8_t> Bytes, std::siz
                 Function->Handlers.push_back(H);
             }
             auto N = Input.U32();
-            if (N != 0 && N != Function->ParameterCount) Invalid("invalid parameter type count");
+            if (N != Function->ParameterCount) Invalid("invalid parameter type count");
             while (N--) Function->ParameterTypes.push_back(Input.String());
             Function->DeclaredType = OptionalType(); Function->DeclaredRest = OptionalType();
+            const auto Proof = Input.U8();
+            if (Proof > 1) Invalid("invalid result proof flag");
+            Function->ProvenResult = Proof != 0;
             Function->ReturnType = Input.String(); Function->RestType = Input.String();
             Result.Program->AddFunction(std::move(Function));
             if (Tag == 4) Result.Program->Constants.back().Type = Constant::Kind::ImportedMethod;
@@ -446,7 +450,7 @@ CompiledProgram DeserializeProgram(std::span<const std::uint8_t> Bytes, std::siz
             auto FieldType = Input.String();
             auto Default = ReadDefault(Input);
             if (!Default) Invalid("missing field default");
-            auto Contract = OptionalType();
+            auto Contract = Input.U16();
             auto Flag = Input.U8();
             if (Flag > 1) Invalid("invalid implicit field default flag");
             Type.Fields.push_back({std::move(Name), std::move(FieldType), std::move(*Default), Contract, Flag != 0});

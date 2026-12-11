@@ -1,0 +1,90 @@
+// This code is derived from the SOM benchmarks, see AUTHORS.md file.
+//
+// Copyright (c) 2015-2016 Stefan Marr <git@stefan-marr.de>
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+// THE SOFTWARE.
+
+class Queens {
+  var freeMaxs: BooleanArrayField;
+  var freeRows: BooleanArrayField;
+  var freeMins: BooleanArrayField;
+  var queenRows: NumberArrayField;
+
+  def Benchmark(): bool {
+    var result = true;
+    for (var i = 0; i < 10; i += 1) {
+      result = result && this.ComputeQueens();
+    }
+    return result;
+  }
+
+  def VerifyResult(result: bool): bool {
+    return result;
+  }
+
+  def ComputeQueens(): bool {
+    this.freeRows = BooleanArrayField(Arrays<bool>.Filled(8, true));
+    this.freeMaxs = BooleanArrayField(Arrays<bool>.Filled(16, true));
+    this.freeMins = BooleanArrayField(Arrays<bool>.Filled(16, true));
+    this.queenRows = NumberArrayField(Arrays<number>.Filled(8, -1));
+
+    return this.PlaceQueen(0);
+  }
+
+  def PlaceQueen(c: number): bool {
+    for (var r = 0; r < 8; r += 1) {
+      if (this.GetRowColumn(r, c)) {
+        this.queenRows.Get()[r] = c;
+        this.SetRowColumn(r, c, false);
+
+        if (c == 7) {
+          return true;
+        }
+
+        if (this.PlaceQueen(c + 1)) {
+          return true;
+        }
+        this.SetRowColumn(r, c, true);
+      }
+    }
+    return false;
+  }
+
+  def GetRowColumn(r: number, c: number): bool {
+    var freeRows = this.freeRows.Get();
+    var freeMaxs = this.freeMaxs.Get();
+    var freeMins = this.freeMins.Get();
+    return freeRows[r] && freeMaxs[c + r] && freeMins[c - r + 7];
+  }
+
+  def SetRowColumn(r: number, c: number, v: bool): void {
+    var freeRows = this.freeRows.Get();
+    var freeMaxs = this.freeMaxs.Get();
+    var freeMins = this.freeMins.Get();
+    freeRows[r] = v;
+    freeMaxs[c + r] = v;
+    freeMins[c - r + 7] = v;
+  }
+  def InnerBenchmarkLoop(iterations: number): bool {
+    for (var i = 0; i < iterations; i += 1) {
+      if (!this.VerifyResult(this.Benchmark())) { return false; }
+    }
+    return true;
+  }
+}

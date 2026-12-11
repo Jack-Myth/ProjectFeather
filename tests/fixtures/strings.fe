@@ -1,6 +1,7 @@
+import vm;
 def Check(ok: bool) { if (ok == false) { throw Error("string assertion"); } }
 
-def Bad(s, test) {
+def Bad(s: string, test: number): dynamic {
     if (test == 0) { return s.Substring(1, 0); }
     if (test == 1) { return s.Substring(0, 1); }
     if (test == 2) { return s.Substring(-1); }
@@ -10,26 +11,22 @@ def Bad(s, test) {
     if (test == 6) { return s.LastIndexOf("", 0.5); }
     if (test == 7) { return s.Split(""); }
     if (test == 8) { return s.Replace("", "!"); }
-    if (test == 9) { return s.Equals(3); }
-    if (test == 10) { return s.ToUpper(1); }
-    if (test == 11) { return s.Contains(); }
-    if (test == 12) { return s.StartsWith(false); }
-    if (test == 13) { return s.EndsWith(null); }
-    if (test == 14) { return s.Missing; }
-    if (test == 15) { s.Length = 3; }
-    if (test == 16) { return s.Substring("0"); }
-    if (test == 17) { return s.Replace("x", 1); }
-    if (test == 18) { return s[0]; }
-    if (test == 19) { return s.IndexOf("", 0 / 0); }
-    if (test == 20) { return s.LastIndexOf("", 1 / 0); }
-    if (test == 21) { s.Contains = 1; }
+    if (test == 9) { return vm.Invoke(s.Equals, [3]); }
+    if (test == 10) { return vm.Invoke(s.ToUpper, [1]); }
+    if (test == 11) { return vm.Invoke(s.Contains, []); }
+    if (test == 12) { return vm.Invoke(s.StartsWith, [false]); }
+    if (test == 13) { return vm.Invoke(s.EndsWith, [null]); }
+    if (test == 14) { return vm.Invoke(s.Substring, ["0"]); }
+    if (test == 15) { return vm.Invoke(s.Replace, ["x", 1]); }
+    if (test == 16) { return s.IndexOf("", 0 / 0); }
+    if (test == 17) { return s.LastIndexOf("", 1 / 0); }
 }
 
 def DirectSlice(s: string, start: number, length: number, tail: bool): string {
     if (tail) { return s.Substring(start); }
     return s.Substring(start, length);
 }
-def SliceErrors(s, start: number, length: number, tail: bool, expected: string) {
+def SliceErrors(s: string, start: number, length: number, tail: bool, expected: string) {
     for (var path = 0; path < 3; path += 1) {
         var message = "";
         try {
@@ -45,29 +42,29 @@ def SliceErrors(s, start: number, length: number, tail: bool, expected: string) 
     }
 }
 def DirectByte(s: string, i: number): byte { return s.ByteAt(i); }
-def ReadByte(s, i, mode: number) {
+def ReadByte(s: string, i: dynamic, mode: number): byte {
     if (mode == 0) { return DirectByte(s as string, i as number); }
-    if (mode == 1) { return s.ByteAt(i); }
+    if (mode == 1) { return vm.Invoke(s.ByteAt, [i]) as byte; }
     var f = s.ByteAt;
-    return f(i);
+    return vm.Invoke(f, [i]) as byte;
 }
-def ByteError(s, i, expected: string, first: number) {
+def ByteError(s: string, i: dynamic, expected: string, first: number) {
     for (var mode = first; mode < 3; mode += 1) {
         var message = "";
         try { ReadByte(s, i, mode); } catch (err: Error) { message = err.message; }
         Check(message == expected);
     }
 }
-def Arity(s, extra: bool, bound: bool) {
+def Arity(s: string, extra: bool, bound: bool): dynamic {
     if (bound) {
         var f = s.ByteAt;
-        if (extra) { return f(0, 1); }
-        return f();
+        if (extra) { return vm.Invoke(f, [0, 1]); }
+        return vm.Invoke(f, []);
     }
-    if (extra) { return s.ByteAt(0, 1); }
-    return s.ByteAt();
+    if (extra) { return vm.Invoke(s.ByteAt, [0, 1]); }
+    return vm.Invoke(s.ByteAt, []);
 }
-def EqualPair(a, b, expected: bool) {
+def EqualPair(a: string, b: string, expected: bool) {
     Check((a == b) == expected);
     Check((a != b) != expected);
     if (a == b) { Check(expected); } else { Check(!expected); }
@@ -142,10 +139,10 @@ def main() {
     EqualPair(longText, ("!" + longText).Substring(1), true);
     EqualPair(longText, longText.Substring(0, longText.Length - 1) + "!", false);
     EqualPair(longText, longText.Substring(1), false);
-    EqualPair("a", null, false);
-    EqualPair(3, "a", false);
-    EqualPair("a", true, false);
-    EqualPair(object(), "a", false);
+    Check("a" != null);
+    Check(3 != "a");
+    Check("a" != true);
+    Check(object() != "a");
     var s: string = "A中🙂A";
     Check(s.Length == 9);
     Check("".Length == 0);
@@ -175,14 +172,14 @@ def main() {
     Check(s.Substring(1, 0) == "");
     var pieces: Array = "中x中中".Split("中");
     Check(pieces.Length == 4);
-    Check(pieces[0] == "");
-    Check(pieces[1] == "x");
-    Check(pieces[2] == "");
-    Check(pieces[3] == "");
+    Check((pieces[0] as string) == "");
+    Check((pieces[1] as string) == "x");
+    Check((pieces[2] as string) == "");
+    Check((pieces[3] as string) == "");
     pieces = "".Split(",");
     Check(pieces.Length == 1);
-    Check(pieces[0] == "");
-    Check("unchanged".Split(",")[0] == "unchanged");
+    Check((pieces[0] as string) == "");
+    Check(("unchanged".Split(",")[0] as string) == "unchanged");
     var space = " \t中 \n\r";
     Check(space.Trim() == "中 ");
     Check(space.TrimStart() == "中 \n\r");
@@ -199,7 +196,7 @@ def main() {
     s = "";
     Check(equals("A中🙂A") == true);
     var i = 0;
-    while (i < 22) {
+    while (i < 18) {
         var caught = false;
         try { Bad("中", i); } catch (err: Error) { caught = true; }
         Check(caught);

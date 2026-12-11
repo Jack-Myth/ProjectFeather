@@ -78,14 +78,15 @@ int RunImportTests(int, char**) {
             try { Compile(Bad, {}, Globals); } catch (const std::runtime_error&) { Rejected = true; }
             Check(Rejected, "host declaration was ignored");
         }
-        auto ChildProgram = Compile("var factor = 6; def multiply(x) { return factor * x; }");
+        auto ChildProgram = Compile("var factor = 6; def multiply(x: number) { return factor * x; }");
         auto Child = std::make_shared<Vm>(ChildProgram.Program);
         (void)ChildProgram.Initialize(*Child);
         auto Proxy = std::make_shared<ModuleProxy>(
             std::make_shared<FunctionProxy>(Child, ChildProgram.Functions.at("multiply")));
 
         auto ParentProgram = Compile(
-            "import math; def main() { return math.multiply(7); }");
+            "import math; def main() { return math.multiply(7); }", [](std::string_view) { return CompileNativeDeclarations(
+                "// Feather native 00000000000000000000000000000000\nexport def multiply(x:number):number {}"); });
         Vm Parent(ParentProgram.Program);
         int Calls = 0;
         RegisterModuleImport(Parent, [&](std::string_view, std::string_view Specifier) -> Value {
@@ -153,7 +154,7 @@ int RunImportTests(int, char**) {
         catch (const std::invalid_argument&) { ForeignRejected = true; }
         Check(ForeignRejected, "host validation accepted a foreign function");
 
-        auto NativeProgram = Compile("def probe() { return foreign(); }", {}, {{"foreign", "()->dynamic"}});
+        auto NativeProgram = Compile("def probe(): dynamic { return foreign(); }", {}, {{"foreign", "()->dynamic"}});
         Vm NativeGuarded(NativeProgram.Program);
         NativeGuarded.RegisterNativeFunction("foreign",
             std::make_shared<ReturnValue>(NativeGuarded, Value::FromScript(ForeignScript)));

@@ -121,18 +121,19 @@ int RunMultimoduleTests(int, char**) {
             catch (const std::runtime_error&) { continue; }
             throw std::runtime_error(std::string("accepted invalid nested import: ") + Bad);
         }
-        auto Root = Compile("import math; def main() { return math.sum(7); } "
-                            "def fault() { return math.bad(); }");
         auto Math = Compile(
             "export var base = 6; var hidden = 99; "
-            "export def sum(x) { return base + x; } "
+            "export def sum(x:number) { return base + x; } "
             "export def make() { var x = object(); x.value = base; return x; } "
-            "export def read(x) { return x.value; } "
-            "export def bad() { return 1 + \"x\"; }");
-        auto Other = Compile("export var base = 40; export def sum(x) { return base + x; }");
+            "export def read(x:object) { return x.value as number; } "
+            "export def bad() { return byte(-1); }");
+        auto Other = Compile("export var base = 40; export def sum(x:number) { return base + x; }");
+        DeclarationResolver ResolveMath = [&](std::string_view) { return Math; };
+        auto Root = Compile("import math; def main() { return math.sum(7); } "
+                            "def fault() { return math.bad(); }", ResolveMath);
         auto Consumer = Compile(
             "import math; var base = 100; "
-            "export def share() { return math.read(math.make()) + base; }");
+            "export def share() { return math.read(math.make()) + base; }", ResolveMath);
         Vm Machine(Root.Program);
         Math.LoadInto(Machine, "math");
         Other.LoadInto(Machine, "other");

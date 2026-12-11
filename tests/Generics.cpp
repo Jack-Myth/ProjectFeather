@@ -46,6 +46,8 @@ int RunGenericsTests(int Count, char** Args) {
         DeclarationResolver Script = [&](std::string_view) { return Library; };
         auto Importer = Compile(R"(
             import lib from "./lib";
+            def makeReader() { return lib.Numbers(); }
+            def asReader(x:dynamic) { return x as lib.Reader<number>; }
             def verify() {
                 var b = lib.Holder<string>.Create();
                 var d = lib.Numbers();
@@ -55,10 +57,23 @@ int RunGenericsTests(int Count, char** Args) {
         )", Script);
         Vm Imported(Importer.Program);
         Library.LoadInto(Imported, "lib");
-        RegisterModuleImport(Imported, [&](auto, auto) { return Imported.GetModuleNamespace("lib"); });
+        std::string LinkedId = "lib";
+        RegisterModuleImport(Imported, [&](auto, auto) { return Imported.GetModuleNamespace(LinkedId); });
         if (Library.InitializeModule(Imported, "lib").IsError() || Importer.Initialize(Imported).IsError() ||
             !Imported.Run(Importer.Functions.at("verify")).Equals(Value::Bool(true)))
             throw std::runtime_error("imported generic factory or supertype projection failed");
+        auto OldReader = Imported.AddToRoot(Imported.Run(Importer.Functions.at("makeReader")));
+        auto AsReader = Importer.Functions.at("asReader");
+        if (!Imported.Run(AsReader, {OldReader.Get()}).Equals(OldReader.Get()))
+            throw std::runtime_error("initial imported interface guard failed");
+        LinkedId = "second";
+        Library.LoadInto(Imported, LinkedId);
+        if (Library.InitializeModule(Imported, LinkedId).IsError() || Importer.Initialize(Imported).IsError())
+            throw std::runtime_error("second import binding failed");
+        auto NewReader = Imported.AddToRoot(Imported.Run(Importer.Functions.at("makeReader")));
+        if (!Imported.Run(AsReader, {OldReader.Get()}).IsError() ||
+            !Imported.Run(AsReader, {NewReader.Get()}).Equals(NewReader.Get()))
+            throw std::runtime_error("imported guard retained the previous declaration identity");
         Compile(R"(import lib from "./lib"; var x:lib.Reader<number>=lib.Numbers();
                     var b=lib.Holder<string>(); b.Item="ok"; var s:string=lib.Make().Item;)", Script);
         Reject(R"(import lib from "./lib"; var b=lib.Make(); b.Item=1;)", "expected string", Script);
@@ -163,18 +178,18 @@ int RunGenericsTests(int Count, char** Args) {
                 try { vm.RawSet(a, "Item", "wrong"); } catch (e) { return a; }
                 throw Error("accepted raw write");
             }
-            def write(b, x) { b.Item = x; }
+            def write(b: Box, x: dynamic) { b.Item = x; }
             def fresh() { return Box<number>(); }
             def invalidDefault() {
                 try { var bad = Box<Array<number>>(); } catch (e) { return true; }
                 return false;
             }
             def stringBox() { return Box<string>(); }
-            def indexed(b, key, x) { b[key] = x; }
-            def reflected(b) { return type.From(Box).GetField("Item").Set(b, "wrong"); }
+            def indexed(b: Box, key: string, x: dynamic) { vm.RawSet(b, key, x); }
+            def reflected(b: Box): dynamic { return type.From(Box).GetField("Item").Set(b, "wrong"); }
             def consume(make:()->Box<number>) { return make(); }
             def boundFactory() { return consume(Box<number>.Create); }
-            def interfaceCast(x) { return x as Reader<number>; }
+            def interfaceCast(x:dynamic) { return x as Reader<number>; }
             def badCast() { var b = Box<string>(); return b as Box<number>; }
             def badEnum(): m.IO.State { return m.IO.BadState(); }
             def badMethod(): number {
@@ -200,6 +215,35 @@ int RunGenericsTests(int Count, char** Args) {
                 a.Clear();
                 if (!(slice is Array<Box<number>>) || !(raw is Array<Box<number>>)) { throw Error("empty array type"); }
                 return a;
+            }
+            class GuardField<T> {
+                protected var stored:dynamic;
+                def Put(x:dynamic):void { this.stored=x; }
+                def Get():T { return this.stored as T; }
+                def Getter():()->T { return @[this]():T { return this.Get(); }; }
+            }
+            class Rows : GuardField<Array<Array<Box<number>>>> {}
+            def numberGetter(f:dynamic):()->number { return f as ()->number; }
+            def guardSequence():bool {
+                var row:Array<Box<number>> = [IntBox()];
+                var rows:Array<Array<Box<number>>> = [row];
+                var other:Array<Box<string>> = [];
+                var wrong:Array<Array<Box<string>>> = [other];
+                var field = Rows();
+                field.Put(rows);
+                if (field.Get()[0][0].Get() != 0) { return false; }
+                var errors=0;
+                field.Put(wrong);
+                try { field.Get(); } catch(e) { errors+=1; }
+                field.Put(null);
+                try { field.Get(); } catch(e) { errors+=1; }
+                var nums=GuardField<number>();
+                var words=GuardField<string>();
+                nums.Put(42); words.Put("word");
+                var good=nums.Getter(); var bad=words.Getter();
+                if (numberGetter(good)()!=42) { return false; }
+                try { numberGetter(bad); } catch(e) { errors+=1; }
+                return errors==3 && numberGetter(good)()==42 && words.Get()=="word";
             }
             def corrupted() {
                 var xs:Array<string>=array();
@@ -250,6 +294,11 @@ int RunGenericsTests(int Count, char** Args) {
             throw std::runtime_error("instantiated field or cast contract failed");
         if (!Machine.Run(Image.Functions.at("invalidDefault")).Equals(Value::Bool(true)))
             throw std::runtime_error("accepted an invalid instantiated field default");
+        for (int I = 0; I < 3; ++I) {
+            auto Guards = Machine.Run(Image.Functions.at("guardSequence"));
+            if (Guards.IsError()) throw std::runtime_error(static_cast<ErrorObject*>(Guards.AsObject())->GetMessage());
+            if (!Guards.Equals(Value::Bool(true))) throw std::runtime_error("type guard reused an incompatible proof");
+        }
         auto Fresh = Machine.AddToRoot(Machine.Run(Image.Functions.at("fresh")));
         auto FactoryResult = Machine.Run(Image.Functions.at("boundFactory"));
         if (FactoryResult.IsError() || FactoryResult.AsScriptObject()->GetTypeDescriptor() != Object->GetTypeDescriptor() ||

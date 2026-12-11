@@ -1,0 +1,692 @@
+// The benchmark in its current state is a derivation from the SOM version,
+// which is derived from Mario Wolczko's Smalltalk version of DeltaBlue.
+//
+// The original license details are available here:
+// http://web.archive.org/web/20050825101121/http://www.sunlabs.com/people/mario/java_benchmarking/index.html
+
+enum Direction { None, Forward, Backward }
+class Plan extend Vector<AbstractConstraint> {
+  def Plan() {
+    super(15);
+  }
+
+  def Execute(): void {
+    this.ForEach(Field<(AbstractConstraint)->void>(@[](c: AbstractConstraint): void { c.Execute(); }));
+  }
+}
+
+class Sym implement HashKey {
+  var hash: number;
+
+  def Sym(hash: number) {
+    this.hash = hash;
+  }
+
+  def CustomHash(): number {
+    return this.hash;
+  }
+}
+
+var ABSOLUTE_STRONGEST = Sym(0);
+var REQUIRED = Sym(1);
+var STRONG_PREFERRED = Sym(2);
+var PREFERRED = Sym(3);
+var STRONG_DEFAULT = Sym(4);
+var DEFAULT = Sym(5);
+var WEAK_DEFAULT = Sym(6);
+var ABSOLUTE_WEAKEST = Sym(7);
+
+def CreateStrengthTable(): IdentityDictionary<number> {
+  var strengthTable = IdentityDictionary<number>();
+  strengthTable.AtPut(ABSOLUTE_STRONGEST, -10000);
+  strengthTable.AtPut(REQUIRED, -800);
+  strengthTable.AtPut(STRONG_PREFERRED, -600);
+  strengthTable.AtPut(PREFERRED, -400);
+  strengthTable.AtPut(STRONG_DEFAULT, -200);
+  strengthTable.AtPut(DEFAULT, 0);
+  strengthTable.AtPut(WEAK_DEFAULT, 500);
+  strengthTable.AtPut(ABSOLUTE_WEAKEST, 10000);
+  return strengthTable;
+}
+
+class Strength {
+  var arithmeticValue: number;
+
+  def Strength(symbolicValue: Sym) {
+    this.arithmeticValue = allStrengths.At(symbolicValue);
+  }
+
+  def SameAs(s: Strength): bool {
+    return this.arithmeticValue == s.arithmeticValue;
+  }
+
+  def Stronger(s: Strength): bool {
+    return this.arithmeticValue < s.arithmeticValue;
+  }
+
+  def Weaker(s: Strength): bool {
+    return this.arithmeticValue > s.arithmeticValue;
+  }
+
+  def Strongest(s: Strength): Strength {
+    if (s.Stronger(this)) { return s; }
+    return this;
+  }
+
+  def Weakest(s: Strength): Strength {
+    if (s.Weaker(this)) { return s; }
+    return this;
+  }
+
+  static def Of(strength: Sym): Strength {
+    return strengthObjects.At(strength);
+  }
+
+  static def CreateStrengthConstants(): IdentityDictionary<Strength> {
+    var strengthConstant = IdentityDictionary<Strength>();
+    allStrengths.GetKeys().ForEach(Field<(HashKey)->void>(@[strengthConstant](key: HashKey): void {
+      strengthConstant.AtPut(key, Strength(key as Sym));
+    }));
+    return strengthConstant;
+  }
+
+}
+
+var allStrengths = CreateStrengthTable();
+var strengthObjects = Strength.CreateStrengthConstants();
+var weakestStrength = Strength.Of(ABSOLUTE_WEAKEST);
+var requiredStrength = Strength.Of(REQUIRED);
+
+class AbstractConstraint {
+  def IsSatisfied(): bool { throw Error("Abstract constraint method"); }
+  def AddToGraph(): void { throw Error("Abstract constraint method"); }
+  def RemoveFromGraph(): void { throw Error("Abstract constraint method"); }
+  def ChooseMethod(arg0: number): Direction { throw Error("Abstract constraint method"); }
+  def Execute(): void { throw Error("Abstract constraint method"); }
+  def InputsDo(arg0: (Variable)->void): void { throw Error("Abstract constraint method"); }
+  def InputsHasOne(arg0: (Variable)->bool): bool { throw Error("Abstract constraint method"); }
+  def MarkUnsatisfied(): void { throw Error("Abstract constraint method"); }
+  def GetOutput(): Variable { throw Error("Abstract constraint method"); }
+  def Recalculate(): void { throw Error("Abstract constraint method"); }
+  var strength: Strength;
+
+  def AbstractConstraint(strengthSym: Sym) {
+    this.strength = Strength.Of(strengthSym);
+  }
+
+  def IsInput(): bool {
+    return false;
+  }
+
+  def AddConstraint(planner: Planner): void {
+    this.AddToGraph();
+    planner.IncrementalAdd(this);
+  }
+
+  def DestroyConstraint(planner: Planner): void {
+    if (this.IsSatisfied()) {
+      planner.IncrementalRemove(this);
+    }
+    this.RemoveFromGraph();
+  }
+
+  def InputsKnown(mark: number): bool {
+    return !this.InputsHasOne(@[mark](v: Variable): bool { return !(v.mark == mark || v.stay || v.determinedBy == null); });
+  }
+
+  def Satisfy(mark: number, planner: Planner): AbstractConstraint {
+    var overridden: AbstractConstraint = null;
+    this.ChooseMethod(mark);
+
+    if (this.IsSatisfied()) {
+      // constraint can be satisfied
+      // mark inputs to allow cycle detection in addPropagate
+      this.InputsDo(@[mark](i: Variable): void { i.mark = mark; });
+
+      var outputVar = this.GetOutput();
+      overridden = outputVar.determinedBy;
+      if (overridden != null) {
+        overridden.MarkUnsatisfied();
+      }
+      outputVar.determinedBy = this;
+      if (!planner.AddPropagate(this, mark)) {
+        throw Error("Cycle encountered");
+      }
+      outputVar.mark = mark;
+    } else {
+      overridden = null;
+      if (this.strength.SameAs(requiredStrength)) {
+        throw Error("Could not satisfy a required constraint");
+      }
+    }
+    return overridden;
+  }
+}
+
+class BinaryConstraint extend AbstractConstraint {
+  var v1: Variable;
+  var v2: Variable;
+  var direction: Direction;
+
+  def BinaryConstraint(var1: Variable, var2: Variable, strength: Sym, planner: Planner) {
+    super(strength);
+    this.v1 = var1;
+    this.v2 = var2;
+    this.direction = Direction.None;
+  }
+
+  override def IsSatisfied(): bool {
+    return this.direction != Direction.None;
+  }
+
+  override def AddToGraph(): void {
+    this.v1.AddConstraint(this);
+    this.v2.AddConstraint(this);
+    this.direction = Direction.None;
+  }
+
+  override def RemoveFromGraph(): void {
+    if (this.v1 != null) {
+      this.v1.RemoveConstraint(this);
+    }
+    if (this.v2 != null) {
+      this.v2.RemoveConstraint(this);
+    }
+    this.direction = Direction.None;
+  }
+
+  override def ChooseMethod(mark: number): Direction {
+    if (this.v1.mark == mark) {
+      if (this.v2.mark != mark && this.strength.Stronger(this.v2.walkStrength)) {
+        this.direction = Direction.Forward;
+        return this.direction;
+      }
+      this.direction = Direction.None;
+      return this.direction;
+    }
+
+    if (this.v2.mark == mark) {
+      if (this.v1.mark != mark && this.strength.Stronger(this.v1.walkStrength)) {
+        this.direction = Direction.Backward;
+        return this.direction;
+      }
+      this.direction = Direction.None;
+      return this.direction;
+    }
+
+    // If we get here, neither variable is marked, so we have a choice.
+    if (this.v1.walkStrength.Weaker(this.v2.walkStrength)) {
+      if (this.strength.Stronger(this.v1.walkStrength)) {
+        this.direction = Direction.Backward;
+        return this.direction;
+      }
+      this.direction = Direction.None;
+      return this.direction;
+    }
+    if (this.strength.Stronger(this.v2.walkStrength)) {
+      this.direction = Direction.Forward;
+      return this.direction;
+    }
+    this.direction = Direction.None;
+    return this.direction;
+  }
+
+  override def InputsDo(fn: (Variable)->void): void {
+    if (this.direction == Direction.Forward) {
+      fn(this.v1);
+    } else {
+      fn(this.v2);
+    }
+  }
+
+  override def InputsHasOne(fn: (Variable)->bool): bool {
+    if (this.direction == Direction.Forward) {
+      return fn(this.v1);
+    }
+    return fn(this.v2);
+  }
+
+  override def MarkUnsatisfied(): void {
+    this.direction = Direction.None;
+  }
+
+  override def GetOutput(): Variable {
+    if (this.direction == Direction.Forward) { return this.v2; }
+    return this.v1;
+  }
+
+  override def Recalculate(): void {
+    var ihn: Variable = null;
+    var outputVar: Variable = null;
+
+    if (this.direction == Direction.Forward) {
+      ihn = this.v1; outputVar = this.v2;
+    } else {
+      ihn = this.v2; outputVar = this.v1;
+    }
+
+    outputVar.walkStrength = this.strength.Weakest(ihn.walkStrength);
+    outputVar.stay = ihn.stay;
+    if (outputVar.stay) {
+      this.Execute();
+    }
+  }
+}
+
+class UnaryConstraint extend AbstractConstraint {
+  var output: Variable;
+  var satisfied: bool;
+
+  def UnaryConstraint(v: Variable, strength: Sym, planner: Planner) {
+    super(strength);
+    this.output = v;
+    this.satisfied = false;
+
+    this.AddConstraint(planner);
+  }
+
+  override def IsSatisfied(): bool {
+    return this.satisfied;
+  }
+
+  override def AddToGraph(): void {
+    this.output.AddConstraint(this);
+    this.satisfied = false;
+  }
+
+  override def RemoveFromGraph(): void {
+    if (this.output != null) {
+      this.output.RemoveConstraint(this);
+    }
+    this.satisfied = false;
+  }
+
+  override def ChooseMethod(mark: number): Direction {
+    this.satisfied = this.output.mark != mark && this.strength.Stronger(this.output.walkStrength);
+    return Direction.None;
+  }
+
+  override def InputsDo(fn: (Variable)->void): void {
+    // I have no input variables
+  }
+
+  override def InputsHasOne(fn: (Variable)->bool): bool {
+    return false;
+  }
+
+  override def MarkUnsatisfied(): void {
+    this.satisfied = false;
+  }
+
+  override def GetOutput(): Variable {
+    return this.output;
+  }
+
+  override def Recalculate(): void {
+    this.output.walkStrength = this.strength;
+    this.output.stay = !this.IsInput();
+    if (this.output.stay) {
+      this.Execute(); // stay optimization
+    }
+  }
+}
+
+class EditConstraint extend UnaryConstraint {
+  def EditConstraint(v: Variable, strength: Sym, planner: Planner) { super(v, strength, planner); }
+  override def IsInput(): bool {
+    return true;
+  }
+
+  override def Execute(): void {}
+}
+
+class EqualityConstraint extend BinaryConstraint {
+  def EqualityConstraint(var1: Variable, var2: Variable, strength: Sym, planner: Planner) {
+    super(var1, var2, strength, planner);
+    this.AddConstraint(planner);
+  }
+
+  override def Execute(): void {
+    if (this.direction == Direction.Forward) {
+      this.v2.value = this.v1.value;
+    } else {
+      this.v1.value = this.v2.value;
+    }
+  }
+}
+
+class ScaleConstraint extend BinaryConstraint {
+  var scale: Variable;
+  var offset: Variable;
+
+  def ScaleConstraint(src: Variable, scale: Variable, offset: Variable, dest: Variable, strength: Sym, planner: Planner) {
+    super(src, dest, strength, planner);
+    this.scale = scale;
+    this.offset = offset;
+
+    this.AddConstraint(planner);
+  }
+
+  override def AddToGraph(): void {
+    this.v1.AddConstraint(this);
+    this.v2.AddConstraint(this);
+    this.scale.AddConstraint(this);
+    this.offset.AddConstraint(this);
+    this.direction = Direction.None;
+  }
+
+  override def RemoveFromGraph(): void {
+    if (this.v1 != null) { this.v1.RemoveConstraint(this); }
+    if (this.v2 != null) { this.v2.RemoveConstraint(this); }
+    if (this.scale != null) { this.scale.RemoveConstraint(this); }
+    if (this.offset != null) { this.offset.RemoveConstraint(this); }
+    this.direction = Direction.None;
+  }
+
+  override def Execute(): void {
+    if (this.direction == Direction.Forward) {
+      this.v2.value = this.v1.value * this.scale.value + this.offset.value;
+    } else {
+      this.v1.value = (this.v2.value - this.offset.value) / this.scale.value;
+    }
+  }
+
+  override def InputsDo(fn: (Variable)->void): void {
+    if (this.direction == Direction.Forward) {
+      fn(this.v1);
+      fn(this.scale);
+      fn(this.offset);
+    } else {
+      fn(this.v2);
+      fn(this.scale);
+      fn(this.offset);
+    }
+  }
+
+  override def Recalculate(): void {
+    var ihn: Variable = null;
+    var outputVar: Variable = null;
+
+    if (this.direction == Direction.Forward) {
+      ihn = this.v1; outputVar = this.v2;
+    } else {
+      outputVar = this.v1; ihn = this.v2;
+    }
+
+    outputVar.walkStrength = this.strength.Weakest(ihn.walkStrength);
+    outputVar.stay = ihn.stay && this.scale.stay && this.offset.stay;
+    if (outputVar.stay) {
+      this.Execute(); // stay optimization
+    }
+  }
+}
+
+class StayConstraint extend UnaryConstraint {
+  def StayConstraint(v: Variable, strength: Sym, planner: Planner) { super(v, strength, planner); }
+  override def Execute(): void {}
+}
+
+class Variable {
+  var value: number;
+  var constraints: Vector<AbstractConstraint>;
+  var determinedBy: AbstractConstraint;
+  var walkStrength: Strength;
+  var stay: bool;
+  var mark: number;
+
+  def Variable() {
+    this.value = 0;
+    this.constraints = Vector<AbstractConstraint>(2);
+    this.determinedBy = null;
+    this.walkStrength = weakestStrength;
+    this.stay = true;
+    this.mark = 0;
+  }
+
+  def AddConstraint(c: AbstractConstraint): void {
+    this.constraints.Append(c);
+  }
+
+  def RemoveConstraint(c: AbstractConstraint): void {
+    this.constraints.Remove(c);
+    if (this.determinedBy == c) {
+      this.determinedBy = null;
+    }
+  }
+
+  static def Value(aValue: number): Variable {
+    var v = Variable();
+    v.value = aValue;
+    return v;
+  }
+}
+
+class Planner {
+  var currentMark: number;
+
+  def Planner() {
+    this.currentMark = 1;
+  }
+
+  def NewMark(): number {
+    this.currentMark += 1;
+    return this.currentMark;
+  }
+
+  def IncrementalAdd(c: AbstractConstraint): void {
+    var mark = this.NewMark();
+    var overridden = c.Satisfy(mark, this);
+
+    while (overridden != null) {
+      overridden = overridden.Satisfy(mark, this);
+    }
+  }
+
+  def IncrementalRemove(c: AbstractConstraint): void {
+    var outputVar = c.GetOutput();
+    c.MarkUnsatisfied();
+    c.RemoveFromGraph();
+
+    var unsatisfied = this.RemovePropagateFrom(outputVar);
+    unsatisfied.ForEach(Field<(AbstractConstraint)->void>(@[this](u: AbstractConstraint): void { this.IncrementalAdd(u); }));
+  }
+
+  def ExtractPlanFromConstraints(constraints: Vector<AbstractConstraint>): Plan {
+    var sources = Vector<AbstractConstraint>();
+
+    constraints.ForEach(Field<(AbstractConstraint)->void>(@[sources](c: AbstractConstraint): void {
+      if (c.IsInput() && c.IsSatisfied()) {
+        sources.Append(c);
+      }
+    }));
+
+    return this.MakePlan(sources);
+  }
+
+  def MakePlan(sources: Vector<AbstractConstraint>): Plan {
+    var mark = this.NewMark();
+    var plan = Plan();
+    var todo = sources;
+
+    while (!todo.IsEmpty()) {
+      var c = todo.RemoveFirst();
+
+      if (c.GetOutput().mark != mark && c.InputsKnown(mark)) {
+        // not in plan already and eligible for inclusion
+        plan.Append(c);
+        c.GetOutput().mark = mark;
+        this.AddConstraintsConsumingTo(c.GetOutput(), todo);
+      }
+    }
+    return plan;
+  }
+
+  def PropagateFrom(v: Variable): void {
+    var todo = Vector<AbstractConstraint>();
+    this.AddConstraintsConsumingTo(v, todo);
+
+    while (!todo.IsEmpty()) {
+      var c = todo.RemoveFirst();
+      c.Execute();
+      this.AddConstraintsConsumingTo(c.GetOutput(), todo);
+    }
+  }
+
+  def AddConstraintsConsumingTo(v: Variable, coll: Vector<AbstractConstraint>): void {
+    var determiningC = v.determinedBy;
+
+    v.constraints.ForEach(Field<(AbstractConstraint)->void>(@[determiningC,coll](c: AbstractConstraint): void {
+      if (c != determiningC && c.IsSatisfied()) {
+        coll.Append(c);
+      }
+    }));
+  }
+
+  def AddPropagate(c: AbstractConstraint, mark: number): bool {
+    var todo = Vector<AbstractConstraint>.With(c);
+
+    while (!todo.IsEmpty()) {
+      var d = todo.RemoveFirst();
+
+      if (d.GetOutput().mark == mark) {
+        this.IncrementalRemove(c);
+        return false;
+      }
+      d.Recalculate();
+      this.AddConstraintsConsumingTo(d.GetOutput(), todo);
+    }
+    return true;
+  }
+
+  def Change(v: Variable, newValue: number): void {
+    var editC = EditConstraint(v, PREFERRED, this);
+    var editV = Vector<AbstractConstraint>.With(editC);
+    var plan = this.ExtractPlanFromConstraints(editV);
+
+    for (var i = 0; i < 10; i += 1) {
+      v.value = newValue;
+      plan.Execute();
+    }
+    editC.DestroyConstraint(this);
+  }
+
+  def ConstraintsConsuming(v: Variable, fn: (AbstractConstraint)->void): void {
+    var determiningC = v.determinedBy;
+    v.constraints.ForEach(Field<(AbstractConstraint)->void>(@[determiningC,fn](c: AbstractConstraint): void {
+      if (c != determiningC && c.IsSatisfied()) {
+        fn(c);
+      }
+    }));
+  }
+
+  def RemovePropagateFrom(outputVar: Variable): Vector<AbstractConstraint> {
+    var unsatisfied = Vector<AbstractConstraint>();
+
+    outputVar.determinedBy = null;
+    outputVar.walkStrength = weakestStrength;
+    outputVar.stay = true;
+
+    var todo = Vector<Variable>.With(outputVar);
+
+    while (!todo.IsEmpty()) {
+      var v = todo.RemoveFirst();
+
+      v.constraints.ForEach(Field<(AbstractConstraint)->void>(@[unsatisfied](c: AbstractConstraint): void {
+        if (!c.IsSatisfied()) { unsatisfied.Append(c); }
+      }));
+
+      this.ConstraintsConsuming(v, @[todo](c: AbstractConstraint): void {
+        c.Recalculate();
+        todo.Append(c.GetOutput());
+      });
+    }
+
+    unsatisfied.Sort(Field<(AbstractConstraint, AbstractConstraint)->bool>(@[](c1: AbstractConstraint, c2: AbstractConstraint): bool { return c1.strength.Stronger(c2.strength); }));
+    return unsatisfied;
+  }
+
+  static def ChainTest(n: number): void {
+    var planner = Planner();
+    var vars: Array<Variable> = [];
+
+    for (var i = 0; i < n + 1; i += 1) {
+      vars.Add(Variable());
+    }
+
+    // Build chain of n equality constraints
+    for (var i = 0; i < n; i += 1) {
+      var v1 = vars[i];
+      var v2 = vars[i + 1];
+      EqualityConstraint(v1, v2, REQUIRED, planner);
+    }
+
+    StayConstraint(vars[n], STRONG_DEFAULT, planner);
+
+    var editC = EditConstraint(vars[0], PREFERRED, planner);
+    var editV = Vector<AbstractConstraint>.With(editC);
+    var plan = planner.ExtractPlanFromConstraints(editV);
+
+    for (var i = 0; i < 100; i += 1) {
+      vars[0].value = i;
+      plan.Execute();
+      if (vars[n].value != i) {
+        throw Error("Chain test failed!");
+      }
+    }
+    editC.DestroyConstraint(planner);
+  }
+
+  static def ProjectionTest(n: number): void {
+    var planner = Planner();
+    var dests = Vector<Variable>();
+    var scale = Variable.Value(10);
+    var offset = Variable.Value(1000);
+
+    var src: Variable = null;
+    var dst: Variable = null;
+
+    for (var i = 1; i <= n; i += 1) {
+      src = Variable.Value(i);
+      dst = Variable.Value(i);
+      dests.Append(dst);
+      StayConstraint(src, DEFAULT, planner);
+      ScaleConstraint(src, scale, offset, dst, REQUIRED, planner);
+    }
+
+    Planner.CheckProjection(planner, src, dst, scale, offset, dests, n);
+  }
+
+  static def CheckProjection(planner: Planner, src: Variable, dst: Variable, scale: Variable, offset: Variable, dests: Vector<Variable>, n: number): void {
+    planner.Change(src, 17);
+    if (dst.value != 1170) {
+      throw Error("Projection test 1 failed!");
+    }
+
+    planner.Change(dst, 1050);
+    if (src.value != 5) {
+      throw Error("Projection test 2 failed!");
+    }
+
+    planner.Change(scale, 5);
+    for (var i = 0; i < n - 1; i += 1) {
+      if (dests.At(i).value != (i + 1) * 5 + 1000) {
+        throw Error("Projection test 3 failed!");
+      }
+    }
+
+    planner.Change(offset, 2000);
+    for (var i = 0; i < n - 1; i += 1) {
+      if (dests.At(i).value != (i + 1) * 5 + 2000) {
+        throw Error("Projection test 4 failed!");
+      }
+    }
+  }
+}
+
+class DeltaBlue {
+  def InnerBenchmarkLoop(innerIterations: number): bool {
+    Planner.ChainTest(innerIterations);
+    Planner.ProjectionTest(innerIterations);
+    return true;
+  }
+}

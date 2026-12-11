@@ -64,7 +64,7 @@ int RunVmGcTests(int argc, char** argv) try {
             ExpectError(Run("BadCount"), "wrong native argument count");
             ExpectError(Run("MissingCallback"), "wrong native argument count");
             auto Gc = Machine.GetVmModule().AsNativeObject()->GetMember(Value::String("GC"));
-            ExpectError(Run("ReadOnly", {Gc}), "member is not writable");
+            ExpectError(Gc.AsNativeObject()->SetMember(Value::String("Collect"), Value::Number(0)), "member is not writable");
             continue;
         }
         auto Result = Run(Name);

@@ -101,6 +101,10 @@ BoundLayouts BindLayouts(const Module& M) {
             Parent = &M.Classes[P];
             TotalSlots += Result.Classes[P].Targets.size() + Result.Classes[P].FieldSlots.size();
             if (TotalSlots > (2u << 20)) Invalid("inherited layout size limit exceeded");
+            Layout.DependsOnType = Result.Classes[P].DependsOnType;
+            Layout.Locations = Result.Classes[P].Locations;
+            Layout.TracedOffsets = Result.Classes[P].TracedOffsets;
+            Layout.StorageBytes = Result.Classes[P].StorageBytes;
             Layout.FieldSlots = Result.Classes[P].FieldSlots;
             Layout.MethodSlots = Result.Classes[P].MethodSlots;
             Layout.Targets = Result.Classes[P].Targets;
@@ -109,14 +113,25 @@ BoundLayouts BindLayouts(const Module& M) {
             Invalid("invalid field prefix for " + C.Name);
         for (unsigned F = 0; F < C.InheritedFields; ++F) {
             const auto& Field = C.Fields[F];
-            if (Field.Contract.has_value() != Parent->Fields[F].Contract.has_value() ||
-                Field.Name != Parent->Fields[F].Name || !SameDecl(M, Field.Type, Parent->Fields[F].Type) ||
-                (Field.Contract && !SameContract(M, C, *Parent, *Field.Contract, *Parent->Fields[F].Contract))) Invalid("invalid inherited field " + C.Name + "." + Field.Name);
+            if (Field.Name != Parent->Fields[F].Name || !SameDecl(M, Field.Type, Parent->Fields[F].Type) ||
+                !SameContract(M, C, *Parent, Field.Contract, Parent->Fields[F].Contract)) Invalid("invalid inherited field " + C.Name + "." + Field.Name);
         }
         TotalSlots += C.Fields.size() - C.InheritedFields;
         if (TotalSlots > (2u << 20)) Invalid("class layout size limit exceeded");
-        for (unsigned F = C.InheritedFields; F < C.Fields.size(); ++F)
+        for (unsigned F = C.InheritedFields; F < C.Fields.size(); ++F) {
             Layout.FieldSlots.emplace(C.Fields[F].Name, F);
+            const auto& Contract = M.Types.at(C.Fields[F].Contract);
+            auto Kind = Contract.Kind == TypeKind::Primitive ? PrimitiveStorage(Contract.Name) : StorageKind::Boxed;
+            if (Contract.Kind == TypeKind::TypeParam) {
+                Kind = StorageKind::Runtime;
+                Layout.DependsOnType = true;
+            }
+            auto Width = StorageWidth(Kind);
+            auto Offset = (Layout.StorageBytes + Width - 1) & ~(Width - 1);
+            Layout.Locations.push_back({Offset, Kind});
+            if (Kind == StorageKind::Boxed) Layout.TracedOffsets.push_back(Offset);
+            Layout.StorageBytes = Offset + Width;
+        }
         for (auto Id : C.BaseContracts) {
             const auto& E = M.Types[Id];
             auto& Super = E.Kind == TypeKind::Apply ? M.Types[E.Children.front()].Name : E.Name;

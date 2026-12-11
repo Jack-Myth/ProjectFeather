@@ -1,0 +1,877 @@
+import math;
+interface Ordered { def CompareTo(other: Ordered): number; }
+
+// Copyright (c) 2001-2010, Purdue University. All rights reserved.
+// Copyright (C) 2015 Apple Inc. All rights reserved.
+//
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions are met:
+//  * Redistributions of source code must retain the above copyright
+//    notice, this list of conditions and the following disclaimer.
+//  * Redistributions in binary form must reproduce the above copyright
+//    notice, this list of conditions and the following disclaimer in the
+//    documentation and/or other materials provided with the distribution.
+//  * Neither the name of the Purdue University nor the
+//    names of its contributors may be used to endorse or promote products
+//    derived from this software without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+// ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+// WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+// DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER BE LIABLE FOR ANY
+// DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+// (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+// LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
+// ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+// SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+class Vector2D implement Ordered {
+  var x: number;
+  var y: number;
+
+  def Vector2D(x: number, y: number) {
+    this.x = x;
+    this.y = y;
+  }
+
+  def Plus(other: Vector2D): Vector2D {
+    return Vector2D(this.x + other.x, this.y + other.y);
+  }
+
+  def Minus(other: Vector2D): Vector2D {
+    return Vector2D(this.x - other.x, this.y - other.y);
+  }
+
+  def CompareNumbers(a: number, b: number): number {
+    if (a == b) {
+      return 0;
+    }
+    if (a < b) {
+      return -1;
+    }
+    if (a > b) {
+      return 1;
+    }
+
+    // We say that NaN is smaller than non-NaN.
+    if (a == a) {
+      return 1;
+    }
+    return -1;
+  }
+
+  def CompareTo(key: Ordered): number {
+    var other = key as Vector2D;
+    var result = this.CompareNumbers(this.x, other.x);
+    if (result != 0) {
+      return result;
+    }
+    return this.CompareNumbers(this.y, other.y);
+  }
+}
+
+class Vector3D {
+  var x: number;
+  var y: number;
+  var z: number;
+
+  def Vector3D(x: number, y: number, z: number) {
+    this.x = x;
+    this.y = y;
+    this.z = z;
+  }
+
+  def Plus(other: Vector3D): Vector3D {
+    return Vector3D(this.x + other.x, this.y + other.y, this.z + other.z);
+  }
+
+  def Minus(other: Vector3D): Vector3D {
+    return Vector3D(this.x - other.x, this.y - other.y, this.z - other.z);
+  }
+
+  def Dot(other: Vector3D): number {
+    return this.x * other.x + this.y * other.y + this.z * other.z;
+  }
+
+  def SquaredMagnitude(): number {
+    return this.Dot(this);
+  }
+
+  def Magnitude(): number {
+    return math.Sqrt(this.SquaredMagnitude());
+  }
+
+  def Times(amount: number): Vector3D {
+    return Vector3D(this.x * amount, this.y * amount, this.z * amount);
+  }
+}
+
+class Entry<V> {
+  var key: Ordered;
+  var value: V;
+
+  def Entry(key: Ordered, value: V) {
+    this.key = key;
+    this.value = value;
+  }
+}
+
+class InsertResult<V> {
+  var isNewEntry: bool;
+  var newNode: Node<V>;
+  var oldValue: V;
+
+  def InsertResult(isNewEntry: bool, newNode: Node<V>, oldValue: V) {
+    this.isNewEntry = isNewEntry;
+    this.newNode = newNode;
+    this.oldValue = oldValue;
+  }
+}
+
+class Node<V> {
+  var key: Ordered;
+  var value: V;
+  var left: Node<V>;
+  var right: Node<V>;
+  var parent: Node<V>;
+  var color: string;
+
+  def Node(key: Ordered, value: V) {
+    this.key = key;
+    this.value = value;
+    this.left = null;
+    this.right = null;
+    this.parent = null;
+    this.color = "red";
+  }
+
+  def SetParent(parent: Node<V>): void { this.parent = parent; }
+  def Minimum(): Node<V> {
+    var current = this;
+    while (current.left != null) { current = current.left; }
+    return current;
+  }
+
+  def Successor(): Node<V> {
+    var x = this;
+    if (x.right != null) {
+      return x.right.Minimum();
+    }
+
+    var y = x.parent;
+    while (y != null && x == y.right) {
+      x = y;
+      y = y.parent;
+    }
+    return y;
+  }
+}
+
+class RedBlackTree<V> {
+  var root: Node<V>;
+  var empty: V;
+
+  def RedBlackTree() {
+    this.root = null;
+  }
+
+  def Put(key: Ordered, value: V): V {
+    var insertionResult = this.TreeInsert(key, value);
+    if (!insertionResult.isNewEntry) {
+      return insertionResult.oldValue;
+    }
+
+    var x = insertionResult.newNode;
+    var y: Node<V> = null;
+
+    while (x != this.root && x.parent.color == "red") {
+      if (x.parent == x.parent.parent.left) {
+        y = x.parent.parent.right;
+        if (y != null && y.color == "red") {
+          // Case 1
+          x.parent.color = "black";
+          y.color = "black";
+          x.parent.parent.color = "red";
+          x = x.parent.parent;
+        } else {
+          if (x == x.parent.right) {
+            // Case 2
+            x = x.parent;
+            this.LeftRotate(x);
+          }
+          // Case 3
+          x.parent.color = "black";
+          x.parent.parent.color = "red";
+          this.RightRotate(x.parent.parent);
+        }
+      } else {
+        // Same as "then" clause with "right" and "left" exchanged.
+        y = x.parent.parent.left;
+        if (y != null && y.color == "red") {
+          // Case 1
+          x.parent.color = "black";
+          y.color = "black";
+          x.parent.parent.color = "red";
+          x = x.parent.parent;
+        } else {
+          if (x == x.parent.left) {
+            // Case 2
+            x = x.parent;
+            this.RightRotate(x);
+          }
+          // Case 3
+          x.parent.color = "black";
+          x.parent.parent.color = "red";
+          this.LeftRotate(x.parent.parent);
+        }
+      }
+    }
+
+    this.root.color = "black";
+    return this.empty;
+  }
+
+  def Remove(key: Ordered): V {
+    var z = this.FindNode(key);
+    if (!z) {
+      return this.empty;
+    }
+
+    // Y is the node to be unlinked from the tree.
+    var y: Node<V> = null;
+    if (!z.left || !z.right) {
+      y = z;
+    } else {
+      y = z.Successor();
+    }
+
+    // Y is guaranteed to be non-null at this point.
+    var x: Node<V> = null;
+    if (y.left != null) {
+      x = y.left;
+    } else {
+      x = y.right;
+    }
+
+    // X is the child of y which might potentially replace y in the tree. X might be null at
+    // this point.
+    var xParent: Node<V> = null;
+    if (x != null) {
+      x.parent = y.parent;
+      xParent = x.parent;
+    } else {
+      xParent = y.parent;
+    }
+    if (!y.parent) {
+      this.root = x;
+    } else if (y == y.parent.left) {
+      y.parent.left = x;
+    } else {
+      y.parent.right = x;
+    }
+
+    if (y != z) {
+      if (y.color == "black") {
+        this.RemoveFixup(x, xParent);
+      }
+
+      y.parent = z.parent;
+      y.color = z.color;
+      y.left = z.left;
+      y.right = z.right;
+
+      if (z.left != null) {
+        z.left.parent = y;
+      }
+      if (z.right != null) {
+        z.right.parent = y;
+      }
+      if (z.parent != null) {
+        if (z.parent.left == z) {
+          z.parent.left = y;
+        } else {
+          z.parent.right = y;
+        }
+      } else {
+        this.root = y;
+      }
+    } else if (y.color == "black") {
+      this.RemoveFixup(x, xParent);
+    }
+
+    return z.value;
+  }
+
+  def Get(key: Ordered): V {
+    var node = this.FindNode(key);
+    if (!node) {
+      return this.empty;
+    }
+    return node.value;
+  }
+
+  def ForEach(visitor: Field<(Entry<V>)->void>): void {
+    if (!this.root) {
+      return;
+    }
+    var callback = visitor.Get();
+    var current = this.root.Minimum();
+    while (current != null) {
+      callback(Entry<V>(current.key, current.value));
+      current = current.Successor();
+    }
+  }
+
+  def FindNode(key: Ordered): Node<V> {
+    for (var current = this.root; current != null;) {
+      var comparisonResult = (key.CompareTo(current.key) as number);
+      if (comparisonResult == 0) {
+        return current;
+      }
+      if (comparisonResult < 0) {
+        current = current.left;
+      } else {
+        current = current.right;
+      }
+    }
+    return null;
+  }
+
+  def TreeInsert(key: Ordered, value: V): InsertResult<V> {
+    var y: Node<V> = null;
+    var x = this.root;
+    while (x != null) {
+      y = x;
+      var comparisonResult = (key.CompareTo(x.key) as number);
+      if (comparisonResult < 0) {
+        x = x.left;
+      } else if (comparisonResult > 0) {
+        x = x.right;
+      } else {
+        var oldValue = x.value;
+        x.value = value;
+        return InsertResult<V>(false, null, oldValue);
+      }
+    }
+
+    var z = Node<V>(key, value);
+    this.Attach(y, z, key);
+    return InsertResult<V>(true, z, this.empty);
+  }
+  def Attach(y: Node<V>, z: Node<V>, key: Ordered): void {
+    z.SetParent(y);
+    if (!y) {
+      this.root = z;
+    } else if ((key.CompareTo(y.key) as number) < 0) {
+      y.left = z;
+    } else {
+      y.right = z;
+    }
+
+  }
+
+  def LeftRotate(x: Node<V>): Node<V> {
+    var y = x.right;
+
+    // Turn y"s left subtree into x"s right subtree.
+    x.right = y.left;
+    if (y.left != null) {
+      y.left.parent = x;
+    }
+
+    // Link x's parent to y.
+    y.parent = x.parent;
+    if (!x.parent) {
+      this.root = y;
+    } else if (x == x.parent.left) {
+      x.parent.left = y;
+    } else {
+      x.parent.right = y;
+    }
+
+    // Put x on y's left.
+    y.left = x;
+    x.parent = y;
+
+    return y;
+  }
+
+  def RightRotate(y: Node<V>): Node<V> {
+    var x = y.left;
+
+    // Turn x"s right subtree into y"s left subtree.
+    y.left = x.right;
+    if (x.right != null) {
+      x.right.parent = y;
+    }
+
+    // Link y's parent to x;
+    x.parent = y.parent;
+    if (!y.parent) {
+      this.root = x;
+    } else if (y == y.parent.left) {
+      y.parent.left = x;
+    } else {
+      y.parent.right = x;
+    }
+
+    x.right = y;
+    y.parent = x;
+
+    return x;
+  }
+
+  def RemoveFixup(x: Node<V>, xParent: Node<V>): void {
+    var w: Node<V> = null;
+    while (x != this.root && (!x || x.color == "black")) {
+      if (x == xParent.left) {
+        // Note: the text points out that w cannot be null. The reason is not obvious from
+        // simply looking at the code; it comes about from the properties of the red-black
+        // tree.
+        w = xParent.right;
+        if (w.color == "red") {
+          // Case 1
+          w.color = "black";
+          xParent.color = "red";
+          this.LeftRotate(xParent);
+          w = xParent.right;
+        }
+        if ((!w.left || w.left.color == "black") && (!w.right || w.right.color == "black")) {
+          // Case 2
+          w.color = "red";
+          x = xParent;
+          xParent = x.parent;
+        } else {
+          if (!w.right || w.right.color == "black") {
+            // Case 3
+            w.left.color = "black";
+            w.color = "red";
+            this.RightRotate(w);
+            w = xParent.right;
+          }
+          // Case 4
+          w.color = xParent.color;
+          xParent.color = "black";
+          if (w.right != null) {
+            w.right.color = "black";
+          }
+          this.LeftRotate(xParent);
+          x = this.root;
+          xParent = x.parent;
+        }
+      } else {
+        // Same as "then" clause with "right" and "left" exchanged.
+        w = xParent.left;
+        if (w.color == "red") {
+          // Case 1
+          w.color = "black";
+          xParent.color = "red";
+          this.RightRotate(xParent);
+          w = xParent.left;
+        }
+        if ((!w.right || w.right.color == "black") && (!w.left || w.left.color == "black")) {
+          // Case 2
+          w.color = "red";
+          x = xParent;
+          xParent = x.parent;
+        } else {
+          if (!w.left || w.left.color == "black") {
+            // Case 3
+            w.right.color = "black";
+            w.color = "red";
+            this.LeftRotate(w);
+            w = xParent.left;
+          }
+          // Case 4
+          w.color = xParent.color;
+          xParent.color = "black";
+          if (w.left != null) {
+            w.left.color = "black";
+          }
+          this.RightRotate(xParent);
+          x = this.root;
+          xParent = x.parent;
+        }
+      }
+    }
+    if (x != null) {
+      x.color = "black";
+    }
+  }
+}
+
+class CallSign implement Ordered {
+  var value: number;
+
+  def CallSign(value: number) {
+    this.value = value;
+  }
+
+  def CompareTo(key: Ordered): number {
+    var other = key as CallSign;
+    if (this.value == other.value) { return 0; }
+    if (this.value < other.value) { return -1; }
+    return 1;
+  }
+}
+
+class Collision {
+  var aircraftA: CallSign;
+  var aircraftB: CallSign;
+  var position: Vector3D;
+
+  def Collision(aircraftA: CallSign, aircraftB: CallSign, position: Vector3D) {
+    this.aircraftA = aircraftA;
+    this.aircraftB = aircraftB;
+    this.position = position;
+  }
+}
+
+var MIN_X = 0;
+var MIN_Y = 0;
+var MAX_X = 1000;
+var MAX_Y = 1000;
+var MIN_Z = 0;
+var MAX_Z = 10;
+var PROXIMITY_RADIUS = 1;
+var GOOD_VOXEL_SIZE = PROXIMITY_RADIUS * 2;
+
+def IsInVoxel(voxel: Vector2D, motion: Motion): bool {
+  if (voxel.x > MAX_X || voxel.x < MIN_X || voxel.y > MAX_Y || voxel.y < MIN_Y) {
+    return false;
+  }
+
+  var init = motion.posOne;
+  var fin = motion.posTwo;
+
+  var vS = GOOD_VOXEL_SIZE;
+  var r = PROXIMITY_RADIUS / 2;
+
+  var vX = voxel.x;
+  var x0 = init.x;
+  var xv = fin.x - init.x;
+
+  var vY = voxel.y;
+  var y0 = init.y;
+  var yv = fin.y - init.y;
+
+  var lowX = (vX - r - x0) / xv;
+  var highX = (vX + vS + r - x0) / xv;
+
+  if (xv < 0) {
+    var tmp = lowX;
+    lowX = highX;
+    highX = tmp;
+  }
+
+  var lowY = (vY - r - y0) / yv;
+  var highY = (vY + vS + r - y0) / yv;
+
+  if (yv < 0) {
+    var tmp = lowY;
+    lowY = highY;
+    highY = tmp;
+  }
+
+  return (((xv == 0 && vX <= x0 + r && x0 - r <= vX + vS)  || ((lowX <= 1 && 1 <= highX) || (lowX <= 0 && 0 <= highX) || (0 <= lowX && highX <= 1))) && ((yv == 0 && vY <= y0 + r && y0 - r <= vY + vS) ||  ((lowY <= 1 && 1 <= highY) || (lowY <= 0 && 0 <= highY) || (0 <= lowY && highY <= 1))) && (xv == 0 || yv == 0  || (lowY <= highX && highX <= highY) || (lowY <= lowX && lowX <= highY) || (lowX <= lowY && highY <= highX)));
+}
+
+def PutIntoMap(voxelMap: RedBlackTree<Vector<Motion>>, voxel: Vector2D, motion: Motion): void {
+  var vec = voxelMap.Get(voxel);
+  if (!vec) {
+    vec = Vector<Motion>();
+    voxelMap.Put(voxel, vec);
+  }
+  vec.Append(motion);
+}
+
+var horizontal = Vector2D(GOOD_VOXEL_SIZE, 0);
+var vertical = Vector2D(0, GOOD_VOXEL_SIZE);
+
+def Recurse(voxelMap: RedBlackTree<Vector<Motion>>, seen: RedBlackTree<bool>, nextVoxel: Vector2D, motion: Motion): void {
+  if (!IsInVoxel(nextVoxel, motion)) {
+    return;
+  }
+  if (seen.Put(nextVoxel, true)) {
+    return;
+  }
+
+  PutIntoMap(voxelMap, nextVoxel, motion);
+
+  Recurse(voxelMap, seen, nextVoxel.Minus(horizontal), motion);
+  Recurse(voxelMap, seen, nextVoxel.Plus(horizontal), motion);
+  Recurse(voxelMap, seen, nextVoxel.Minus(vertical), motion);
+  Recurse(voxelMap, seen, nextVoxel.Plus(vertical), motion);
+  Recurse(voxelMap, seen, nextVoxel.Minus(horizontal).Minus(vertical), motion);
+  Recurse(voxelMap, seen, nextVoxel.Minus(horizontal).Plus(vertical), motion);
+  Recurse(voxelMap, seen, nextVoxel.Plus(horizontal).Minus(vertical), motion);
+  Recurse(voxelMap, seen, nextVoxel.Plus(horizontal).Plus(vertical), motion);
+}
+
+def VoxelHash(position: Vector3D): Vector2D {
+
+  var xDiv = (position.x / GOOD_VOXEL_SIZE) | 0;
+
+  var yDiv = (position.y / GOOD_VOXEL_SIZE) | 0;
+
+  var result = Vector2D(0, 0);
+  result.x = GOOD_VOXEL_SIZE * xDiv;
+  result.y = GOOD_VOXEL_SIZE * yDiv;
+
+  if (position.x < 0) {
+    result.x -= GOOD_VOXEL_SIZE;
+  }
+
+  if (position.y < 0) {
+    result.y -= GOOD_VOXEL_SIZE;
+  }
+
+  return result;
+}
+
+def DrawMotionOnVoxelMap(voxelMap: RedBlackTree<Vector<Motion>>, motion: Motion): void {
+  var seen = RedBlackTree<bool>();
+  Recurse(voxelMap, seen, VoxelHash(motion.posOne), motion);
+}
+
+def ReduceCollisionSet(motions: Vector<Motion>): Vector<Vector<Motion>> {
+  var voxelMap = RedBlackTree<Vector<Motion>>();
+  motions.ForEach(Field<(Motion)->void>(@[voxelMap](motion: Motion): void { DrawMotionOnVoxelMap(voxelMap, motion); }));
+
+  var result = Vector<Vector<Motion>>();
+  voxelMap.ForEach(Field<(Entry<Vector<Motion>>)->void>(@[result](e: Entry<Vector<Motion>>): void {
+    if (e.value.Size() > 1) {
+      result.Append(e.value);
+    }
+  }));
+  return result;
+}
+
+class Motion {
+  var callsign: CallSign;
+  var posOne: Vector3D;
+  var posTwo: Vector3D;
+
+  def Motion(callsign: CallSign, posOne: Vector3D, posTwo: Vector3D) {
+    this.callsign = callsign;
+    this.posOne = posOne;
+    this.posTwo = posTwo;
+  }
+
+  def Delta(): Vector3D {
+    return this.posTwo.Minus(this.posOne);
+  }
+
+  def FindIntersection(other: Motion): Vector3D {
+    var init1 = this.posOne;
+    var init2 = other.posOne;
+    var vec1 = this.Delta();
+    var vec2 = other.Delta();
+    var radius = PROXIMITY_RADIUS;
+
+    // this test is not geometrical 3-d intersection test, it takes the fact that the aircraft move
+    // into account ; so it is more like a 4d test
+    // (it assumes that both of the aircraft have a constant speed over the tested interval)
+
+    // we thus have two points,
+    // each of them moving on its line segment at constant speed ; we are looking
+    // for times when the distance between these two points is smaller than r
+
+    // vec1 is vector of aircraft 1
+    // vec2 is vector of aircraft 2
+
+    // a = (V2 - V1)^T * (V2 - V1)
+    var a = vec2.Minus(vec1).SquaredMagnitude();
+
+    if (a != 0) {
+      // we are first looking for instances of time when the planes are exactly r from each other
+      // at least one plane is moving ; if the planes are moving in parallel,
+      // they do not have constant speed
+
+      // if the planes are moving in parallel, then
+      //   if the faster starts behind the slower, we can have 2, 1, or 0 solutions
+      //   if the faster plane starts in front of the slower, we can have 0 or 1 solutions
+
+      // if the planes are not moving in parallel, then
+
+      // point P1 = I1 + vV1
+      // point P2 = I2 + vV2
+      //   - looking for v, such that dist(P1,P2) = || P1 - P2 || = r
+
+      // it follows that || P1 - P2 || = sqrt( < P1-P2, P1-P2 > )
+      //   0 = -r^2 + < P1 - P2, P1 - P2 >
+      //  from properties of dot product
+      //   0 = -r^2 + <I1-I2,I1-I2> + v * 2<I1-I2, V1-V2> + v^2 *<V1-V2,V1-V2>
+      //   so we calculate a, b, c - and solve the quadratic equation
+      //   0 = c + bv + av^2
+
+      // b = 2 * <I1-I2, V1-V2>
+      var b = 2 * init1.Minus(init2).Dot(vec1.Minus(vec2));
+
+      // c = -r^2 + (I2 - I1)^T * (I2 - I1)
+      var c = -radius * radius + init2.Minus(init1).SquaredMagnitude();
+
+      var discr = b * b - 4 * a * c;
+      if (discr < 0) {
+        return null;
+      }
+
+      var v1 = (-b - math.Sqrt(discr)) / (2 * a);
+      var v2 = (-b + math.Sqrt(discr)) / (2 * a);
+
+      if (v1 <= v2 && ((v1 <= 1 && 1 <= v2) || (v1 <= 0 && 0 <= v2) || (0 <= v1 && v2 <= 1))) {
+        // Pick a good "time" at which to report the collision.
+        var v: number;
+        if (v1 <= 0) {
+          // The collision started before this frame. Report it at the start of the frame.
+          v = 0;
+        } else {
+          // The collision started during this frame. Report it at that moment.
+          v = v1;
+        }
+
+        var result1 = init1.Plus(vec1.Times(v));
+        var result2 = init2.Plus(vec2.Times(v));
+
+        var result = result1.Plus(result2).Times(0.5);
+        if (result.x >= MIN_X && result.x <= MAX_X && result.y >= MIN_Y && result.y <= MAX_Y && result.z >= MIN_Z && result.z <= MAX_Z) {
+          return result;
+        }
+      }
+
+      return null;
+    }
+
+    // the planes have the same speeds and are moving in parallel (or they are not moving at all)
+    // they  thus have the same distance all the time ; we calculate it from the initial point
+
+    // dist = || i2 - i1 || = sqrt(  ( i2 - i1 )^T * ( i2 - i1 ) )
+    var dist = init2.Minus(init1).Magnitude();
+    if (dist <= radius) {
+      return init1.Plus(init2).Times(0.5);
+    }
+
+    return null;
+  }
+}
+
+class CollisionDetector {
+  var state: RedBlackTree<Vector3D>;
+
+  def CollisionDetector() {
+    this.state = RedBlackTree<Vector3D>();
+  }
+
+  def HandleNewFrame(frame: Vector<Aircraft>): Vector<Collision> {
+    var motions = Vector<Motion>();
+    var seen = RedBlackTree<bool>();
+
+    frame.ForEach(Field<(Aircraft)->void>(@[this, seen, motions](aircraft: Aircraft): void {
+      var oldPosition = this.state.Put(aircraft.callsign, aircraft.position);
+      var newPosition = aircraft.position;
+      seen.Put(aircraft.callsign, true);
+
+      if (!oldPosition) {
+        // Treat newly introduced aircraft as if they were stationary.
+        oldPosition = newPosition;
+      }
+      motions.Append(Motion(aircraft.callsign, oldPosition, newPosition));
+    }));
+
+    // Remove aircraft that are no longer present.
+    var toRemove = Vector<CallSign>();
+    this.state.ForEach(Field<(Entry<Vector3D>)->void>(@[seen, toRemove](e: Entry<Vector3D>): void {
+      if (!seen.Get(e.key)) {
+        toRemove.Append(e.key as CallSign);
+      }
+    }));
+
+    toRemove.ForEach(Field<(CallSign)->void>(@[this](e: CallSign): void { this.state.Remove(e); }));
+
+    var allReduced = ReduceCollisionSet(motions);
+    var collisions = Vector<Collision>();
+
+    allReduced.ForEach(Field<(Vector<Motion>)->void>(@[collisions](reduced: Vector<Motion>): void {
+      for (var i = 0; i < reduced.Size(); i += 1) {
+        var motion1 = reduced.At(i);
+        for (var j = i + 1; j < reduced.Size(); j += 1) {
+          var motion2 = reduced.At(j);
+          var collision = motion1.FindIntersection(motion2);
+          if (collision != null) {
+            collisions.Append(Collision(motion1.callsign, motion2.callsign, collision));
+          }
+        }
+      }
+    }));
+
+    return collisions;
+  }
+}
+class Aircraft {
+  var callsign: CallSign;
+  var position: Vector3D;
+
+  def Aircraft(callsign: CallSign, position: Vector3D) {
+    this.callsign = callsign;
+    this.position = position;
+  }
+}
+
+class Simulator {
+  var aircraft: Vector<CallSign>;
+
+  def Simulator(numAircraft: number) {
+    this.aircraft = Vector<CallSign>();
+    for (var i = 0; i < numAircraft; i += 1) {
+      this.aircraft.Append(CallSign(i));
+    }
+  }
+
+  def Simulate(time: number): Vector<Aircraft> {
+    var frame = Vector<Aircraft>();
+    for (var i = 0; i < this.aircraft.Size(); i += 2) {
+      frame.Append(Aircraft(
+        this.aircraft.At(i),
+        Vector3D(time, math.Cos(time) * 2 + i * 3, 10)
+      ));
+      frame.Append(Aircraft(
+        this.aircraft.At(i + 1),
+        Vector3D(time, math.Sin(time) * 2 + i * 3, 10)
+      ));
+    }
+    return frame;
+  }
+}
+
+class CD {
+  def CountCollisions(numAircrafts: number): number {
+    var numFrames = 200;
+    var simulator = Simulator(numAircrafts);
+    var detector = CollisionDetector();
+
+    var actualCollisions = 0;
+    for (var i = 0; i < numFrames; i += 1) {
+      var time = i / 10;
+      var collisions = detector.HandleNewFrame(simulator.Simulate(time));
+      actualCollisions += collisions.Size();
+    }
+    return actualCollisions;
+  }
+
+  def VerifyResult(actualCollisions: number, numAircrafts: number): bool {
+    if (numAircrafts == 1000) { return actualCollisions == 14484; }
+    if (numAircrafts == 500) { return actualCollisions == 14484; }
+    if (numAircrafts == 250) { return actualCollisions == 10830; }
+    if (numAircrafts == 200) { return actualCollisions == 8655; }
+    if (numAircrafts == 100) { return actualCollisions == 4305; }
+    if (numAircrafts == 10) { return actualCollisions == 390; }
+    if (numAircrafts == 2) { return actualCollisions == 42; }
+
+    return false;
+  }
+
+  def InnerBenchmarkLoop(innerIterations: number): bool {
+    return this.VerifyResult(this.CountCollisions(innerIterations), innerIterations);
+  }
+}

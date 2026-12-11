@@ -5,22 +5,22 @@ import jobs from "./threads-jobs.fe";
 import messages from "./threads-messages.fe";
 var phase = 0;
 
-def RootInit(context) {
+def RootInit(context: number): dynamic {
     if (phase != context) { return byte(-1); }
     phase = 8;
 }
 
-def FailInit(context) {
+def FailInit(context: dynamic) {
     return byte(-1);
 }
 
-def AfterMain() {
+def AfterMain(): dynamic {
     if (phase != 1) { return byte(-1); }
     if (messages.replies != 2) { return byte(-1); }
     stdio.Console.PrintLine("thread messages dispatched");
 }
 
-def CheckPump() {
+def CheckPump(): dynamic {
     {
         var caught = false;
         try { threads.Pump(1); } catch (err) { caught = true; }
@@ -29,7 +29,7 @@ def CheckPump() {
     phase = phase + 1;
 }
 
-def main() {
+def main(): dynamic {
     var root = threads.Current();
     if (threads.Pump(1) != 0) { return byte(-1); }
     {

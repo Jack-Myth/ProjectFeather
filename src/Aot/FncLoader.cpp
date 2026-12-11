@@ -89,6 +89,9 @@ void NativeImage::Bind(Vm& Machine, const std::string& Id) const {
         const auto& F = Descriptor->Functions[I];
         auto& Runtime = *Values.at(F.Constant).NativeBox()->Script;
         Runtime.Sites.Functions = Bound->Functions.data();
+        Runtime.Sites.CallableEntry = F.CallableEntry;
+        Runtime.Sites.ParameterCount = Runtime.Body->ParameterCount;
+        Runtime.Sites.MayCollect = F.MayCollect != 0;
         Runtime.AotEntry = F.Entry;
         Runtime.CallbackContext.Functions = reinterpret_cast<const void* const*>(Bound->Functions.data());
         Runtime.CallbackEntry = F.CallbackEntry;

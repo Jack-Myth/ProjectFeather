@@ -5,17 +5,20 @@
 
 namespace Feather {
 struct ObjectShape;
+struct TypeDescriptor;
+struct TypeBindings;
+class Module;
+class Vm;
 
 namespace Codegen {
-// Native code probes the VM-owned four-entry method and local-cast PICs in order.
-// The VM inserts new receiver keys and accepted shapes at entry zero.
+// Native code probes the VM-owned method cache in most-recent-first order.
 inline constexpr unsigned PicEntries = 4;
 struct ShapeSite {
     const ObjectShape* Shape = nullptr;
-    uint32_t Index = UINT32_MAX; // Field slot or index into the local cast table.
+    uint32_t Index = UINT32_MAX; // Byte offset for named field accesses.
     // Nullable class fields admit null via the mask and objects via AcceptedShape.
     uint8_t AcceptedTypes = 0;
-    uint8_t ArrayMask = 0; // Closed primitive Array<T> contract at a cast site.
+    StorageKind FieldKind = StorageKind::Boxed;
     const ObjectShape* AcceptedShape = nullptr; // VM-validated local class field value.
 };
 struct MethodEntry {
@@ -26,28 +29,48 @@ struct MethodEntry {
 struct MethodSite {
     std::array<MethodEntry, PicEntries> Entries{};
 };
-using LocalCastCache = std::array<const ObjectShape*, PicEntries>;
+// One entry per expression in a frozen VM module. Expected and the positive
+// proofs below it describe a single substitution of that expression.
+struct TypeGuard {
+    Vm* Machine;
+    const Module* Owner;
+    TypeBindings* Bindings;
+    uint16_t Id;
+    bool Open;
+    const TypeDescriptor* Environment = nullptr;
+    const TypeDescriptor* Expected = nullptr;
+    const TypeDescriptor* AcceptedInstance = nullptr;
+    uint8_t AcceptedTypes = 0;
+};
 
 struct ForeignSite {
     void* Entry = nullptr;
     void* Binding = nullptr;
     uint32_t* Depth = nullptr;
 };
+struct NativeExportSite {
+    VmValue Namespace, Callable;
+};
 struct SiteView {
+    const NativeExportSite* NativeExports = nullptr;
+    uint32_t* NativeDepth = nullptr;
     const ForeignSite* Foreign = nullptr;
     const SiteView* const* Functions = nullptr; // VM-local AOT function bindings for this module.
+    const void* CallableEntry = nullptr; // fastcc boxed adapter, scoped to Functions.
+    uint32_t ParameterCount = 0;
+    bool MayCollect = false;
     bool SimpleArity = false;
     bool CheckReturn = false;
     const uint64_t* Initialized = nullptr;
     VmValue* const* Globals = nullptr;
     const ShapeSite* Shapes = nullptr;
     const MethodSite* Methods = nullptr;
-    const LocalCastCache* Casts = nullptr; // Reload after VM refill can grow the sparse table.
+    TypeGuard* Types = nullptr;
     const void* ArrayReceiver = nullptr;
 };
 static_assert(offsetof(MethodEntry, Receiver) == 0 && offsetof(MethodEntry, Target) == 8);
 static_assert(offsetof(MethodSite, Entries) == 0 && sizeof(MethodSite) == 16 * PicEntries);
-static_assert(sizeof(LocalCastCache) == 8 * PicEntries);
+static_assert(std::is_standard_layout_v<TypeGuard>);
 static_assert(std::is_standard_layout_v<SiteView>);
 }
 }

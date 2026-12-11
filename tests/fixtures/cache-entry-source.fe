@@ -1,1 +1,1 @@
-def main() { return 1 + "x"; }
+def main() { return byte(-1); }

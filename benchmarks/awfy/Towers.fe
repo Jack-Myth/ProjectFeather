@@ -1,0 +1,105 @@
+// This code is derived from the SOM benchmarks, see AUTHORS.md file.
+//
+// Copyright (c) 2015-2016 Stefan Marr <git@stefan-marr.de>
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+// THE SOFTWARE.
+
+class TowersDisk {
+  var size: number;
+  var next: TowersDisk;
+
+  def TowersDisk(size: number) {
+    this.size = size;
+    this.next = null;
+  }
+}
+
+class Towers extend LiteralField {
+  private def SetValue(value: Array<TowersDisk>): void { this.stored = value; }
+  private def Get(): Array<TowersDisk> { return this.stored as Array<TowersDisk>; }
+
+  var movesDone: number;
+
+  def Towers() {
+    this.movesDone = 0;
+  }
+
+  def Benchmark(): number {
+    this.SetValue(Arrays<TowersDisk>.Filled(3, null));
+    this.BuildTowerAt(0, 13);
+    this.movesDone = 0;
+    this.MoveDisks(13, 0, 1);
+    return this.movesDone;
+  }
+
+  def VerifyResult(result: number): bool {
+    return 8191 == result;
+  }
+
+  def PushDisk(disk: TowersDisk, pile: number): void {
+    var piles = this.Get();
+    var top = piles[pile];
+    if (top != null && disk.size >= top.size) {
+      throw Error("Cannot put a big disk on a smaller one");
+    }
+
+    disk.next = top;
+    piles[pile] = disk;
+  }
+
+  def PopDiskFrom(pile: number): TowersDisk {
+    var piles = this.Get();
+    var top = piles[pile];
+    if (top == null) {
+      throw Error("Attempting to remove a disk from an empty pile");
+    }
+
+    piles[pile] = top.next;
+    top.next = null;
+    return top;
+  }
+
+  def MoveTopDisk(fromPile: number, toPile: number): void {
+    this.PushDisk(this.PopDiskFrom(fromPile), toPile);
+    this.movesDone += 1;
+  }
+
+  def BuildTowerAt(pile: number, disks: number): void {
+    for (var i = disks; i >= 0; i -= 1) {
+      this.PushDisk(TowersDisk(i), pile);
+    }
+  }
+
+  def MoveDisks(disks: number, fromPile: number, toPile: number): void {
+    if (disks == 1) {
+      this.MoveTopDisk(fromPile, toPile);
+    } else {
+      var otherPile = (3 - fromPile) - toPile;
+      this.MoveDisks(disks - 1, fromPile, otherPile);
+      this.MoveTopDisk(fromPile, toPile);
+      this.MoveDisks(disks - 1, otherPile, toPile);
+    }
+  }
+  def InnerBenchmarkLoop(iterations: number): bool {
+    for (var i = 0; i < iterations; i += 1) {
+      if (!this.VerifyResult(this.Benchmark())) { return false; }
+    }
+    return true;
+  }
+}

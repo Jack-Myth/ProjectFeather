@@ -95,27 +95,59 @@ private:
 
 int RunM4Tests(int, char**) {
     try {
+        auto Inferred = Compile(R"(
+            class Box<T> { def Identity(value: T) { return value; } }
+            class Numbers : Box<number> {}
+            def answer() { return Numbers().Identity(42); }
+        )");
+        Check(Inferred.Program->Constants.at(Inferred.Functions.at("answer")).Function->ReturnType == "number",
+              "inherited generic method lost its inferred result");
+        Reject("var alias = f; def f(x): number { return 1; }", "forward reference hid an untyped parameter",
+               "parameter x requires a type");
+        Reject("def f(x = null) { return x; }", "null default cannot determine a parameter type");
+        Reject("def f(flag: bool) { if (flag) { return 1; } }", "inferred nonvoid result has a fallthrough path");
+        Reject("def f(value: dynamic) { return value; }", "dynamic result needs an annotation");
+        Reject("class Box { var field; }", "field without a type or initializer");
+        Reject("def f(x) { return x; }", "untyped parameter", "parameter x requires a type");
+        Reject("def f(n: bool) { if (n) { return 1; } return false; }", "mixed inferred result");
+        Reject("def f() { return null; }", "ambiguous null result");
+        Reject("def f() { return f(); }", "recursive inferred result");
+        Reject("def f(a: dynamic) { return a.Pop(); }", "dynamic array member without cast");
+        Reject("class A { def f() { return 1; } } class B:A { override def f() { return true; } }",
+               "incompatible inferred override");
+        Reject("import text; def f() { text.Missing; }", "unknown module member");
+        Reject("import vm; def f() { vm.get_type; }", "unknown vm member");
+        Reject("import vm; def f() { vm.eval_bytecode; }", "removed vm member");
+        Reject("def f(a:Array) { a.extra; }", "unknown array member");
+        Reject("def f(a:Array) { a.extra = 99; }", "write to unknown array member");
+        Reject("def f(o: object) { var v = o.x; }", "untyped open member");
+        Reject("def f(o: object) { return o.x + 1; }", "unchecked open-member arithmetic");
+        Reject("def f(o: object) { o.fn(); }", "untyped open-member call");
+        Reject("def f(s: string) { return s.Missing; }", "unknown string member");
+        Reject("def f(s: string) { s.Length = 3; }", "write to string length");
+        Reject("def f(s: string) { return s[0]; }", "string index");
+        Reject("def f(s: string) { s.Contains = 1; }", "write to string method");
         CheckStringMethodLifetime();
         auto Compiled = Compile(R"(
             // Every function is available when top-level statements run.
-            def sum(n, base = 3) {
+            def sum(n: number, base = 3) {
                 var i = 0;
                 while (i < n) { base = base + i; i = i + 1; }
                 return base;
             }
-            def twice(x) { return x + x; }
-            def compute(x) {
+            def twice(x: number) { return x + x; }
+            def compute(x: number) {
                 var result = twice(sum(x));
                 { var result = 99; }
                 return result;
             }
-            def make(x) {
+            def make(x: number) {
                 var item = object();
                 item.answer = x;
                 item[2] = x + 1;
                 return item;
             }
-            def choose(x) { if (x < 2) { return 11; } else { return 22; } }
+            def choose(x: number) { if (x < 2) { return 11; } else { return 22; } }
             def implicit() { var unused: number; }
             var answer = compute(4);
         )");
@@ -133,15 +165,15 @@ int RunM4Tests(int, char**) {
 
         auto Arguments = Compile(R"(
             import vm;
-            var target = vm.GetArgument;
-            def probe(a: dynamic = 10, extra: dynamic = null) {
+            var target: dynamic = vm.GetArgument;
+            def probe(a: dynamic = 10, extra: dynamic = null): dynamic {
                 var argc = vm.GetArgumentCount;
                 var argv = vm.GetArgument;
                 if (argc() == 0) { return a; }
                 if (argc() == 1) { return argv(0); }
                 a = 99;
-                if (argv(0) != 20) { return false; }
-                if (probe() != 10) { return false; }
+                if ((argv(0) as number) != 20) { return false; }
+                if ((probe() as number) != 10) { return false; }
                 if (argc() != 2) { return false; }
                 {
                     var caught = false;
@@ -160,37 +192,37 @@ int RunM4Tests(int, char**) {
                 }
                 {
                     var caught = false;
-                    try { argv("0"); } catch (err) { caught = true; }
+                    try { vm.Invoke(argv, ["0"]); } catch (err) { caught = true; }
                     if (caught == false) { return false; }
                 }
                 {
                     var caught = false;
-                    try { argv(); } catch (err) { caught = true; }
+                    try { vm.Invoke(argv, []); } catch (err) { caught = true; }
                     if (caught == false) { return false; }
                 }
                 {
                     var caught = false;
-                    try { argc(0); } catch (err) { caught = true; }
+                    try { vm.Invoke(argc, [0]); } catch (err) { caught = true; }
                     if (caught == false) { return false; }
                 }
-                return argv(byte(1));
+                return argv(1);
             }
-            def nested() {
-                if (probe(null) != null) { return false; }
+            def nested(): dynamic {
+                if (!(probe(null) is null)) { return false; }
                 return probe(20, 30);
             }
-            def read_original(a, b = 17) {
+            def read_original(a: number, b = 17) {
                 var getter = vm.GetArgument;
-                return a + b + getter(0) + vm.GetArgumentCount();
+                return a + b + (getter(0) as number) + vm.GetArgumentCount();
             }
-            def mutate_parameter(a) {
+            def mutate_parameter(a: number) {
                 a = a + 1;
-                return vm.GetArgument(0);
+                return vm.GetArgument(0) as number;
             }
-            def call_target(a,b) { return target(a,b); }
-            def rebound(a,b) {
+            def call_target(a:number,b:number): dynamic { return vm.Invoke(target, [a,b]); }
+            def rebound(a:number,b:number) {
                 target = probe;
-                var result = call_target(a,b);
+                var result = call_target(a,b) as number;
                 if (result != b) { return false; }
                 target = vm.GetArgument;
                 try { call_target(a,b); } catch (err) { return true; }
@@ -222,28 +254,29 @@ int RunM4Tests(int, char**) {
 #endif
 
         auto ArrayProgram = Compile(R"(
+            import vm;
             var selected = array();
             def select_receiver() { selected = array(); return 23; }
-            def choose(a) { return a + 1; }
+            def choose(a: number) { return a + 1; }
             def exercise() {
                 var original = selected;
                 selected.Add(select_receiver());
-                if (original[0] != 23) { return false; }
+                if ((original[0] as number) != 23) { return false; }
                 if (selected.Length != 0) { return false; }
                 var other = object();
                 other.Add = choose;
-                if (other.Add(4) != 5) { return false; }
+                if ((other.Add as (number)->number)(4) != 5) { return false; }
                 var target = array();
                 var alias = target;
                 var append = target.Add;
                 if (append == target.Add) { return false; }
                 target = array();
                 append(7);
-                if (alias[0] != 7) { return false; }
+                if ((alias[0] as number) != 7) { return false; }
                 if (target.Length != 0) { return false; }
                 var item = object(); item.marker = 19;
                 if (target.Add(item) != true) { return false; }
-                if (target[0].marker != 19) { return false; }
+                if (((target[0] as object).marker as number) != 19) { return false; }
                 if (target.Remove(item) != true) { return false; }
                 if (target.Remove(item) != false) { return false; }
                 if (target.Add(11) != true) { return false; }
@@ -253,18 +286,8 @@ int RunM4Tests(int, char**) {
                     try { target.RemoveAt(0); } catch (err) { caught = true; }
                     if (caught == false) { return false; }
                 }
-                {
-                    var caught = false;
-                    try { target.Add(); } catch (err) { caught = true; }
-                    if (caught == false) { return false; }
-                }
-                {
-                    var caught = false;
-                    try { target.Add(1, 2); } catch (err) { caught = true; }
-                    if (caught == false) { return false; }
-                }
                 if (target.Add(3 + 4) != true) { return false; }
-                if (target[0] != 7) { return false; }
+                if ((target[0] as number) != 7) { return false; }
                 var native = new_array();
                 if (native.Length != 2) { return false; }
                 if (native.RemoveAt(0) != true) { return false; }
@@ -276,7 +299,7 @@ int RunM4Tests(int, char**) {
                 }
                 {
                     var caught = false;
-                    try { native.Length = 1; } catch (err) { caught = true; }
+                    try { vm.RawSet(native, "Length", 1); } catch (err) { caught = true; }
                     if (caught == false) { return false; }
                 }
                 {
@@ -288,15 +311,16 @@ int RunM4Tests(int, char**) {
                 script.Add(20);
                 script.Add(30);
                 if (update_array(script) != script) { return false; }
-                if (script[0] != 30) { return false; }
-                if (script[1] != 40) { return false; }
+                if ((script[0] as number) != 30) { return false; }
+                if ((script[1] as number) != 40) { return false; }
                 if (update_array(native) != native) { return false; }
-                if (native[0] != 30) { return false; }
-                if (native[1] != 40) { return false; }
+                if ((native[0] as number) != 30) { return false; }
+                if ((native[1] as number) != 40) { return false; }
                 return native.Length == 2;
             }
         )", {}, {{"new_array", "()->Array"}, {"update_array", "(Array)->Array"}});
         Vm ArrayVm(ArrayProgram.Program);
+        RegisterModuleImport(ArrayVm, [&](auto, auto) { return ArrayVm.GetVmModule(); });
         ArrayVm.RegisterNativeFunction("new_array", std::make_shared<UpdateArrayNative>(ArrayVm));
         ArrayVm.RegisterNativeFunction("update_array", std::make_shared<UpdateArrayNative>(ArrayVm));
         ArrayProgram.Initialize(ArrayVm);
@@ -305,29 +329,29 @@ int RunM4Tests(int, char**) {
         auto InvokeProgram = Compile(R"(
             import vm;
             var invoke = vm.Invoke;
-            def inspect(a: dynamic = 10) {
+            def inspect(a: dynamic = 10, b: dynamic = null, c: dynamic = null): dynamic {
                 if (vm.GetArgumentCount() == 0) { return a; }
-                if (invoke(vm.GetArgumentCount, array()) != 3) { return false; }
+                if ((invoke(vm.GetArgumentCount, array()) as number) != 3) { return false; }
                 if ((a is null) == false) { return false; }
-                if (vm.GetArgument(1) != 7) { return false; }
+                if ((vm.GetArgument(1) as number) != 7) { return false; }
                 return vm.GetArgument(2);
             }
-            def forward(n) {
+            def forward(n: number): number {
                 if (n == 0) { return 42; }
                 var args = array();
                 args.Add(n - 1);
-                return invoke(forward, args);
+                return invoke(forward, args) as number;
             }
             def exercise() {
-                if (invoke(inspect, array()) != 10) { return false; }
+                if ((invoke(inspect, array()) as number) != 10) { return false; }
                 var args = array();
                 args.Add(null);
                 args.Add(7);
                 args.Add(42);
-                if (invoke(inspect, args) != 42) { return false; }
+                if ((invoke(inspect, args) as number) != 42) { return false; }
                 var nativeArgs = array();
                 nativeArgs.Add(21);
-                if (invoke(double, nativeArgs) != 42) { return false; }
+                if ((invoke(double, nativeArgs) as number) != 42) { return false; }
                 {
                     var caught = false;
                     try { invoke(1, args); } catch (err) { caught = true; }
@@ -335,12 +359,12 @@ int RunM4Tests(int, char**) {
                 }
                 {
                     var caught = false;
-                    try { invoke(inspect, object()); } catch (err) { caught = true; }
+                    try { vm.Invoke(invoke, [inspect, object()]); } catch (err) { caught = true; }
                     if (caught == false) { return false; }
                 }
                 {
                     var caught = false;
-                    try { invoke(inspect); } catch (err) { caught = true; }
+                    try { vm.Invoke(invoke, [inspect]); } catch (err) { caught = true; }
                     if (caught == false) { return false; }
                 }
                 var cycle = array();
@@ -370,7 +394,7 @@ int RunM4Tests(int, char**) {
         Check(Item->GetRaw(Value::String("answer"))->AsNumber() == 41, "dot member assignment");
         Check(Item->GetRaw(Value::Number(2))->AsNumber() == 42, "index member assignment");
 
-        auto Recursion = Compile("def fact(n) { if (n < 2) { return 1; } return n * fact(n - 1); }");
+        auto Recursion = Compile("def fact(n: number): number { if (n < 2) { return 1; } return n * fact(n - 1); }");
         Vm Recursive(Recursion.Program);
         Recursion.Initialize(Recursive);
         Check(Recursive.Run(Recursion.Functions.at("fact"), {Value::Number(5)}).AsNumber() == 120,
@@ -437,7 +461,7 @@ int RunM4Tests(int, char**) {
               "nested break/continue targeted the wrong loop");
         Check(LoopControlVm.Run(LoopControl.Functions.at("stop")).AsNumber() == 1,
               "break did not skip the rest of the loop body");
-        auto Exported = Compile("export var answer = 41; export def add(x) { return answer + x; } var hidden = 9;");
+        auto Exported = Compile("export var answer = 41; export def add(x: number) { return answer + x; } var hidden = 9;");
         Check(Exported.Exports.size() == 2 && Exported.Exports[0] == "answer" &&
               Exported.Exports[1] == "add", "export declarations were not recorded");
         Vm ExportVm(Exported.Program);
@@ -447,6 +471,8 @@ int RunM4Tests(int, char**) {
         try { Compiled.Initialize(AssignmentVm); throw std::runtime_error("foreign module accepted"); }
         catch (const std::invalid_argument&) {}
 
+        Reject("def f(a:Array) { a.Add(); }", "missing raw array argument accepted");
+        Reject("def f(a:Array) { a.Add(1, 2); }", "extra raw array argument accepted");
         Reject(R"(def f(s: string) { return s.Equals(1); })", "wrong string argument type accepted");
         Reject(R"(def f(s: string) { return s.ByteAt(); })", "missing ByteAt index accepted",
                "string.ByteAt received the wrong number of arguments");

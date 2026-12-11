@@ -3,6 +3,7 @@
 #include "../modules/time/Time.h"
 #include <Feather/ByteBuffer.h>
 #include <Feather/Compiler.h>
+#include <Feather/NativeModule.h>
 #include "../modules/stdio/StdIo.h"
 #include <chrono>
 #include <iostream>
@@ -69,31 +70,36 @@ public:
 }
 int main() {
     try {
+        NativeRegistry Network(NetworkModuleGuid, "network"), Clock(TimeModuleGuid, "time");
+        ExportNetwork(Network);
+        ExportTime(Clock);
         auto Program = Compile(R"(
             import network; import time;
             var count = 0; var last: dynamic = null; var depth = 0; var maxDepth = 0;
-            def echo(e) {
+            def echo(e: object): dynamic {
                 count = count + 1; last = e;
-                if (e.Kind == "data") { return network.Send(e.Socket, e.Data); }
+                if ((e.Kind as string) == "data") { return network.Send(e.Socket as network.Socket, e.Data); }
             }
-            def once(e) {
+            def once(e: object) {
                 count = count + 1; last = e;
-                network.OnReceive(e.Socket, null);
+                network.OnReceive(e.Socket as network.Socket, null);
             }
-            def closing(e) { count = count + 1; last = e; network.Close(e.Socket); }
-            def replacing(e) {
-                count = count + 1; last = e; network.OnReceive(e.Socket, once);
+            def closing(e: object) { count = count + 1; last = e; network.Close(e.Socket as network.Socket); }
+            def replacing(e: object) {
+                count = count + 1; last = e; network.OnReceive(e.Socket as network.Socket, once);
                 depth = depth + 1;
                 if (maxDepth < depth) { maxDepth = depth; }
                 time.Sleep(0.005);
                 depth = depth - 1;
             }
-            def callable(e) { count = count + 7; last = e; }
-            def bad(e) { throw Error("receiver failed"); }
-            def infinite(e) { while (true) {} }
+            def callable(e: object) { count = count + 7; last = e; }
+            def bad(e: object) { throw Error("receiver failed"); }
+            def infinite(e: object) { while (true) {} }
             def tick() { return time.Sleep(0.02); }
             def zero() { return time.Sleep(0); }
-        )");
+        )", [&](std::string_view Name) {
+            return CompileNativeDeclarations((Name == "network" ? Network : Clock).Declaration().Describe());
+        });
         Vm Machine(Program.Program);
         NetworkLibrary Library(Machine);
         auto Net = Library.GetModule();

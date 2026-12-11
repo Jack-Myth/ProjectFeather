@@ -77,6 +77,7 @@ struct TargetCloser {
 std::uint32_t AddFunction(const std::shared_ptr<Module>& Program, Builder Code,
                           std::vector<InstructionLocation> Locations) {
     auto Body = std::make_shared<FunctionPrototype>();
+    Body->ReturnType = "dynamic";
     Body->MaxRegisters = 1;
     Body->Code = std::move(Code).Finish();
     Body->Locations = std::move(Locations);
@@ -88,7 +89,7 @@ void ProtocolRoundTrip() {
         "def main() {\n"
         "  var value = object();\n"
         "  value.answer = 40;\n"
-        "  var result = value.answer + 2;\n"
+        "  var result = (value.answer as number) + 2;\n"
         "  return result;\n"
         "}\n";
     auto SourceProgram = Compile(SourceText);
@@ -270,7 +271,7 @@ void ExternalPauseAndDisable() {
 
 void ShadowedLocals() {
     auto Source = Compile(
-        "def main(x) {\n"
+        "def main(x:number) {\n"
         "  {\n"
         "    var x = 2;\n"
         "    x = x + 1;\n"
@@ -367,8 +368,8 @@ void SyntheticInitializerDoesNotCaptureLineBreakpoint() {
 
 void ErrorBreakpoints() {
     auto Program = Compile(
-        "def pass(value) { return value; }\n"
-        "def main() { return pass(1 + \"bad\"); }\n");
+        "def pass(value:byte) { return value; }\n"
+        "def main() { return pass(byte(-1)); }\n");
     Vm Machine(Program.Program);
     Program.Initialize(Machine);
     auto Channel = std::make_shared<RecordingChannel>();
@@ -393,13 +394,13 @@ void ErrorBreakpoints() {
     auto Operation = Channel->WaitFor(R"("method":"Debugger.paused")");
     Check(Operation.find(R"("reason":"error")") != std::string::npos &&
           Operation.find(R"("origin":"operation")") != std::string::npos &&
-          Operation.find("Error: invalid operands") != std::string::npos &&
+          Operation.find("Error: byte requires an integer in [0, 255]") != std::string::npos &&
           Operation.find(R"("objectId":1)") != std::string::npos &&
           Operation.find(R"("line":2)") != std::string::npos,
           "operator Error did not create a typed stop at its source");
     Target->DispatchProtocolMessage(
         R"({"id":72,"method":"Debugger.getProperties","params":{"objectId":1}})");
-    Check(Channel->WaitFor(R"("id":72)").find("invalid operands") != std::string::npos,
+    Check(Channel->WaitFor(R"("id":72)").find("byte requires an integer in [0, 255]") != std::string::npos,
           "paused Error could not be inspected through its object ID");
 
     Target->DispatchProtocolMessage(
@@ -413,12 +414,12 @@ void ErrorBreakpoints() {
 void EvaluationConditionsAndMutation() {
     auto Program = Compile(
         "var global = 10;\n"
-        "def main(input) {\n"
+        "def main(input:dynamic) {\n"
         "  var local = 2;\n"
         "  var item = object();\n"
         "  item.answer = 5;\n"
         "  local = local + 1;\n"
-        "  return local + global + item.answer;\n"
+        "  return local + global + (item.answer as number);\n"
         "}\n");
     Vm Machine(Program.Program);
     Program.Initialize(Machine);
@@ -471,9 +472,9 @@ void EvaluationConditionsAndMutation() {
         R"({"id":100,"method":"Debugger.setPauseOnErrors","params":{"enabled":true}})");
     Channel->WaitFor(R"("id":100)");
     Target->DispatchProtocolMessage(
-        R"({"id":101,"method":"Debugger.evaluate","params":{"frameId":0,"expression":"1 + \"bad\""}})");
+        R"json({"id":101,"method":"Debugger.evaluate","params":{"frameId":0,"expression":"byte(-1)"}})json");
     auto ErrorValue = Channel->WaitFor(R"("id":101)");
-    Check(ErrorValue.find("Error: invalid operands") != std::string::npos,
+    Check(ErrorValue.find("Error: byte requires an integer in [0, 255]") != std::string::npos,
           "debug expression Error did not return as a value");
     Target->DispatchProtocolMessage(
         R"({"id":102,"method":"Debugger.setPauseOnErrors","params":{"enabled":false}})");

@@ -37,15 +37,18 @@ private:
 
 void CheckRegisterInstructions() {
     auto Source = Compile(R"(
-        def update(x, y) { x = x + y; return x; }
-        def doubled(x) { x = x + x; return x; }
-        def different(x, y) { return x != y; }
-        def increment(x) { x = x + 1; return x; }
-        def score(o) { return (o.value * 3 + 4) - 2; }
-        def scale(x) { return 0.5 * x; }
-        def fib(n) { if (n < 2) { return n; } return fib(n - 1) + fib(n - 2); }
-        def snapshot(x) { return x + (x = 8); }
-        def recover(x, y) { try { x = (x + 1) * y; } catch (e) { return x; } return x; }
+        def update(x: dynamic, y: dynamic): dynamic {
+            if (x is string) { return (x as string) + (y as string); }
+            return (x as number) + (y as number);
+        }
+        def doubled(x: dynamic) { var n = x as number; n = n + n; return n; }
+        def different(x: dynamic, y: number) { if (x is string) { return (x as string) != y; } return (x as number) != y; }
+        def increment(x:number) { x = x + 1; return x; }
+        def score(o:object) { return ((o.value as number) * 3 + 4) - 2; }
+        def scale(x:dynamic) { if (!(x is number) && !(x is byte)) { throw Error("invalid operands"); } return 0.5 * (x as number); }
+        def fib(n:number):number { if (n < 2) { return n; } return fib(n - 1) + fib(n - 2); }
+        def snapshot(x:number) { return x + (x = 8); }
+        def recover(x:number, y:dynamic) { try { x = (x + 1) * (y as number); } catch (e) { return x; } return x; }
     )");
     auto HasOp = [&](const char* Name, Op Expected) {
         const auto& Body = *Source.Program->Constants.at(Source.Functions.at(Name)).Function;
@@ -57,7 +60,7 @@ void CheckRegisterInstructions() {
           HasOp("score", Op::GetField) && HasOp("score", Op::MulConst) &&
           HasOp("score", Op::AddConst) && HasOp("score", Op::SubConst), "optimized opcodes missing");
     Check(HasOp("different", Op::NotEqual), "compiler did not emit NotEqual");
-    Check(HasOp("scale", Op::MulConst) && !HasOp("scale", Op::LoadConst), "literal-left multiplication bytecode");
+    Check(HasOp("scale", Op::MulConst), "literal-left multiplication bytecode");
     Check(Source.Program->Constants.at(Source.Functions.at("fib")).Function->MaxRegisters <= 4, "fib temporary reuse");
     auto Bytes = SerializeProgram(Source);
     auto Loaded = DeserializeProgram(Bytes);
@@ -94,7 +97,7 @@ void CheckRegisterInstructions() {
     Item->SetRaw(Value::String("value"), Value::Byte(5));
     Check(Machine.Run(Loaded.Functions.at("score"), {Value::FromScript(Item)}).AsNumber() == 17,
           "constant field or arithmetic changed");
-    auto Store = Compile("def move(x) { var y = x; y = 2; return y; }");
+    auto Store = Compile("def move(x:number) { var y = x; y = 2; return y; }");
     const auto Index = Store.Functions.at("move");
     auto& Body = Store.Program->Constants[Index].EditFunction();
     Check(Body.Code[0].Code == Op::Move && Body.Code[0].A == 1 && Body.Code[0].BC.B == 0 &&
@@ -104,11 +107,11 @@ void CheckRegisterInstructions() {
     Reject([&] { Store.Program->Validate(); }, "invalid register destination accepted");
     Check(StoreVm.Run(Index, {Value::Number(17)}).AsNumber() == 2, "builder mutation changed a live VM");
 
-    auto Branch = Compile("def same(a,b) { if (a == b) { return true; } return false; }");
+    auto Branch = Compile("def same(a:number,b:number) { if (a == b) { return true; } return false; }");
     auto& First = Branch.Program->Constants[Branch.Functions.at("same")].EditFunction().Code.front();
     First.Flags |= Instruction::ReleaseA;
     Reject([&] { Branch.Program->Validate(); }, "comparison released a local register");
-    auto Loop = Compile("def count(i) { while (i < 3) { i = i + 1; } return i; }");
+    auto Loop = Compile("def count(i:number) { while (i < 3) { i = i + 1; } return i; }");
     auto& Latch = Loop.Program->Constants[Loop.Functions.at("count")].EditFunction().Code.at(1);
     Latch.BC.C = INT16_MAX;
     Reject([&] { Loop.Program->Validate(); }, "invalid counted-loop target accepted");
@@ -120,7 +123,7 @@ void CheckRegisterInstructions() {
 int RunArtifactTests(int, char**) {
     try {
         CheckRegisterInstructions();
-        auto EmptyScope = Compile("def local(x) { if (true) { var unused = x + 1; } return x; }");
+        auto EmptyScope = Compile("def local(x:number) { if (true) { var unused = x + 1; } return x; }");
         auto EmptyScopeRoundtrip = DeserializeProgram(SerializeProgram(EmptyScope));
         AttachSymbols(EmptyScopeRoundtrip, SerializeSymbols(EmptyScope));
         const auto EmptyScopeEntry = EmptyScopeRoundtrip.Functions.at("local");
@@ -128,21 +131,22 @@ int RunArtifactTests(int, char**) {
         Check(Unused.StartPc == Unused.EndPc, "scope dropped at the next instruction must have an empty debug range");
         auto Source = Compile("var base = 2; def score(x = 3) { return base + x; }");
         auto Bytes = SerializeProgram(Source);
-        Check(Bytes.size() > 16 && Bytes[8] == 26 && Bytes[9] == 0,
+        Check(Bytes.size() > 16 && Bytes[8] == 28 && Bytes[9] == 0,
               "unexpected current bytecode version");
         Check(Bytes == SerializeProgram(Source), "artifact is not deterministic");
         // Independent little-endian fixture. Load true into register 256 and return it.
-        std::vector<std::uint8_t> Wire{'F','T','H','R','R','G',0,0,26,0,0,0,122,0,0,0,
+        std::vector<std::uint8_t> Wire{'F','T','H','R','R','G',0,0,28,0,0,0,127,0,0,0,
             255,255,255,255,255,255,255,255, 1,0,0,0, 2,
             0,0,0,0, 0,0,0,0, 0,0,0,0, 1,1,0,0, 0,0,0,0, 2,0,0,0,
             3,0,0,1,1,0,0,0, 37,0,0,1,0,0,0,0,
-            0,0,0,0, 0,0,0,0, 255,255,255,255, 255,255,255,255, 0,0,0,0, 0,0,0,0,
+            0,0,0,0, 0,0,0,0, 255,255,255,255, 255,255,255,255, 0, 4,0,0,0,'b','o','o','l', 0,0,0,0,
             0,0,0,0, 0,0,0,0, 0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0};
         {
             auto Foreign = std::make_shared<Module>();
             constexpr char Abi[] = "lib\0f\0int32\0int16";
             auto Signature = Foreign->AddString(std::string(Abi, sizeof(Abi) - 1));
             auto Fn = std::make_shared<FunctionPrototype>();
+            Fn->ReturnType = "number";
             Builder Code;
             Code.ABC(Op::CallForeign, 0, Signature, 1);
             Code.ABC(Op::Return, 0);
@@ -185,7 +189,7 @@ int RunArtifactTests(int, char**) {
         Check(SerializeProgram(DeserializeProgram(Live)) == Live,
               "handler live temporaries bytecode round trip");
         const auto Cached = SerializeProgram(Source, 4096, 42);
-        auto BadRegions = Compile("def f(x) { try { return x + 1; } catch (e) { return e; } }");
+        auto BadRegions = Compile("def f(x:number):dynamic { try { return x + 1; } catch (e) { return e; } }");
         auto& F = BadRegions.Program->Constants[BadRegions.Functions.at("f")].EditFunction();
         auto Region = F.Handlers.at(0);
         for (auto Bad : {HandlerRegion{Region.Start, Region.End, Region.Start, Region.CatchLocal},

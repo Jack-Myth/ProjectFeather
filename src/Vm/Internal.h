@@ -28,17 +28,26 @@ inline bool ScriptObject::AcceptsElement(VmValue Input) const {
     return Owner->Accepts(*Elements.ElementType, Vm::ExportValue(Input));
 }
 
+inline void ScriptObject::PrepareArrayWrite(VmValue Input) {
+    if (StoreMask != ElementMask && !(StoreMask & TypeBit(Input.ValueTypeTag()))) {
+        Elements.Widen();
+        StoreMask = ElementMask;
+    }
+}
+
 inline VmValue ScriptObject::SetArrayValue(std::size_t Index, VmValue Input) {
     if (!AcceptsElement(Input)) return Input.IsRaised() ? Input : Owner->ImportValue(Value::Error("invalid array element"));
-    if (Elements.StorageKind == ArrayStorage::Kind::Boxed) WriteBarrier(Input);
+    PrepareArrayWrite(Input);
+    if (Elements.Kind == StorageKind::Boxed) WriteBarrier(Input);
     Elements.Set(Index, Input);
     return Input;
 }
 
 inline bool ScriptObject::AppendArrayValue(VmValue Input) {
     if (!AcceptsElement(Input)) return false;
+    PrepareArrayWrite(Input);
     Elements.Append(Input);
-    if (Elements.StorageKind == ArrayStorage::Kind::Boxed) WriteBarrier(Input);
+    if (Elements.Kind == StorageKind::Boxed) WriteBarrier(Input);
     return true;
 }
 
@@ -55,16 +64,36 @@ struct ObjectShape {
     static constexpr std::size_t MaxTransitions = 32;
     static constexpr std::size_t MaxVmShapes = 65536;
 
+    const FieldStorageLayout* Layout = nullptr;
+    const FieldLocation* Locations = nullptr;
     std::unordered_map<ScriptObject::Key, std::uint32_t, ScriptObject::KeyHash, std::equal_to<>> FieldSlots;
     std::unordered_map<ScriptObject::Key, ObjectShape*, ScriptObject::KeyHash, std::equal_to<>> Transitions;
 };
+
+inline VmValue ScriptObject::ReadSlot(unsigned Slot) const {
+    if (!Shape->Layout) return Slots.Data[Slot];
+    auto Field = Shape->Layout->Locations[Slot];
+    return ReadStorage(reinterpret_cast<const std::byte*>(Slots.Data) + Field.Offset, Field.Kind);
+}
+inline void ScriptObject::WriteSlot(unsigned Slot, VmValue Input) {
+    auto Field = Shape->Layout->Locations[Slot];
+    WriteStorage(reinterpret_cast<std::byte*>(Slots.Data) + Field.Offset, Field.Kind, Input);
+    if (Field.Kind == StorageKind::Boxed) WriteBarrier(Input);
+}
+template<class Visit> void ScriptObject::VisitBoxedFields(Visit Visitor) const {
+    if (Shape && Shape->Layout) {
+        for (auto Offset : Shape->Layout->TracedOffsets) Visitor(Slots.Data[Offset / sizeof(VmValue)]);
+    } else {
+        for (auto Value : Slots.Values()) Visitor(Value);
+    }
+}
 
 // Interpreter and native calls share this argument window, including the implicit method receiver.
 struct ScriptCallWindow {
     unsigned Base, First, Count;
 
     static ScriptCallWindow Decode(const Instruction& I, const VmValue* Registers) {
-        if (I.Code == Op::CallDirect && (I.Flags & Instruction::ImportTarget)) {
+        if (I.Code == Op::CallScalar || (I.Code == Op::CallDirect && (I.Flags & Instruction::ImportTarget))) {
             bool Field = Registers[I.A].IsNull();
             return {I.A, I.A + 1u + Field, I.BC.C + unsigned(!Field)};
         }
@@ -117,16 +146,19 @@ struct FunctionRuntime {
     // A null table selects eager clearing, including for hand-written code that reads an unwritten slot.
     std::unique_ptr<std::uint64_t[]> Initialized;
 
+    mutable std::vector<Codegen::NativeExportSite> NativeExports;
     Codegen::ForeignSite* ForeignSites = nullptr;
     mutable std::vector<Codegen::ShapeSite> ShapeCache;
-    mutable std::vector<Codegen::LocalCastCache> CastShapes;
+    Codegen::TypeGuard* TypeGuards = nullptr;
+    std::vector<Codegen::TypeGuard*> ParameterGuards;
+    bool ExactSignature = false;
+    void BindParameterGuards();
     mutable std::vector<Codegen::MethodSite> MethodCache;
     mutable std::vector<VmValue*> GlobalCache;
 #if FEATHER_ENABLE_CODEGEN
     mutable const Bytecode::VerifiedFunction::EntryKind* NativeEntries = nullptr;
     mutable Codegen::SiteView Sites;
     mutable std::vector<const Vm::InstanceBinding*> Allocations;
-    mutable std::vector<const TypeDescriptor*> ArrayAllocations;
     void BindSsaSites() const;
 #endif
 };
@@ -171,6 +203,26 @@ inline FunctionObject* CallablePrototype(Object* Input) {
     return FunctionObject::FromObject(Input);
 }
 
+class HostFunctionObjectType final : public NativeObjectType {
+public:
+    HostFunctionObjectType(Vm& Machine, NativeModuleGuid Id) : NativeObjectType(Machine, Id, "HostFunction") {}
+};
+
+class DeclaredHostFunction final : public NativeObject {
+public:
+    DeclaredHostFunction(NativeObjectType& Type, std::shared_ptr<const Module> Owner, TypeId Contract,
+                         std::shared_ptr<NativeObject> Target)
+        : NativeObject(Type), Owner(std::move(Owner)), Contract(Contract), Target(std::move(Target)) {}
+    ObjectType GetObjectType() const override { return ObjectType::Host; }
+    bool IsCallable() const override { return true; }
+    Value Call(std::span<const Value> Args) override;
+    const TypeDescriptor* Signature() const { return GetNativeObjectType()->GetVm().BindType(*Owner, Contract); }
+private:
+    std::shared_ptr<const Module> Owner;
+    TypeId Contract;
+    std::shared_ptr<NativeObject> Target;
+};
+
 // A class value can be indexed by a name supplied at runtime. Expose the same
 // callable signature as a compiled method reference without generating code.
 class ScriptMemberInvoker final : public NativeObject {
@@ -187,7 +239,16 @@ private:
     FunctionPrototype InterfaceSignature;
 };
 
+struct TypeBindings {
+    std::vector<Codegen::TypeGuard> Guards;
+    std::set<std::pair<const TypeDescriptor*, const TypeDescriptor*>> InstanceProofs;
+    std::map<std::pair<TypeId, const TypeDescriptor*>, const TypeDescriptor*> Substitutions;
+    void Reset();
+};
+bool MatchesGuard(Codegen::TypeGuard& Guard, VmValue Value, const TypeDescriptor* Environment);
+
 struct ModuleInstance {
+    TypeBindings Types;
     std::vector<Codegen::ForeignSite> ForeignSites;
     enum class State { Loaded, Initializing, Initialized, Failed };
     std::string Id;
@@ -308,6 +369,7 @@ struct ExecutionState {
     std::exception_ptr AllocationException;
     struct DirectFrame {
         uint32_t Function, Pc, Arguments;
+        const ClosureObject* Closure;
         std::vector<uint64_t> Buffer;
     };
     std::vector<DirectFrame> DirectFrames;

@@ -1,13 +1,13 @@
 import math;
 import time;
 
-def Check(ok, message: string) {
+def Check(ok: bool, message: string) {
     if (ok == false) { throw Error(message); }
 }
 
 def Near(x: number, y: number) { return math.Abs(x - y) < 0.000000001; }
 
-def Reject(which) {
+def Reject(which: number) {
     try {
         if (which == 0) { math.Clamp(0, 2, 1); }
         if (which == 1) { math.Random.Range(1, 0); }
@@ -17,8 +17,8 @@ def Reject(which) {
         if (which == 5) { math.Random.Bool(-1); }
         if (which == 6) { math.Random.Bool(1.1); }
         if (which == 7) { math.Random.Choice(array()); }
-        if (which == 8) { math.Random.Choice(object()); }
-        if (which == 9) { math.Random.Shuffle(object()); }
+        if (which == 8) { math.Random.Choice(object() as Array); }
+        if (which == 9) { math.Random.Shuffle(object() as Array); }
         if (which == 10) { math.Random.Bytes(-1); }
         if (which == 11) { math.Random.Bytes(1.5); }
         if (which == 12) { math.Random.Seed(0.1); }
@@ -154,7 +154,7 @@ def main() {
     Check(r.Int(-3, -3) == -3, "equal bounds");
     Check(r.Bool(0) == false, "probability endpoints");
     Check(r.Bool(1), "probability endpoints");
-    var items = array();
+    var items: Array<number> = [];
     items.Add(1); items.Add(2); items.Add(4); items.Add(8);
     r.Seed(1);
     Check(r.Shuffle(items) == items, "in-place permutation");
@@ -166,7 +166,7 @@ def main() {
     while (i < 64) {
         var x = r.Range(-9, -1);
         var n = r.Int(-2, 2);
-        var c = r.Choice(items);
+        var c = r.Choice(items) as number;
         Check(x >= -9, "sample bounds");
         Check(x < -1, "sample bounds");
         Check(n >= -2, "sample bounds");

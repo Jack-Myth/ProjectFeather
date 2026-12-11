@@ -90,7 +90,7 @@ C++ 宿主通过 `Value::FromObject(std::shared_ptr<NativeObject>)` 传入原生
 - 普通 `object()` 支持字符串和数值键。NativeObject 通过虚函数提供成员访问和调用。
 - NativeObject 涵盖：`Function`（脚本中定义的函数，其本质是创建了一个
       Function 类型的 NativeObject 实例）、Native 容器、宿主对象、`Error`
-  - `array()` 返回由 VM 管理的 ScriptObject 数组，元素由内联的 `ArrayStorage` 管理。`array()` 和普通定型数组的元素区连续存放 8 字节的 `VmValue`。元素描述符为精确 `bool` 时，每个元素使用一个字节，GC 跳过该区。切片保留元素描述符，清空保留描述符和容量。
+  - `array()` 返回由 VM 管理的 ScriptObject 数组，元素由内联的 `ArrayStorage` 管理。精确的 `number` 元素连续存放 binary64，`byte` 和 `bool` 各占一字节，GC 跳过这三种元素区。其余元素使用 `VmValue`。原生代码可对所有用途可见且写入类型单一的局部动态数组采用相同的物理布局，退出原生执行时仍保留动态元素契约。切片保留元素描述符，清空保留描述符和容量。
         数组索引读写、增删方法和 Length 的规则见 [SPEC-syntax.md](SPEC-syntax.md)。
   - `Function` 必须是 NativeObject、不能是 ScriptObject：若 Function 本身是
         ScriptObject，则"调用 ScriptObject"需要委托给它内部的某个 Function
@@ -278,9 +278,12 @@ C++ 宿主通过 `Value::FromObject(std::shared_ptr<NativeObject>)` 传入原生
 - 第一版只提供 C++ 嵌入 API，不提供 C ABI。宿主跨 GC 时点持有
       ScriptObject 使用 `AddToRoot(Value) -> RootHandle`；句柄不可复制、可移动，
       析构或 `Reset()` 自动解除根。重复 Reset 为 API 误用；VM 销毁后句柄失效。
-- 宿主可继承 `NativeObject`，实现 `IsCallable()` 和 `Call(args)`；通过
-      `RegisterNativeFunction(name, shared_ptr<NativeObject>)` 登记到 VM 并绑定
-      全局名称。其他持有 GC 可见成员的原生对象通过 `RegisterNativeObject`
+- 独立宿主函数通过 `Compile` 的 `HostGlobals` 提供签名，手工构造模块时可用
+      `DeclareBinding` 在可写全局槽上声明函数类型。宿主实现 `NativeObject` 的
+      `IsCallable()` 和 `Call(args)`，并通过 `RegisterNativeFunction` 绑定该名称。
+      注册时必须找到函数声明，每次调用都会核对实参和返回值。原生模块声明的参数、
+      返回值、字段和导出值也都需要类型。动态值使用 `dynamic`，无返回值的回调使用
+      `void`。其他持有 GC 可见成员的原生对象通过 `RegisterNativeObject`
       登记，再使用专用 GC 可见成员 setter/移除接口。
 - 宿主对象通过 `Vm::CreateNativeObjectType` 管理类型身份、创建和销毁；单例命名空间与静态函数可使用 `NativeSingletonType`。
 - `Vm(shared_ptr<Module>, MaxScriptObjects, MaxInstructionsPerInvocation)` 构造时验证并冻结模块；
@@ -319,7 +322,7 @@ ByteBuffer 的每个元素占 1 字节。存储固定长度且可写，写入保
 
 ## 模块声明与泛型实例
 
-冻结的模块包含类型表达式、声明绑定、类成员契约和基类投影。VM 解析模块声明身份，并按类型种类、声明和子描述符驻留 `TypeDescriptor`。`Box<T>`、`Map<K,V>` 和 `Array<T>` 使用相同的 `Apply` 节点和替换规则。具名类实例引用其实际描述符。同一声明的各实例共享函数常量和方法代码。同一实例化的形状、替换后的字段类型及默认值在 VM 内复用，字段缓存守卫该形状。
+冻结的模块包含类型表达式、声明绑定、类成员契约和基类投影。VM 解析模块声明身份，并按类型种类、声明和子描述符驻留 `TypeDescriptor`。`Box<T>`、`Map<K,V>` 和 `Array<T>` 使用相同的 `Apply` 节点和替换规则。具名类实例引用其实际描述符。同一声明的各实例共享函数常量和方法代码。同一实例化的形状、替换后的字段类型及默认值在 VM 内复用，字段缓存守卫该形状。 字段使用按声明顺序对齐的字节偏移，派生类保留基类前缀。类型参数字段预留一个字宽，实例化时选择实际表示。GC 只遍历布局记录的装箱字段偏移。
 
 初始化器通过 `PublishDef` 发布声明指定的函数常量。验证器检查发布位置、绑定种类和目标，拒绝对 `Def` 的普通全局写入。宿主、原生注册和调试器经相同的绑定检查。可变调用目标使用 `Var`。
 

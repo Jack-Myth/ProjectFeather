@@ -19,8 +19,10 @@ std::uint32_t Function(std::shared_ptr<Module> Program, Builder Code,
                        std::uint32_t Parameters = 0, std::uint32_t Locals = 0,
                        std::vector<std::optional<Value>> Defaults = {}) {
     auto Body = std::make_shared<FunctionPrototype>();
+    Body->ReturnType = "dynamic";
     Body->Code = std::move(Code).Finish();
     Body->ParameterCount = Parameters;
+    Body->ParameterTypes.assign(Parameters, "dynamic");
     Body->LocalCount = Locals;
     Body->MaxRegisters = std::max(Locals, 4u);
     Body->Defaults = std::move(Defaults);
@@ -116,7 +118,7 @@ void BranchLoopAndGlobals() {
     auto Zero = Program->AddNumber(0);
     auto One = Program->AddNumber(1);
     auto Three = Program->AddNumber(3);
-    Program->DeclareBinding("total", BindingKind::Var);
+    Program->DeclareBinding("total", BindingKind::Var, Program->AddType("number"));
     auto Name = Program->AddString("total");
     Builder Code;
     Code.ABx(Op::LoadConst, 0, Three);
@@ -161,7 +163,7 @@ void JumpIntoCompareBranch() {
 }
 void GlobalCallWindow() {
     auto P = std::make_shared<Module>();
-    P->DeclareBinding("combine", BindingKind::Var);
+    P->DeclareBinding("combine", BindingKind::Var, P->AddType("dynamic"));
     auto Name = P->AddString("combine");
     Builder Sum;
     Sum.ABC(Op::Sub, 2, 0, 1);

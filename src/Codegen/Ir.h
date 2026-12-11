@@ -13,7 +13,13 @@ enum class Repr { Void, F64, I64, Bool, Ptr, Boxed };
 // Mod/bit operations use IntegerOrModulo semantics. No fast-math identities
 // are valid. Box and F64 frame materialization canonicalize NaNs. The checked
 // array-index conversion admits -0 as index zero and deopts on inexact input.
-enum class ArrayLayout { Runtime, Boxed, Bool8 };
+using ArrayLayout = StorageKind;
+inline Repr StorageRepr(StorageKind Kind) {
+    if (Kind == StorageKind::Float64) return Repr::F64;
+    if (Kind == StorageKind::Byte8) return Repr::I64;
+    if (Kind == StorageKind::Bool8) return Repr::Bool;
+    return Repr::Boxed;
+}
 enum class IrOp {
     Parameter,
     Phi,
@@ -59,6 +65,7 @@ enum class IrOp {
     NewArray,
     NewInstance,
     SafepointPoll,
+    LoadGlobal,
     RuntimeOp,
     InlineEnter,
     CheckReturn,
@@ -74,7 +81,7 @@ enum class IrOp {
     LoadDictionaryValue,
     StoreDictionaryValue,
     LoadFieldBase,
-    GuardBuffer, GuardString, BufferLength, StringLength, LoadStringByte, LoadBufferByte, StoreBufferByte, IsType, CallForeign, ResolveForeign
+    GuardBuffer, GuardString, BufferLength, StringLength, LoadStringByte, LoadBufferByte, StoreBufferByte, IsType, CallForeign, ResolveForeign, LoadNativeExport, CallScalar, GuardBool
 };
 enum Effect : unsigned { MayThrow = 1, MayGC = 2, MayCall = 4, MayResize = 8, MayWrite = 16, MayDeopt = 32 };
 enum class Address { None, ClassSlot, DynField, ArrayElem, ArrayMeta, Global, FrameHome, Dictionary, FieldBase, BufferBytes };

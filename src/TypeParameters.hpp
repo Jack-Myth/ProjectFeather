@@ -4,6 +4,18 @@
 #include <algorithm>
 
 namespace Feather {
+// A local contract can be bound before imports run and its identity is stable across calls.
+inline bool IsLocalContract(const Module& Owner, TypeId Id) {
+    const auto& E = Owner.Types.at(Id);
+    if (E.Kind == TypeKind::TypeParam) return false;
+    if (E.Kind == TypeKind::DeclRef) {
+        auto C = std::ranges::find(Owner.Classes, E.Name, &ClassLayout::Name);
+        auto Enum = std::ranges::find(Owner.Enums, E.Name, &EnumLayout::Name);
+        return (C == Owner.Classes.end() || (C->ImportAlias.empty() && !C->NativeModule)) &&
+            (Enum == Owner.Enums.end() || Enum->ImportAlias.empty());
+    }
+    return std::ranges::all_of(E.Children, [&](TypeId I) { return IsLocalContract(Owner, I); });
+}
 inline std::string EraseType(const std::string& Name, std::span<const std::string> Params) {
     if (Name.find('<') == Name.npos && Params.empty()) return Name;
     std::string Bare;

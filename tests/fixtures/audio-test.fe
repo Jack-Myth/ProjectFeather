@@ -2,20 +2,20 @@ import audio;
 import time;
 import stdio;
 
-def Record(self, event, sound) {
-    if (sound != self.Sound) { return byte(-1); }
-    self.Events = self.Events + event;
+def Record(self: object, event: string, sound: audio.Sound): dynamic {
+    if (sound != (self.Sound as audio.Sound)) { return byte(-1); }
+    self.Events = (self.Events as string) + event;
 }
 
-def Exercise(path: string) {
+def Exercise(path: string): dynamic {
     var sound = audio.Open(path);
     var receiver = object();
     receiver.Sound = sound;
     receiver.Events = "";
-    sound.onPlay = @[receiver](s) { return Record(receiver, "P", s); };
-    sound.OnPaused = @[receiver](s) { return Record(receiver, "A", s); };
-    sound.OnStoped = @[receiver](s) { return Record(receiver, "S", s); };
-    sound.OnFinished = @[receiver](s) { return Record(receiver, "F", s); };
+    sound.OnPlay = @[receiver](s: audio.Sound): dynamic { return Record(receiver, "P", s); };
+    sound.OnPaused = @[receiver](s: audio.Sound): dynamic { return Record(receiver, "A", s); };
+    sound.OnStoped = @[receiver](s: audio.Sound): dynamic { return Record(receiver, "S", s); };
+    sound.OnFinished = @[receiver](s: audio.Sound): dynamic { return Record(receiver, "F", s); };
     {
         var caught = false;
         try { sound.OnPlay = 42; } catch (err) { caught = true; }
@@ -24,7 +24,7 @@ def Exercise(path: string) {
     if (sound.Play() != true) { return byte(-1); }
     if (sound.Pause() != true) { return byte(-1); }
     time.Sleep(0.2);
-    if (receiver.Events != "PA") { return byte(-1); }
+    if ((receiver.Events as string) != "PA") { return byte(-1); }
     if (sound.Seek(sound.Duration / 2) != true) { return byte(-1); }
     if (sound.Play() != true) { return byte(-1); }
     if (sound.Stop() != true) { return byte(-1); }
@@ -35,7 +35,7 @@ def Exercise(path: string) {
     }
     if (sound.Play() != true) { return byte(-1); }
     time.Sleep(0.4);
-    if (receiver.Events != "PAPSPF") { return byte(-1); }
+    if ((receiver.Events as string) != "PAPSPF") { return byte(-1); }
     if (sound.Close() != true) { return byte(-1); }
     {
         var caught = false;
@@ -46,7 +46,7 @@ def Exercise(path: string) {
     return true;
 }
 
-def main() {
+def main(): dynamic {
     Exercise("audio-test.wav");
     return Exercise("audio-test.opus");
 }

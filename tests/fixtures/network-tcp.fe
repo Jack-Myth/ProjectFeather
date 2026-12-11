@@ -3,18 +3,18 @@ import time;
 var pending: ByteBuffer = null;
 var done = false;
 var failure: dynamic = null;
-def Echo(event) {
-    if (event.Kind == "data") { pending = event.Data as ByteBuffer; }
+def Echo(event: object) {
+    if ((event.Kind as string) == "data") { pending = event.Data as ByteBuffer; }
     else { done = true; throw Error("connectionEnded"); }
 }
-def Received(event) {
-    if (event.Kind == "data") {
-        if (event.Data.Get(0) != 255) { failure = byte(-1); }
+def Received(event: object) {
+    if ((event.Kind as string) == "data") {
+        if ((event.Data as ByteBuffer).Get(0) != 255) { failure = byte(-1); }
     }
     else { throw Error("connectionEnded"); }
     done = true;
 }
-def main() {
+def main(): dynamic {
     var listener = network.CreateTcp();
     network.Bind(listener, "127.0.0.1", 0);
     network.Listen(listener);

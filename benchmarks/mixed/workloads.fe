@@ -1,8 +1,8 @@
 import io from "stdio";
 import time;
 
-def Buffer() {
-    var values = array();
+def Buffer(): Array<number> {
+    var values: Array<number> = [];
     values.Add(0);
     return values;
 }
@@ -70,7 +70,7 @@ def MergeSort() {
 }
 
 def Sequence(seed: number) {
-    var values = Buffer();
+    var values: Array<bool> = [false];
     var i = 1;
     while (i < 257) {
         seed = NextValue(seed);
@@ -119,24 +119,24 @@ def EditDistance(): number {
     return previous[256] as number;
 }
 
-def Advance(p) {
-    p.x = p.x + p.vx;
-    p.y = p.y + p.vy;
-    if (255 < p.x) {
-        p.x = 510 - p.x;
-        p.vx = 0 - p.vx;
+def Advance(p: object) {
+    p.x = (p.x as number) + (p.vx as number);
+    p.y = (p.y as number) + (p.vy as number);
+    if (255 < (p.x as number)) {
+        p.x = 510 - (p.x as number);
+        p.vx = 0 - (p.vx as number);
     }
-    if (p.x < 0) {
-        p.x = 0 - p.x;
-        p.vx = 0 - p.vx;
+    if ((p.x as number) < 0) {
+        p.x = 0 - (p.x as number);
+        p.vx = 0 - (p.vx as number);
     }
-    if (255 < p.y) {
-        p.y = 510 - p.y;
-        p.vy = 0 - p.vy;
+    if (255 < (p.y as number)) {
+        p.y = 510 - (p.y as number);
+        p.vy = 0 - (p.vy as number);
     }
-    if (p.y < 0) {
-        p.y = 0 - p.y;
-        p.vy = 0 - p.vy;
+    if ((p.y as number) < 0) {
+        p.y = 0 - (p.y as number);
+        p.vy = 0 - (p.vy as number);
     }
 }
 
@@ -168,7 +168,7 @@ class Particle {
     }
 }
 
-def ParticleChecksum(items: Array): number {
+def ParticleChecksum(items: Array<object>): number {
     var checksum = 0;
     var i = 1;
     while (i < 257) {
@@ -179,8 +179,19 @@ def ParticleChecksum(items: Array): number {
     return checksum;
 }
 
+def ParticleMethodChecksum(items: Array<Particle>): number {
+    var checksum = 0;
+    var i = 1;
+    while (i < 257) {
+        var p = items[i];
+        checksum = checksum + i * (p.x + 257 * p.y + 11 * p.vx + p.vy);
+        i = i + 1;
+    }
+    return checksum;
+}
+
 def Particles() {
-    var items = Buffer();
+    var items: Array<object> = [{}];
     var i = 1;
     while (i < 257) {
         var p = object();
@@ -204,7 +215,7 @@ def Particles() {
 }
 
 def ParticleMethods() {
-    var items = Buffer();
+    var items: Array<Particle> = [null];
     var i = 1;
     while (i < 257) {
         var p = Particle();
@@ -224,7 +235,7 @@ def ParticleMethods() {
         }
         frame = frame + 1;
     }
-    return ParticleChecksum(items);
+    return ParticleMethodChecksum(items);
 }
 
 def Measure(name: string, run: ()->number) {

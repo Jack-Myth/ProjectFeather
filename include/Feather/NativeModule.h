@@ -27,24 +27,25 @@ struct NativeModuleDeclaration {
 
 class FEATHER_API NativeModuleBuilder final {
 public:
-    using Function = std::function<Value(std::span<const Value>)>;
     NativeModuleBuilder(Vm& Machine, NativeModuleGuid Id, std::string Name);
     NativeModuleBuilder(Vm& Machine, const NativeModuleDeclaration& Declaration);
     NativeModuleBuilder(Vm&, NativeModuleDeclaration&&) = delete;
     void BindFunction(std::string Name, NativeBinding::Callback Body, NativeCallMode Mode = NativeCallMode::Framed);
-    void AddFunction(std::string Name, Function Body, NativeCallMode Mode = NativeCallMode::Framed);
     void AddFunction(std::string Name, NativeSignature Signature, NativeBinding::Callback Body, NativeCallMode Mode = NativeCallMode::Framed);
+    void AddFunction(std::string Name, NativeBinding Binding);
     template<class T> NativeClass<T>& Class(std::string Name) {
         auto& Type = Machine.CreateNativeObjectType<NativeClass<T>>(Id, Name);
         AddClass(Type);
         return Type;
     }
-    void AddValue(std::string Name, Value Member);
+    void AddValue(std::string Name, NativeValueType Type, Value Member);
     void AddClass(NativeClassBase& Type);
     void AddEnum(const std::string& Name, const NativeEnumEntries& Entries);
     Value Build() const;
 private:
     friend class Vm;
+    void AddMember(std::string Name, Value Member);
+    static bool IsNamespace(const NativeObject& Object);
     static void LinkEnums(const NativeObject& Object, const Feather::Module& Consumer, const std::string& Alias);
     class Namespace;
     Vm& Machine;
@@ -134,7 +135,7 @@ public:
         }
         void Property(std::string Name, NativeValueType Type, typename NativeClass<T>::Getter Read,
                       typename NativeClass<T>::Setter Write = {}) {
-            if (Name.empty() || !Read || Registry.HasNested(Key.Id.Name, Name) || Schema.StaticMethods.contains(Name) || Schema.Methods.contains(Name) || !Schema.Fields.emplace(Name, Type).second)
+            if (Type.Tag == NativeValueType::Void || Name.empty() || !Read || Registry.HasNested(Key.Id.Name, Name) || Schema.StaticMethods.contains(Name) || Schema.Methods.contains(Name) || !Schema.Fields.emplace(Name, Type).second)
                 throw std::invalid_argument("invalid native property: " + Name);
             Registry.Schema.Installers.push_back([Key = Key, Name, Type, Read = std::move(Read), Write = std::move(Write)]
                                           (Vm& Vm, NativeModuleBuilder&) {
@@ -207,18 +208,25 @@ public:
         return Type;
     }
     void Function(std::string Name, NativeSignature Sig, NativeBinding::Callback Body, NativeCallMode Mode = NativeCallMode::Framed) {
-        Sig.Validate();
-        if (!Body || Name.empty() || Schema.Values.contains(Name) || HasClass(Name) || !Schema.Functions.emplace(Name, Sig).second)
+        Function(std::move(Name), NativeBinding(std::move(Sig), std::move(Body), Mode));
+    }
+    template<class R, class... A>
+    void FastFunction(std::string Name, R (*Entry)(A...) noexcept, std::vector<std::string> Parameters = {}) {
+        Function(std::move(Name), NativeBinding::Scalar(Entry, std::move(Parameters)));
+    }
+    void Function(std::string Name, NativeBinding Binding) {
+        const auto& Sig = Binding.GetSignature();
+        if (Name.empty() || Schema.Values.contains(Name) || HasClass(Name) || !Schema.Functions.emplace(Name, Sig).second)
             throw std::invalid_argument("invalid native function: " + Name);
-        Schema.Installers.push_back([Name, Body = std::move(Body), Mode](Vm&, NativeModuleBuilder& Module) {
-            Module.BindFunction(Name, Body, Mode);
+        Schema.Installers.push_back([Name, Binding = std::move(Binding)](Vm&, NativeModuleBuilder& Module) {
+            Module.AddFunction(Name, Binding);
         });
     }
     void Constant(std::string Name, NativeValueType Type, Value Literal) {
-        if (Name.empty() || Schema.Functions.contains(Name) || HasClass(Name) ||
+        if (Type.Tag == NativeValueType::Void || Name.empty() || Schema.Functions.contains(Name) || HasClass(Name) ||
             Literal.GetType() == ValueType::Object || !Type.Accepts(Literal) || !Schema.Values.emplace(Name, Type).second)
             throw std::invalid_argument("invalid native constant: " + Name);
-        Schema.Installers.push_back([Name, Literal](Vm&, NativeModuleBuilder& Module) { Module.AddValue(Name, Literal); });
+        Schema.Installers.push_back([Name, Type, Literal](Vm&, NativeModuleBuilder& Module) { Module.AddValue(Name, Type, Literal); });
     }
     Value Install(Vm& Machine) const {
         NativeModuleBuilder Module(Machine, Schema);

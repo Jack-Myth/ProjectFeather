@@ -74,14 +74,14 @@ int RunDiagnosticsTests(int, char**) {
             {"import alias from \"vm\"; def f(){ alias.GC.RunSuppressed(); }", "wrong argument count"},
             {"import vm; def f(){ vm.GC.Collect = 0; }", "cannot assign to a method"},
             {"import vm; def f(){ vm.GC = 0; }", "cannot assign to a read-only member"},
-            {"def f(x){ return @[byref x]{}; }", "byref capture is not supported"},
-            {"def f(x){ return @[x,x=1]{}; }", "duplicate capture"},
-            {"def f(x){ return @[x](x){}; }", "collides with parameter"},
+            {"def f(x:number){ return @[byref x]{}; }", "byref capture is not supported"},
+            {"def f(x:number){ return @[x,x=1]{}; }", "duplicate capture"},
+            {"def f(x:number){ return @[x](x){}; }", "collides with parameter"},
             {"var x=1; def f(){ return @[x]{}; }", "enclosing local"},
             {"def f(){ return @[missing]{}; }", "enclosing local"},
             {"def f(){ return @[this]{}; }", "requires an instance method"},
             {"class A { static def F(){ return @[this]{}; } }", "requires an instance method"},
-            {"def f(x){ return @[x]{ x=2; }; }", "read-only"},
+            {"def f(x:number){ return @[x]{ x=2; }; }", "read-only"},
             {"def f(x:number){ return @[x]{ x+=1; }; }", "read-only"},
             {"def g(byref n:number){} def f(x:number){ return @[x]{ g(byref x); }; }", "read-only"},
             {"class A {def A(){return null;}}", "constructor cannot return a value"},
@@ -136,23 +136,23 @@ int RunDiagnosticsTests(int, char**) {
             throw std::runtime_error("unexpectedly compiled: " + std::string(Source));
         }
 
-        constexpr std::string_view Commented = "def f(x) { /* first\r\nsecond */\r  return x % 3; }";
+        constexpr std::string_view Commented = "def f(x:number) { /* first\r\nsecond */\r  return byte(x); }";
         auto WithComment = Compile(Commented);
         Vm CommentVm(WithComment.Program);
-        auto BadOperand = CommentVm.Run(WithComment.Functions.at("f"), {Value::Bool(true)});
+        auto BadOperand = CommentVm.Run(WithComment.Functions.at("f"), {Value::Number(-1)});
         auto Position = CommentVm.GetErrorLocation(BadOperand);
-        Check(BadOperand.IsError() && Position && Position->ByteOffset == Commented.find('%') &&
-              Position->Line == 3 && Position->Column == 12, "operator location after multiline comment");
+        Check(BadOperand.IsError() && Position && Position->ByteOffset == Commented.find("byte(") &&
+              Position->Line == 3 && Position->Column == 10, "operator location after multiline comment");
 
-        constexpr std::string_view Text = "def helper(x) {\n  return 1 + \"x\";\n}\ndef main() { return helper(); }\n";
+        constexpr std::string_view Text = "def helper(x:number=0) {\n  return byte(x-1);\n}\ndef main() { return helper(); }\n";
         auto Source = Compile(Text);
         Vm Machine(Source.Program);
         Check(!Source.Initialize(Machine).IsError(), "initializer failed");
         auto Error = Machine.Run(Source.Functions.at("main"));
         Check(Error.IsError(), "expected language Error");
         auto Origin = Machine.GetErrorLocation(Error);
-        Check(Origin && Origin->ByteOffset == Text.find(" + ") + 1 &&
-              Origin->Line == 2 && Origin->Column == 12,
+        Check(Origin && Origin->ByteOffset == Text.find("byte(") &&
+              Origin->Line == 2 && Origin->Column == 10,
               "cross-function Error lost its operator location");
 
 #if FEATHER_ENABLE_DEBUGGER
@@ -185,7 +185,7 @@ int RunDiagnosticsTests(int, char**) {
                   .Function->DebugName == "main",
               "symbol artifact did not restore function names");
 
-        auto Named = Compile("def inspect(arg) { var local = arg; return local; }");
+        auto Named = Compile("def inspect(arg:number) { var local = arg; return local; }");
         auto NamedBytes = SerializeProgram(Named);
         auto NamedLoaded = DeserializeProgram(NamedBytes);
         Check(SerializeProgram(NamedLoaded) == NamedBytes,
@@ -216,7 +216,7 @@ int RunDiagnosticsTests(int, char**) {
         Check(Loaded.Program->Constants[Loaded.Functions.at("main")].Function->Locations.empty(),
               "damaged symbols mutated the program");
 
-        constexpr std::string_view NativeText = "def main() { return fail(); } def okay() { return 1; }";
+        constexpr std::string_view NativeText = "def main():dynamic { return fail(); } def okay() { return 1; }";
         auto NativeProgram = Compile(NativeText, {}, {{"fail", "()->dynamic"}});
         Vm NativeVm(NativeProgram.Program);
         NativeVm.RegisterNativeFunction("fail", std::make_shared<ThrowCall>());
@@ -244,7 +244,7 @@ int RunDiagnosticsTests(int, char**) {
 
         constexpr std::string_view NestedText =
             "def inner() {\n  while (true) { }\n}\n"
-            "def main() { return trigger(); }\n";
+            "def main():dynamic { return trigger(); }\n";
         auto Nested = Compile(NestedText, {}, {{"trigger", "()->dynamic"}});
         for (bool Replace : {false, true}) {
             Vm NestedVm(Nested.Program, 100, 20);
@@ -278,8 +278,8 @@ int RunDiagnosticsTests(int, char**) {
               "allocation fault did not retain its opcode location");
 
         auto Shared = Value::Error("host failure");
-        auto First = Compile("def main() {\n  return fail();\n}\n", {}, {{"fail", "()->dynamic"}});
-        auto Second = Compile("\n\ndef main() {\n  return fail();\n}\n", {}, {{"fail", "()->dynamic"}});
+        auto First = Compile("def main():dynamic {\n  return fail();\n}\n", {}, {{"fail", "()->dynamic"}});
+        auto Second = Compile("\n\ndef main():dynamic {\n  return fail();\n}\n", {}, {{"fail", "()->dynamic"}});
         Vm FirstVm(First.Program), SecondVm(Second.Program);
         auto Native = std::make_shared<SharedErrorCall>(Shared);
         FirstVm.RegisterNativeFunction("fail", Native);
@@ -299,7 +299,7 @@ int RunDiagnosticsTests(int, char**) {
         try { Source.Program->Validate(); throw std::runtime_error("bad debug PC accepted"); }
         catch (const std::invalid_argument&) {}
 
-        auto InvalidLocals = Compile("def bad(arg) { return arg; }");
+        auto InvalidLocals = Compile("def bad(arg:number) { return arg; }");
         auto& BadBody = InvalidLocals.Program->Constants.at(
             InvalidLocals.Functions.at("bad")).EditFunction();
         BadBody.LocalVariables.front().EndPc = 0;

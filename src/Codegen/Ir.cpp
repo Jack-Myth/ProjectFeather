@@ -16,9 +16,9 @@ const char* IrName(K O) {
         "GuardType",     "GuardCallable", "LoadSlot",      "StoreSlot",      "LoadDynField",    "StoreDynField",
         "LoadArrayData", "LoadArrayLen",  "LoadArrayElem", "StoreArrayElem", "WriteBarrier",    "CallDirect",
         "CallVirtual",   "CallDynamic",   "GuardAppendCapacity", "ArrayAppend", "NewArray",       "NewInstance",     "SafepointPoll",
-        "RuntimeOp",     "InlineEnter",   "CheckReturn",   "InlineLeave",    "InlineArgument",  "CheckStore", "EntryAt", "EntrySlot", "F64MinAssign", "CounterStart",
+        "LoadGlobal",    "RuntimeOp",     "InlineEnter",   "CheckReturn",   "InlineLeave",    "InlineArgument",  "CheckStore", "EntryAt", "EntrySlot", "F64MinAssign", "CounterStart",
         "TryConcat", "ConcatStrings", "StringSubstring", "LookupStringSlot", "LoadDictionaryValue", "StoreDictionaryValue", "LoadFieldBase",
-        "GuardBuffer", "GuardString", "BufferLength", "StringLength", "LoadStringByte", "LoadBufferByte", "StoreBufferByte", "IsType", "CallForeign", "ResolveForeign"};
+        "GuardBuffer", "GuardString", "BufferLength", "StringLength", "LoadStringByte", "LoadBufferByte", "StoreBufferByte", "IsType", "CallForeign", "ResolveForeign", "LoadNativeExport", "CallScalar", "GuardBool"};
     return Names[static_cast<unsigned>(O)];
 }
 Address AddressOf(K Op) {
@@ -47,6 +47,7 @@ Address AddressOf(K Op) {
     case K::HomeLoad:
     case K::HomeStore:
         return Address::FrameHome;
+    case K::LoadGlobal:
     case K::RuntimeOp:
     case K::CallForeign:
     case K::CallDynamic:
@@ -60,10 +61,11 @@ Address AddressOf(K Op) {
 unsigned RequiredEffects(const IrNode& N, const Instruction& I) {
     constexpr unsigned Unknown = MayThrow | MayGC | MayCall | MayResize | MayWrite;
     switch (N.Op) {
+    case K::LoadGlobal: return MayThrow | MayDeopt;
     case K::RuntimeOp:
         if (I.Code == Op::MethodRef || I.Code == Op::NewObject) return MayGC;
         // Decisions and comparisons can inspect boxed values but cannot invoke a script method.
-        if (I.Code == Op::GetGlobal || Bytecode::Describe(I.Code).Control == Bytecode::Flow::Branch ||
+        if (Bytecode::Describe(I.Code).Control == Bytecode::Flow::Branch ||
             Bytecode::IsNumericCompare(I.Code))
             return MayThrow | MayGC;
         return Unknown;
@@ -79,7 +81,8 @@ unsigned RequiredEffects(const IrNode& N, const Instruction& I) {
     case K::LoadSlot:
     case K::LoadArrayElem:
         return N.Fact.Tag == Bytecode::Kind::Number || N.Fact.Tag == Bytecode::Kind::Byte ||
-                       N.Fact.Tag == Bytecode::Kind::Bool
+                       N.Fact.Tag == Bytecode::Kind::Bool || N.Fact.Tag == Bytecode::Kind::String ||
+                       N.Fact.Tag == Bytecode::Kind::Class || N.Fact.Tag == Bytecode::Kind::NonNullClass
                    ? 0
                    : MayThrow;
     case K::StoreDictionaryValue:
@@ -113,6 +116,9 @@ unsigned RequiredEffects(const IrNode& N, const Instruction& I) {
     case K::CheckValue:
     case K::CheckReturn:
         return MayThrow;
+    case K::CallScalar: return MayCall | MayDeopt;
+    case K::GuardBool:
+    case K::LoadNativeExport:
     case K::IsType: return MayDeopt;
     case K::StoreBufferByte:
         return MayWrite | MayDeopt;
@@ -330,6 +336,10 @@ void Signature(const FunctionIR& IR, const IrNode& N) {
             Require(IR.Nodes.at(N.Inputs[J++]).Type == T, "operand representation");
     };
     switch (N.Op) {
+    case K::LoadGlobal:
+        Match(R::Boxed, {});
+        Require(IR.Owner->Constants.at(N.Key).Type == Constant::Kind::String, "global name");
+        break;
     case K::Phi:
         Require(N.Inputs.empty() && (N.Type == R::F64 || N.Type == R::I64 || N.Type == R::Bool || N.Type == R::Boxed || N.Type == R::Ptr),
                 "phi type");
@@ -371,7 +381,8 @@ void Signature(const FunctionIR& IR, const IrNode& N) {
         break;
     case K::CounterStart:
         Require(N.Inputs.size() == 2 && N.Type == R::I64 &&
-                (IR.Nodes[N.Inputs[0]].Type == R::Boxed || IR.Nodes[N.Inputs[0]].Type == R::F64) &&
+                (IR.Nodes[N.Inputs[0]].Type == R::Boxed || IR.Nodes[N.Inputs[0]].Type == R::F64 ||
+                 IR.Nodes[N.Inputs[0]].Type == R::I64) &&
                 IR.Nodes[N.Inputs[1]].Op == K::Constant && IR.Nodes[N.Inputs[1]].Type == R::I64 &&
                 IR.Nodes[N.Inputs[1]].Key <= N.Key && N.Key <= (UINT64_C(1) << 53), "exact integer range");
         break;
@@ -425,13 +436,18 @@ void Signature(const FunctionIR& IR, const IrNode& N) {
         Require(IR.Nodes[N.Inputs[0]].Op == K::GuardBuffer, "unchecked builtin receiver");
         break;
     case K::InlineArgument:
+    case K::LoadNativeExport:
+    case K::GuardBool:
     case K::GuardBuffer: case K::GuardString:
     case K::GuardNonNull:
-    case K::GuardType:
     case K::GuardNumber:
     case K::CheckValue:
     case K::CheckReturn:
         Match(R::Boxed, {R::Boxed});
+        break;
+    case K::GuardType:
+        if (N.Inputs.size() == 2) Match(R::Boxed, {R::Boxed, R::Boxed});
+        else Match(R::Boxed, {R::Boxed});
         break;
     case K::GuardBounds:
         Match(R::Void, {R::I64, R::I64});
@@ -447,14 +463,18 @@ void Signature(const FunctionIR& IR, const IrNode& N) {
         Require(IR.Nodes[N.Inputs[0]].Fact.Tag == Bytecode::Kind::NonNullClass, "unproven field base");
         break;
     case K::LoadSlot:
-        Match(R::Boxed, {R::Boxed, R::Ptr});
+        Match(StorageRepr(IR.Owner->FieldStorage(BodyOf(IR, N.Function).Code[N.Pc].BC.C).Kind), {R::Boxed, R::Ptr});
         break;
     case K::LoadDynField:
-        Match(R::Boxed, {R::Boxed});
+        Require(N.Type == R::Boxed || (N.Guarded && N.Type == R::F64), "named field load representation");
+        Match(N.Type, {R::Boxed});
         break;
-    case K::StoreSlot:
-        Match(R::Boxed, {R::Boxed, R::Ptr, R::Boxed});
+    case K::StoreSlot: {
+        auto Input = IR.Nodes.at(N.Inputs.back()).Type;
+        Require(Input == R::Boxed || Input == StorageRepr(IR.Owner->FieldStorage(BodyOf(IR, N.Function).Code[N.Pc].BC.C).Kind), "primitive store representation");
+        Match(R::Void, {R::Boxed, R::Ptr, Input});
         break;
+    }
     case K::StoreDynField:
         Match(R::Boxed, {R::Boxed, R::Boxed});
         break;
@@ -465,9 +485,12 @@ void Signature(const FunctionIR& IR, const IrNode& N) {
     case K::GuardAppendCapacity:
         Match(R::I64, {R::Boxed});
         break;
-    case K::ArrayAppend:
-        Match(R::Void, {R::Boxed, R::I64, R::Boxed});
+    case K::ArrayAppend: {
+        auto Input = IR.Nodes.at(N.Inputs.back()).Type;
+        Require(Input == R::Boxed || Input == StorageRepr(N.Elements), "primitive store representation");
+        Match(R::Void, {R::Boxed, R::I64, Input});
         break;
+    }
     case K::ConcatStrings:
         Require(BodyOf(IR, N.Function).Code[N.Pc].Code == Op::ConcatStrings && N.Type == R::Boxed &&
                 N.Inputs.size() == BodyOf(IR, N.Function).Code[N.Pc].BC.C &&
@@ -501,17 +524,25 @@ void Signature(const FunctionIR& IR, const IrNode& N) {
         Match(N.Op == K::LoadArrayLen ? R::I64 : R::Ptr, {R::Boxed});
         break;
     case K::LoadArrayElem:
-        Match(N.Elements == ArrayLayout::Bool8 ? R::Bool : R::Boxed, {R::Boxed, R::Ptr, R::I64});
+        Match(StorageRepr(N.Elements), {R::Boxed, R::Ptr, R::I64});
         break;
-    case K::StoreArrayElem:
-        Match(R::Void, {R::Boxed, R::Ptr, R::I64, R::Boxed});
+    case K::StoreArrayElem: {
+        auto Input = IR.Nodes.at(N.Inputs.back()).Type;
+        Require(Input == R::Boxed || Input == StorageRepr(N.Elements), "primitive store representation");
+        Match(R::Void, {R::Boxed, R::Ptr, R::I64, Input});
         break;
+    }
     case K::NewArray:
     case K::NewInstance: {
         auto OpCode = BodyOf(IR, N.Function).Code[N.Pc].Code;
         Require(N.Op == K::NewArray ? OpCode == Op::NewArray :
                 (OpCode == Op::NewInstance || OpCode == Op::NewTypedInstance), "allocation site opcode");
-        Match(R::Boxed, {});
+        if (N.Op == K::NewArray && N.Elements != StorageKind::Runtime)
+            Require(IR.Owner->Types.at(N.Key).Kind == TypeKind::Dynamic && StorageRepr(N.Elements) != R::Boxed,
+                    "invalid allocation storage hint");
+        if (OpCode != Op::NewInstance && !IR.Owner->IsClosedType(static_cast<TypeId>(N.Key)) && BodyOf(IR, N.Function).ParameterCount)
+            Match(R::Boxed, {R::Boxed});
+        else Match(R::Boxed, {});
         break;
     }
     case K::InlineLeave:
@@ -521,6 +552,16 @@ void Signature(const FunctionIR& IR, const IrNode& N) {
     case K::Projection:
         Require(N.Inputs.size() == 1 && (IR.Nodes.at(N.Inputs[0]).Op == K::RuntimeOp || IR.Nodes.at(N.Inputs[0]).Op == K::CallForeign), "projection");
         break;
+    case K::CallScalar: {
+        const auto& I = BodyOf(IR, N.Function).Code.at(N.Pc);
+        Require(I.Code == Op::CallScalar && N.Key == I.BC.B && N.Inputs.size() == 2u + I.BC.C, "native scalar signature");
+        auto Scalar = [&](unsigned J) { return NativeScalarAbi::IsBool(I.BC.B, J) ? R::Bool : R::F64; };
+        Require(N.Type == Scalar(0) && IR.Nodes.at(N.Inputs[0]).Type == R::Boxed &&
+                IR.Nodes.at(N.Inputs[1]).Type == R::Boxed, "native scalar target");
+        for (unsigned J = 0; J < I.BC.C; ++J)
+            Require(IR.Nodes.at(N.Inputs[2 + J]).Type == Scalar(J + 1), "native scalar argument");
+        break;
+    }
     case K::ResolveForeign:
         Match(R::Ptr, {});
         break;
@@ -792,13 +833,18 @@ void VerifyIr(const FunctionIR& IR) {
             Signature(IR, N);
             if (N.Type == Repr::F64) Require(N.Fact.Tag == Bytecode::Kind::Number, "floating point type fact");
             if (N.Op == K::GuardType)
-                Require(N.Key == I.Bx && (I.Code == Op::CheckType || I.Code == Op::Cast) && N.Key < IR.Owner->Types.size(), "type guard");
+                Require(N.Key == I.Bx && (I.Code == Op::CheckType || I.Code == Op::Cast) && N.Key < IR.Owner->Types.size() &&
+                        N.Inputs.size() == 1u + (!IR.Owner->IsClosedType(static_cast<TypeId>(N.Key)) &&
+                                                 BodyOf(IR, N.Function).ParameterCount != 0), "type guard");
             if (N.Guarded && (N.Op == K::LoadDynField || N.Op == K::StoreDynField || N.Op == K::CheckStore)) {
                 auto A = N.Inputs.front();
                 Require(IR.Nodes[A].Op == K::GuardShape && IR.Nodes[A].Key == N.Binding &&
                             MemoryAvailable(IR, Def[A], Pos[A], B, P - 1, IR.Nodes[A]),
                         "missing or invalidated shape guard");
             }
+            if (I.Code == Op::CallVirtual && (N.Op == K::GuardCallable || N.Op == K::CallVirtual))
+                Require(!N.Inputs.empty() && IR.Nodes[N.Inputs.front()].Fact.Tag == Bytecode::Kind::NonNullClass,
+                        "unproven virtual receiver");
             if (N.Guarded && (N.Op == K::CallDirect || N.Op == K::InlineEnter)) {
                 Require(N.Previous != NoId && IR.Nodes[N.Previous].Op == K::GuardCallable &&
                             IR.Nodes[N.Previous].Key == N.Binding && IR.Nodes[N.Previous].Target == N.Target &&
@@ -864,10 +910,27 @@ void VerifyIr(const FunctionIR& IR) {
                             IR.Nodes[Check].Inputs.front() == N.Inputs.front(), "missing append capacity");
                     Check = IR.Nodes[Check].Previous;
                 }
-                Require(Check != NoId && IR.Nodes[Check].Op == K::CheckStore && IR.Nodes[Check].Inputs == N.Inputs,
-                        "unchecked pre-barrier");
+                bool ProvenArray = (I.Code == Op::ArrayAppend || I.Code == Op::ArraySet) && (I.Flags & Instruction::Proven);
+                if (!ProvenArray)
+                    Require(Check != NoId && IR.Nodes[Check].Op == K::CheckStore && IR.Nodes[Check].Inputs == N.Inputs,
+                            "unchecked pre-barrier");
             }
-            if (N.Op == K::ArrayAppend || N.Op == K::StoreSlot || N.Op == K::StoreArrayElem || (N.Op == K::StoreDynField && N.Guarded)) {
+            if ((N.Op == K::ArrayAppend || N.Op == K::StoreArrayElem || N.Op == K::LoadArrayElem) &&
+                N.Elements != StorageKind::Runtime) {
+                const auto& Self = IR.Nodes[Identity(IR, N.Inputs.front())];
+                auto Expected = Self.Op == K::NewArray && Self.Elements != StorageKind::Runtime ?
+                                Self.Elements : ArrayStorageFor(*IR.Owner, Self.Fact);
+                if (Expected != N.Elements) {
+                    // Inlining and phi forwarding can erase the SSA contract. The
+                    // verified receiver at the originating bytecode is still exact.
+                    auto R = N.Op == K::ArrayAppend ? I.A : I.BC.B;
+                    Expected = ArrayStorageFor(*IR.Owner, Bytecode::RegisterAt(*IR.Owner, BodyOf(IR, N.Function), N.Pc, R));
+                }
+                Require(Expected == N.Elements, "unproven array storage");
+            }
+            if (((N.Op == K::ArrayAppend || N.Op == K::StoreArrayElem) && StorageRepr(N.Elements) == Repr::Boxed) ||
+                (N.Op == K::StoreSlot && StorageRepr(IR.Owner->FieldStorage(I.BC.C).Kind) == Repr::Boxed) ||
+                (N.Op == K::StoreDynField && N.Guarded)) {
                 auto Barrier = PreBarrier ? N.Previous : P < Block.Code.size() ? Block.Code[P] : NoId;
                 Require(Barrier != NoId && IR.Nodes[Barrier].Op == K::WriteBarrier &&
                             IR.Nodes[Barrier].Inputs == std::vector<ValueId>{N.Inputs.front(), N.Inputs.back()},

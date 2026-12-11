@@ -1,1 +1,1 @@
-def main() { return 1 + "x"; }
+def main() { throw Error("x"); }

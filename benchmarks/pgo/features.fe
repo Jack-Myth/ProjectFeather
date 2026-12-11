@@ -24,7 +24,7 @@ def main() {
     var phase = Phase.Ready;
     var callback: Callback = Increment;
     var counterType = type.From(Counter);
-    var counter = counterType.CreateInstance();
+    var counter = counterType.CreateInstance() as Counter;
     var field = counterType.GetField("value");
     var method = counterType.GetMethod("Step");
     var phases = type.From(Phase);
@@ -66,8 +66,8 @@ def main() {
             nextQuery = nextQuery + 100;
             if (type.Of(counter) != counterType) { throw Error("counter type"); }
             if (phases.GetEnumEntries().Length != 3) { throw Error("phase count"); }
-            if (phases.GetEnumName(1) != "Running") { throw Error("phase name"); }
-            if (phases.GetEnumValue("Done") != 2) { throw Error("phase value"); }
+            if ((phases.GetEnumName(1) as string) != "Running") { throw Error("phase name"); }
+            if ((phases.GetEnumValue("Done") as number) != 2) { throw Error("phase value"); }
         }
         i = i + 1;
     }

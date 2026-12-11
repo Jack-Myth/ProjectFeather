@@ -20,8 +20,10 @@ struct CArgument {
 class CArguments {
 public:
     CArgument Next(const Foreign::Parameter& P) {
+        return Next(!P.ByRef && Foreign::Floating(P.Base));
+    }
+    CArgument Next(bool Float) {
         using Bank = CArgument::Bank;
-        bool Float = !P.ByRef && Foreign::Floating(P.Base);
 #ifdef _WIN32
         auto J = Count++;
         if (J < Arguments.size()) return {Float ? Bank::Xmm : Bank::Gp, J};

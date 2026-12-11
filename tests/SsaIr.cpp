@@ -118,8 +118,8 @@ void Structure(const FunctionIR& IR, const Counts& Before, const IrOptimizationS
             });
         }), "lost optional numeric temporary at Newton loop entry");
     }
-    if (Name == "ParticleMethods" && Profiled)
-        Check(Inlined(IR, "Particle.Advance") && Count(IR, K::GuardCallable) > 0, "unguarded or missing method inline");
+    if (Name == "ParticleMethods")
+        Check(Inlined(IR, "Particle.Advance") && Count(IR, K::GuardCallable) == 0, "closed particle method was not directly inlined");
     if (Name == "Particles") Check(Inlined(IR, "Advance"), "missing direct particle update inline");
     if (Name == "Particle.Advance" || (Name == "Advance" && Profiled)) {
         Check(Counts(IR).Loads <= Before.Loads / 2 && Counts(IR).Boxes < Before.Boxes,
@@ -149,7 +149,7 @@ void Structure(const FunctionIR& IR, const Counts& Before, const IrOptimizationS
                 if (N.Op != K::F64Bin || N.Key != unsigned(Op::Div)) continue;
                 auto& S = IR.States.at(N.State);
                 auto& I = F.Code.at(S.Pc);
-                Check(Stored && S.Function == IR.Function && N.Pc == S.Pc && I.Code == Op::Div &&
+                Check(Stored && S.Function == IR.Function && N.Pc == S.Pc && (I.Code == Op::Div || (I.Code == Op::NumBin && I.Flags == unsigned(Op::Div))) &&
                           S.Stage == Phase::BeforeOp,
                       "lost committed prefix or fault PC");
                 auto Numerator = Slot(S, I.BC.B).Value;
@@ -225,13 +225,25 @@ void ArithmeticCallback() {
 }
 
 void ImportedMethodPredictions() {
+    auto GenericCall = [](CompiledProgram& P, const char* Name) {
+        auto& F = P.Program->Constants.at(P.Functions.at(Name)).EditFunction();
+        Builder B;
+        B.ABC(Op::ResolveMethod, 1, 0, P.Program->AddString("Hit"));
+        B.ABC(Op::CallMethod, 0, 1, 0);
+        B.ABC(Op::Return, 0);
+        F.Code = std::move(B).Finish();
+        F.MaxRegisters = 3;
+        F.Locations.clear();
+        F.LocalVariables.clear();
+    };
     auto Library = Compile("export class Base { def Hit():number { return 1; } }");
     auto P = Compile(R"(
         import lib from "./lib";
         class Child : lib.Base { override def Hit():number { return 2; } }
         def typed(x:lib.Base):number { return x.Hit(); }
-        def untyped(x) { return x.Hit(); }
+        def untyped(x:dynamic): dynamic { return x; }
     )", [&](std::string_view) { return Library; });
+    GenericCall(P, "untyped");
     auto M = P.Program->FreezeModule();
     auto Profile = PredictIrSites(*M);
     for (auto Name : {"typed", "untyped"}) {
@@ -245,9 +257,10 @@ void ImportedMethodPredictions() {
     auto Dynamic = Compile(R"(
         import lib from "./lib";
         class Other { def Hit():number { return 2; } }
-        def invoke(x) { return x.Hit(); }
-        def main() { return invoke(lib.Base()); }
+        def invoke(x:dynamic): dynamic { return x; }
+        def main(): dynamic { return invoke(lib.Base()); }
     )", [&](std::string_view) { return Library; });
+    GenericCall(Dynamic, "invoke");
     auto Partial = Dynamic.Program->FreezeModule();
     auto Base = std::ranges::find_if(Partial->Classes, [](const auto& C) { return C.PartialImport; });
     Check(Base != Partial->Classes.end() && !Base->Methods.contains("Hit"), "expected a pruned import slot");
@@ -269,7 +282,7 @@ void ClassCalls() {
         class DerivedCounter : Counter {}
         def local():number { return Pair.Make(4).Sum()+1; }
         def typed(c:Counter):number { try { return c.Next(1)+1; } catch(e) { throw e; } }
-        def dynamicCall(c) { try { return c.Next(1)+1; } catch(e) { throw e; } }
+        def dynamicCall(c:Counter) { try { return c.Next(1)+1; } catch(e) { throw e; } }
     )");
     auto M = P.Program->FreezeModule();
     const auto& Pair = *std::ranges::find(M->Classes, "Pair", &ClassLayout::Name);
@@ -300,9 +313,50 @@ void ClassCalls() {
         Check(Inlined(IR, Name), "missing class call inline without profile");
     Check(Count(IR, K::GuardCallable) == 0 && Count(IR, K::StoreSlot) == 2, "closed constructor and method lowering");
 }
+void TypedContainers() {
+    auto P = DeserializeProgram(SerializeProgram(Compile(R"(
+        class Particle { var x:number; def Advance():number { this.x += 1; return this.x; } }
+        class Holder<T> { var item:T; }
+        class Envelope<T> { var box:Holder<T>; }
+        def read():number {
+            var h = Holder<Particle>();
+            h.item = Particle();
+            var items:Array<Particle> = Make(h.item);
+            return items[0].Advance();
+        }
+        def Make(p:Particle):Array<Particle> { return [p]; }
+        def nested(h:Envelope<Particle>):number { return Make(h.box.item)[0].Advance(); }
+        def flag(a:Array<bool>):bool { return a[0]; }
+        def value(a:Array<number>):number { return a[0]; }
+    )")));
+    auto M = P.Program->FreezeModule();
+    using T = Bytecode::Kind;
+    for (auto [Name, Element] : {std::pair{"flag", T::Bool}, {"value", T::Number}, {"read", T::Class}, {"nested", T::Class}}) {
+        auto Id = P.Functions.at(Name);
+        auto IR = BuildIr(M, Id, M->Verification(*M->Constants[Id].Function));
+        auto Load = std::ranges::find(IR.Nodes, K::LoadArrayElem, &IrNode::Op);
+        Check(Load != IR.Nodes.end() && Load->Fact.Tag == Element, "lost array element contract");
+        if (std::string_view(Name) == "read") {
+            auto Field = std::ranges::find(IR.Nodes, K::LoadSlot, &IrNode::Op);
+            Check(Field != IR.Nodes.end() && Field->Fact == Load->Fact, "lost applied field type");
+        }
+        OptimizeIr(IR);
+        VerifyIr(IR);
+        Check(!Count(IR, K::GuardCallable) && !Count(IR, K::GuardShape) && !Count(IR, K::GuardNumber),
+              "typed container acquired a dynamic guard");
+    }
+}
 void Adversarial() {
     auto P = Compile(R"(
         class Cell { var x:number; }
+        def addOne(n:number):number { return n+1; }
+        def invokeValue(fn:(number)->number, n:number):number { return fn(n)+1; }
+        def knownArgument(n:number):number { return invokeValue(addOne,n)+1; }
+        def knownClosure(n:number):number {
+            var f = @[n](x:number):number { return x+n; };
+            return f(n)+1;
+        }
+        def storeRef(a:Array<dynamic>, child:dynamic) { a.Add(child); }
         def fault(c:Cell,n:number):number { c.x=n; return c.x/n; }
         def write(byref v:number) { v=7; }
         def homes():number { var n=1; write(byref n); return n; }
@@ -316,21 +370,47 @@ void Adversarial() {
             while(i<32) { if(i<a.Length) { sum=sum+a[i]; } i=i+1; }
             return sum;
         }
-        def afterCall(p, callback) { var old=p.x; callback(); return old+p.x; }
-        def fields(c:Cell, callback):number { var x=c.x; callback(); return x+c.x; }
+        def afterCall(p:object, callback:()->void) { var old=p.x as number; callback(); return old+(p.x as number); }
+        def fields(c:Cell, callback:()->void):number { var x=c.x; callback(); return x+c.x; }
         def fieldsAfterAppend(c:Cell,a:Array<number>):number { var x=c.x; a.Add(1); return x+c.x; }
         def stride(a:Array<number>, i:number, stop:number):number {
             var j=i*i;
             while(j<=stop) { a[j]=j; j=j+i; }
             return j;
         }
+        def joined(a:Array<number>, left:bool, right:bool):number {
+            var base=2;
+            if(left) { base=5; } else if(right) { base=3; }
+            var k=0;
+            while(k<4 && a[base+k]>0) { k+=1; }
+            return k;
+        }
+        def orderedIndices(a:Array<number>, x:number, y:number, offset:number):number {
+            var p=x&31; var q=y&31; var k=offset&15;
+            if(p<q) { return 0; }
+            if(p+k<a.Length) { return a[q+k]; }
+            return 0;
+        }
+        def matchWindow(a:Array<number>, base:number):number {
+            var k=0;
+            while(k<4 && base+k<a.Length && a[base+k]>0) { k+=1; }
+            return k;
+        }
+        def growingWindow(a:Array<number>, alias:Array<number>, base:number):number {
+            var k=0;
+            while(k<4 && a[base+k]>0) { alias.Add(1); k+=1; }
+            return k;
+        }
         def compactArray():bool { var flags:Array<bool>=[]; flags.Add(true); return flags[0]; }
         def mutableArray(a:Array<number>, i:number) {
             var old=a[i]; a.Add(9); return old+a[i];
         }
-        def dynamicIndex(a,i) { return a[i]; }
+        def dynamicIndex(a:dynamic,i:number):dynamic { return (a as Array)[i]; }
         def signedZero() { var i=-0.0; while(i<3) { i=i+1; } return i; }
         def oversized() { var i=0; while(i<9007199254740994) { i=i+1; } return i; }
+        def privateBools():dynamic { var a=array(); a.Add(true); a[0]=false; return a[0]; }
+        def escapedBools() { var a=array(); a.Add(true); return a; }
+        def mixedArray():dynamic { var a=array(); a.Add(true); a.Add(7); return a[0]; }
         def fp(n:number,d:number):number { return -n/d; }
     )");
     // The source compiler already drops adjacent checks. A valid unspecialized
@@ -342,11 +422,28 @@ void Adversarial() {
     Body.Code.insert(Guard, Copy);
     Body.Locations.clear();
     Body.LocalVariables.clear();
+    // A profile can specialize a generic bytecode producer's indexed lookup.
+    auto& Index = P.Program->Constants[P.Functions.at("dynamicIndex")].EditFunction();
+    Builder Lookup;
+    Lookup.ABC(Op::GetIndex, 2, 0, 1);
+    Lookup.ABC(Op::Return, 2);
+    Index.MaxRegisters = 3;
+    Index.Code = std::move(Lookup).Finish();
+    Index.Locations.clear();
+    Index.LocalVariables.clear();
     auto M = P.Program->FreezeModule();
     auto Build = [&](const char* Name) {
         auto F = P.Functions.at(Name);
         return BuildIr(M, F, M->Verification(*M->Constants[F].Function), MonomorphicSites(*M));
     };
+    for (auto Name : {"privateBools", "escapedBools", "mixedArray"}) {
+        auto Array = Build(Name);
+        OptimizeIr(Array);
+        auto Allocation = std::ranges::find(Array.Nodes, K::NewArray, &IrNode::Op);
+        Check(Allocation != Array.Nodes.end() &&
+              Allocation->Elements == (std::string_view(Name) == "privateBools" ? StorageKind::Bool8 : StorageKind::Runtime),
+              "local array escape or homogeneity proof");
+    }
     auto IR = Build("fault");
     auto Div = [](auto& F) -> IrNode& {
         return *std::ranges::find_if(F.Nodes, [](auto& N) { return N.Op == K::F64Bin && N.Key == unsigned(Op::Div); });
@@ -362,7 +459,11 @@ void Adversarial() {
     });
     Reject(IR, [&](auto& F) { F.Blocks[0].End.Edges[0].Args.pop_back(); });
     Reject(IR, [&](auto& F) { F.Blocks[1].Pred.clear(); });
-    Reject(IR, [&](auto& F) { std::ranges::find(F.Nodes, K::WriteBarrier, &IrNode::Op)->Previous = NoId; });
+    Reject(Build("storeRef"), [&](auto& F) {
+        auto Barrier = std::ranges::find(F.Nodes, K::WriteBarrier, &IrNode::Op);
+        Check(Barrier != F.Nodes.end(), "missing reference store barrier");
+        Barrier->Previous = NoId;
+    });
     auto NonNull = Count(IR, K::GuardNonNull);
     OptimizeIr(IR);
     Check(Count(IR, K::GuardNonNull) < NonNull, "redundant non-null checks survived");
@@ -390,6 +491,13 @@ void Adversarial() {
     auto Checks = Count(Bounds, K::GuardBounds);
     auto Stats = OptimizeIr(Bounds);
     Check(Stats.IntegerCounters > 0 && Count(Bounds, K::GuardBounds) < Checks, "counted range not discharged");
+    for (auto Name : {"knownArgument", "knownClosure"}) {
+        auto Known = Build(Name);
+        OptimizeIr(Known);
+        Check(!Count(Known, K::CallDynamic), "known callable was not propagated");
+        if (std::string_view(Name) == "knownClosure")
+            Check(Count(Known, K::CallDirect) == 1, "known closure lost its environment call");
+    }
     auto Unknown = Build("afterCall");
     OptimizeIr(Unknown);
     Check(Count(Unknown, K::CallDynamic) > 0 && Count(Unknown, K::LoadDynField) == 2,
@@ -410,12 +518,47 @@ void Adversarial() {
     Check(Count(Stride, K::I64Cmp) && Count(Stride, K::I64Bin) && Count(Stride, K::F64ToI64Checked) == 0,
           "positive invariant stride was not lowered");
     auto Compact = Build("compactArray");
+    auto Related = Build("orderedIndices");
+    OptimizeIr(Related);
+    Check(!Count(Related, K::GuardBounds) && !Count(Related, K::F64ToI64Checked),
+          "did not prove q+k <= p+k on the ordered edge");
+    for (auto Name : {"joined", "matchWindow", "growingWindow"}) {
+        auto Window = Build(Name);
+        OptimizeIr(Window);
+        Check(Count(Window, K::F64ToI64Checked) == 0, Name);
+        if (std::string_view(Name) == "growingWindow")
+            Check(std::ranges::any_of(Window.Nodes, [](auto& N) { return N.Op == K::GuardBounds && !N.Speculative; }),
+                  "hoisted bounds past a possible alias resize");
+        if (std::string_view(Name) == "matchWindow") {
+            Check(std::ranges::none_of(Window.Nodes, [](auto& N) { return N.Op == K::GuardBounds && !N.Speculative; }),
+                  "per-iteration bound on guarded window");
+            bool Checked = false;
+            for (const auto& B : Window.Blocks) {
+                for (auto V : B.Code) {
+                    const auto& N = Window.Nodes[V];
+                    if (N.Op != K::CounterStart && !N.Speculative) continue;
+                    Check(B.End.Edges.size() == 1 && B.End.Edges[0].State != NoId, "missing loop entry");
+                    const auto& Expected = Window.States[B.End.Edges[0].State];
+                    const auto& Actual = Window.States[N.State];
+                    Check(Actual.Stage == Phase::BeforeOp && Actual.Pc == Expected.Pc &&
+                          Actual.Function == Expected.Function && Actual.Caller == Expected.Caller,
+                          "speculative index exit resumes at the wrong bytecode PC");
+                    Checked = true;
+                }
+            }
+            Check(Checked, "missing window entry guards");
+        }
+    }
     OptimizeIr(Compact);
     auto LoadBool = std::ranges::find(Compact.Nodes, K::LoadArrayElem, &IrNode::Op);
     auto AppendBool = std::ranges::find(Compact.Nodes, K::ArrayAppend, &IrNode::Op);
     Check(LoadBool != Compact.Nodes.end() && LoadBool->Type == Repr::Bool &&
           AppendBool != Compact.Nodes.end() && AppendBool->Elements == ArrayLayout::Bool8 &&
           Compact.Nodes.at(AppendBool->Inputs.at(1)).Op == K::GuardAppendCapacity, "compact append and bool load");
+    Reject(Compact, [](auto& F) {
+        auto Append = std::ranges::find(F.Nodes, K::ArrayAppend, &IrNode::Op);
+        Append->Elements = StorageKind::Float64;
+    });
     auto Mutable = Build("mutableArray");
     OptimizeIr(Mutable);
     Check(Count(Mutable, K::LoadArrayData) == 2 && Count(Mutable, K::GuardBounds) == 2,
@@ -447,6 +590,7 @@ void Adversarial() {
 void BytecodeInput() {
     Module M;
     auto F = std::make_shared<FunctionPrototype>();
+    F->ReturnType = "number";
     F->ParameterCount = F->LocalCount = 1;
     F->MaxRegisters = 2;
     F->ParameterTypes = {"number"};
@@ -467,7 +611,14 @@ void Suite(const char* File) {
     std::ifstream Input(File, std::ios::binary);
     Check(Input.good(), "cannot open workload");
 #if FEATHER_ENABLE_COMPILER
-    auto Program = Compile(std::string(std::istreambuf_iterator<char>(Input), {}));
+    // Only the workload is lowered to IR. Supply the host signatures it imports.
+    auto Program = Compile(std::string(std::istreambuf_iterator<char>(Input), {}),
+        [](std::string_view Name) -> std::optional<CompiledProgram> {
+            if (Name == "time") return Compile("export def Monotonic():number { return 0; }");
+            if (Name == "stdio") return Compile("export class Console { static def PrintLine(value:dynamic):void {} }");
+            if (Name == "text") return Compile("export def Slice(text:string,start:number,count:number):string { return text; }");
+            return {};
+        });
 #else
     std::vector<uint8_t> Bytes(std::istreambuf_iterator<char>(Input), {});
     auto Program = DeserializeProgram(Bytes);
@@ -478,7 +629,7 @@ void Suite(const char* File) {
     unsigned Functions = 0;
     for (unsigned F = 0; F < Owner->Constants.size(); ++F) {
         auto& Body = Owner->Constants[F].Function;
-        if (!Body) continue;
+        if (!Body || Body->Code.empty()) continue;
         try {
             for (bool Profiled : {false, true}) {
                 const auto& Sites = Profiled ? Profile : Empty;
@@ -526,6 +677,7 @@ int RunSsaIrTests(int argc, char** argv) {
             Check(N != IR.Nodes.end() && N->Inputs.size() == 5 && N->State != NoId && !N->Roots.empty() &&
                   (N->Effects & (MayGC | MayThrow)) == (MayGC | MayThrow), "five-part concatenation state");
         }
+        TypedContainers();
         ClassCalls();
         ImportedMethodPredictions();
 #if FEATHER_ENABLE_FFI

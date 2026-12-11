@@ -20,10 +20,14 @@ static void VerifyStructure(const Module& Program, const FunctionPrototype& Func
     if (uint64_t(Function.ParameterCount) + Function.CaptureCount > Function.LocalCount || Function.LocalCount > Function.MaxRegisters ||
         Function.MaxRegisters > MaxRegisters || Function.Defaults.size() != Function.ParameterCount)
         Invalid("invalid function register counts or defaults");
-    for (const auto& Type : Function.ParameterTypes) ValidateUtf8(Type);
+    for (const auto& Type : Function.ParameterTypes) {
+        if (Type.empty()) Invalid("missing parameter type");
+        ValidateUtf8(Type);
+    }
+    if (Function.ReturnType.empty()) Invalid("missing result type");
     ValidateUtf8(Function.ReturnType);
     ValidateUtf8(Function.RestType);
-    if (!Function.ParameterTypes.empty() && Function.ParameterTypes.size() != Function.ParameterCount)
+    if (Function.ParameterTypes.size() != Function.ParameterCount)
         Invalid("invalid parameter type count");
     for (const auto& Default : Function.Defaults) {
         if (!Default) continue;
@@ -98,7 +102,7 @@ static void VerifyStructure(const Module& Program, const FunctionPrototype& Func
             Invalid("cannot release a local comparison operand");
         if ((I.Code == Op::LoadConst || I.Code == Op::MethodRef) &&
             Program.Constants[I.Bx].Type == Constant::Kind::Function &&
-            Program.Constants[I.Bx].Function && Program.Constants[I.Bx].Function->CaptureCount)
+            (!Program.Constants[I.Bx].Function || Program.Constants[I.Bx].Function->CaptureCount))
             Invalid("capturing function requires MakeClosure");
         if (I.Code == Op::NewTypedInstance || I.Code == Op::BindFactory) {
             const auto& E = Program.Types[I.Bx];
@@ -135,6 +139,9 @@ static void VerifyStructure(const Module& Program, const FunctionPrototype& Func
             auto Count = Target->CaptureCount;
             if (!Count || Count > Function.MaxRegisters - I.BC.C) Invalid("invalid closure capture window");
         }
+        if (I.Code == Op::CallScalar && (I.BC.C > NativeScalarAbi::MaxArguments ||
+            (I.BC.B >> (I.BC.C + 1)) != 1 || I.A + 2u + I.BC.C > Function.MaxRegisters))
+            Invalid("invalid native scalar signature or argument window");
         if (I.Code == Op::CallForeign) {
             auto Signature = Foreign::ParseSignature(Program.Constants[I.BC.B].Text);
             if (Signature.Params.size() != I.BC.C || I.A + unsigned(I.BC.C) >= Function.MaxRegisters)
@@ -153,8 +160,6 @@ static void VerifyStructure(const Module& Program, const FunctionPrototype& Func
                 if (!M || I.Flags < M->Required || I.Flags > M->Count) Invalid("invalid buffer method");
             }
         }
-        if (I.Code == Op::LocalRef && (I.Flags ? I.BC.C >= Program.Types.size() : I.BC.C != 0))
-            Invalid("invalid local reference contract");
         if (I.Code == Op::Clear && I.A > I.BC.B) Invalid("reversed clear range");
         if (D.B == Role::Window &&
             (I.BC.B + 1u + (I.Code == Op::CallMethod) + I.BC.C > Function.MaxRegisters ||
@@ -222,8 +227,8 @@ Fact Named(const Module& M, std::string_view Name) {
     if (Name == "byte") return {Kind::Byte};
     if (Name == "bool") return {Kind::Bool};
     if (Name == "string") return {Kind::String};
-    if (Name == "null") return {Kind::Null};
-    if (Name.empty() || Name == "dynamic" || Name == "void" ||
+    if (Name == "null" || Name == "void") return {Kind::Null};
+    if (Name.empty() || Name == "dynamic" ||
         Name == "ByteBuffer" || Name == "Error" || Name == "Function" ||
         Name == "pointer" || Name.starts_with("descriptor:") || Name.starts_with("reflection:") ||
         Name.starts_with("(") || Name.starts_with("callback(")) return {Kind::Dynamic};
@@ -328,6 +333,7 @@ struct Analysis {
         Budget -= N;
     }
     std::vector<bool> Closed;
+    std::optional<TypeId> ObjectType;
     std::map<Op, TypeId> BuiltinDeclarations;
     std::map<std::pair<TypeId, TypeId>, TypeId> UnaryApplications;
     Analysis(const Module& M, const FunctionPrototype& F) : M(M), F(F) {
@@ -336,6 +342,7 @@ struct Analysis {
             Closed.push_back(Type.Kind != TypeKind::TypeParam &&
                 std::ranges::all_of(Type.Children, [&](TypeId Child) { return Closed.at(Child); }));
             if (Type.Kind == TypeKind::DeclRef) {
+                if (Type.Name == "object") ObjectType = static_cast<TypeId>(Id);
                 if (auto* Decl = FindBuiltinGeneric(Type.Name))
                     BuiltinDeclarations.emplace(Decl->Allocation, static_cast<TypeId>(Id));
             } else if (Type.Kind == TypeKind::Apply && Type.Children.size() == 2) {
@@ -351,6 +358,8 @@ struct Analysis {
         return Decl != BuiltinDeclarations.end() && Decl->second == Base;
     }
     void Build() {
+        if (F.ProvenResult && !ClosedResult(F)) Invalid("result proof requires a closed declaration");
+        Result.HasTypedInstructions = F.ProvenResult;
         const auto Count = static_cast<unsigned>(F.Code.size());
         std::vector<bool> Start(Count + 1);
         Start[0] = Start[Count] = true;
@@ -371,7 +380,7 @@ struct Analysis {
             if (D.A == Role::Window || D.B == Role::Window) {
                 auto B = WindowBase(I);
                 Result.Calls.push_back({P, B, B + I.BC.C + (I.Code == Op::CallVirtual) +
-                    (I.Code == Op::Call) + 2u * (I.Code == Op::CallMethod || (I.Code == Op::CallDirect && (I.Flags & Instruction::ImportTarget)))});
+                    (I.Code == Op::Call) + 2u * (I.Code == Op::CallScalar || I.Code == Op::CallMethod || (I.Code == Op::CallDirect && (I.Flags & Instruction::ImportTarget)))});
             }
         }
         for (unsigned P = 0; P <= Count; ++P) if (Start[P]) Leaders.push_back(P);
@@ -396,10 +405,51 @@ struct Analysis {
 
     static constexpr unsigned RefParameter = 65536;
     std::string Referent(Fact Ref) const {
-        if (Ref.Id == UINT32_MAX) return "dynamic";
         if (Ref.Id >= RefParameter) return F.ParameterTypes.at(Ref.Id - RefParameter).substr(6);
         return M.TypeName(static_cast<TypeId>(Ref.Id));
     }
+    std::optional<TypeId> ClosedResult(const FunctionPrototype& Body) const {
+        if (!Body.DeclaredType) return {};
+        const auto& Sig = M.Types.at(*Body.DeclaredType);
+        if (Sig.Kind != TypeKind::FunctionSignature || Sig.Children.empty()) Invalid("invalid result declaration");
+        auto Id = Sig.Children.back();
+        if (!Closed.at(Id) || M.Types[Id].Kind == TypeKind::Dynamic) return {};
+        return Id;
+    }
+
+    Fact Callable(const FunctionPrototype& Body) const {
+        if (!Body.DeclaredType || !Body.RestType.empty() || !Closed.at(*Body.DeclaredType))
+            return {Kind::Dynamic};
+        return Contract(M, *Body.DeclaredType);
+    }
+
+    // Resolve an instance member in the receiver's environment. Only descriptors
+    // present in the frozen module can be referenced by downstream IR.
+    std::map<std::pair<TypeId, TypeId>, std::optional<TypeId>> BoundTypes;
+    std::optional<TypeId> BindMemberType(TypeId Id, TypeId Application) {
+        if (Closed[Id]) return Id;
+        auto [It, Inserted] = BoundTypes.try_emplace({Id, Application});
+        if (!Inserted) return It->second;
+        const auto& Env = M.Types[Application];
+        const auto& T = M.Types[Id];
+        if (T.Kind == TypeKind::TypeParam) {
+            if (T.Name == M.Types[Env.Children.front()].Name)
+                It->second = Env.Children.at(1u + T.Parameter);
+        } else {
+            Charge(T.Children.size() + M.Types.size());
+            auto Bound = T;
+            for (auto& Child : Bound.Children) {
+                auto Type = BindMemberType(Child, Application);
+                if (!Type) return {};
+                Child = *Type;
+            }
+            auto Found = std::ranges::find(M.Types, Bound);
+            if (Found != M.Types.end()) It->second = static_cast<TypeId>(Found - M.Types.begin());
+        }
+        return It->second;
+    }
+
+    bool ReturnsProven = true;
     bool ProvesStore(TypeId Id, Fact Value) const {
         if (!Closed[Id]) return false;
         auto Expected = Contract(M, Id);
@@ -441,6 +491,14 @@ struct Analysis {
             }
         };
         switch (O) {
+        case Op::Return: case Op::ReturnNull: {
+            auto Id = ClosedResult(F);
+            auto Value = O == Op::ReturnNull ? Fact{Kind::Null} : V;
+            bool Proven = Id && ProvesStore(*Id, Value);
+            if (F.ProvenResult) Require(Proven);
+            ReturnsProven &= Proven;
+            return;
+        }
         case Op::NumBin: case Op::NumCmp:
             Require(L.Tag == Kind::Number && R.Tag == Kind::Number);
             Out = {O == Op::NumCmp ? Kind::Bool : Kind::Number}; break;
@@ -466,14 +524,22 @@ struct Analysis {
             const auto& Ref = M.FieldRefs[C];
             Receiver(L, Ref);
 
-            const auto& Owner = M.Classes[Ref.Owner];
-            auto Field = std::ranges::find(Owner.Fields, Ref.Name, &ClassField::Name);
-            if (Field == Owner.Fields.end()) Invalid("unknown field");
-            // Only the instance contract governs a load. A type parameter cannot prove a scalar.
-            if (Field->Contract && M.Types[*Field->Contract].Kind == TypeKind::Primitive)
-                Out = Contract(M, *Field->Contract);
+            const auto& Fields = M.Classes[Ref.Owner].Fields;
+            auto Field = std::ranges::find(Fields, Ref.Name, &ClassField::Name);
+            if (Field == Fields.end()) Invalid("unknown field");
+            std::optional<TypeId> FieldType = Field->Contract;
+            if (!Closed[*FieldType]) {
+                // Layout verification preserves inherited field positions and
+                // checks their projection in the derived class environment.
+                auto Slot = static_cast<size_t>(Field - Fields.begin());
+                FieldType = M.Classes[L.Id].Fields.at(Slot).Contract;
+                if (!Closed[*FieldType])
+                    FieldType = L.Application == UINT32_MAX ? std::nullopt :
+                        BindMemberType(*FieldType, static_cast<TypeId>(L.Application));
+            }
+            if (FieldType && Closed[*FieldType]) Out = Contract(M, *FieldType);
             if (O == Op::StoreSlot) {
-                bool Proven = Field->Contract && ProvesStore(*Field->Contract, V);
+                bool Proven = FieldType && ProvesStore(*FieldType, V);
                 Require(!I.Flags || Proven);
                 if (Rewrite && Proven) Rewrite->Flags = Instruction::Proven;
                 return;
@@ -510,6 +576,11 @@ struct Analysis {
                 } else StableParameters = false;
             } else Target = M.Constants[B].Function.get();
             Require(Target != nullptr);
+            if (O == Op::CallDirect && Target->ProvenResult) {
+                auto ResultType = ClosedResult(*Target);
+                Require(ResultType.has_value());
+                Out = Contract(M, *ResultType);
+            }
             bool Proven = StableParameters && C + unsigned(O == Op::CallVirtual) == Target->ParameterCount;
             for (unsigned N = (O == Op::CallVirtual); N < C + unsigned(O == Op::CallVirtual); ++N) {
                 std::string_view Name = N < Target->ParameterTypes.size() ? Target->ParameterTypes[N] : Target->RestType;
@@ -518,7 +589,9 @@ struct Analysis {
                     Proven = false;
                     Require(Actual.Tag == Kind::Ref);
                     auto Type = Referent(Actual);
-                    Require(Type == Name.substr(6) || Name == "byref dynamic");
+                    auto Expected = Name.substr(6);
+                    bool Applied = Type.find('<') != Type.npos && Type.substr(0, Type.find('<')) == Expected;
+                    Require(Type == Expected || Applied || Expected == "dynamic");
                     continue;
                 }
                 auto Expected = Named(M, Name);
@@ -544,7 +617,7 @@ struct Analysis {
             if (Rewrite && Proven) Rewrite->Flags |= Instruction::ArgumentsProven;
             [[fallthrough]];
         }
-        case Op::CallGlobal: case Op::Call: case Op::CallMethod:
+        case Op::CallScalar: case Op::CallGlobal: case Op::Call: case Op::CallMethod:
             Assign(S,WindowBase(I),F.MaxRegisters,{});
             if (!(I.Flags & Instruction::Discard)) Put(S,A,Out);
             return;
@@ -566,9 +639,11 @@ struct Analysis {
             case Constant::Kind::Number: Out = {Kind::Number}; break;
             case Constant::Kind::String: Out = {Kind::String}; break;
             case Constant::Kind::Byte: Out = {Kind::Byte}; break;
+            case Constant::Kind::Function: Out = Callable(*M.Constants[I.Bx].Function); break;
             default: break;
             }
             break;
+        case Op::MakeClosure: Out = Callable(*M.Constants[B].Function); break;
         case Op::Clear: Assign(S,A,B+1,{Kind::Null}); return;
         case Op::BranchEqual: case Op::BranchNotEqual: {
             auto Release = [&](unsigned Reg, Fact Input) {
@@ -591,12 +666,13 @@ struct Analysis {
                 M.Types[V.Id].Kind == TypeKind::Apply && M.Types[V.Id].Children.front() == Required.Id;
             const bool Proven = Projection || (Required.Tag == Kind::Contract || M.Types[I.Bx].Kind == TypeKind::Primitive || M.Types[I.Bx].Kind == TypeKind::DeclRef) &&
                 (Required == V || (Required.Tag == Kind::Class && V.Tag == Kind::NonNullClass && V.Id == Required.Id));
-            if (Proven && Required.Tag != Kind::Dynamic) {
+            if ((Proven && Required.Tag != Kind::Dynamic) || (V.Tag != Kind::Null && ProvesStore(static_cast<TypeId>(I.Bx), V))) {
                 if (Rewrite) Redundant[Pc] = true;
             } else Put(S,A,Required);
             return;
         }
         case Op::BindFactory: Put(S,A,Out); return;
+        case Op::NewObject: if (ObjectType) Out = Contract(M, *ObjectType); break;
         case Op::NewInstance: Out = {Kind::NonNullClass, I.Bx}; break;
         case Op::NewTypedInstance:
             Out = Contract(M, static_cast<TypeId>(I.Bx));
@@ -623,17 +699,16 @@ struct Analysis {
             if (O == Op::ArrayLength) Out = {Kind::Number};
             break;
         }
-        case Op::LocalRef: Out = {Kind::Ref, I.Flags ? C : UINT32_MAX}; break;
+        case Op::LocalRef: Out = {Kind::Ref, C}; break;
         case Op::ReadRef: Require(L.Tag == Kind::Ref); break;
-        case Op::WriteRef:
+        case Op::WriteRef: {
             Require(L.Tag == Kind::Ref);
-            if (L.Tag == Kind::Ref && L.Id != UINT32_MAX) {
-                auto Expected = Named(M, Referent(L));
-                if (Expected.Tag == Kind::Number || Expected.Tag == Kind::Byte || Expected.Tag == Kind::Bool ||
-                    Expected.Tag == Kind::String)
-                    Require(V.Tag == Expected.Tag);
-            }
+            auto Expected = Named(M, Referent(L));
+            if (Expected.Tag == Kind::Number || Expected.Tag == Kind::Byte || Expected.Tag == Kind::Bool ||
+                Expected.Tag == Kind::String)
+                Require(V.Tag == Expected.Tag);
             return;
+        }
         case Op::ResolveImport:
             Put(S,A,{Kind::ImportHead,C}); Put(S,A+1,{Kind::ImportSelf,C}); return;
         case Op::CallForeign:
@@ -644,7 +719,7 @@ struct Analysis {
             }
             Put(S,A,Out);
             return;
-        case Op::ResolveMethod: Put(S,A+1,Out); Put(S,A,Out); return;
+        case Op::ResolveNative: case Op::ResolveMethod: Put(S,A+1,Out); Put(S,A,Out); return;
         default: break;
         }
         if (Describe(O).A == Role::Destination) Put(S,A,Out);
@@ -789,9 +864,46 @@ void RemoveInstructions(FunctionPrototype& F, const std::vector<bool>& Removed) 
         H.Start = Offset[H.Start]; H.End = Offset[H.End]; H.CatchPc = Offset[H.CatchPc];
     }
 }
-void SpecializeNumeric(const Module& M, FunctionPrototype& F) {
-    VerifyStructure(M,F);
-    Analysis A{M,F}; A.Run(&F);
-    RemoveInstructions(F, A.Redundant);
+void Specialize(Module& M) {
+    // Compute direct-call postconditions independently of declaration order.
+    // A proof can only be added. Revisit callers when their callee gains one.
+    std::vector<std::vector<unsigned>> Callers(M.Constants.size());
+    std::deque<unsigned> Work;
+    std::vector<bool> Queued(M.Constants.size());
+    for (unsigned Id = 0; Id < M.Constants.size(); ++Id) {
+        auto& Item = M.Constants[Id];
+        if (Item.Type != Constant::Kind::Function) continue;
+        auto& Body = Item.EditFunction();
+        VerifyStructure(M, Body);
+        Body.ProvenResult = false;
+        for (const auto& I : Body.Code)
+            if (I.Code == Op::CallDirect && !(I.Flags & Instruction::ImportTarget))
+                Callers[I.BC.B].push_back(Id);
+        Work.push_back(Id);
+        Queued[Id] = true;
+    }
+    while (!Work.empty()) {
+        auto Id = Work.front();
+        Work.pop_front();
+        Queued[Id] = false;
+        auto& Body = M.Constants[Id].EditFunction();
+        Analysis A{M, Body};
+        if (!A.ClosedResult(Body)) continue;
+        A.Run(nullptr);
+        if (!A.ReturnsProven) continue;
+        Body.ProvenResult = true;
+        for (auto Caller : Callers[Id]) {
+            if (Queued[Caller] || M.Constants[Caller].Function->ProvenResult) continue;
+            Queued[Caller] = true;
+            Work.push_back(Caller);
+        }
+    }
+    for (auto& Item : M.Constants) {
+        if (Item.Type != Constant::Kind::Function) continue;
+        auto& Body = Item.EditFunction();
+        Analysis A{M, Body};
+        A.Run(&Body);
+        RemoveInstructions(Body, A.Redundant);
+    }
 }
 }

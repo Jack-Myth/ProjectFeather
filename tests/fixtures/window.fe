@@ -1,6 +1,6 @@
 import window;
 
-def Check(ok, message: string) {
+def Check(ok: bool, message: string) {
     if (ok == false) { throw Error(message); }
 }
 

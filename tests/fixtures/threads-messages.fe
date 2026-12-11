@@ -4,7 +4,7 @@ import jobs from "./threads-jobs.fe";
 var steps = 0;
 export var replies = 0;
 
-def Reply(result, flags) {
+def Reply(result: byte, flags: Array<bool>): dynamic {
     if (!(flags is Array<bool>) || flags is Array<number> || flags.Length != 2 || flags[0] != false || !flags[1]) { throw Error("typed reply"); }
     if (threads.Current() != threads.GetMainThread()) { return byte(-1); }
     if (jobs.value != 0) { return byte(-1); }
@@ -12,7 +12,7 @@ def Reply(result, flags) {
     replies = replies + 1;
 }
 
-export def CheckThreadId(expected) {
+export def CheckThreadId(expected: number): dynamic {
     {
         var caught = false;
         try { threads.Pump(0); } catch (err) { caught = true; }
@@ -21,10 +21,11 @@ export def CheckThreadId(expected) {
     if (threads.Current() != expected) { return byte(-1); }
 }
 
-export def Step(expected, result, flags) {
+export def Step(expected: number, result: byte, flags: Array<bool>): dynamic {
     if (!(flags is Array<bool>) || flags[0] != true) { throw Error("typed worker input"); }
     var rejected = false;
-    try { flags.Add(1); } catch (e) { rejected = true; }
+    var erased: Array = flags;
+    try { erased.Add(1); } catch (e) { rejected = true; }
     if (!rejected || flags.Length != 1) { throw Error("worker element contract"); }
     flags.Add(flags[0]);
     flags[0] = false;

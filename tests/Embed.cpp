@@ -25,16 +25,57 @@ public:
     }
 };
 
+void CheckNativeSignatures() {
+    using T = NativeValueType;
+    NativeModuleDeclaration Schema{};
+    Schema.Functions.emplace("value", NativeSignature{T::Dynamic, {}});
+    Schema.Functions.emplace("done", NativeSignature{T::Void, {}});
+    auto Text = Schema.Describe();
+    Check(Text.find("value(): dynamic") != Text.npos && Text.find("done(): void") != Text.npos,
+          "native result types missing from declarations");
+    CompileNativeDeclarations(Text);
+    for (auto Decl : {"export def missing() {}", "export def missing(x): void {}", "export var x = 7;"}) {
+        try { CompileNativeDeclarations("// Feather native 00000000000000000000000000000000\n" + std::string(Decl)); }
+        catch (const std::exception&) { continue; }
+        throw std::runtime_error("incomplete native declaration accepted");
+    }
+    auto Host = Compile("def apply(f:(number)->number):number { return f(4); }", {},
+                        {{"good", "(number)->number"}, {"bad", "(number)->string"}});
+    Vm Machine(Host.Program);
+    Machine.RegisterNativeFunction("good", std::make_shared<DoubleNative>());
+    Machine.RegisterNativeFunction("bad", std::make_shared<DoubleNative>());
+    Host.Initialize(Machine);
+    auto Good = Machine.GetGlobal("good");
+    Check(Machine.Run(Host.Functions.at("apply"), {Good}).AsNumber() == 8, "lost host function signature");
+    Check(Machine.Call(Machine.GetGlobal("bad"), {Value::Number(1)}).IsError(), "wrong host result accepted");
+    Check(Machine.Call(Good, {}).IsError(), "wrong host argument count accepted");
+    bool Missing = false;
+    try { Machine.RegisterNativeFunction("missing", std::make_shared<DoubleNative>()); }
+    catch (const std::invalid_argument&) { Missing = true; }
+    Check(Missing, "undeclared native function registered");
+    Schema.Values.emplace("invalid", T::Void);
+    bool Rejected = false;
+    try { Schema.Describe(); } catch (const std::invalid_argument&) { Rejected = true; }
+    Check(Rejected, "void native value exported");
+    try { NativeSignature{T::Void, {{"x", T::Void}}}.Validate(); }
+    catch (const std::invalid_argument&) { return; }
+    throw std::runtime_error("void native parameter accepted");
+}
+
 void CheckReentrantArguments() {
     auto Program = Compile(R"(
         import host;
         def inner(x: number) { array(); return x; }
         def outer() { return host.reenter(3, 19, null, "retained"); }
-    )");
+    )", [](std::string_view) { return CompileNativeDeclarations(
+        "// Feather native 01000000000000000000000000000000\nexport def reenter(count:number,value:number,extra:dynamic,text:string):number {}"); });
     Vm Machine(Program.Program);
     NativeModuleGuid Id{{1}};
     NativeModuleBuilder Host(Machine, Id, "host");
-    Host.AddFunction("reenter", [&](std::span<const Value> Args) {
+    using T = NativeValueType;
+    Host.AddFunction("reenter", {T::Number, {{"count", T::Number}, {"value", T::Number}, {"extra", T::Dynamic}, {"text", T::String}}},
+                     [&](NativeCallFrame& Frame) {
+        auto Args = Frame.Arguments();
         Check(Args.size() == 4 && Args[0].AsNumber() == 3, "outer native arguments");
         Check(Machine.Call(Machine.GetGlobal("inner"), {Args[3]}).IsError(), "unchecked reentrant callback argument");
         auto Result = Machine.Run(Program.Functions.at("inner"), {Value::Number(42)});
@@ -57,11 +98,14 @@ void CheckManyNativeArguments() {
             var c = host.sum(1, 2, 3, 4, 5, 6, 7, 8, 9, 10);
             return a + b * 100 + c;
         }
-    )");
+    )", [](std::string_view) { return CompileNativeDeclarations(
+        "// Feather native 02000000000000000000000000000000\nexport def sum(...values:number):number {}"); });
     Vm Machine(Program.Program);
     NativeModuleGuid Id{{2}};
     NativeModuleBuilder Host(Machine, Id, "host");
-    Host.AddFunction("sum", [](std::span<const Value> Args) {
+    using T = NativeValueType;
+    Host.AddFunction("sum", {T::Number, {}, NativeParameter{"values", T::Number}}, [](NativeCallFrame& Frame) {
+        auto Args = Frame.Arguments();
         double Total = 0;
         for (const auto& Arg : Args) Total += Arg.AsNumber();
         return Value::Number(Total);
@@ -137,6 +181,7 @@ void CheckMessageArchive() {
 int RunEmbedTests(int, char**) {
     try {
         auto Program = std::make_shared<Module>();
+        Program->DeclareBinding("double", BindingKind::Var, Program->AddType("(number)->number"));
         auto Name = Program->AddString("double");
         auto Three = Program->AddNumber(3);
         Builder Code;
@@ -145,6 +190,7 @@ int RunEmbedTests(int, char**) {
         Code.ABC(Op::Call, 0, 0, 1);
         Code.ABC(Op::Return, 0);
         auto Body = std::make_shared<FunctionPrototype>();
+        Body->ReturnType = "number";
         Body->MaxRegisters = 2;
         Body->Code = std::move(Code).Finish();
         auto Entry = Program->AddFunction(Body);
@@ -166,6 +212,7 @@ int RunEmbedTests(int, char**) {
         Check(Missing.IsError() &&
               dynamic_cast<ErrorObject*>(Missing.AsObject())->GetMessage() == "undefined global",
               "host can inspect language Error");
+        CheckNativeSignatures();
         CheckReentrantArguments();
         CheckManyNativeArguments();
         CheckMessageArchive();

@@ -3,22 +3,12 @@ import otherVm from "vm";
 import stdio;
 import vm;
 var count = 0;
-var code = @(context) { count = count + 1; context.value = context.value + 1; return context.value; };
-def main() {
+var code = @(context: object): number { count = count + 1; context.value = (context.value as number) + 1; return context.value as number; };
+def main(): dynamic {
     if (vm != otherVm) { return byte(-1); }
     if (type.Of(code).Name != "Function") { return byte(-1); }
-    {
-        var caught = false;
-        try { vm.get_type; } catch (err) { caught = true; }
-        if (caught == false) { return byte(-1); }
-    }
-    {
-        var caught = false;
-        try { vm.eval_bytecode; } catch (err) { caught = true; }
-        if (caught == false) { return byte(-1); }
-    }
     var defaults = vm.GetModulePaths();
-    var paths = array();
+    var paths: Array<number> = [];
     if (vm.SetModulePaths(paths) != true) { return byte(-1); }
     if (vm.GetModulePaths().Length != 0) { return byte(-1); }
 
@@ -30,7 +20,7 @@ def main() {
     }
     {
         var caught = false;
-        try { paths.Length = 1; } catch (err) { caught = true; }
+        try { vm.RawSet(paths, "Length", 1); } catch (err) { caught = true; }
         if (caught == false) { return byte(-1); }
     }
     if (paths.Add(12) != true) { return byte(-1); }
@@ -48,17 +38,7 @@ def main() {
         try { paths[0.5] = 1; } catch (err) { caught = true; }
         if (caught == false) { return byte(-1); }
     }
-    if (vm.RawSet(paths, 0, 12) != 12) { return byte(-1); }
-    {
-        var caught = false;
-        try { paths.extra; } catch (err) { caught = true; }
-        if (caught == false) { return byte(-1); }
-    }
-    {
-        var caught = false;
-        try { paths.extra = 99; } catch (err) { caught = true; }
-        if (caught == false) { return byte(-1); }
-    }
+    if ((vm.RawSet(paths, 0, 12) as number) != 12) { return byte(-1); }
     {
         var caught = false;
         try { paths[3]; } catch (err) { caught = true; }

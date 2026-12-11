@@ -310,9 +310,11 @@ if JitEnabled
 endif
 
 if AotEnabled
-  AotFixture = custom_target('aot-fixture', input : 'fixtures/aot.fe', output : 'fixture.fnc', build_by_default : true,
+  GuardImage = custom_target('guard-bytecode', input : 'fixtures/aot.fe', output : ['guard.fbc', 'guard.fbs'],
+    command : [FeatherTests, 'Aot', 'prepare', '@INPUT@', '@OUTPUT0@', '@OUTPUT1@'])
+  AotFixture = custom_target('aot-fixture', input : GuardImage[0], output : 'fixture.fnc', build_by_default : true,
     command : [FeatherCompilerCli, '--aot', '@INPUT@', '-o', '@OUTPUT@'])
-  test('aot-equivalence', FeatherTests, args : ['Aot', AotFixture])
+  test('aot-equivalence', FeatherTests, args : ['Aot', AotFixture, GuardImage[1]])
 endif
 
 if not BuildModules
@@ -365,6 +367,18 @@ MathTimeBytecode = custom_target('math-time-bytecode', input : MathTimeSource, o
   command : [FeatherCompilerCli, '@INPUT@', '-o', '@OUTPUT@'], depends : NativeDeclarationFiles, build_by_default : true)
 test('math-time-source', FeatherCli, args : ['run', MathTimeSource], depends : NativeDeclarationFiles)
 test('math-time-bytecode', FeatherVmCli, args : [MathTimeBytecode], depends : NativeDeclarationFiles)
+
+FastNativeBytecode = custom_target('fast-native-bytecode', input : 'fixtures/fast-native.fe', output : 'fast-native.fbc',
+  command : [FeatherCompilerCli, '@INPUT@', '-o', '@OUTPUT@'], depends : NativeDeclarationFiles, build_by_default : true)
+test('fast-native-interp', FeatherVmCli, args : ['--jit=off', FastNativeBytecode])
+if JitEnabled
+  test('fast-native-jit', FeatherVmCli, args : ['--jit=eager', FastNativeBytecode])
+endif
+if AotEnabled
+  FastNativeImage = custom_target('fast-native-image', input : FastNativeBytecode, output : 'fast-native.fnc',
+    command : [FeatherCompilerCli, '--aot', '@INPUT@', '-o', '@OUTPUT@'], build_by_default : true)
+  test('fast-native-aot', FeatherVmCli, args : [FastNativeImage])
+endif
 
 SystemTestSource = files('fixtures/system-library.fe')
 SystemTestBytecode = custom_target('system-library-bytecode', depends : NativeDeclarationFiles,

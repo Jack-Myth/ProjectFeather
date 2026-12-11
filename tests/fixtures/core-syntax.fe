@@ -1,3 +1,4 @@
+import vm;
 import type;
 
 enum Mode { Off, On, Alias = 1 }
@@ -59,13 +60,14 @@ def MaskField(b: Box<number>): number {
     b.Value = b.Value & 15;
     return b.Value;
 }
-def Rem(left, right) { return left % right; }
-def Or(left, right) { return left | right; }
-def ArrayMask(a: Array<number>, mask): number {
+class CounterValue { var amount: number; }
+def Rem(left: number, right: number) { return left % right; }
+def Or(left: number, right: number) { return left | right; }
+def ArrayMask(a: Array<number>, mask: number): number {
     a[0] = (a[0] & mask) as number;
     return a[0];
 }
-def Width(options) { return options.Width; }
+def Width(options: object) { return options.Width as number; }
 def ArrayMarker(): number { return 42; }
 def CallArrayParameter(array: () -> number): number { return array(); }
 def Containers() {
@@ -74,13 +76,13 @@ def Containers() {
     var order = 0;
     var ordered = [(order += 1), (order += 1)];
     var fields = { left: (order += 1), right: (order += 1) };
-    Check(ordered[1] == 2 && fields.left == 3 && fields.right == 4, "literal evaluation order");
+    Check(ordered[1] == 2 && (fields.left as number) == 3 && (fields.right as number) == 4, "literal evaluation order");
     var empty: Array<number> = [];
     var nested: Array<Array<number>> = [[], [1, 2,],];
     Check(nested[0].Length == 0 && nested[1][1] == 2, "nested literals");
     var obj = { A: 1, "Content-Type": "json", };
     { var local = {}; local.key = 1; }
-    Check(obj.A == 1 && obj["Content-Type"] == "json" && Width({ Width: 1280 }) == 1280, "object literals");
+    Check((obj.A as number) == 1 && (obj["Content-Type"] as string) == "json" && Width({ Width: 1280 }) == 1280, "object literals");
     var a = [1, 2, 3];
     Check(a.Insert(0, 5) && a.Insert(a.Length, 2), "inclusive insert bounds");
     Check(a.Contains(2) && !a.Contains(9) && a.IndexOf(2) == 2 && a.IndexOf(9) == -1, "array search");
@@ -97,10 +99,10 @@ def Containers() {
     clear();
     Check(a.Length == 0 && part.Pop() == 2 && part.Pop() == 1, "independent slice");
     var d: dynamic = [1, 2];
-    var pop = d.Pop;
-    Check((pop() as number) == 2 && (d.Pop() as number) == 1, "bound and dynamic pop");
+    var pop = (d as Array).Pop;
+    Check((pop() as number) == 2 && ((d as Array).Pop() as number) == 1, "bound and dynamic pop");
     var mixed = [1, "two"];
-    Check(mixed.Slice(1)[0] == "two" && mixed.Slice(2).Length == 0, "mixed array and slice to end");
+    Check((mixed.Slice(1)[0] as string) == "two" && mixed.Slice(2).Length == 0, "mixed array and slice to end");
     var errors = 0;
     try { empty.Pop(); } catch (e) { errors += 1; }
     try { empty.Insert(1, 1); } catch (e) { errors += 1; }
@@ -111,10 +113,10 @@ def Containers() {
     try { a.Slice(0, 0 % 0); } catch (e) { errors += 1; }
     var typed = [1];
     var alias: dynamic = typed;
-    try { alias.Insert(1, "bad"); } catch (e) { errors += 1; }
+    try { (alias as Array).Insert(1, "bad"); } catch (e) { errors += 1; }
     Check(typed.Length == 1 && typed.Pop() == 1, "rejected insertion preserved the array");
     typed.Add(2);
-    var aliasInsert = alias.Insert;
+    var aliasInsert = (alias as Array).Insert;
     try { aliasInsert(1, "bad"); } catch (e) { errors += 1; }
     var checkedPop = typed.Pop;
     Check(typed.Length == 1 && checkedPop() == 2 && errors == 9, "bound insert and pop");
@@ -266,7 +268,7 @@ def main() {
             while (true) { out 6; }
     };
     Check(nestedOut == 6, "out binds inside loop");
-    var mixed = select (true) { case true: 3; default: "three"; };
+    var mixed: dynamic = select (true) { case true: 3; default: "three"; };
     Check((mixed as number) == 3, "mixed select cast");
     var switch = 7;
     Check(switch == 7, "former keyword identifier");
@@ -285,13 +287,13 @@ def main() {
     Check(Update(byref n) == 13 && n == 13, "byref snapshot");
     n -= 1; n *= 3; n /= 4; n %= 7; n <<= 3; n >>= 2; n |= 1; n ^= 6; n &= 3;
     Check(n == 3, "compound operators");
-    var obj = object();
+    var obj = CounterValue();
     obj["amount"] = 4;
     Check((obj["amount"] *= 2) == 8 && obj.amount == 8, "object index");
-    try { Rem(false, 2); throw Error("missing operand error"); }
-    catch (err) { Check(err.message == "invalid operands", "numeric operand error"); }
-    try { Or(1, false); throw Error("missing operand error"); }
-    catch (err) { Check(err.message == "invalid operands", "bitwise operand error"); }
+    try { vm.Invoke(Rem, [false, 2]); throw Error("missing operand error"); }
+    catch (err) { Check(err.message == "expected argument 1 of type number", "numeric operand error"); }
+    try { vm.Invoke(Or, [1, false]); throw Error("missing operand error"); }
+    catch (err) { Check(err.message == "expected argument 2 of type number", "bitwise operand error"); }
     trace = "";
     box.Value = 4;
     var assigned = Receiver()[Key()] += Rhs();
@@ -306,7 +308,7 @@ def main() {
     }
     var xs: Array<number> = array(); xs.Add(4); var i = 0;
     for (var trip = 0; trip < 16; trip += 1) {
-        Check(ArrayMask(xs, 7) == 4 && ArrayMask(xs, byte(7)) == 4, "array layout across bitwise paths");
+        Check(ArrayMask(xs, 7) == 4 && ArrayMask(xs, byte(7) as number) == 4, "array layout across bitwise paths");
     }
     Check((xs[i] += (i = 1)) == 5 && xs[0] == 5, "index snapshot");
     var nested: Box<Box<number>>=Box<Box<number>>();

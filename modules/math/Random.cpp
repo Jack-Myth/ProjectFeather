@@ -123,12 +123,12 @@ void ExportRandom(NativeRegistry& Module) {
         if (!(P >= 0 && P <= 1)) return Value::Error("expected probability in [0,1]");
         return Value::Bool(G.Float() < P);
     });
-    Bind("Choice", {T::Unspecified, {{"items", T::Dynamic}}}, [](Generator& G, NativeCallFrame& F) {
+    Bind("Choice", {T::Dynamic, {{"items", T::Array}}}, [](Generator& G, NativeCallFrame& F) {
         auto& Items = Array(F.Argument(0));
         if (!Items.GetArrayLength()) return Value::Error("Choice requires a non-empty Array");
         return Items.GetArrayElement(static_cast<std::size_t>(G.Index(Items.GetArrayLength())));
     });
-    Bind("Shuffle", {T::Unspecified, {{"items", T::Dynamic}}}, [](Generator& G, NativeCallFrame& F) {
+    Bind("Shuffle", {T::Array, {{"items", T::Array}}}, [](Generator& G, NativeCallFrame& F) {
         auto& Items = Array(F.Argument(0));
         for (auto N = Items.GetArrayLength(); N > 1; --N) {
             auto J = static_cast<std::size_t>(G.Index(N));

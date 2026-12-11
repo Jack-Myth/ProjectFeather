@@ -39,6 +39,7 @@ struct Frame;
 struct ExecutionState;
 namespace Foreign::Detail { class Callback; }
 struct ModuleInstance;
+struct TypeBindings;
 struct ObjectShape;
 struct TypeDescriptor;
 
@@ -154,6 +155,7 @@ public:
     NativeObjectType* GetNativeObjectType() const noexcept { return Type; }
     virtual NativeClassBase* GetRepresentedClass() const { return nullptr; }
     NativeClassBase* GetInstanceClass() const noexcept;
+    virtual const FastNativeTarget* GetFastNativeTarget() const noexcept { return nullptr; }
     virtual bool IsCallable() const { return false; }
     virtual Value Call(std::span<const Value> Arguments);
     virtual Value GetMember(const Value& Key);
@@ -294,10 +296,14 @@ private:
     bool AppendArrayValue(VmValue Input);
     bool InsertArrayValue(std::size_t Index, VmValue Input);
     bool AcceptsElement(VmValue Input) const;
+    void PrepareArrayWrite(VmValue Input);
     VmValue SetArrayValue(std::size_t Index, VmValue Input);
     std::optional<std::size_t> GetArrayIndex(double Key) const;
     std::optional<Value> GetArrayMethod(std::string_view Name) const;
     std::optional<VmValue> GetFieldValue(const LookupKey& Key) const;
+    VmValue ReadSlot(unsigned Slot) const;
+    void WriteSlot(unsigned Slot, VmValue Input);
+    template<class Visit> void VisitBoxedFields(Visit Visitor) const;
     VmValue StoreClassSlot(unsigned Slot, VmValue Input);
     VmValue SetFieldValue(const LookupKey& Key, VmValue Input);
     Vm* Owner;
@@ -311,7 +317,6 @@ private:
     bool Indexed = false;
     ScriptAge Age = ScriptAge::New;
     struct ArrayStorage {
-        enum class Kind : std::uint8_t { Boxed, Bool8 };
         explicit ArrayStorage(const TypeDescriptor& Element) noexcept;
         ~ArrayStorage();
         ArrayStorage(const ArrayStorage&) = delete;
@@ -320,20 +325,18 @@ private:
         void* Data = nullptr;
         std::size_t Size = 0, Capacity = 0;
         const TypeDescriptor* const ElementType;
-        const Kind StorageKind;
+        StorageKind Kind;
 
-        std::size_t Stride() const { return StorageKind == Kind::Bool8 ? 1 : sizeof(VmValue); }
+        std::size_t Stride() const { return StorageWidth(Kind); }
         std::span<const VmValue> BoxedValues() const {
-            if (StorageKind == Kind::Bool8) return {};
+            if (Kind != StorageKind::Boxed) return {};
             return {static_cast<const VmValue*>(Data), Size};
         }
         VmValue Get(std::size_t Index) const {
-            if (StorageKind == Kind::Bool8) return VmValue::FromBool(static_cast<const std::uint8_t*>(Data)[Index]);
-            return static_cast<const VmValue*>(Data)[Index];
+            return ReadStorage(static_cast<const std::byte*>(Data) + Index * Stride(), Kind);
         }
         void Set(std::size_t Index, VmValue Input) {
-            if (StorageKind == Kind::Bool8) static_cast<std::uint8_t*>(Data)[Index] = Input.AsBool();
-            else static_cast<VmValue*>(Data)[Index] = Input;
+            WriteStorage(static_cast<std::byte*>(Data) + Index * Stride(), Kind, Input);
         }
         void Append(VmValue Input) {
             if (Size == Capacity) Grow();
@@ -342,6 +345,7 @@ private:
         }
         void Insert(std::size_t Index, VmValue Input);
         void Erase(std::size_t Index);
+        void Widen();
     private:
         friend struct RuntimeBridge;
         void Grow();
@@ -362,7 +366,7 @@ private:
     struct MemberTable;
     std::unique_ptr<MemberTable> Members;
     ScriptObject* RememberedNext = nullptr;
-    std::uint8_t ElementMask = 0;
+    std::uint8_t ElementMask = 0, StoreMask = 0;
     const std::map<const TypeDescriptor*, std::vector<unsigned>>* InterfaceSlots = nullptr;
 };
 
@@ -502,7 +506,7 @@ enum class Op : std::uint8_t {
     Mod, BitAnd, BitOr, BitXor, ShiftLeft, ShiftRight, MakeClosure, PublishDef, NewTypedInstance, BindFactory, NewArray,
     NumBin, NumCmp, NumNeg, ByteToNum, CheckNonNull, LoadSlot, StoreSlot, CallDirect, CallVirtual, ArrayGet, ArraySet, ArrayLength, ArrayAppend, BindImport, ResolveImport,
     StringLength, ByteBufferLength, CheckStringReceiver, IsBuiltinBuffer, ByteBufferGet, ByteBufferSet,
-    CallStringMethod, CallBufferMethod, StringByteAt, ConcatStrings, Cast
+    CallStringMethod, CallBufferMethod, StringByteAt, ConcatStrings, Cast, ResolveNative, CallScalar
 };
 
 struct Instruction {
@@ -546,6 +550,7 @@ struct TypeDescriptor {
 
 struct FunctionPrototype {
     std::optional<TypeId> DeclaredType, DeclaredRest;
+    bool ProvenResult = false; // Every reachable return satisfies the closed declared result.
     FEATHER_API bool NeedsParameterCheck() const;
     std::vector<Instruction> Code;
     std::uint32_t MaxRegisters = 0;
@@ -580,7 +585,7 @@ struct ClassField {
     std::string Name;
     std::string Type;
     Value Default;
-    std::optional<TypeId> Contract;
+    TypeId Contract;
     bool ImplicitDefault = false;
 };
 struct EnumEntry {
@@ -647,7 +652,13 @@ struct ImportedFunctionRef {
     std::uint16_t Name, Target;
     std::uint64_t Fingerprint;
 };
-struct BoundClassLayout {
+struct FieldStorageLayout {
+    std::vector<FieldLocation> Locations;
+    std::vector<unsigned> TracedOffsets;
+    unsigned StorageBytes = 0;
+    bool DependsOnType = false;
+};
+struct BoundClassLayout : FieldStorageLayout {
     std::map<std::string, std::uint32_t, std::less<>> FieldSlots, MethodSlots;
     std::vector<std::uint32_t> Targets;
     std::map<unsigned, std::vector<unsigned>> Interfaces;
@@ -666,6 +677,7 @@ public:
     const Bytecode::VerifiedFunction& Verification(const FunctionPrototype& Body) const { return *Verified.at(&Body); }
     TypeId AddType(std::string_view Text, std::string_view Scope = {});
     std::string TypeName(TypeId Id) const;
+    bool IsClosedType(TypeId Id) const;
     std::optional<std::uint32_t> DeclarationInitializer;
     void DeclareBinding(std::string Name, BindingKind Kind, std::uint32_t Target = UINT32_MAX);
     void RequireWritable(std::string_view Name) const;
@@ -684,6 +696,7 @@ public:
     std::uint32_t AddFunction(std::shared_ptr<FunctionPrototype> Input);
     void Validate() const;
     std::shared_ptr<const Module> FreezeModule() const;
+    FieldLocation FieldStorage(unsigned Ref) const { return BoundClasses.at(FieldRefs.at(Ref).Owner).Locations.at(FieldSlot(Ref)); }
     unsigned FieldSlot(unsigned Ref) const { return FieldSlots.at(Ref); }
     static std::uint64_t Fingerprint(std::span<const std::uint8_t> Bytes);
     bool Accepts(std::string_view Type, const Value& Input) const;
@@ -898,6 +911,7 @@ private:
     std::vector<std::unique_ptr<ObjectShape>> Shapes;
     struct ClassLayout {
         std::unique_ptr<ObjectShape> Shape;
+        std::unique_ptr<FieldStorageLayout> ResolvedStorage;
         std::vector<VmValue> Defaults;
         std::vector<const TypeDescriptor*> Fields;
         std::map<const TypeDescriptor*, std::vector<unsigned>> Interfaces;
@@ -907,6 +921,13 @@ private:
     ScriptObject* AllocateArray(const TypeDescriptor& Application);
     ScriptObject* AllocateInstance(const InstanceBinding& Binding);
     std::map<LayoutKey, ClassLayout> ClassLayouts;
+    std::unordered_map<const TypeDescriptor*, const InstanceBinding*> TypedLayouts;
+    std::unordered_map<const TypeDescriptor*, const TypeDescriptor*> ArrayApplications;
+    ScriptObject* AllocateTyped(Op Opcode, const TypeDescriptor* Type, bool WarmOnly);
+    TypeBindings* BindingsFor(const Module& Owner);
+    void PrebindTypes(const Module& Owner);
+    void InvalidateTypeBindings();
+    const TypeDescriptor* ResolveType(const Module& Owner, TypeId Id, const TypeDescriptor* Environment);
     std::set<TypeDescriptor> Descriptors;
     std::unordered_map<const Module*, std::shared_ptr<const Module>> TypeOwners;
     using NativeTypeEntry = std::pair<std::weak_ptr<NativeObject>, const TypeDescriptor*>;
@@ -939,6 +960,7 @@ private:
     std::array<ConcatEntry, 512> ShortConcats{};
     std::unordered_map<const NativeObject*, VmNativeBox> NativeHeap;
     std::size_t NextWrapperSweep = 1024;
+    NativeObjectType* HostFunctionType;
     VmValue BuiltinImport;
     VmValue BuiltinTypeModule;
     const VmValue* FindScriptMethod(const ScriptObject& Object, const std::string& Name,

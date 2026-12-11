@@ -1,6 +1,8 @@
+#include <Feather/Import.h>
 #include "../src/Aot/FncLoader.h"
 #include "../src/Aot/Cpu.h"
 #include "NativeGuards.hpp"
+#include "NativeGuardFixture.hpp"
 #include <Feather/NativeClass.h>
 #include <bit>
 #include <cmath>
@@ -26,7 +28,7 @@ uint32_t Count(const FeatherRuntimeAbi* Abi, const Codegen::SiteView* Sites, voi
     ++Entries;
     return Original(Abi, Sites, R, Pending, Activation, Constants, Pc);
 }
-void Test(const std::filesystem::path& File) {
+void Test(const std::filesystem::path& File, const char* Symbols) {
     auto Loaded = Aot::NativeImage::Load(File);
     const auto& OriginalDescriptor = Aot::ImageLoader::Descriptor(*Loaded);
     auto Runtime = FeatherGetRuntimeAbi();
@@ -50,6 +52,10 @@ void Test(const std::filesystem::path& File) {
     }
     auto Loop = Loaded->Program.Functions.at("Loop");
     auto Descriptor = OriginalDescriptor;
+    std::ifstream Input(Symbols, std::ios::binary);
+    std::vector<uint8_t> DebugInfo(std::istreambuf_iterator<char>(Input), {});
+    Descriptor.Symbols = DebugInfo.data();
+    Descriptor.SymbolSize = static_cast<uint32_t>(DebugInfo.size());
     Descriptor.Reserved = ""; // A module may carry a non-null pointer in this unused slot.
     std::vector<FeatherAotFunction> Table(Descriptor.Functions, Descriptor.Functions + Descriptor.FunctionCount);
     for (auto& F : Table) if (F.Constant == Loop) { Original = F.Entry; F.Entry = Count; }
@@ -61,6 +67,8 @@ void Test(const std::filesystem::path& File) {
     Reference.SetJitMode(JitMode::Off);
     Machine.SetJitMode(JitMode::Off);
     Image->Bind(Machine);
+    RegisterGuardFixtureImports(Machine);
+    RegisterGuardFixtureImports(Reference);
     Check(!Program.Initialize(Reference).IsError() && !Program.Initialize(Machine).IsError(), "initializer");
     auto Compare = [&](const char* Name, std::vector<Value> Inputs = {}) {
         auto Index = Program.Functions.at(Name);
@@ -71,6 +79,12 @@ void Test(const std::filesystem::path& File) {
         else Check(A.Equals(B), Name);
     };
     Image->Bind(Machine);
+    TestFastNative(Reference);
+    TestFastNative(Machine, [](const FunctionRuntime& F, VmValue* Slots) {
+        bool Pending = false;
+        FeatherNativeActivation Activation{nullptr, 8};
+        return F.AotEntry(FeatherGetRuntimeAbi(), &F.Sites, Slots, &Pending, &Activation, F.Constants, 0);
+    });
     TestNumericAndBufferOperations(Machine, Reference);
     Compare("Recover", {Value::Number(2)});
     Compare("Recover", {Value::Number(NAN)});
@@ -86,13 +100,13 @@ void Test(const std::filesystem::path& File) {
     FeatherNativeActivation Activation{nullptr, 8};
     bool Pending = false;
     auto Exit = F.AotEntry(Runtime,&F.Sites,Slots.data(),&Pending,&Activation,F.Constants,0);
-    Check(F.Code[Exit].Code == Op::Div && Slots[F.Code[Exit].BC.B].AsNumber() == 8 &&
+    Check(IsNumericInstruction(F.Code[Exit], Op::Div) && Slots[F.Code[Exit].BC.B].AsNumber() == 8 &&
           Point.Get().AsScriptObject()->GetRaw(Value::String("x"))->AsNumber() == 4,
           "committed field or numerator lost on division exit");
     const auto& Wide = FunctionObject::FromObject(Machine.GetGlobal("WideExit").AsObject())->Runtime;
     std::vector<VmValue> WideSlots(Wide.RegisterCount,VmValue::FromNumber(0));
     auto WidePc = Wide.AotEntry(Runtime,&Wide.Sites,WideSlots.data(),&Pending,&Activation,Wide.Constants,0);
-    Check(Wide.Code[WidePc].Code == Op::Div,"wide deopt PC");
+    Check(IsNumericInstruction(Wide.Code[WidePc], Op::Div),"wide deopt PC");
     for (unsigned J=0; J<12; ++J) Check(WideSlots[J].AsNumber()==J+1,"wide deopt local");
     auto Observe = [](const FunctionRuntime& F, uint32_t Site, auto Test) {
         static FeatherAotEntry Saved;
@@ -111,6 +125,7 @@ void Test(const std::filesystem::path& File) {
         Vm Generational(Program.Program);
         Generational.SetJitMode(JitMode::Off);
         Image->Bind(Generational);
+        RegisterGuardFixtureImports(Generational);
         Check(!Program.Initialize(Generational).IsError(), "GC fixture initializer");
         TestGenerationalStores(Generational,nullptr);
     }
@@ -124,7 +139,9 @@ void Test(const std::filesystem::path& File) {
             }
             return M.Call(M.GetGlobal(Name), {Target, Value::String(Text)});
         };
-        Check(Parse(Machine, "17").AsNumber() == 17, "warm native parser");
+        auto Warm = Parse(Machine, "17");
+        if (Warm.IsError()) throw std::runtime_error(std::string(Name) + " " + static_cast<ErrorObject*>(Warm.AsObject())->GetMessage());
+        Check(Warm.AsNumber() == 17, "warm native parser");
         const bool Collect = std::string_view(Name) == "ParseWith";
         NativeFrameProbe::CollectAtEntry = Collect;
         Observe(Fn, 0, [&] {
@@ -179,6 +196,79 @@ void Test(const std::filesystem::path& File) {
         Check(Misses == 1 && !Result.IsError() && Array->GetArrayLength() == 1 &&
               Array->GetArrayElement(0).AsBool(), "failed native growth must replay the append once");
     }
+    TestCallableValues(Machine);
+    const auto& CallValue = FunctionObject::FromObject(Machine.GetGlobal("CallValue").AsObject())->Runtime;
+    auto WarmedWorker = [&](Value Fn, Value Argument) {
+        auto Invoke = [&] { return Machine.Call(Machine.GetGlobal("CallValue"), {Fn, Argument}); };
+        Check(!Invoke().IsError(), "worker warmup");
+        Value Result;
+        NativeFrameProbe::Exit = FEATHER_NATIVE_TRANSFER;
+        Observe(CallValue, 0, [&] { Result = Invoke(); });
+        Check(NativeFrameProbe::Exit < CallValue.Body->Code.size() && CallValue.Code[NativeFrameProbe::Exit].Code == Op::Return,
+              "warmed callable transferred out of the native caller");
+        return Result;
+    };
+    auto Sixth = Machine.AddToRoot(Machine.Call(Machine.GetGlobal("MakeSixth")));
+    Check(WarmedWorker(Machine.GetGlobal("ReadPick"), Sixth.Get()).AsNumber() == 16,
+          "runtime PIC target with six overrides");
+    auto Allocator = Machine.AddToRoot(Machine.Call(Machine.GetGlobal("NumberAllocator")));
+    Check(WarmedWorker(Allocator.Get(), Value::Number(5)).AsScriptObject()->GetArrayElement(0).AsNumber() == 5,
+          "allocation in a bound closure worker");
+    auto Offset = Machine.AddToRoot(Machine.Call(Machine.GetGlobal("MakeOffset"), {Value::Number(1)}));
+    for (auto Fn : {Machine.GetGlobal("PlusOne"), Offset.Get()}) {
+        Observe(CallValue, 0, [&] {
+            auto Result = Machine.Call(Machine.GetGlobal("CallValue"), {Fn, Value::Number(2)});
+            Check(Result.AsNumber() == 3, "leaf worker result");
+        });
+        Check(NativeFrameProbe::Exit < CallValue.Body->Code.size() && CallValue.Code[NativeFrameProbe::Exit].Code == Op::Return,
+              "leaf function value left native code at the call");
+    }
+    {
+        auto Slice = Machine.AddToRoot(Machine.Call(Machine.GetGlobal("MakeSlicingClosure"), {Value::Number(19)}));
+        static FeatherAotEntry Saved;
+        static bool RootedCollection;
+        Saved = CallValue.AotEntry;
+        CallValue.AotEntry = [](const FeatherRuntimeAbi* Abi, const Codegen::SiteView* Sites, void* Slots, const bool* Flag,
+                                FeatherNativeActivation* A, const void* Constants, uint32_t Pc) {
+            auto Probe = *Abi;
+            Probe.Substring = [](FeatherNativeActivation* A, uint64_t Self, uint64_t Start, uint64_t Length, uint32_t HasLength) {
+                auto& Vm = A->Context->Machine;
+                const auto Before = Vm.GetGcStatistics();
+                while (Vm.GetScriptObjectCount() < Before.NextCollectionObjectCount) Vm.CreateScriptObject();
+                auto Result = FeatherGetRuntimeAbi()->Substring(A, Self, Start, Length, HasLength);
+                RootedCollection = A->Roots && A->Roots->Parent && Before.CollectionCount < Vm.GetGcStatistics().CollectionCount;
+                return Result;
+            };
+            return Saved(&Probe, Sites, Slots, Flag, A, Constants, Pc);
+        };
+        auto Result = Machine.Call(Machine.GetGlobal("CallValue"), {Slice.Get(), Value::String("abcd")});
+        CallValue.AotEntry = Saved;
+        Check(RootedCollection && Result.AsNumber() == 22, "collection inside a capturing worker");
+    }
+    {
+        auto MakeThrower = [](Vm& Vm, const Value& State) {
+            return Vm.AddToRoot(Vm.Call(Vm.GetGlobal("MakeThrowingClosure"), {State}));
+        };
+        auto State = Machine.AddToRoot(Machine.Call(Machine.GetGlobal("NumberCell")));
+        auto RefState = Reference.AddToRoot(Reference.Call(Reference.GetGlobal("NumberCell")));
+        auto Fn = MakeThrower(Machine, State.Get()), RefFn = MakeThrower(Reference, RefState.Get());
+        auto Invoke = [](Vm& Vm, const char* Name, const Value& Fn) {
+            return Vm.Call(Vm.GetGlobal(Name), {Fn, Value::Number(2)});
+        };
+        auto Expected = Invoke(Reference, "CallValue", RefFn.Get());
+        Value Actual;
+        Observe(CallValue, 0, [&] { Actual = Invoke(Machine, "CallValue", Fn.Get()); });
+        auto* Body = &ClosureObject::FromObject(Fn.Get().AsObject())->Function->GetBody();
+        const auto ThrowPc = std::ranges::find(Body->Code, Op::Throw, &Instruction::Code) - Body->Code.begin();
+        Check(Actual.IsError() && Expected.IsError() && Machine.GetErrorLocation(Actual).value().ByteOffset ==
+              Reference.GetErrorLocation(Expected).value().ByteOffset, "closure throw origin");
+        const auto CallPc = std::ranges::find(CallValue.Body->Code, Op::Call, &Instruction::Code) - CallValue.Body->Code.begin();
+        Check(NativeFrameProbe::Fault == FrameTrace{{Body->DebugName, size_t(ThrowPc)}, {CallValue.Body->DebugName, size_t(CallPc)}},
+              "closure logical frames");
+        Check(Invoke(Machine, "CatchValue", Fn.Get()).AsString() == "closure failure" &&
+              State.Get().AsScriptObject()->GetArrayElement(0).AsNumber() == 4, "closure recovery or repeated store");
+    }
+    TestOpenObjectGuard(Machine, Observe);
     TestSiteOperations(Machine,Observe,false);
     TestNativeFrames(Machine,Reference,Observe);
     auto Open = Point.Get();
@@ -235,8 +325,19 @@ void Test(const std::filesystem::path& File) {
 }
 int RunAotTests(int Count, char** Args) {
     try {
-        if (Count != 2) return 2;
-        Test(Args[1]);
+        if (Count == 5 && std::string_view(Args[1]) == "prepare") {
+            auto Program = NativeGuardFixture(Args[2]);
+            auto Write = [](const char* Path, const std::vector<uint8_t>& Data) {
+                std::ofstream Out(Path, std::ios::binary);
+                Out.exceptions(std::ios::badbit | std::ios::failbit);
+                Out.write(reinterpret_cast<const char*>(Data.data()), Data.size());
+            };
+            Write(Args[3], SerializeProgram(Program));
+            Write(Args[4], SerializeSymbols(Program));
+            return 0;
+        }
+        if (Count != 3) return 2;
+        Test(Args[1], Args[2]);
         return 0;
     } catch (const std::exception& E) {
         std::cerr << E.what() << '\n';

@@ -36,7 +36,7 @@ Fact RegisterAt(const Module& Owner, const FunctionPrototype& Body, unsigned Pc,
 // Replay one converged block once, including the facts on its outgoing edge.
 std::vector<RegisterState> BlockStates(const Module&, const FunctionPrototype&, const VerifiedBlock&);
 void RemoveInstructions(FunctionPrototype& Body, const std::vector<bool>& Removed);
-void SpecializeNumeric(const Module& Owner, FunctionPrototype& Body);
+void Specialize(Module& Owner);
 
 struct BoundLayouts {
     std::vector<BoundClassLayout> Classes;

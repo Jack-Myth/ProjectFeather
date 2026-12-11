@@ -1,6 +1,7 @@
 #include <Feather/Compiler.h>
 #include <Feather/Import.h>
 #include <Feather/NativeClass.h>
+#include <Feather/NativeModule.h>
 #include "../modules/stdio/StdIo.h"
 
 #include <filesystem>
@@ -149,6 +150,9 @@ int RunStdIoTests(int, char**) {
         Check(Call(Member(InvalidConsole.GetModule(), "Console"), "InputLine").IsError(),
               "invalid UTF-8 console input should fail");
 
+        NativeRegistry Registry(StdIoModuleGuid, "stdio");
+        ExportStdIo(Registry);
+        auto Schema = CompileNativeDeclarations(Registry.Declaration().Describe());
         auto Program = Compile(
             "def main() { stdio.Console.PrintLine(\"script\"); "
             "var f = stdio.IO.FileHandle.Open(testPath, \"w+\"); "
@@ -158,7 +162,7 @@ int RunStdIoTests(int, char**) {
             "var position = f.Tell(); "
             "f.Close(); "
             "return data.Get(2) + position; } "
-            "import stdio;", {}, {{"testPath", "string"}});
+            "import stdio;", [&](std::string_view) { return Schema; }, {{"testPath", "string"}});
         Vm Machine(Program.Program);
         StdIoLibrary ScriptLibrary(Machine, Input, Output);
         RegisterModuleImport(Machine, [&ScriptLibrary](std::string_view, std::string_view Specifier) {

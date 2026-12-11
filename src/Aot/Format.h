@@ -11,6 +11,8 @@ struct FeatherAotFunction {
     uint32_t Instructions;
     FeatherAotEntry Entry;
     const void* CallbackEntry;
+    const void* CallableEntry;
+    uint32_t MayCollect;
 };
 struct FeatherAotModule {
     const char* Path;
@@ -27,7 +29,7 @@ struct FeatherAotHeader {
 };
 namespace Feather::Aot {
 inline constexpr uint32_t Magic = 0x31434e46;
-inline constexpr uint32_t FormatVersion = 16;
+inline constexpr uint32_t FormatVersion = 17;
 inline constexpr uint32_t WindowsX64 = 1;
 inline constexpr uint32_t LinuxX64 = 2;
 inline constexpr uint32_t CurrentTarget() {

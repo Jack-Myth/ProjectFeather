@@ -1,0 +1,199 @@
+import math;
+
+// The Computer Language Benchmarks Game
+// http://shootout.alioth.debian.org/
+//
+//     contributed by Mark C. Lewis
+// modified slightly by Chad Whipkey
+//
+// Based on nbody.java ported to SOM, and then JavaScript by Stefan Marr.
+
+var PI = 3.141592653589793;
+var SOLAR_MASS = 4 * PI * PI;
+var DAYS_PER_YEAR = 365.24;
+
+class Body {
+  var x: number;
+  var y: number;
+  var z: number;
+  var vx: number;
+  var vy: number;
+  var vz: number;
+  var mass: number;
+
+  def Body(x: number, y: number, z: number, vx: number, vy: number, vz: number, mass: number) {
+    this.x = x;
+    this.y = y;
+    this.z = z;
+    this.vx = vx * DAYS_PER_YEAR;
+    this.vy = vy * DAYS_PER_YEAR;
+    this.vz = vz * DAYS_PER_YEAR;
+    this.mass = mass * SOLAR_MASS;
+  }
+
+  def OffsetMomentum(px: number, py: number, pz: number): void {
+    this.vx = 0.0 - (px / SOLAR_MASS);
+    this.vy = 0.0 - (py / SOLAR_MASS);
+    this.vz = 0.0 - (pz / SOLAR_MASS);
+  }
+
+  static def Jupiter(): Body {
+    return Body(
+      4.841431442464721,
+      -1.1603200440274284,
+      -0.10362204447112311,
+      0.001660076642744037,
+      0.007699011184197404,
+      -0.0000690460016972063,
+      0.0009547919384243266
+    );
+  }
+
+  static def Saturn(): Body {
+    return Body(
+      8.34336671824458,
+      4.124798564124305,
+      -0.4035234171143214,
+      -0.002767425107268624,
+      0.004998528012349172,
+      0.000023041729757376393,
+      0.0002858859806661308
+    );
+  }
+
+  static def Uranus(): Body {
+    return Body(
+      12.894369562139131,
+      -15.111151401698631,
+      -0.22330757889265573,
+      0.002964601375647616,
+      0.0023784717395948095,
+      -0.000029658956854023756,
+      0.00004366244043351563
+    );
+  }
+
+  static def Neptune(): Body {
+    return Body(
+      15.379697114850917,
+      -25.919314609987964,
+      0.17925877295037118,
+      0.0026806777249038932,
+      0.001628241700382423,
+      -0.00009515922545197159,
+      0.000051513890204661145
+    );
+  }
+
+  static def Sun(): Body {
+    return Body(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0);
+  }
+}
+class NBodySystem extend LiteralField {
+  private def SetValue(value: Array<Body>): void { this.stored = value; }
+  private def Get(): Array<Body> { return this.stored as Array<Body>; }
+
+
+  def NBodySystem() {
+    this.SetValue(this.CreateBodies());
+  }
+
+  def CreateBodies(): Array<Body> {
+    var bodies: Array<Body> = [
+      Body.Sun(),
+      Body.Jupiter(),
+      Body.Saturn(),
+      Body.Uranus(),
+      Body.Neptune()
+    ];
+
+    var px = 0.0;
+    var py = 0.0;
+    var pz = 0.0;
+
+    for (var i = 0; i < bodies.Length; i += 1) {
+      var b = bodies[i];
+      px += b.vx * b.mass;
+      py += b.vy * b.mass;
+      pz += b.vz * b.mass;
+    }
+
+    bodies[0].OffsetMomentum(px, py, pz);
+
+    return bodies;
+  }
+
+  def Advance(dt: number): void {
+    var bodies = this.Get();
+    for (var i = 0; i < bodies.Length; i += 1) {
+      var iBody = bodies[i];
+
+      for (var j = i + 1; j < bodies.Length; j += 1) {
+        var jBody = bodies[j];
+        var dx = iBody.x - jBody.x;
+        var dy = iBody.y - jBody.y;
+        var dz = iBody.z - jBody.z;
+
+        var dSquared = dx * dx + dy * dy + dz * dz;
+        var distance = math.Sqrt(dSquared);
+        var mag = dt / (dSquared * distance);
+
+        iBody.vx -= dx * jBody.mass * mag;
+        iBody.vy -= dy * jBody.mass * mag;
+        iBody.vz -= dz * jBody.mass * mag;
+
+        jBody.vx += dx * iBody.mass * mag;
+        jBody.vy += dy * iBody.mass * mag;
+        jBody.vz += dz * iBody.mass * mag;
+      }
+    }
+
+    for (var i = 0; i < bodies.Length; i += 1) {
+      var body = bodies[i];
+      body.x += dt * body.vx;
+      body.y += dt * body.vy;
+      body.z += dt * body.vz;
+    }
+  }
+
+  def Energy(): number {
+    var bodies = this.Get();
+    var e = 0.0;
+
+    for (var i = 0; i < bodies.Length; i += 1) {
+      var iBody = bodies[i];
+      e += 0.5 * iBody.mass * (iBody.vx * iBody.vx
+        + iBody.vy * iBody.vy
+        + iBody.vz * iBody.vz);
+
+      for (var j = i + 1; j < bodies.Length; j += 1) {
+        var jBody = bodies[j];
+        var dx = iBody.x - jBody.x;
+        var dy = iBody.y - jBody.y;
+        var dz = iBody.z - jBody.z;
+
+        var distance = math.Sqrt(dx * dx + dy * dy + dz * dz);
+        e -= (iBody.mass * jBody.mass) / distance;
+      }
+    }
+    return e;
+  }
+}
+
+class NBody {
+  def VerifyResult(result: number, innerIterations: number): bool {
+    if (innerIterations == 250000) { return result == -0.1690859889909308; }
+    if (innerIterations == 1) { return result == -0.16907495402506745; }
+
+    return false;
+  }
+
+  def InnerBenchmarkLoop(innerIterations: number): bool {
+    var system = NBodySystem();
+    for (var i = 0; i < innerIterations; i += 1) {
+      system.Advance(0.01);
+    }
+
+    return this.VerifyResult(system.Energy(), innerIterations);
+  }
+}

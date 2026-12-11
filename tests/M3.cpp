@@ -20,6 +20,7 @@ template<class Action> void Reject(Action Run, const char* Message) {
 std::shared_ptr<Module> Program() {
     auto ModuleValue = std::make_shared<Module>();
     auto Body = std::make_shared<FunctionPrototype>();
+    Body->ReturnType = "dynamic";
     Builder Code; Code.ABC(Op::LoadNull, 0); Code.ABC(Op::Return, 0);
     Body->MaxRegisters = 2;
     Body->Code = std::move(Code).Finish();
@@ -126,9 +127,11 @@ void NativeVisibilityAndBoundaries() {
 
     auto CallbackProgram = std::make_shared<Module>();
     auto Body = std::make_shared<FunctionPrototype>();
+    Body->ReturnType = "dynamic";
     Builder Code; Code.ABC(Op::Move, 1, 0); Code.ABC(Op::Call, 1, 1, 0); Code.ABC(Op::Return, 1);
     Body->MaxRegisters = 2;
     Body->Code = std::move(Code).Finish(); Body->ParameterCount = 1; Body->LocalCount = 1;
+    Body->ParameterTypes.assign(1, "dynamic");
     Body->Defaults.resize(1);
     auto Id = CallbackProgram->AddFunction(Body);
     Vm CallbackVm(CallbackProgram);
@@ -138,9 +141,9 @@ void NativeVisibilityAndBoundaries() {
 }
 void NativeRegistryChurn() {
     auto Source = Compile(R"(
-        def read(buffer, count) {
+        def read(buffer: ByteBuffer, count: number) {
             var i = 0;
-            while (i < count) { buffer.Get(0); i = i + 1; }
+            while (i < count) { var get = buffer.Get; get(0); i = i + 1; }
             return buffer.Get(0);
         }
     )");
@@ -162,7 +165,7 @@ void NativeRegistryChurn() {
     Check(Machine.CollectGarbage() == 1, "expired native registration retained a script object");
 }
 void BoxedValues() {
-    auto Source = Compile("def negate(x) { return -x; } def multiply(x, y) { return x * y; }");
+    auto Source = Compile("def negate(x: number) { return -x; } def multiply(x: number, y: number) { return x * y; }");
     Vm Machine(Source.Program);
     constexpr std::uint64_t Canonical = 0x7ff8'0000'0000'0000ULL;
     for (auto Bits : {0x7ff0'0000'0000'0001ULL, 0xfff0'0000'0000'0001ULL,
@@ -196,7 +199,7 @@ void BoxedValues() {
 }
 
 void ShortStringReuse() {
-    auto Source = Compile("def join(a, b) { return a + b; }");
+    auto Source = Compile("def join(a: string, b: string) { return a + b; }");
     Vm Machine(Source.Program);
     const auto Join = Source.Functions.at("join");
     // Use all 32 bytes, including an embedded zero, and split at different positions.
@@ -254,9 +257,10 @@ void SubstringStorageAndWrapperPressure() {
 
 void GlobalRoots() {
     auto ModuleValue = std::make_shared<Module>();
-    ModuleValue->DeclareBinding("saved", BindingKind::Var);
+    ModuleValue->DeclareBinding("saved", BindingKind::Var, ModuleValue->AddType("dynamic"));
     auto Name = ModuleValue->AddString("saved");
     auto Store = std::make_shared<FunctionPrototype>();
+    Store->ReturnType = "void";
     Builder StoreCode;
 
     StoreCode.ABx(Op::SetGlobal, 0, Name);
@@ -264,8 +268,10 @@ void GlobalRoots() {
     Store->MaxRegisters = 1;
     Store->Code = std::move(StoreCode).Finish();
     Store->ParameterCount = 1; Store->LocalCount = 1; Store->Defaults.resize(1);
+    Store->ParameterTypes.assign(1, "dynamic");
     auto StoreId = ModuleValue->AddFunction(Store);
     auto Clear = std::make_shared<FunctionPrototype>();
+    Clear->ReturnType = "void";
     Builder ClearCode;
     ClearCode.ABC(Op::LoadNull, 0); ClearCode.ABx(Op::SetGlobal, 0, Name);
     ClearCode.ABC(Op::Return, 0);
@@ -281,18 +287,18 @@ void GlobalRoots() {
 }
 void AutomaticCollection() {
     auto Source = Compile(R"(
-        def churn(n) {
+        def churn(n: number) {
             var i = 0;
             while (i < n) { object(); i = i + 1; }
         }
-        def keepLocal(n) {
+        def keepLocal(n: number) {
             var kept = object();
             kept.answer = 42;
             churn(n);
-            return kept.answer;
+            return kept.answer as number;
         }
-        def first(a, b) { return a; }
-        def keepOnStack(n) { return first(object(), churn(n)); }
+        def first(a: object, b: dynamic) { return a; }
+        def keepOnStack(n: number) { return first(object(), churn(n)); }
     )");
     Vm Machine(Source.Program, 8);
     Source.Initialize(Machine);
@@ -473,7 +479,9 @@ void CollectionPendingAtThreshold() {
 void CollectionAfterWindowReuse(JitMode Mode) {
     auto Source = Compile("def fresh() { return object(); }");
     auto Ignore = std::make_shared<FunctionPrototype>();
+    Ignore->ReturnType = "void";
     Ignore->ParameterCount = Ignore->LocalCount = 1;
+    Ignore->ParameterTypes.assign(1, "dynamic");
     Ignore->Defaults.resize(1);
     Ignore->MaxRegisters = 5;
     Builder Copy;
@@ -482,6 +490,7 @@ void CollectionAfterWindowReuse(JitMode Mode) {
     Ignore->Code = std::move(Copy).Finish();
 
     auto Caller = std::make_shared<FunctionPrototype>();
+    Caller->ReturnType = "object";
     Caller->MaxRegisters = 3;
     Builder Calls;
     Calls.ABx(Op::LoadConst, 0, Source.Program->AddFunction(Ignore));
@@ -502,10 +511,12 @@ void CollectionAfterWindowReuse(JitMode Mode) {
 void NativeCollectionDeferral() {
     auto ModuleValue = std::make_shared<Module>();
     auto Body = std::make_shared<FunctionPrototype>();
+    Body->ReturnType = "dynamic";
     Builder Code;
     Code.ABC(Op::Move, 1, 0); Code.ABC(Op::Call, 1, 1, 0); Code.ABC(Op::Return, 1);
     Body->MaxRegisters = 2;
     Body->Code = std::move(Code).Finish(); Body->ParameterCount = 1; Body->LocalCount = 1;
+    Body->ParameterTypes.assign(1, "dynamic");
     Body->Defaults.resize(1);
     auto Id = ModuleValue->AddFunction(Body);
     Vm Machine(ModuleValue, 7);
@@ -519,6 +530,7 @@ void NativeCollectionDeferral() {
 void SparseRegisterRoots(JitMode Mode) {
     auto ModuleValue = std::make_shared<Module>();
     auto Body = std::make_shared<FunctionPrototype>();
+    Body->ReturnType = "dynamic";
     Builder Code;
     // Keep the only copy of the first allocation high in a sparse, proven
     // register window while the second native call fills the heap and forces collection.
@@ -557,6 +569,7 @@ void CompactArrayAccounting() {
 void FatalAllocationPath() {
     auto ModuleValue = std::make_shared<Module>();
     auto Body = std::make_shared<FunctionPrototype>();
+    Body->ReturnType = "object";
     Builder Code; Code.ABC(Op::NewObject, 0); Code.ABC(Op::Return, 0);
     Body->MaxRegisters = 2;
     Body->Code = std::move(Code).Finish();

@@ -2,19 +2,19 @@ import network;
 import time;
 var done = false;
 var failure: dynamic = null;
-def Echo(event) {
-    if (event.Kind == "data") {
+def Echo(event: object) {
+    if ((event.Kind as string) == "data") {
         network.SendTo(event.Socket as network.Socket, event.Data as ByteBuffer, event.Address as string, event.Port as number);
     } else { failure = event.Error; done = true; }
 }
-def Received(event) {
-    if (event.Kind == "data") {
-        if (event.Data.Get(0) != 0) { failure = byte(-1); }
-        if (event.Data.Get(1) != 255) { failure = byte(-1); }
+def Received(event: object) {
+    if ((event.Kind as string) == "data") {
+        if ((event.Data as ByteBuffer).Get(0) != 0) { failure = byte(-1); }
+        if ((event.Data as ByteBuffer).Get(1) != 255) { failure = byte(-1); }
     } else { failure = event.Error; }
     done = true;
 }
-def main() {
+def main(): dynamic {
     var server = network.CreateUdp();
     var client = network.CreateUdp();
     network.Bind(server, "127.0.0.1", 0);

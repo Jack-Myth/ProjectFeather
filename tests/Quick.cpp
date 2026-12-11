@@ -76,7 +76,7 @@ int RunQuickTests(int, char**) {
             def callHost() { return hostEcho("called"); }
             def readHost() { return hostObject.value; }
             import hostObject;
-        )", {}, {{"hostEcho", "(string)->string"}});
+        )", [](std::string_view) { return Compile("export var value: number;"); }, {{"hostEcho", "(string)->string"}});
         Vm Machine(Compiled.Program);
         std::vector<Event> Events;
         for (const auto* Name : {"__quick_operator_right_angle_bucket", "__quick_operator_hash",

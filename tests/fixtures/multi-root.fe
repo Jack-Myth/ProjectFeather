@@ -7,7 +7,7 @@ import stdio;
 import time;
 import text;
 
-def CheckFormatError(which) {
+def CheckFormatError(which: number) {
     try {
         if (which == 0) { text.Format("{0}"); }
         if (which == 1) { text.Format("}"); }
@@ -41,37 +41,32 @@ def main() {
         CheckFormatError(i);
         i = i + 1;
     }
-    if (text.Length("a雪") != 2) { return 1 + "native text length"; }
-    if (text.Slice("a雪", 1, 1) != "雪") { return 1 + "native text slice"; }
-    if (text.Before("a.b", ".") != "a") { return 1 + "native text before"; }
-    if (text.After("a.b", ".") != "b") { return 1 + "native text after"; }
-    {
-        var caught = false;
-        try { text.Missing; } catch (err) { caught = true; }
-        if (caught == false) { return 1 + "unknown native member"; }
-    }
-    if (math != mathAgain) { return 1 + "module cache"; }
-    if (math.Sum(7) != 13) { return 1 + "relative module"; }
-    if (util.answer != 6) { return 1 + "module export"; }
-    if (helper.Value() != 42) { return 1 + "bare module search"; }
+    if (text.Length("a雪") != 2) { throw Error("native text length"); }
+    if (text.Slice("a雪", 1, 1) != "雪") { throw Error("native text slice"); }
+    if (text.Before("a.b", ".") != "a") { throw Error("native text before"); }
+    if (text.After("a.b", ".") != "b") { throw Error("native text after"); }
+    if (math != mathAgain) { throw Error("module cache"); }
+    if (math.Sum(7) != 13) { throw Error("relative module"); }
+    if (util.answer != 6) { throw Error("module export"); }
+    if (helper.Value() != 42) { throw Error("bare module search"); }
 
 
-    if (stdio.Console.PrintLine("stdio ready") != null) { return 1 + "native stdio"; }
+    if (stdio.Console.PrintLine("stdio ready") != null) { throw Error("native stdio"); }
     var clock: time.Clock = time.CreateClock();
     var opaque: dynamic = clock;
     var checked = opaque as time.Clock;
     var reset = time.Clock.Reset;
     reset.Invoke(checked);
-    if (type.Of(clock).Name != "Clock") { return 1 + "native class identity"; }
+    if (type.Of(clock).Name != "Clock") { throw Error("native class identity"); }
     if (clock is time.Clock == false) { throw Error("native is"); }
     if (null is time.Clock) { throw Error("null native is"); }
     var clockType = type.From(time.Clock);
-    if (clockType != type.Of(clock)) { return 1 + "native descriptor identity"; }
-    if (clockType.IsNative != true) { return 1 + "native kind"; }
-    if (type.Is(clock, clockType) == false) { return 1 + "native type predicate"; }
+    if (clockType != type.Of(clock)) { throw Error("native descriptor identity"); }
+    if (clockType.IsNative != true) { throw Error("native kind"); }
+    if (type.Is(clock, clockType) == false) { throw Error("native type predicate"); }
     clockType.GetMethod("Reset").Invoke(clock, array());
-    if (time.Sleep(0) != null) { return 1 + "native sleep"; }
+    if (time.Sleep(0) != null) { throw Error("native sleep"); }
     var delta = clock.Tick();
-    if (type.Of(delta).Name != "number") { return 1 + "native clock"; }
-    if (delta < 0) { return 1 + "negative clock delta"; }
+    if (type.Of(delta).Name != "number") { throw Error("native clock"); }
+    if (delta < 0) { throw Error("negative clock delta"); }
 }

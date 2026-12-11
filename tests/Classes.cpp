@@ -21,11 +21,11 @@ void CheckClassStores() {
         class Empty {}
         var num = Numeric(); var flag = Flag(); var text = Text(); var octet = Octet();
         var box = Box(); var link = Link(); var empty = Empty();
-        def Store(obj, value) { obj.x = value; return obj.x; }
-        def Chain(obj, value) { var a: dynamic = null; a = obj.x = value; return a; }
-        def Indexed(obj, key, value) { obj[key] = value; }
-        def Raw(obj, key, value) { return vm.RawSet(obj, key, value); }
-        def Reflected(obj, key: string, value) { return type.From(Numeric).GetField(key).Set(obj, value); }
+        def Store(obj: dynamic, value: dynamic): dynamic { return vm.RawSet(obj, "x", value); }
+        def Chain(obj: dynamic, value: dynamic): dynamic { var a: dynamic = null; a = vm.RawSet(obj, "x", value); return a; }
+        def Indexed(obj: dynamic, key: string, value: dynamic) { vm.RawSet(obj, key, value); }
+        def Raw(obj: dynamic, key: string, value: dynamic): dynamic { return vm.RawSet(obj, key, value); }
+        def Reflected(obj: dynamic, key: string, value: dynamic): dynamic { return type.From(Numeric).GetField(key).Set(obj, value); }
     )");
     Vm Machine(Program.Program);
     RegisterModuleImport(Machine, [&](auto, auto Name) {
@@ -188,19 +188,26 @@ void CheckRestArguments() {
 
 void CheckMethodCache() {
     auto Program = Compile(R"(
+        import type;
         interface Reader { def Read(): number; }
         class Base implement Reader { def Read(): number { return 11; } }
         class Child extend Base { override def Read(): number { return 22; } }
         var baseItem = Base(); var childItem = Child();
         def throughInterface(p: Reader) { return p.Read(); }
-        def asReader(p) { return p as Reader; }
-        def asBase(p) { return p as Base; }
+        def asReader(p: dynamic) { return p as Reader; }
+        def asBase(p: dynamic) { return p as Base; }
         def typed(p: Base) { return p.Read(); }
-        def indexed(a: Array) { return a[0].Read(); }
+        def indexed(a: Array): number {
+            var target: dynamic = a[0];
+            if (target is Reader) { return (target as Reader).Read(); }
+            if (target is object) { return ((target as object).Read as ()->number)(); }
+            return type.Of(target).GetMethod("Read").Invoke(target, []) as number;
+        }
         def plain() { return 33; }
         def makePlain() { var p = object(); p.Read = plain; return p; }
     )");
     Vm Machine(Program.Program);
+    RegisterModuleImport(Machine, [&](auto, auto) { return Machine.GetTypeModule(); });
     if (Program.Initialize(Machine).IsError()) throw std::runtime_error("method cache initializer");
     auto* Array = Machine.CreateArray();
     auto Root = Machine.AddToRoot(Value::FromScript(Array));
@@ -284,8 +291,8 @@ int RunClassesTests(int, char**) {
         CheckMethodCache();
         auto Source = Compile(R"(
             import vm;
-            def Indirect(f, v) { return f(v); }
-            def Invoke(f, v) { return vm.Invoke(f, [v]); }
+            def Indirect(f:(number)->number, v:number): number { return f(v); }
+            def Invoke(f:dynamic, v:dynamic):dynamic { return vm.Invoke(f, [v]); }
             class Map { var next: Map; def Size(): number { return 7; } }
             interface Damageable { def Hit(n: number): number; }
             class Enemy implement Damageable {
@@ -295,7 +302,7 @@ int RunClassesTests(int, char**) {
                 static def Start(): number { return 42; }
             }
             class Boss extend Enemy {
-                override def Hit(n) { this.health = this.health - n - n; return this.health; }
+                override def Hit(n:number) { this.health = this.health - n - n; return this.health; }
             }
             def Apply(target: Damageable): number { return target.Hit(3); }
             def Make() { return Boss(); }

@@ -1,4 +1,5 @@
 #include "Internal.h"
+#include "../TypeParameters.hpp"
 #include <Feather/NativeClass.h>
 #include <algorithm>
 
@@ -51,7 +52,69 @@ const TypeDescriptor* Vm::DeclarationType(const Module& Module, std::string_view
     throw std::invalid_argument("recursive declaration link");
 }
 
+void TypeBindings::Reset() {
+    Substitutions.clear();
+    InstanceProofs.clear();
+    for (auto& G : Guards) {
+        G.AcceptedInstance = nullptr;
+        if (!IsLocalContract(*G.Owner, G.Id)) {
+            G.Environment = G.Expected = nullptr;
+            G.AcceptedTypes = 0;
+        }
+    }
+}
+
+void Vm::PrebindTypes(const Module& Owner) {
+    // Native declarations may be registered after VM creation. Imported
+    // declarations acquire their identity when BindImport installs the link.
+    const auto& Guards = BindingsFor(Owner)->Guards;
+    for (const auto& G : Guards) {
+        if (G.Open || G.Expected) continue;
+        const auto& E = Owner.Types[G.Id];
+        if (std::ranges::any_of(E.Children, [&](TypeId Child) { return !Guards[Child].Expected; })) continue;
+        if (E.Kind == TypeKind::DeclRef) {
+            auto C = std::ranges::find(Owner.Classes, E.Name, &Feather::ClassLayout::Name);
+            if (C != Owner.Classes.end()) {
+                if (C->NativeModule && !FindNativeObjectType({*C->NativeModule, C->DefinitionName})) continue;
+                if (!C->NativeModule && !C->ImportAlias.empty() && !Owner.GetTypeLinks(false).contains(E.Name)) continue;
+            }
+            auto Enum = std::ranges::find(Owner.Enums, E.Name, &EnumLayout::Name);
+            if (Enum != Owner.Enums.end() && !Enum->ImportAlias.empty() && !Owner.GetTypeLinks(true).contains(E.Name)) continue;
+        }
+        BindType(Owner, G.Id);
+    }
+}
+
 const TypeDescriptor* Vm::BindType(const Module& Owner, TypeId Id, const TypeDescriptor* Environment) {
+    auto* Table = BindingsFor(Owner);
+    if (!Table) return ResolveType(Owner, Id, Environment); // Temporary host/reflection expression.
+    auto& G = Table->Guards.at(Id);
+    if (!G.Open) Environment = nullptr;
+    if (G.Expected && G.Environment == Environment) return G.Expected;
+    const TypeDescriptor* Bound;
+    if (G.Open) {
+        auto Key = std::pair{Id, Environment};
+        auto Found = Table->Substitutions.find(Key);
+        if (Found != Table->Substitutions.end()) Bound = Found->second;
+        else {
+            if (Environment) {
+                auto E = Descriptors.find(*Environment);
+                if (E == Descriptors.end() || &*E != Environment)
+                    throw std::invalid_argument("type environment belongs to another VM");
+            }
+            Bound = ResolveType(Owner, Id, Environment);
+            Table->Substitutions.emplace(Key, Bound);
+        }
+    } else Bound = ResolveType(Owner, Id, nullptr);
+    G.Environment = Environment;
+    G.Expected = Bound;
+    G.AcceptedInstance = nullptr;
+    G.AcceptedTypes = Bound->Kind == TypeKind::Primitive || Bound->Kind == TypeKind::Dynamic
+        ? PrimitiveTypeMask(Bound->Name) : 0;
+    return Bound;
+}
+
+const TypeDescriptor* Vm::ResolveType(const Module& Owner, TypeId Id, const TypeDescriptor* Environment) {
     const auto& E = Owner.Types.at(Id);
     if (E.Kind == TypeKind::DeclRef) return DeclarationType(Owner, E.Name);
     if (E.Kind == TypeKind::TypeParam) {
@@ -110,18 +173,65 @@ const TypeDescriptor* Vm::NativeMemberType(const TypeDescriptor& Environment, st
     return Found == Contracts.end() ? nullptr : BindType(*Owner, Found->second, &Environment);
 }
 
+bool MatchesGuard(Codegen::TypeGuard& G, VmValue Value, const TypeDescriptor* Environment) {
+    if (Value.IsRaised()) return false;
+    auto* Expected = G.Expected;
+    if (!Expected || (G.Open && Environment != G.Environment))
+        Expected = G.Machine->BindType(*G.Owner, G.Id, Environment);
+    if (G.AcceptedTypes & TypeBit(Value.ValueTypeTag())) return true;
+    auto* Instance = Value.IsScriptObject() ? Value.AsScriptObject()->GetTypeDescriptor() : nullptr;
+    if (Instance) {
+        if (Instance == Expected || Instance == G.AcceptedInstance) return true;
+        if (G.Bindings->InstanceProofs.contains({Expected, Instance})) {
+            G.AcceptedInstance = Instance;
+            return true;
+        }
+    }
+    if (Value.IsNativeObject()) {
+        auto* Box = Value.NativeBox();
+        if (Box->VerifiedSignature == Expected) return true;
+        // Other host queries can invoke user code. Leave them to the physical VM frame.
+        if (Expected->Kind != TypeKind::FunctionSignature ||
+            !(CallablePrototype(Box->Object.get()) || dynamic_cast<DeclaredHostFunction*>(Box->Object.get()) ||
+              dynamic_cast<ScriptMemberInvoker*>(Box->Object.get()))) return false;
+        if (!G.Machine->Accepts(*Expected, Vm::ExportValue(Value))) return false;
+        Box->VerifiedSignature = Expected;
+        return true;
+    }
+    if (!G.Machine->Accepts(*Expected, Vm::ExportValue(Value))) return false;
+    if (G.Expected == Expected) {
+        if (Value.IsNull()) G.AcceptedTypes |= TypeBit(ValueType::Null);
+        else if (Instance) {
+            G.Bindings->InstanceProofs.emplace(Expected, Instance);
+            G.AcceptedInstance = Instance;
+        }
+    }
+    return true;
+}
+
 bool Vm::Accepts(const TypeDescriptor& Type, const Value& Input) {
     if (Type.Kind == TypeKind::Apply) {
         if (Input.GetType() == ValueType::Null) return Accepts(Type.Base(), Input);
         const auto* Actual = TypeOfInstance(Input);
-        return Actual && ProjectType(*Actual, Type.Base()) == &Type;
+        return Actual == &Type || (Actual && ProjectType(*Actual, Type.Base()) == &Type);
     }
     if (Type.Kind == TypeKind::FunctionSignature && Input.GetType() == ValueType::Object) {
+        if (auto* Host = dynamic_cast<const DeclaredHostFunction*>(Input.AsObject())) return Host->Signature() == &Type;
         auto* Fn = CallablePrototype(Input.AsObject());
-        if (Fn && Fn->GetBody().DeclaredType && Fn->GetBody().RestType.empty()) {
+        auto* Member = Fn ? nullptr : dynamic_cast<const ScriptMemberInvoker*>(Input.AsObject());
+        const auto* Prototype = Fn ? &Fn->GetBody() : Member ? &Member->Signature() : nullptr;
+        if (Member && Member->Owner->Classes[Member->Index].Interface) {
+            const auto& Class = Member->Owner->Classes[Member->Index];
+            auto* Signature = BindType(*Member->Owner, Class.MemberContracts.at(Member->Name));
+            return Prototype->RestType.empty() && Type.Children.size() == Signature->Children.size() + 1 &&
+                Type.Children.front() == DeclarationType(*Member->Owner, Class.Name) &&
+                std::equal(Signature->Children.begin(), Signature->Children.end(), Type.Children.begin() + 1);
+        }
+        if (Prototype && Prototype->DeclaredType && Prototype->RestType.empty()) {
             const auto* Closure = ClosureObject::FromObject(Input.AsObject());
-            const auto& Body = Fn->GetBody();
-            const auto* Actual = BindType(*Fn->GetOwner(), *Body.DeclaredType, Closure ? Closure->Environment : nullptr);
+            const auto& Body = *Prototype;
+            const auto& Owner = Fn ? *Fn->GetOwner() : *Member->Owner;
+            const auto* Actual = BindType(Owner, *Body.DeclaredType, Closure ? Closure->Environment : nullptr);
             if (Actual == &Type) return true;
             if (!Body.CaptureCount || Body.Defaults.empty() || !Body.Defaults.back() ||
                 Type.Children.size() > Actual->Children.size() || Type.Children.back() != Actual->Children.back())

@@ -53,27 +53,31 @@ ScriptObject::~ScriptObject() {
 }
 
 ScriptObject::ArrayStorage::ArrayStorage(const TypeDescriptor& Element) noexcept
-    : ElementType(&Element), StorageKind(Element.Kind == TypeKind::Primitive && Element.Name == "bool"
-                                          ? Kind::Bool8 : Kind::Boxed) {}
+    : ElementType(&Element), Kind(Element.Kind == TypeKind::Primitive ? PrimitiveStorage(Element.Name) : StorageKind::Boxed) {}
 
 ScriptObject::ArrayStorage::~ArrayStorage() { Release(); }
 
 void ScriptObject::ArrayStorage::Release() noexcept {
-    if (StorageKind == Kind::Bool8) delete[] static_cast<std::uint8_t*>(Data);
-    else delete[] static_cast<VmValue*>(Data);
+    ::operator delete(Data);
 }
 
 void ScriptObject::ArrayStorage::Grow() {
     if (Capacity > SIZE_MAX / Stride() / 2) throw std::length_error("array capacity overflow");
     const auto Next = Capacity ? Capacity * 2 : 4;
-    void* Buffer;
-    if (StorageKind == Kind::Bool8) Buffer = new std::uint8_t[Next];
-    else Buffer = new VmValue[Next];
-    static_assert(std::is_trivially_copyable_v<VmValue>);
+    auto* Buffer = ::operator new(Next * Stride());
     if (Size) std::memcpy(Buffer, Data, Size * Stride());
     Release();
     Data = Buffer;
     Capacity = Next;
+}
+
+void ScriptObject::ArrayStorage::Widen() {
+    if (Capacity > SIZE_MAX / sizeof(VmValue)) throw std::length_error("array capacity overflow");
+    auto* Buffer = static_cast<VmValue*>(::operator new(Capacity * sizeof(VmValue)));
+    for (size_t I = 0; I < Size; ++I) std::construct_at(Buffer + I, Get(I));
+    Release();
+    Data = Buffer;
+    Kind = StorageKind::Boxed;
 }
 
 void ScriptObject::ArrayStorage::Insert(std::size_t Index, VmValue Input) {
@@ -166,13 +170,13 @@ std::optional<VmValue> ScriptObject::GetFieldValue(const LookupKey& Input) const
         if (Input.Type == ValueType::String) {
             auto Found = Shape->FieldSlots.find(Input.Text);
             if (Found == Shape->FieldSlots.end()) return std::nullopt;
-            return Slots.Data[Found->second];
+            return ReadSlot(Found->second);
         }
         auto Key = Input.ToKey();
         if (!Key) return std::nullopt;
         auto Found = Shape->FieldSlots.find(*Key);
         if (Found == Shape->FieldSlots.end()) return std::nullopt;
-        return Slots.Data[Found->second];
+        return ReadSlot(Found->second);
     }
     const auto& Bucket = Members->Buckets[Members->Locate(Input, MemberTable::HashOf(Input))];
     if (Bucket.Key.IsNull()) return std::nullopt;
@@ -186,13 +190,10 @@ Value ScriptObject::SetRawString(std::string_view Key, const Value& Input) {
     return Vm::ExportValue(SetFieldValue(LookupKey(Key), Owner->ImportValue(Input)));
 }
 VmValue ScriptObject::StoreClassSlot(unsigned Slot, VmValue Input) {
-    const auto& Field = ClassModule->Classes[ClassIndex].Fields[Slot];
-    auto* Contract = (*FieldContracts)[Slot];
-    auto V = Vm::ExportValue(Input);
-    if (!(Contract ? Owner->Accepts(*Contract, V) : ClassModule->Accepts(Field.Type, V)))
-        return Owner->ImportValue(Value::Error("expected " + (Contract ? Contract->Text() : Field.Type)));
-    WriteBarrier(Input);
-    Slots.Data[Slot] = Input;
+    const auto& Contract = *FieldContracts->at(Slot);
+    if (!Owner->Accepts(Contract, Vm::ExportValue(Input)))
+        return Owner->ImportValue(Value::Error("expected " + Contract.Text()));
+    WriteSlot(Slot, Input);
     return Input;
 }
 VmValue ScriptObject::SetFieldValue(const LookupKey& InputKey, VmValue Input) {
@@ -273,8 +274,9 @@ void ScriptObject::AppendArray(const Value& Input) {
 
 bool ScriptObject::InsertArrayValue(std::size_t Index, VmValue Input) {
     if (Index > Elements.Size || !AcceptsElement(Input)) return false;
+    PrepareArrayWrite(Input);
     Elements.Insert(Index, Input);
-    if (Elements.StorageKind == ArrayStorage::Kind::Boxed) WriteBarrier(Input);
+    if (Elements.Kind == StorageKind::Boxed) WriteBarrier(Input);
     return true;
 }
 
@@ -346,7 +348,7 @@ std::vector<std::pair<Value, Value>> ScriptObject::GetOwnEntries() const {
                              Vm::ExportValue(Field));
     };
     if (Shape) {
-        for (const auto& [Name, Slot] : Shape->FieldSlots) Append(Name, Slots.Data[Slot]);
+        for (const auto& [Name, Slot] : Shape->FieldSlots) Append(Name, ReadSlot(Slot));
     } else {
         Members->ForEach([&](VmValue Key, VmValue Field) { Entries.emplace_back(Vm::ExportValue(Key), Vm::ExportValue(Field)); });
     }

@@ -2,6 +2,7 @@
 #include "../src/Jit/X64/LinearScan.h"
 #include "../src/Jit/Backend.h"
 #include "NativeGuards.hpp"
+#include "NativeGuardFixture.hpp"
 #include <fstream>
 #include "../src/Codegen/RuntimeAbi.h"
 #include <algorithm>
@@ -33,6 +34,7 @@ void CheckObjectPool(const CompiledProgram& Program) {
     std::weak_ptr<const Module> Owner;
     {
         Vm Machine(Program.Program);
+        RegisterGuardFixtureImports(Machine);
         Machine.SetJitMode(JitMode::Off);
         Require(!Program.Initialize(Machine).IsError(), "pool fixture initializer");
         Owner = FunctionObject::FromObject(Machine.GetGlobal("NewDefault").AsObject())->GetOwner();
@@ -171,7 +173,9 @@ void CheckNativeExit() {
     // would also pass if every instruction simply took its cold exit.
     auto Owner = std::make_shared<Module>();
     auto Body = std::make_shared<FunctionPrototype>();
+    Body->ReturnType = "dynamic";
     Body->MaxRegisters = Body->LocalCount = Body->ParameterCount = 3;
+    Body->ParameterTypes.assign(3, "dynamic");
     Body->Defaults.resize(3);
     Builder Code;
     Code.ABC(Op::Mul, 0, 0, 1);
@@ -200,6 +204,7 @@ void CheckHelperLiveness() {
     // Every partial sum is live across a native NumericBinary helper call.
     auto Owner = std::make_shared<Module>();
     auto Body = std::make_shared<FunctionPrototype>();
+    Body->ReturnType = "number";
     Body->LocalCount = Body->ParameterCount = 2;
     Body->MaxRegisters = 27;
     Body->ParameterTypes = {"number", "number"};
@@ -233,7 +238,9 @@ void CheckHelperLiveness() {
 void CheckNativeOsr() {
     auto Owner = std::make_shared<Module>();
     auto Body = std::make_shared<FunctionPrototype>();
+    Body->ReturnType = "dynamic";
     Body->MaxRegisters = Body->LocalCount = Body->ParameterCount = 3;
+    Body->ParameterTypes.assign(3, "dynamic");
     Body->Defaults.resize(3);
     Builder Code;
     Code.ABC(Op::Move, 0, 1);
@@ -259,7 +266,9 @@ void CheckFusedInstructions() {
     auto Module = std::make_shared<Feather::Module>();
     auto AddFunction = [&](Builder Code) {
         auto Body = std::make_shared<FunctionPrototype>();
+        Body->ReturnType = "dynamic";
         Body->LocalCount = Body->ParameterCount = 2;
+        Body->ParameterTypes.assign(2, "dynamic");
         Body->Defaults.resize(2);
         Body->MaxRegisters = 3;
         Body->Code = std::move(Code).Finish();
@@ -365,16 +374,19 @@ int RunJitTests(int Count, char** Args) {
         Require(Abi->Version == FeatherRuntimeAbiVersion && Abi->StructSize == sizeof(*Abi) && Abi->StepState && Abi->ResumeDirect, "runtime ABI");
         auto Program = Compile(R"(
             def Loop() { var n = 0; var sum = 0; while (n < 1000) { sum = sum + n; n = n + 1; } return sum; }
-            def Fib(n) { if (n < 2) { return n; } return Fib(n - 1) + Fib(n - 2); }
-            def Join(a,b) { return a + b; }
-            def Pair(a,b) { return a * 10 + b; }
-            def WithDefault(a,b,c = 7) { return a * 10 + b + c; }
+            def Fib(n:number):number { if (n < 2) { return n; } return Fib(n - 1) + Fib(n - 2); }
+            def Join(a:dynamic,b:dynamic):dynamic {
+                if (a is string) { return (a as string) + (b as string); }
+                return (a as number) + (b as number);
+            }
+            def Pair(a:number,b:number) { return a * 10 + b; }
+            def WithDefault(a:number,b:number,c = 7) { return a * 10 + b + c; }
             var pairTarget = Pair;
             def ApplyMutable() { return pairTarget(2,7); }
             def ApplyGlobal() { return Pair(2,7); }
-            def ApplyValue(f) { return f(2,7); }
-            def ApplyField(f) { var holder = object(); holder.fn = f; return holder.fn(2,7); }
-            class Offset { var n = 5; def Pair(a,b) { return this.n + a * 10 + b; } }
+            def ApplyValue(f:(number,number)->number) { return f(2,7); }
+            def ApplyField(f:(number,number)->number) { var holder = object(); holder.fn = f; return (holder.fn as (number,number)->number)(2,7); }
+            class Offset { var n = 5; def Pair(a:number,b:number) { return this.n + a * 10 + b; } }
             def ApplyMethod() { var target = Offset(); return target.Pair(2,7); }
             def Recover(divisor: number) {
                 var n = 0;
@@ -388,7 +400,7 @@ int RunJitTests(int Count, char** Args) {
                 } catch (err) { return sum * 10 + n; }
                 return sum;
             }
-            def Divide(a,b) { return a / b; }
+            def Divide(a:number,b:number) { return a / b; }
             def PhiExit(a:number,b:number):number {
                 var x=a*b;
                 if (a<=b) { x=a-b; }
@@ -398,14 +410,14 @@ int RunJitTests(int Count, char** Args) {
                 while(j<=limit) { j=j+s; }
                 return j;
             }
-            def Math(a,b) { return -(a * b - a) + b; }
-            def Less(a,b) { if (a < b) { return true; } return false; }
-            def Same(a,b) { return a == b; }
-            def Different(a,b) { if (a != b) { return true; } return false; }
-            def Inclusive(a,b) { return a <= b; }
-            def Read(a,k) { return a[k]; }
-            def Write(a,k,v) { a[k] = v; return a[k]; }
-            def Field(a) { return a.n; }
+            def Math(a:number,b:number) { return -(a * b - a) + b; }
+            def Less(a:number,b:number) { if (a < b) { return true; } return false; }
+            def Same(a:number,b:number) { return a == b; }
+            def Different(a:number,b:number) { if (a != b) { return true; } return false; }
+            def Inclusive(a:number,b:number) { return a <= b; }
+            def Read(a:Array,k:number):dynamic { return a[k]; }
+            def Write(a:Array,k:number,v:dynamic):dynamic { a[k] = v; return a[k]; }
+            def Field(a:object):dynamic { return a.n; }
             def Fail() { throw Error("boom"); }
             def Caught() { try { Fail(); } catch (e) { return e.message; } return ""; }
             class Box { var count: number = 0; }
@@ -421,7 +433,7 @@ int RunJitTests(int Count, char** Args) {
                     a[0] = box;
                     i = i + 1;
                 }
-                return a[0].count;
+                return (a[0] as Box).count;
             }
         )");
         CheckLeafCalls(Program);
@@ -429,8 +441,7 @@ int RunJitTests(int Count, char** Args) {
         CheckNumbers(Program);
         CheckStorage(Program);
         if (Count != 2) throw std::runtime_error("missing native guard fixture");
-        std::ifstream Input(Args[1]);
-        auto Guards = Compile(std::string(std::istreambuf_iterator<char>(Input), {}));
+        auto Guards = NativeGuardFixture(Args[1]);
         CheckObjectPool(Guards);
 #if defined(_MSC_VER) && defined(_DEBUG)
         _CrtMemState Before{}, After{}, Difference{};
@@ -440,6 +451,7 @@ int RunJitTests(int Count, char** Args) {
         Require(!_CrtMemDifference(&Difference, &Before, &After), "VM teardown leaked debug heap allocations");
 #endif
         Vm GuardVm(Guards.Program, 48);
+        RegisterGuardFixtureImports(GuardVm);
         GuardVm.SetJitMode(JitMode::Eager);
         Require(!Guards.Initialize(GuardVm).IsError(), "guard fixture initializer");
         auto RunNative = [](const FunctionRuntime& F, uint32_t Pc, VmValue* Slots, VmValue& Result, bool Pending = false) {
@@ -452,12 +464,19 @@ int RunJitTests(int Count, char** Args) {
             if (F.Code[Exit].Code == Op::Return) Result = Slots[F.Code[Exit].A];
             return Exit;
         };
+        TestFastNative(GuardVm, [](const FunctionRuntime& F, VmValue* Slots) {
+            FeatherNativeActivation Activation{nullptr, 8};
+            return F.Native->Entry(Slots, &Activation, 0);
+        });
         TestLayoutGuards(GuardVm, RunNative);
         CheckRegisterAllocation(FunctionObject::FromObject(GuardVm.GetGlobal("WideExit").AsObject())->Runtime);
         Vm Interpreter(Guards.Program);
+        RegisterGuardFixtureImports(Interpreter);
         Interpreter.SetJitMode(JitMode::Off);
         Require(!Guards.Initialize(Interpreter).IsError(), "interpreter initializer");
         TestNumericAndBufferOperations(GuardVm, Interpreter);
+        TestCallableValues(GuardVm);
+        TestCallableValues(Interpreter);
         TestScalarCalls(GuardVm, Interpreter);
         auto Observe = [](const FunctionRuntime& F, uint32_t Pc, auto Test) {
             static Jit::NativeEntry Original;
@@ -476,11 +495,13 @@ int RunJitTests(int Count, char** Args) {
         };
         {
             Vm Generational(Guards.Program);
+            RegisterGuardFixtureImports(Generational);
             Generational.SetJitMode(JitMode::Eager);
             Require(!Guards.Initialize(Generational).IsError(), "GC fixture initializer");
             TestGenerationalStores(Generational, nullptr);
             TestGenerationalStores(Interpreter, nullptr);
         }
+        TestOpenObjectGuard(GuardVm, Observe);
         TestSiteOperations(GuardVm, Observe, false);
         auto Cell = GuardVm.AddToRoot(GuardVm.Call(GuardVm.GetGlobal("MakePoint")));
         Require(GuardVm.Call(GuardVm.GetGlobal("AliasCells"), {Cell.Get(),Cell.Get(),Value::Number(7)}).AsNumber() == 8,

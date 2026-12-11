@@ -22,7 +22,7 @@ int RunAnonymousFunctionTests(int, char**) {
     try {
         auto program = Compile(R"(
             var total = 0;
-            var code = @(context) { total = total + 1; var local = 20; context.value = context.value + 1; return local + context.value; };
+            var code = @(context: object) { total = total + 1; var local = 20; context.value = (context.value as number) + 1; return local + (context.value as number); };
             def main() {
                 var state = object(); state.value = 20;
                 code(state);
@@ -41,15 +41,15 @@ int RunAnonymousFunctionTests(int, char**) {
         Check(scopeVm.Run(scope.Functions.at("main")).AsNumber() == 42, "anonymous function captured caller local");
         auto nested = Compile(R"(
             def main() {
-                var outer = @() { return @(a, b = 1) { return a + b; }; };
+                var outer = @() { return @(a: number, b = 1) { return a + b; }; };
                 var inner = outer();
-                return inner(41);
+                return inner(41, 1);
             }
         )");
         Vm nestedVm(nested.Program);
         nested.Initialize(nestedVm);
         Check(nestedVm.Run(nested.Functions.at("main")).AsNumber() == 42, "nested/returned functions");
-        auto root = Compile("def main() { return null; }");
+        auto root = Compile("def main():void {}");
         auto module = Compile(R"(
             var value = 40;
             export var code = @{ value = value + 1; return value; };
@@ -63,7 +63,7 @@ int RunAnonymousFunctionTests(int, char**) {
         auto gc = Compile(R"(
             def main() {
                 var kept = array();
-                var value = object(); value.answer = 42;
+                var value:dynamic = object(); (value as object).answer = 42;
                 kept.Add(value);
                 value = null;
                 var other = array();
@@ -72,8 +72,8 @@ int RunAnonymousFunctionTests(int, char**) {
                 other = array();
                 var code = @{ var i = 0; while(i < 200) { var temp = object(); i = i + 1; } };
                 code();
-                if (remove(42) != true) { return byte(-1); }
-                return kept[0].answer;
+                if (remove(42) != true) { throw Error("bound remove failed"); }
+                return (kept[0] as object).answer as number;
             }
         )");
         Vm gcVm(gc.Program, 20);
@@ -85,27 +85,27 @@ int RunAnonymousFunctionTests(int, char**) {
                 var value = object(); value.answer = 42;
                 return value;
             }
-            def check(a) {
+            def check(a: dynamic, extra: object): number {
                 a = null;
                 var i = 0;
                 while (i < 200) { var temp = object(); i = i + 1; }
-                if (vm.GetArgument(0).answer != 42) { return false; }
-                var contextValue = @{
+                if (((vm.GetArgument(0) as object).answer as number) != 42) { throw Error("lost argument"); }
+                var contextValue = @(value: number): number {
                     var i = 0;
                     while (i < 200) { var temp = object(); i = i + 1; }
-                    if (vm.GetArgumentCount() != 1) { return false; }
-                    return vm.GetArgument(0);
+                    if (vm.GetArgumentCount() != 1) { throw Error("argument count"); }
+                    return vm.GetArgument(0) as number;
                 }(42);
-                if (contextValue != 42) { return false; }
-                if (vm.GetArgument(0).answer != 42) { return false; }
-                return vm.GetArgument(1).answer;
+                if (contextValue != 42) { throw Error("lost context"); }
+                if (((vm.GetArgument(0) as object).answer as number) != 42) { throw Error("lost argument"); }
+                return (vm.GetArgument(1) as object).answer as number;
             }
-            def descend(depth) {
+            def descend(depth: number): number {
                 if (depth == 0) { return check(make(), make()); }
                 return 1 + descend(depth - 1);
             }
             def main() {
-                if (descend(48) != 90) { return false; }
+                if (descend(48) != 90) { throw Error("recursion"); }
                 return descend(0);
             }
         )");
@@ -118,13 +118,13 @@ int RunAnonymousFunctionTests(int, char**) {
             import vm;
             def make() {
                 var objects = [{answer: 40}];
-                var read = @[objects]{ return objects[0].answer; };
+                var read = @[objects]{ return objects[0].answer as number; };
                 return @[read](n: number = 2) {
                     if (vm.GetArgumentCount() == 0) { return read() + n; }
-                    return read() + vm.GetArgument(0);
+                    return read() + (vm.GetArgument(0) as number);
                 };
             }
-            def invoke(fn) { return vm.Invoke(fn, [2]); }
+            def invoke(fn: dynamic) { return vm.Invoke(fn, [2]) as number; }
             def fromRef(byref src: number): () -> number { return @[src]{ return src; }; }
             def snapshotRef() { var n = 42; var read = fromRef(byref n); n = 0; return read(); }
             def empty() { return @[]{}; }
@@ -141,7 +141,7 @@ int RunAnonymousFunctionTests(int, char**) {
             auto empty = image.Functions.at("empty");
             Check(vm.Run(empty).AsObject() == vm.Run(empty).AsObject(), "empty capture allocated a closure");
         }
-        auto malformed = Compile("def f(x){ return @[x]{ return x; }; }");
+        auto malformed = Compile("def f(x:number){ return @[x]{ return x; }; }");
         auto& maker = malformed.Program->Constants[malformed.Functions.at("f")].EditFunction();
         for (auto& instruction : maker.Code) {
             if (instruction.Code != Op::MakeClosure) continue;

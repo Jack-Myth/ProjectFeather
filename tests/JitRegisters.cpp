@@ -101,7 +101,8 @@ void CheckRegisterAllocation(const FunctionRuntime& F) {
     FeatherNativeActivation Active{nullptr, 1};
     auto Exit = Probe(Slots.data(), &Active, 0);
     Runtime.release(Probe);
-    if (Exit >= F.Body->Code.size() || F.Code[Exit].Code != Op::Div)
+    if (Exit >= F.Body->Code.size() || (F.Code[Exit].Code != Op::Div &&
+        !(F.Code[Exit].Code == Op::NumBin && F.Code[Exit].Flags == unsigned(Op::Div))))
         throw std::runtime_error("callee-saved register corruption or imprecise pressure exit");
 #ifdef _WIN32
     DWORD64 Image = 0;

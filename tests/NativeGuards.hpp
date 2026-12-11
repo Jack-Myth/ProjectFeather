@@ -1,9 +1,71 @@
 #pragma once
-#include "../src/Vm/Internal.h"
+#include "../src/Codegen/ObjectLayout.h"
 #include <Feather/ByteBuffer.h>
+#include <Feather/Import.h>
+#include <Feather/NativeModule.h>
 #include <cmath>
 
 namespace Feather {
+inline void RegisterGuardFixtureImports(Vm& Machine) {
+    RegisterModuleImport(Machine, [&Machine](auto, auto Name) {
+        if (Name == "vm") return Machine.GetVmModule();
+        if (Name == "type") return Machine.GetTypeModule();
+        return Value::Error("unknown test module");
+    });
+}
+
+inline void TestFastNative(Vm& Machine, uint32_t (*RunNative)(const FunctionRuntime&, VmValue*) = nullptr) {
+    static const Vm* Active;
+    static unsigned Calls;
+    Active = &Machine;
+    static constexpr uint64_t PayloadNaN = UINT64_C(0xfffd000000000123);
+    NativeModuleBuilder Module(Machine, NativeModuleGuid{{0x75}}, "scalar");
+    auto Binding = NativeBinding::Scalar(+[](bool Pick, double X, double A, bool B, double C, double D) noexcept {
+        ++Calls;
+        if (Active->GetNativeCallDepth() != 1 || A != 3 || B || C != 5 || D != 7) return 99.0;
+        return Pick ? X : std::bit_cast<double>(PayloadNaN);
+    }, {"pick", "x", "a", "b", "c", "d"});
+    auto Sig = Binding.GetSignature();
+    Module.AddFunction("Select", std::move(Binding));
+    auto Namespace = Machine.AddToRoot(Module.Build());
+    auto Probe = Machine.GetGlobal("NativeScalarProbe");
+    auto Invoke = [&](Value Module, bool Pick, double X) {
+        return Machine.Call(Probe, {Module, Value::Bool(Pick), Value::Number(X)});
+    };
+    auto& Fn = FunctionObject::FromObject(Probe.AsObject())->Runtime;
+    auto Check = [](bool Ok) { if (!Ok) throw std::runtime_error("native scalar ABI or recovery mismatch"); };
+    auto Bits = [](const Value& V) { return std::bit_cast<uint64_t>(V.AsNumber()); };
+    for (double X : {-0.0, 23.75, std::numeric_limits<double>::infinity()}) {
+        Check(Bits(Invoke(Namespace.Get(), true, X)) == std::bit_cast<uint64_t>(X));
+        Check(Bits(Invoke(Namespace.Get(), false, X)) == VmValue::FromNumber(NAN).Bits);
+    }
+    Machine.CollectGarbage();
+    if (RunNative) {
+        for (bool Pick : {false, true}) {
+            std::vector<VmValue> Slots(Fn.RegisterCount);
+            Slots[0] = Machine.ImportValue(Namespace.Get());
+            Slots[1] = VmValue::FromBool(Pick);
+            Slots[2] = VmValue::FromNumber(-0.0);
+            auto Before = Calls;
+            auto Exit = RunNative(Fn, Slots.data());
+            Check(Exit < Fn.Body->Code.size() && Fn.Code[Exit].Code == Op::Return && Calls == Before + 1);
+            Check(Slots[Fn.Code[Exit].A].Bits == VmValue::FromNumber(Pick ? -0.0 : double(NAN)).Bits);
+        }
+    }
+    NativeModuleBuilder Framed(Machine, NativeModuleGuid{{0x76}}, "framed");
+    Framed.AddFunction("Select", Sig, [](NativeCallFrame&) -> Value { throw std::runtime_error("framed failure"); });
+    auto Before = Calls;
+    auto Failure = Invoke(Framed.Build(), true, 1);
+    Check(Failure.IsError() && static_cast<ErrorObject*>(Failure.AsObject())->GetMessage() == "framed failure");
+    Check(Calls == Before && Machine.GetNativeCallDepth() == 0);
+    NativeModuleBuilder Different(Machine, NativeModuleGuid{{0x77}}, "different");
+    Different.AddFunction("Select", NativeBinding::Scalar(+[]() noexcept { return true; }, {}));
+    Check(Invoke(Different.Build(), false, 3).IsError());
+}
+
+inline bool IsNumericInstruction(const Instruction& I, Op Operation) {
+    return I.Code == Operation || (I.Code == Op::NumBin && I.Flags == static_cast<unsigned>(Operation));
+}
 template<class Enter>
 void TestLayoutGuards(Vm& Machine, Enter RunNative) {
     auto Require = [](bool Ok, const char* Message) {
@@ -18,7 +80,7 @@ void TestLayoutGuards(Vm& Machine, Enter RunNative) {
         for (size_t N = 0; N < Args.size(); ++N) Slots[N] = Machine.ImportValue(Args[N]);
         VmValue Result;
         auto Pc = RunNative(F, 0, Slots.data(), Result);
-        if (Pc >= F.Body->Code.size() || F.Code[Pc].Code != ExpectedExit)
+        if (Pc >= F.Body->Code.size() || !IsNumericInstruction(F.Code[Pc], ExpectedExit))
             throw std::runtime_error(std::string(Name) + " unexpected native exit at PC " + std::to_string(Pc));
         if (Expected) Require(Result.Bits == Machine.ImportValue(*Expected).Bits, Name);
         return Slots;
@@ -62,7 +124,7 @@ void TestLayoutGuards(Vm& Machine, Enter RunNative) {
     Native("ArrayFacts", Args, Op::Return, Value::Number(16));
     // Enter a consumer directly with registers that contradict its hot-path
     // proof. The checked suffix must stop before it touches storage.
-    for (auto [Name, Operation] : {std::pair{"FieldFacts", Op::GetField}, {"ArrayFacts", Op::GetIndex}}) {
+    for (auto [Name, Operation] : {std::pair{"FieldFacts", Op::GetField}, {"ArrayFacts", Op::ArrayGet}}) {
         auto& F = FunctionObject::FromObject(Machine.GetGlobal(Name).AsObject())->Runtime;
         auto It = std::ranges::find(F.Body->Code, Operation, &Instruction::Code);
         Require(It != F.Body->Code.end(), "missing independent resume site");
@@ -168,7 +230,7 @@ void TestLayoutGuards(Vm& Machine, Enter RunNative) {
     Require(Call("CommitThenDivide", {Open.Get(), Value::Number(2)}).AsNumber() == 12, "warm committed prefix");
     auto Committed = Native("CommitThenDivide", {Open.Get(), Value::Number(0)}, Op::Div);
     auto& Divide = FunctionObject::FromObject(Machine.GetGlobal("CommitThenDivide").AsObject())->Runtime;
-    auto Fault = std::ranges::find(Divide.Body->Code, Op::Div, &Instruction::Code);
+    auto Fault = std::ranges::find_if(Divide.Body->Code, [](auto& I) { return IsNumericInstruction(I, Op::Div); });
     Require(Open.Get().AsScriptObject()->GetRaw(X)->AsNumber() == 13 && Committed[Fault->BC.B].AsNumber() == 26,
             "division exit must publish the exact field and numerator");
     Require(Call("SquareValue", {Value::Number(4)}).AsNumber() == 16, "numeric duplicate operand");
@@ -195,6 +257,113 @@ inline void TestNumericAndBufferOperations(Vm& Machine, Vm& Interpreter) {
     auto Call = [&](const char* Name, std::vector<Value> Args) {
         return Machine.Call(Machine.GetGlobal(Name), std::move(Args));
     };
+    Require(Call("GrowWindow", {Value::Number(0)}).AsNumber() == 17, "aliased array growth in index loop");
+    auto Shrinking = [](Vm& Engine) {
+        auto A = Engine.AddToRoot(Engine.Call(Engine.GetGlobal("NumberCell")));
+        auto* Array = A.Get().AsScriptObject();
+        Array->SetRaw(Value::Number(0), Value::Number(1));
+        while (Array->GetArrayLength() < 5) Array->AppendArray(Value::Number(1));
+        auto Error = Engine.Call(Engine.GetGlobal("ReenteredWindow"), {A.Get(), Value::Number(0), Engine.GetGlobal("ShrinkWindow")});
+        if (!Error.IsError() || Array->GetArrayLength() != 2) throw std::runtime_error("stale length across callback");
+        return Engine.GetErrorLocation(Error).value().ByteOffset;
+    };
+    Require(Shrinking(Machine) == Shrinking(Interpreter), "reentrant index error location");
+    for (bool Wide : {false, true}) {
+        for (double Delta : {0., 1.}) {
+            std::vector<Value> Inputs{Value::Bool(Wide), Value::Number(Delta)};
+            auto Expected = Interpreter.Call(Interpreter.GetGlobal("JoinedBoundary"), Inputs);
+            auto Actual = Call("JoinedBoundary", Inputs);
+            Require(Expected.IsError() ? Actual.IsError() : Actual.Equals(Expected), "rounded phi sum at 2^53");
+        }
+    }
+    auto Narrow = Machine.AddToRoot(Machine.Call(Machine.GetGlobal("MakePackedByte")));
+    Require(Narrow.Get().IsScriptObject(), "packed byte fixture");
+    for (unsigned I = 0; I < 2; ++I)
+        Require(Call("ChangeReadField", {Narrow.Get()}).IsError(), "read cache admitted a number into a byte field");
+    for (double Base : {-0., 0., 2., 4., -1., 0.5, double(NAN), 0x1p53 - 1, 0x1p53, 0x1p53 + 2, 0x1p63}) {
+        for (double Stop : {0., 1., 4.}) {
+            for (bool Left : {false, true}) {
+                std::vector<Value> Inputs{Value::Number(Base), Value::Number(Stop), Value::Bool(Left)};
+                auto Expected = Interpreter.Call(Interpreter.GetGlobal("WindowProbe"), Inputs);
+                auto Actual = Call("WindowProbe", Inputs);
+                if (Expected.IsError()) {
+                    auto A = Machine.GetErrorLocation(Actual), B = Interpreter.GetErrorLocation(Expected);
+                    Require(Actual.IsError() && A && B && A->ByteOffset == B->ByteOffset, "window index error or source PC");
+                } else {
+                    Require(Actual.GetType() == ValueType::Number && std::bit_cast<uint64_t>(Actual.AsNumber()) ==
+                            std::bit_cast<uint64_t>(Expected.AsNumber()), "window recovery value");
+                }
+            }
+        }
+    }
+    for (auto* Engine : {&Interpreter, &Machine}) {
+        auto Run = [&](const char* Name, std::vector<Value> Args = {}) {
+            return Engine->Call(Engine->GetGlobal(Name), std::move(Args));
+        };
+        for (uint8_t Byte : {uint8_t(0), uint8_t(127), uint8_t(255)})
+            Require(Run("PackedBytes", {Value::Byte(Byte)}).AsByte() == Byte, "generic byte field and byte array");
+        // Materialize the storage header a native exit would publish for a
+        // private bool array. The host still sees the dynamic contract.
+        auto Local = Engine->AddToRoot(Value::FromScript(Engine->CreateArray()));
+        auto* Header = reinterpret_cast<std::byte*>(Local.Get().AsScriptObject());
+        *reinterpret_cast<StorageKind*>(Header + NativeObjectLayout::Kind) = StorageKind::Bool8;
+        *reinterpret_cast<uint8_t*>(Header + NativeObjectLayout::StoreMask) = TypeBit(ValueType::Bool);
+        Local.Get().AsScriptObject()->AppendArray(Value::Bool(true));
+        Engine->CollectGarbage();
+        auto Before = Engine->GetGcStatistics().RememberedObjectCount;
+        auto Child = Value::FromScript(Engine->CreateScriptObject());
+        Require(Local.Get().AsScriptObject()->SetRaw(Value::Number(0), Child).Equals(Child) &&
+                Engine->GetGcStatistics().RememberedObjectCount == Before + 1 &&
+                Local.Get().AsScriptObject()->GetArrayElement(0).Equals(Child), "widened array lost old-to-young barrier");
+        auto Parent = Engine->AddToRoot(Run("NewPacked"));
+        auto Array = Engine->AddToRoot(Run("NumberCell"));
+        auto* Object = Parent.Get().AsScriptObject();
+        Require(Object->SetRawString("n", Value::String("bad")).IsError(), "inherited number contract");
+        Object->SetRawString("flag", Value::Bool(true));
+        Object->SetRawString("octet", Value::Byte(255));
+        Object->SetRawString("tail", Value::Bool(true));
+        Object->SetRawString("child", Value::FromScript(Engine->CreateScriptObject()));
+        for (auto Input : {0., -0., double(INFINITY), -double(INFINITY),
+                           std::bit_cast<double>(UINT64_C(0xfffb000000000123))}) {
+            const auto Expected = VmValue::FromNumber(-Input).Bits;
+            auto Result = Run("PackedNumber", {Parent.Get(), Array.Get(), Value::Number(Input)});
+            Require(Result.GetType() == ValueType::Number && std::bit_cast<uint64_t>(Result.AsNumber()) == Expected,
+                    "raw field boxing");
+            Engine->CollectGarbage();
+            Require(std::bit_cast<uint64_t>(Run("PackedRead", {Array.Get()}).AsNumber()) == Expected &&
+                    std::bit_cast<uint64_t>(Object->GetRaw(Value::String("n"))->AsNumber()) == Expected,
+                    "raw array and reflected field boxing");
+            Require(std::bit_cast<uint64_t>(Run("UpdateNamedNumber", {Parent.Get()}).AsNumber()) == Expected,
+                    "guarded numeric field read changed a recovered number");
+        }
+        // A raw binary64 NaN can carry the exact bits of a live GC pointer.
+        // Install it below the boxing boundary and drop the victim's only edge.
+        Engine->CollectGarbage();
+        auto Count = Engine->GetScriptObjectCount();
+        auto PointerNaN = VmValue::FromScript(Engine->CreateScriptObject()).Bits;
+        auto BaseAt = [](ScriptObject* Self, int Offset) {
+            std::byte* Base;
+            std::memcpy(&Base, reinterpret_cast<const std::byte*>(Self) + Offset, sizeof(Base));
+            return Base;
+        };
+        auto* Shape = NativeObjectLayout::ShapeOf(*Object);
+        auto Number = Shape->FieldSlots.find(std::string_view("n"))->second;
+        std::memcpy(BaseAt(Object, NativeObjectLayout::Fields) + Shape->Locations[Number].Offset,
+                    &PointerNaN, sizeof(PointerNaN));
+        std::memcpy(BaseAt(Array.Get().AsScriptObject(), NativeObjectLayout::Data), &PointerNaN, sizeof(PointerNaN));
+        Engine->CollectGarbage();
+        Require(Engine->GetScriptObjectCount() == Count, "raw NaN retained an unreachable object");
+        std::array<Value, 2> Roots{Parent.Get(), Array.Get()};
+        auto Restored = Engine->DeserializeArguments(Engine->SerializeArguments(Roots));
+        auto NumberBits = [](const Value& V) { return std::bit_cast<uint64_t>(V.AsNumber()); };
+        Require(NumberBits(*Restored[0].AsScriptObject()->GetRaw(Value::String("n"))) == UINT64_C(0x7ff8000000000000) &&
+                NumberBits(Restored[1].AsScriptObject()->GetArrayElement(0)) == UINT64_C(0x7ff8000000000000),
+                "class and array snapshot NaN");
+        Require(Object->GetRaw(Value::String("child"))->IsScriptObject() &&
+                Object->GetRaw(Value::String("octet"))->AsByte() == 255 &&
+                Object->GetRaw(Value::String("flag"))->AsBool() && Object->GetRaw(Value::String("tail"))->AsBool() &&
+                Object->GetOwnEntries().size() == 5, "packed inherited fields after GC");
+    }
     struct BitCase { const char* Function; double Left, Right, Expected; };
     for (auto C : {BitCase{"BitAndLeaf", -1, 2147483648., -2147483648.},
                    BitCase{"BitOrLeaf", 4294967301., 0, 5}, BitCase{"BitXorLeaf", -4294967299., -1, 2},
@@ -322,13 +491,93 @@ inline void TestScalarCalls(Vm& Machine, Vm& Interpreter) {
 
     Require(Call("Forward", {Value::Number(3)}).AsNumber() == 6, "initial global target");
 
-    Require(Call("Rebind", {Machine.GetGlobal("DefaultSum")}).AsNumber() == 68, "rebind during execution");
+    Require(Call("Rebind", {Machine.GetGlobal("AddFive")}).AsNumber() == 68, "rebind during execution");
 
     auto Box = Machine.AddToRoot(Call("MakeBox", {}));
     auto Setter = Machine.GetGlobal("BumpBox");
     Require(Call("CallThenRead", {Setter, Box.Get()}).AsNumber() == 1, "setter fallback");
 
     Require(Call("CallThenRead", {Setter, Box.Get()}).AsNumber() == 2, "speculation replayed a visible write");
+}
+
+inline void TestCallableValues(Vm& Machine) {
+    auto Call = [&](const char* Name, std::vector<Value> Args) {
+        try { return Machine.Call(Machine.GetGlobal(Name), std::move(Args)); }
+        catch (const std::exception& E) { throw std::runtime_error(std::string(Name) + " " + E.what()); }
+    };
+    auto Alternate = [&](Value A, Value B, double Expected) {
+        auto Result = Call("AlternateCalls", {A, B});
+        if (Result.GetType() != ValueType::Number || Result.AsNumber() != Expected)
+            throw std::runtime_error("polymorphic callable or capture identity");
+    };
+    for (const auto& [Factory, Expected] : {std::pair{"MakeBase", 11}, {"MakeSecond", 12}, {"MakeThird", 13},
+                                            {"MakeFourth", 14}, {"MakeFifth", 15}, {"MakeSixth", 16}}) {
+        auto Receiver = Machine.AddToRoot(Call(Factory, {}));
+        for (unsigned I = 0; I < 3; ++I) {
+            if (Call("CallValue", {Machine.GetGlobal("ReadPick"), Receiver.Get()}).AsNumber() != Expected)
+                throw std::runtime_error("polymorphic Pick target");
+        }
+    }
+    if (!Call("CallValue", {Machine.GetGlobal("ReadPick"), Value::String("wrong")}).IsError())
+        throw std::runtime_error("warmed class parameter accepted a string");
+    auto Callback = Machine.GetGlobal("NeedsCallback");
+    if (Call("CallValue", {Callback, Machine.GetGlobal("PlusOne")}).AsNumber() != 5 ||
+        !Call("CallValue", {Callback, Machine.GetGlobal("ReadPick")}).IsError())
+        throw std::runtime_error("callable parameter signature");
+
+    auto Num = Machine.AddToRoot(Call("NumberAllocator", {}));
+    auto Str = Machine.AddToRoot(Call("StringAllocator", {}));
+    for (unsigned I = 0; I < 3; ++I) {
+        Machine.CollectGarbage();
+        for (const auto& [Fn, Input] : {std::pair{Num.Get(), Value::Number(13)}, {Str.Get(), Value::String("ok")}}) {
+            auto A = Call("CallValue", {Fn, Input});
+            if (!A.IsScriptObject() || !A.AsScriptObject()->GetArrayElement(0).Equals(Input) ||
+                A.AsScriptObject()->GetTypeDescriptor()->Text() != (Input.IsNumeric() ? "Array<number>" : "Array<string>"))
+                throw std::runtime_error("bound closure lost its allocation environment");
+        }
+    }
+    if (!Call("CallValue", {Num.Get(), Value::FromScript(Machine.CreateScriptObject())}).IsError())
+        throw std::runtime_error("bound closure lost its cast environment on recovery");
+
+    auto A = Machine.AddToRoot(Call("MakeBase", {})), B = Machine.AddToRoot(Call("MakeBase", {}));
+    auto Compare = [&](Value L, Value R, bool Same) {
+        if (Call("EqualValues", {L, R}).AsBool() != Same || Call("UnequalValues", {L, R}).AsBool() == Same)
+            throw std::runtime_error("boxed comparison");
+    };
+    Compare(A.Get(), A.Get(), true);
+    Compare(A.Get(), B.Get(), false);
+    Compare(A.Get(), {}, false);
+    Compare({}, A.Get(), false);
+    Compare({}, {}, true);
+    Compare(Value::Number(-0.), Value::Number(0.), true);
+    auto Nan = Value::Number(std::numeric_limits<double>::quiet_NaN());
+    Compare(Nan, Nan, false);
+    Compare(Value::String(std::string(128, 'x')), Value::String(std::string(128, 'x')), true);
+    Compare(Value::Byte(2), Value::Number(2.), true);
+    Compare(Callback, Callback, true);
+    Compare(Callback, Machine.GetGlobal("ReadPick"), false);
+    Compare(A.Get(), Callback, false);
+
+    if (Call("OrderedValue", {}).AsNumber() != 6)
+        throw std::runtime_error("argument evaluation changed the selected target");
+    auto Default = Machine.GetGlobal("DefaultValue");
+    if (Call("CallZero", {Default}).AsNumber() != 7 || Call("CallTwo", {Default}).AsNumber() != 5)
+        throw std::runtime_error("dynamic call did not preserve arity semantics");
+#ifndef FEATHER_TYPE_CONTRACTS
+    if (Call("TailThroughValue", {Machine.GetGlobal("TailThroughValue"), Value::Number(2048)}).AsNumber() != 17)
+        throw std::runtime_error("dynamic tail frame reuse");
+#endif
+    Alternate(Machine.GetGlobal("PlusOne"), Machine.GetGlobal("PlusThree"), 501500);
+    auto First = Machine.AddToRoot(Call("MakeOffset", {Value::Number(7)}));
+    auto Second = Machine.AddToRoot(Call("MakeOffset", {Value::Number(31)}));
+    Alternate(First.Get(), Second.Get(), 518500);
+    auto Read = Machine.AddToRoot(Call("ReadCapturedCell", {Value::Number(17)}));
+    Machine.CollectGarbage();
+    auto Result = Call("CallValue", {Read.Get(), Value::Number(4)});
+    if (Result.GetType() != ValueType::Number || Result.AsNumber() != 21)
+        throw std::runtime_error("closure lost captured heap object after GC");
+    if (!Call("CallValue", {First.Get(), Value::String("invalid")}).IsError())
+        throw std::runtime_error("callable accepted invalid argument");
 }
 
 using FrameTrace = std::vector<std::pair<std::string, size_t>>;
@@ -363,6 +612,46 @@ struct NativeFrameProbe {
         return Exit;
     }
 };
+
+template<class WithProbe>
+void TestOpenObjectGuard(Vm& Machine, WithProbe Observe) {
+    auto Point = Machine.AddToRoot(Machine.Call(Machine.GetGlobal("MakePoint"), {}));
+    auto Cast = Machine.GetGlobal("CastOpen");
+    Machine.Call(Cast, {Point.Get()});
+    const auto& Fn = FunctionObject::FromObject(Cast.AsObject())->Runtime;
+    auto Check = [&](const Value& Input, bool Accepted) {
+        NativeFrameProbe::Exit = FEATHER_NATIVE_TRANSFER;
+        Value Result;
+        Observe(Fn, 0, [&] { Result = Machine.Call(Cast, {Input}); });
+        auto Exit = NativeFrameProbe::Exit;
+        if (Exit >= Fn.Body->Code.size() || Fn.Code[Exit].Code != (Accepted ? Op::Return : Op::Cast))
+            throw std::runtime_error("unexpected native exit for object cast");
+        if (Accepted ? !Result.Equals(Input) :
+            !Result.IsError() || static_cast<ErrorObject*>(Result.AsObject())->GetMessage() != "expected object")
+            throw std::runtime_error("incorrect object cast result");
+    };
+    Check(Point.Get(), true);
+    auto Items = Machine.AddToRoot(Value::FromScript(Machine.CreateArray()));
+    Items.Get().AsScriptObject()->AppendArray(Point.Get());
+    auto Read = Machine.GetGlobal("ReadOpenAt");
+    Machine.Call(Read, {Items.Get()}); // Fill the global binding and the callee's field cache.
+    const auto& Caller = FunctionObject::FromObject(Read.AsObject())->Runtime;
+    NativeFrameProbe::Exit = FEATHER_NATIVE_TRANSFER;
+    Observe(Caller, 0, [&] {
+        if (Machine.Call(Read, {Items.Get()}).AsNumber() != 2) throw std::runtime_error("open argument field");
+    });
+    if (NativeFrameProbe::Exit >= Caller.Body->Code.size() || Caller.Code[NativeFrameProbe::Exit].Code != Op::Return)
+        throw std::runtime_error("open argument left native caller at PC " + std::to_string(NativeFrameProbe::Exit));
+    for (unsigned I = 0; I <= ObjectShape::MaxFields; ++I)
+        Point.Get().AsScriptObject()->SetRawString(std::to_string(I), Value::Number(I));
+    Check(Point.Get(), true);
+    Check(Items.Get(), false);
+    Check(Machine.Call(Machine.GetGlobal("MakeBase"), {}), false);
+    Check(Cast, false);
+    Check(ByteBufferLibrary(Machine).Create("abc"), false);
+    for (auto Bad : {Value{}, Value::Number(1), Value::Byte(1), Value::Bool(false), Value::String("x")})
+        Check(Bad, false);
+}
 
 // Instrument a real activation. Reaching Return from PC zero in one native
 // entry proves the site committed and continued without an interpreter step.
@@ -536,22 +825,23 @@ void TestGenerationalStores(Vm& Machine, WithProbe Observe) {
     auto Call = [&](const char* Name, std::vector<Value> Args = {}) {
         return Machine.Call(Machine.GetGlobal(Name), std::move(Args));
     };
-    for (auto Kind : {"dynamic", "class", "index", "dictionary", "append", "typed append"}) {
+    for (auto Kind : {"dynamic", "class", "index", "dictionary", "append", "typed append", "closure"}) {
         const auto Path = std::string_view(Kind);
-        const bool Indexed = Path == "index" || Path == "append" || Path == "typed append";
+        const bool Indexed = Path == "index" || Path == "append" || Path == "typed append" || Path == "closure";
         auto Receiver = Machine.AddToRoot(Path == "typed append" ? Call("BoxedOwner") : Path == "class" ? Call("MakeHolder") :
             Value::FromScript(Indexed ? Machine.CreateArray() : Machine.CreateScriptObject()));
         auto* Object = Receiver.Get().AsScriptObject();
         if (Indexed) Object->AppendArray({});
         if (Path == "dictionary")
             for (unsigned I = 0; I <= ObjectShape::MaxFields; ++I) Object->SetRaw(Value::Number(I), {});
-        auto Name = Path == "typed append" ? "BoxedAppend" : Path == "append" ? "AddResult" : Path == "dictionary" ? "StoreDictionary" : Indexed ? "StoreAndRead" : "StoreChild";
+        auto Target = Machine.AddToRoot(Path == "closure" ? Call("MakeCellWriter", {Receiver.Get()}) : Receiver.Get());
+        auto Name = Path == "closure" ? "CallValue" : Path == "typed append" ? "BoxedAppend" : Path == "append" ? "AddResult" : Path == "dictionary" ? "StoreDictionary" : Indexed ? "StoreAndRead" : "StoreChild";
         auto Key = Indexed ? Value::Number(0) : Value::String("child");
         auto Args = [&](Value Child) {
             if (Path == "index" || Path == "dictionary") return std::vector<Value>{Receiver.Get(), Key, Child};
-            return std::vector<Value>{Receiver.Get(), Child};
+            return std::vector<Value>{Target.Get(), Child};
         };
-        if (Call(Name, Args(Call("MakeBase"))).IsError()) throw std::runtime_error("GC store warmup");
+        if (Call(Name, Args(Call("MakeBase"))).IsError()) throw std::runtime_error(std::string("GC store warmup: ") + Kind);
         Machine.CollectGarbage();
         auto Child = Call("MakeBase");
         auto Store = [&] {

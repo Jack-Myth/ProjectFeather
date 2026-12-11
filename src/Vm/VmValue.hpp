@@ -12,7 +12,7 @@ constexpr std::uint8_t TypeBit(ValueType Type) {
 
 // Zero leaves the full module-dependent check to Module::Accepts.
 inline std::uint8_t PrimitiveTypeMask(std::string_view Type) {
-    if (Type.empty() || Type == "dynamic") return UINT8_MAX;
+    if (Type == "dynamic") return UINT8_MAX;
     if (Type == "number") return TypeBit(ValueType::Number);
     if (Type == "byte") return TypeBit(ValueType::Byte);
     if (Type == "bool") return TypeBit(ValueType::Bool);

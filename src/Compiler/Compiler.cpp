@@ -271,6 +271,7 @@ struct Node {
     Value Literal;
     const Node* Target = nullptr;
     std::optional<Op> Builtin;
+    uint16_t ScalarAbi = 0;
     bool PromoteLeft = false, PromoteRight = false;
     bool HasFinally = false;
     bool BareCapture = false;
@@ -480,7 +481,7 @@ private:
             if (Length + F.Result.size() > 65536) Fail(Peek(), "function type too large");
             return F.Text();
         }
-        if (Match(TokenKind::Byte) || Match(TokenKind::Null) || Match(TokenKind::Dynamic)) return Previous().Text;
+        if (Match(TokenKind::Byte) || Match(TokenKind::Null) || Match(TokenKind::Dynamic) || Match(TokenKind::Object)) return Previous().Text;
         auto Name = Expect(TokenKind::Name, "expected type name");
         if (!Check(TokenKind::Dot)) {
             for (auto It = ParameterScopes.rbegin(); It != ParameterScopes.rend(); ++It) {
@@ -827,6 +828,7 @@ private:
             if (Ref) Result.ReferenceParameters.insert(Parameter.Text);
             if (!Names.insert(Parameter.Text).second) Fail(Parameter, "duplicate parameter");
             Result.Parameters.push_back(Parameter.Text);
+            if (Declarations && !Check(TokenKind::Colon)) Fail(Parameter, "native parameter requires a type");
             Result.ParameterTypes.push_back(Match(TokenKind::Colon) ? TypeName() : std::string{});
             if (Ref && (Result.ParameterTypes.back().empty() || Check(TokenKind::Assign))) Fail(Parameter, "byref requires an explicit type and no default");
             if (Match(TokenKind::Assign)) {
@@ -1272,6 +1274,16 @@ public:
                                 FunctionPrototype& Prototype) {
         Emitter Output(Program, Indices, Function.At);
         Output.AddParameters(Function);
+        // The call ABI checks erased parameter names. Establish the full applied
+        // contract once on entry, including for calls through a function value.
+        if (Prototype.DeclaredType) {
+            const auto& Params = Program.Types.at(*Prototype.DeclaredType).Children;
+            for (unsigned I = 0; I < Function.Parameters.size(); ++I) {
+                auto Kind = Program.Types.at(Params[I]).Kind;
+                if (Kind == TypeKind::Apply || Kind == TypeKind::FunctionSignature)
+                    Output.ABx(Op::CheckType, static_cast<unsigned>(Function.Captures.size()) + I, Params[I]);
+            }
+        }
         Output.EmitFunctionBody(Function);
         SetSignature(Function, Prototype);
         Prototype.DebugName = Function.Name.empty() ? "<anonymous>" : Function.Name;
@@ -1285,7 +1297,7 @@ public:
         for (std::size_t I = 0; I < Function.AbiParameters.size(); ++I)
             Prototype.ParameterTypes[I] = "ffi " + Function.AbiParameters[I];
         for (std::size_t I = 0; I < Function.Parameters.size(); ++I)
-            if (Function.ReferenceParameters.contains(Function.Parameters[I])) Prototype.ParameterTypes[I] = "byref " + Function.ParameterTypes[I];
+            if (Function.ReferenceParameters.contains(Function.Parameters[I])) Prototype.ParameterTypes[I] = "byref " + Prototype.ParameterTypes[I];
         Prototype.ReturnType = Function.ReturnType;
         Prototype.RestType = Function.RestType;
     }
@@ -1301,7 +1313,7 @@ public:
             if (Function.ReferenceParameters.contains(Name)) {
                 RefSlots.insert(Slot);
                 const auto& Type = Function.ParameterTypes[Slot - Function.Captures.size()];
-                if (!Type.empty() && Type != "dynamic") RefContracts.emplace(Slot, Program.AddType(Type));
+                if (Type != "dynamic") RefContracts.emplace(Slot, Program.AddType(Type));
             }
             Scopes.back()[Name] = Slot;
             ScopeSymbols.back().push_back(LocalVariables.size());
@@ -1867,7 +1879,7 @@ private:
             Fail(Arg.At, "byref requires a writable local and a declared byref parameter");
         }
         if (RefSlots.contains(*L)) ABC(Op::Move, Dst, *L);
-        else ABC(Op::LocalRef, Dst, *L, Arg.RefContract.value_or(0), Arg.RefContract.has_value());
+        else ABC(Op::LocalRef, Dst, *L, Arg.RefContract.value());
     }
     void CheckCallArguments(const Node& N, unsigned First) {
         for (size_t I = 1; I < N.Children.size(); ++I)
@@ -2035,7 +2047,7 @@ private:
             }
             SourceGuard Lookup(CurrentAt, Target.At);
             auto Name = Virtual ? StringConstant(N.Name) : ConstantFor(Target.Children[1]->Literal, Target.At);
-            ABC(Op::ResolveMethod, Base, Self, Name, Virtual ? Instruction::VirtualOnly : 0);
+            ABC(N.ScalarAbi ? Op::ResolveNative : Op::ResolveMethod, Base, Self, Name, Virtual ? Instruction::VirtualOnly : 0);
         } else {
             EmitExpr(Target, Base);
         }
@@ -2043,7 +2055,10 @@ private:
         for (unsigned I = 0; I < Count; ++I) {
             EmitArgument(*N.Children[I + 1], Reserve());
         }
-        ABC(Method ? Op::CallMethod : Op::Call, Dst, Base, Count, Flags);
+        if (N.ScalarAbi) {
+            ABC(Op::CallScalar, Base, N.ScalarAbi, Count, Flags);
+            if (!Discard && Base != Dst) ABC(Op::Move, Dst, Base);
+        } else ABC(Method ? Op::CallMethod : Op::Call, Dst, Base, Count, Flags);
         Release(Mark, false);
     }
     void EmitExpr(const Node& N, unsigned Dst, bool ClearTemps = true) {
@@ -2512,7 +2527,19 @@ static CompiledProgram CompileUnit(std::string_view Source, const DeclarationRes
         }
     }
     auto Ast = Parser(std::move(Tokens), Native.has_value()).Parse();
-    if (Native) for (auto& C : Ast.Classes) { C.NativeModule = Native; C.DefinitionName = C.At.Text; }
+    if (Native) {
+        auto RequireResult = [](const FunctionAst& F) {
+            if (F.ReturnType.empty()) Fail(F.At, "native function requires a result type");
+        };
+        for (const auto& F : Ast.Functions) RequireResult(F);
+        for (auto& C : Ast.Classes) {
+            C.NativeModule = Native;
+            C.DefinitionName = C.At.Text;
+            for (const auto& M : C.Methods) RequireResult(M);
+            for (const auto& Field : C.Fields)
+                if (Field->Type.empty()) Fail(Field->At, "native field requires a type");
+        }
+    }
     bool UsesQuickOperators = false;
     for (const auto& Handler : QuickHandlers) {
         bool Defined = false;
@@ -2525,8 +2552,10 @@ static CompiledProgram CompileUnit(std::string_view Source, const DeclarationRes
     Result.NativeDeclaration = Native.has_value();
     if (Native) {
         for (const auto& Statement : Ast.Statements)
-            if (Statement->Kind == NodeKind::Var && std::ranges::find(Ast.Exports, Statement->Name) != Ast.Exports.end())
+            if (Statement->Kind == NodeKind::Var && std::ranges::find(Ast.Exports, Statement->Name) != Ast.Exports.end()) {
+                if (Statement->Type.empty()) Fail(Statement->At, "native export requires a type");
                 Result.NativeValueTypes.emplace(Statement->Name, Statement->Type);
+            }
     }
     Result.Program = std::make_shared<Module>();
     for (const auto& Function : Ast.Functions) {
@@ -2543,7 +2572,13 @@ static CompiledProgram CompileUnit(std::string_view Source, const DeclarationRes
         if (!F.ForeignSignature.empty()) Indices.Foreign.emplace(Result.Functions.at(F.Name), F.ForeignSignature);
     ClassAnalysis Analyzer(Ast, *Result.Program, Native.has_value());
     Analyzer.Import(Resolve);
-    Analyzer.Run(Indices, HostGlobals);
+    auto Declarations = HostGlobals;
+    for (const auto& Name : QuickHandlers)
+        if (!Result.Functions.contains(Name)) {
+            auto [It, Added] = Declarations.emplace(Name, "(string)->void");
+            if (!Added && It->second != "(string)->void") throw std::invalid_argument("invalid quick handler signature");
+        }
+    Analyzer.Run(Indices, Declarations);
     Result.Exports = std::move(Ast.Exports);
     for (auto& Function : Ast.Functions) {
         auto& Body = Result.Program->Constants[Result.Functions.at(Function.Name)].EditFunction();
@@ -2557,10 +2592,10 @@ static CompiledProgram CompileUnit(std::string_view Source, const DeclarationRes
     Emitter Output(*Result.Program, Indices, Start);
     Output.EmitInitializer(Ast);
     Initializer->DebugName = "<initializer>";
+    Initializer->ReturnType = "void";
     Output.FinishFrame(*Initializer);
     try {
-        for (auto& Item : Result.Program->Constants)
-            if (Item.Type == Constant::Kind::Function) Bytecode::SpecializeNumeric(*Result.Program, Item.EditFunction());
+        Bytecode::Specialize(*Result.Program);
         Result.Program->Validate();
     }
     catch (const std::exception& Error) { Fail(Start, std::string("generated bytecode invalid: ") + Error.what()); }

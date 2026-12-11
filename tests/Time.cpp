@@ -35,7 +35,7 @@ Value Call(const Value& Module, const char* Name, std::vector<Value> Arguments =
 
 int RunTimeTests(int, char**) {
     try {
-        auto Program = Compile("def main() { return null; }");
+        auto Program = Compile("def main(): void {}");
         Vm Machine(Program.Program);
         auto Fake = std::make_shared<Host>();
         TimeLibrary Library(Machine, Fake);

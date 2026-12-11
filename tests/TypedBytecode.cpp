@@ -44,6 +44,13 @@ void InvalidPrograms() {
         Reject([&] { Vm Machine(M); });
     };
     Check(std::ranges::count(Function(Source, "pair").Code, Op::Add, &Instruction::Code) == 1, "pair concat path");
+    Change("square", [](auto& F) { F.ParameterTypes.clear(); });
+    Change("square", [](auto& F) { F.ParameterTypes[0].clear(); });
+    Change("square", [](auto& F) { F.ReturnType.clear(); });
+    Change("square", [](auto& F) {
+        Check(F.ProvenResult, "missing verified numeric result");
+        Site(F, Op::NumBin) = {Op::LoadBool, 0, Site(F, Op::NumBin).A, {{1, 0}}};
+    });
     Change("concat", [](auto& F) { auto& I = Site(F, Op::ConcatStrings); Check(I.BC.C == 3, "concat arity"); I.BC.C = 1; });
     Change("concat", [](auto& F) { Site(F, Op::ConcatStrings).BC.B = 0; });
     Change("concat", [](auto& F) { Site(F, Op::ConcatStrings).BC.B = F.MaxRegisters - 1; });
@@ -81,6 +88,7 @@ void InvalidPrograms() {
     Module M;
     auto N = M.AddNumber(3);
     auto F = std::make_shared<FunctionPrototype>();
+    F->ReturnType = "dynamic";
     F->MaxRegisters = 65536;
     F->LocalCount = 2;
     Builder B;
@@ -114,7 +122,7 @@ void Imports() {
         class Derived : lib.Base { var a:number; override def A():number { return this.z + 2; } }
         def work():number { var d=Derived(); d.a=99; return lib.update(d); }
         def proxy():number { return lib.update(null); }
-        def replacement(b):number { return 41; }
+        def replacement(b:lib.Base):number { return 41; }
     )",[&](std::string_view){ return Library; });
     auto Loaded = DeserializeProgram(SerializeProgram(Root));
     Vm M(Loaded.Program);

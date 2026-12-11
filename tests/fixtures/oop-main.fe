@@ -11,11 +11,11 @@ class DerivedLookup extend combat.Lookup {
 class ExternalChild : combat.PublicChild {
     override def Score(): number { return 7; }
 }
-def ReplaceReceiver(items, other) {
+def ReplaceReceiver(items: Array<combat.Enemy>, other: combat.Enemy) {
     items[0] = other;
     return items[0].Hit(1);
 }
-def main() {
+def main(): dynamic {
     var local = combat.PublicChild();
     for (var i = 0; i < 12; i += 1) {
         if (combat.ThroughPrivateBase(local) != 12) { throw Error("inherited method"); }
@@ -41,7 +41,7 @@ def main() {
     if (Boss.Count() != 7) { return byte(-1); }
     var other = combat.Enemy();
     if (other.Hit(1) != 19) { return byte(-1); }
-    var items = array();
+    var items: Array<combat.Enemy> = [];
     items.Add(boss);
     // Resolve Boss.Hit before evaluating the argument that replaces items[0].
     if (items[0].Hit(ReplaceReceiver(items, other)) != -26) { return byte(-1); }

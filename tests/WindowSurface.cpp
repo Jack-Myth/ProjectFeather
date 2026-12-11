@@ -44,7 +44,8 @@ int main(int Count, char** Args) {
 #endif
         Check(Query(&W, &S, sizeof S) && Initial == S, "stable snapshot");
         Check(!Query(&W, &S, sizeof S - 1) && Initial == S, "undersized buffer");
-        auto Second = Create->Call({Value{}});
+        const Value NullArgument[] = {Value{}};
+        auto Second = Create->Call(NullArgument);
         Method(M, W, "SetSize", {Value::Number(90), Value::Number(60)});
         Check(Query(&W, &S, sizeof S) && S.Version > Initial.Version && S.PixelWidth == 90 &&
               S.PixelHeight == 60, "resized surface");

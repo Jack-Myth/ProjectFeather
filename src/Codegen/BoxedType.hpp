@@ -7,6 +7,12 @@ namespace Feather::Codegen {
 struct BoxedTypeRange {
     uint64_t First, Limit;
 };
+
+inline bool IsOpenObjectContract(const Module& Owner, std::string_view Name) {
+    return Name == "object" &&
+           std::ranges::find(Owner.Classes, Name, &ClassLayout::Name) == Owner.Classes.end() &&
+           std::ranges::find(Owner.Enums, Name, &EnumLayout::Name) == Owner.Enums.end();
+}
 // Zero denotes the unapplied Array contract. A nonzero mask is an exact,
 // immutable element descriptor for these four distinct primitive types.
 inline std::optional<uint8_t> ArrayContractMask(const Module& Owner, const TypeExpression& Type) {

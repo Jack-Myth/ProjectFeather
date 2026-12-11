@@ -51,7 +51,7 @@ inline constexpr Descriptor Instructions[] = {
     {Form::ABx, Role::Destination, Role::Function, Role::Zero, 0, Flow::Next}, // MethodRef
     {Form::ABx, Role::Destination, Role::Class, Role::Zero, 0, Flow::Next}, // ClassValue
     {Form::ABC, Role::Register, Role::Zero, Role::Zero, 0, Flow::Exit}, // Return
-    {Form::ABC, Role::Destination, Role::Local, Role::Immediate, 1, Flow::Next}, // LocalRef (optional referent type in C)
+    {Form::ABC, Role::Destination, Role::Local, Role::Type, 0, Flow::Next}, // LocalRef
     {Form::ABC, Role::Destination, Role::Register, Role::Zero, 0, Flow::Next}, // ReadRef
     {Form::ABC, Role::Register, Role::Register, Role::Zero, 0, Flow::Next}, // WriteRef
     {Form::ABx, Role::Register, Role::Type, Role::Zero, 0, Flow::Next}, // CheckType
@@ -105,6 +105,8 @@ inline constexpr Descriptor Instructions[] = {
     {Form::ABC, Role::Destination, Role::Register, Role::Register, 0, Flow::Next}, // StringByteAt
     {Form::ABC, Role::Destination, Role::Register, Role::Immediate, 0, Flow::Next}, // ConcatStrings
     {Form::ABx, Role::Destination, Role::Type, Role::Zero, 0, Flow::Next}, // Cast
+    {Form::ABC, Role::PairDestination, Role::Register, Role::String, 0, Flow::Next}, // ResolveNative
+    {Form::ABC, Role::Window, Role::Immediate, Role::Immediate, Instruction::Discard, Flow::Next}, // CallScalar
 };
 inline constexpr bool IsNumericBinary(Op OpCode) {
     return (OpCode >= Op::Add && OpCode <= Op::Div) || (OpCode >= Op::Mod && OpCode <= Op::ShiftRight);

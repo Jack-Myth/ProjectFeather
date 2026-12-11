@@ -99,6 +99,7 @@ struct Emitter {
                 ForeignCount = std::max(ForeignCount, Arity + 1);
                 Outgoing = std::max(Outgoing, Arity);
             }
+            if (N.Op == K::CallScalar) Outgoing = std::max(Outgoing, unsigned(N.Inputs.size() - 2));
             if (N.Op == K::CallVirtual || CanCallDirect(F, N))
                 Outgoing = std::max(Outgoing, 2 + unsigned(N.Inputs.size()));
             if (N.Op == K::ConcatStrings) Outgoing = std::max(Outgoing, 4 + unsigned(N.Inputs.size()));
@@ -223,6 +224,39 @@ struct Emitter {
         for (auto U : Path)
             Canonical[U] = Canonical[V];
         return Canonical[V];
+    }
+    void AccessCell(StorageKind Kind, Repr Type, bool Load, x86::Mem Byte, x86::Mem Word) {
+        if (StorageWidth(Kind) == 1) {
+            if (!Load) A.mov(Byte, al);
+            else {
+                A.movzx(eax, Byte);
+                if (Type == Repr::Boxed)
+                    A.or_(rax, LiteralWord(Kind == StorageKind::Bool8 ? VmValue::BoolTag : VmValue::ByteTag));
+            }
+        } else if (!Load) A.mov(Word, rax);
+        else {
+            A.mov(rax, Word);
+            if (Kind == StorageKind::Float64 && Type == Repr::Boxed) {
+                A.movq(xmm0, rax);
+                A.ucomisd(xmm0, xmm0);
+                A.cmovp(rax, LiteralWord(UINT64_C(0x7ff8000000000000)));
+            }
+        }
+    }
+    template<class Emit> void DispatchStorage(StorageKind LayoutKind, Emit Access) {
+        if (LayoutKind == StorageKind::Runtime) {
+            auto Done = A.new_label();
+            for (auto Kind : {StorageKind::Boxed, StorageKind::Bool8, StorageKind::Byte8}) {
+                auto Next = A.new_label();
+                A.cmp(eax, uint8_t(Kind));
+                A.jne(Next);
+                Access(Kind);
+                A.jmp(Done);
+                A.bind(Next);
+            }
+            Access(StorageKind::Float64);
+            A.bind(Done);
+        } else Access(LayoutKind);
     }
     void Box(ValueId V) {
         Read(rax, Loc(V));
@@ -475,6 +509,11 @@ struct Emitter {
         A.mov(r10, VmValue::Payload);
         A.and_(r10, rax);
     }
+    void GuardOpenObject(Label Miss) {
+        ScriptObject(Miss);
+        A.cmp(qword_ptr(r10, Layout::InstanceType), 0);
+        A.jne(Miss);
+    }
     void GuardArray(uint8_t Mask, Label Miss) {
         ScriptObject(Miss);
         A.cmp(byte_ptr(r10, Layout::Indexed), 0);
@@ -539,9 +578,8 @@ struct Emitter {
             ActivationArg();
             ImmArg(1, State.Function);
             ImmArg(2, State.Pc);
-            ImmArg(3, Count);
-            ImmArg(4, Body.MaxRegisters);
-            Call(Abi->BeginDirectExit, 5);
+            ImmArg(3, 0); // JIT workers have no closure environment.
+            Call(Abi->BeginDirectExit, 4);
             A.test(rax, rax);
             A.jz(Transfer);
             A.mov(r11, rax);
@@ -565,13 +603,26 @@ struct Emitter {
         auto Miss = ExitAt(N.State);
         for (unsigned J = 0; J < Target.ParameterTypes.size(); ++J) {
             if (J == 0 && CallReceiverProven(F, N)) continue;
-            auto Range = PrimitiveRange(Target.ParameterTypes[J]);
-            if (!Range.Limit) {
-                A.jmp(Miss);
-                return;
+            const auto& Type = Target.ParameterTypes[J];
+            if (IsOpenObjectContract(*F.Owner, Type)) {
+                Read(rax, Loc(Args[J]));
+                GuardOpenObject(Miss);
+                continue;
             }
-            Read(rax, Loc(Args[J]));
-            GuardRange(Range.First, Range.Limit, Miss);
+            auto Range = PrimitiveRange(Type);
+            if (Range.Limit) {
+                Read(rax, Loc(Args[J]));
+                GuardRange(Range.First, Range.Limit, Miss);
+            } else {
+                ActivationArg();
+                ImmArg(1, N.Target);
+                ImmArg(2, J);
+                Read(rax, Loc(Args[J]));
+                Arg(3, rax);
+                Call(Abi->AcceptsParameter, 4);
+                A.test(eax, eax);
+                A.jz(Miss);
+            }
         }
     }
     void Direct(ValueId V) {
@@ -602,7 +653,7 @@ struct Emitter {
         }
 #endif
         bool Virtual = N.Op == K::CallVirtual;
-        if (!Virtual && !CanCallDirect(F, N)) {
+        if (!Virtual && (!CanCallDirect(F, N) || Fn(N.Target).Body->CaptureCount)) {
             Step(V);
             return;
         }
@@ -617,7 +668,7 @@ struct Emitter {
                 auto It = Type.Methods.find(Name);
                 if (It == Type.Methods.end() || !HasDirectEntry(*F.Owner, It->second)) continue;
                 const auto& Body = *F.Owner->Constants[It->second].Function;
-                if (Body.ParameterCount == N.Inputs.size() &&
+                if (!Body.CaptureCount && Body.ParameterCount == N.Inputs.size() &&
                     (!Body.NeedsParameterCheck() || I.Flags & Instruction::ArgumentsProven))
                     Candidates.insert(It->second);
             }
@@ -625,11 +676,8 @@ struct Emitter {
                 Step(V);
                 return;
             }
-            Read(rax, Loc(N.Inputs[0]));
-            ScriptObject(Slow);
-            A.mov(r10, qword_ptr(r10, Layout::Shape));
-            A.test(r10, r10);
-            A.jz(Slow);
+            ObjectPointer(N.Inputs.front());
+            A.mov(r10, qword_ptr(r11, Layout::Shape));
             A.mov(r11, reinterpret_cast<uintptr_t>(&Fn(N.Function).MethodCache.at(N.Pc)));
             auto Matched = A.new_label(), Ready = A.new_label();
             for (unsigned J = 0; J < PicEntries; ++J) {
@@ -1184,18 +1232,76 @@ void Emitter::Emit(ValueId V) {
         Left();
         ReturnCheck(N.Function, N.Inputs[0], Miss());
         break;
+    case K::GuardBool:
+        Left();
+        GuardRange(VmValue::BoolTag, VmValue::BoolTag + 2, Miss());
+        break;
+    case K::LoadNativeExport: {
+        Left();
+        GuardRange(VmValue::NativeTag, VmValue::RaisedTag, Miss());
+        auto& Site = Fn(N.Function).NativeExports.at(N.Pc);
+        A.mov(r10, reinterpret_cast<uintptr_t>(&Site));
+        A.cmp(rax, qword_ptr(r10, offsetof(Codegen::NativeExportSite, Namespace)));
+        A.jne(Miss());
+        A.mov(rax, qword_ptr(r10, offsetof(Codegen::NativeExportSite, Callable)));
+        break;
+    }
+    case K::CallScalar: {
+        CheckFlag(Miss());
+        Left();
+        A.cmp(rax, LiteralWord(VmValue::NullTag));
+        A.jne(Miss());
+        Read(rax, Input(1));
+        GuardRange(VmValue::NativeTag, VmValue::RaisedTag, Miss());
+        A.and_(rax, LiteralWord(VmValue::Payload));
+        A.mov(r11, qword_ptr(rax, offsetof(VmNativeBox, FastNative)));
+        A.test(r11, r11);
+        A.jz(Miss());
+        A.cmp(word_ptr(r11, offsetof(FastNativeTarget, Signature)), Key);
+        A.jne(Miss());
+        CArguments Layout;
+        std::vector<Copy> Moves;
+        SaveVolatile(true, true);
+        for (unsigned J = 2; J < N.Inputs.size(); ++J) {
+            auto Arg = Layout.Next(F.Nodes[N.Inputs[J]].Type == Repr::F64);
+            if (Arg.Location == CArgument::Bank::Stack) {
+                Read(rax, Input(J));
+                A.mov(Word(ShadowSpace + Arg.Index * 8), rax);
+            } else {
+                auto To = Arg.Location == CArgument::Bank::Gp ? Location{Bank::Gp, Arguments[Arg.Index].id()}
+                                                               : Location{Bank::Xmm, Arg.Index};
+                Moves.push_back({To, Input(J)});
+            }
+        }
+        for (auto M : ResolveMoves(std::move(Moves))) Move(M.To, M.From);
+        auto Depth = reinterpret_cast<uintptr_t>(Fn(N.Function).Sites.NativeDepth);
+        A.mov(r10, Depth);
+        A.inc(dword_ptr(r10));
+        A.call(qword_ptr(r11, offsetof(FastNativeTarget, Entry)));
+        A.mov(r10, Depth);
+        A.dec(dword_ptr(r10));
+        if (N.Type == Repr::F64) A.movq(rax, xmm0);
+        else A.movzx(eax, al);
+        SaveVolatile(false, true);
+        break;
+    }
     case K::GuardNumber:
         Left();
         GuardRange(0, VmValue::NullTag, Miss());
         break;
     case K::GuardNonNull:
         Left();
-        ScriptObject(Miss());
+        A.cmp(rax, LiteralWord(VmValue::NullTag));
+        A.je(Miss());
         break;
     case K::GuardType: {
         const auto& T = F.Owner->Types[Key];
         auto Range = T.IsScalarContract() ? PrimitiveRange(T.Name) : BoxedTypeRange{};
         Left();
+        if (T.Kind == TypeKind::DeclRef && IsOpenObjectContract(*F.Owner, T.Name)) {
+            GuardOpenObject(Miss());
+            break;
+        }
         if (Range.Limit) {
             GuardRange(Range.First, Range.Limit, Miss());
             break;
@@ -1204,23 +1310,56 @@ void Emitter::Emit(ValueId V) {
             GuardArray(*Mask, Miss());
             break;
         }
-        ScriptObject(Miss());
-        A.mov(r10, qword_ptr(r10, Layout::Shape));
-        A.test(r10, r10);
-        A.jz(Miss());
-        ShapeCache(N);
-        A.mov(r11d, dword_ptr(r11, offsetof(ShapeSite, Index)));
-        A.cmp(r11d, UINT32_MAX);
-        A.je(Miss());
-        A.shl(r11, 5);
-        A.mov(rax, reinterpret_cast<uintptr_t>(&Fn(N.Function).Sites.Casts));
-        A.add(r11, qword_ptr(rax));
-        auto Hit = A.new_label();
-        for (unsigned J = 0; J < PicEntries; ++J) {
-            A.cmp(r10, qword_ptr(r11, 8 * J));
-            A.je(Hit);
+        auto& Site = Fn(N.Function).TypeGuards[Key];
+        auto Slow = A.new_label(), Other = A.new_label(), Hit = A.new_label();
+        bool Open = !F.Owner->IsClosedType(static_cast<TypeId>(Key));
+        bool PhysicalEnv = Open && !Fast && F.States[N.State].Caller == NoId;
+        A.mov(r11, reinterpret_cast<uintptr_t>(&Site));
+        if (Open) {
+            if (PhysicalEnv) A.mov(rax, qword_ptr(r15, offsetof(FeatherNativeActivation, TypeEnvironment)));
+            else A.xor_(eax, eax);
+            if (N.Inputs.size() == 2) {
+                A.test(rax, rax);
+                A.jnz(Slow);
+                Read(rax, Input(1));
+                ScriptObject(Slow);
+                A.mov(rax, qword_ptr(r10, Layout::InstanceType));
+            }
+            A.cmp(rax, qword_ptr(r11, offsetof(Codegen::TypeGuard, Environment)));
+            A.jne(Slow);
+            Left();
         }
-        A.jmp(Miss());
+        ScriptObject(Other);
+        A.mov(rax, qword_ptr(r10, Layout::InstanceType));
+        A.test(rax, rax);
+        A.jz(Slow);
+        A.cmp(rax, qword_ptr(r11, offsetof(Codegen::TypeGuard, Expected)));
+        A.je(Hit);
+        A.cmp(rax, qword_ptr(r11, offsetof(Codegen::TypeGuard, AcceptedInstance)));
+        A.je(Hit);
+        A.jmp(Slow);
+        A.bind(Other);
+        A.cmp(r10d, unsigned(VmValue::NativeTag >> 48));
+        A.jne(Slow);
+        A.and_(rax, LiteralWord(VmValue::Payload));
+        A.mov(rax, qword_ptr(rax, offsetof(VmNativeBox, VerifiedSignature)));
+        A.test(rax, rax);
+        A.jz(Slow);
+        A.cmp(rax, qword_ptr(r11, offsetof(Codegen::TypeGuard, Expected)));
+        A.je(Hit);
+        A.bind(Slow);
+        ImmArg(0, reinterpret_cast<uintptr_t>(&Site));
+        Left();
+        Arg(1, rax);
+        if (PhysicalEnv) {
+            A.mov(rax, qword_ptr(r15, offsetof(FeatherNativeActivation, TypeEnvironment)));
+            Arg(2, rax);
+        } else ImmArg(2, 0);
+        if (N.Inputs.size() == 2) { Read(rax, Input(1)); Arg(3, rax); }
+        else ImmArg(3, VmValue::NullTag);
+        Call(Abi->MatchType, 4);
+        A.test(eax, eax);
+        A.jz(Miss());
         A.bind(Hit);
         Left();
         break;
@@ -1386,6 +1525,15 @@ void Emitter::Emit(ValueId V) {
         if (N.Op == K::CounterStart) {
             Left();
             auto Lower = F.Nodes[N.Inputs[1]].Key;
+            if (F.Nodes[N.Inputs[0]].Type == Repr::I64) {
+                if (Lower) {
+                    A.cmp(rax, LiteralWord(Lower));
+                    A.jb(Miss());
+                }
+                A.cmp(rax, LiteralWord(N.Key));
+                A.ja(Miss());
+                break;
+            }
             if (Lower) {
                 A.cmp(rax, LiteralWord(std::bit_cast<uint64_t>(double(Lower))));
                 A.jb(Miss());
@@ -1564,27 +1712,16 @@ void Emitter::Emit(ValueId V) {
     case K::StoreArrayElem:
     case K::LoadArrayElem: {
         const bool Append = N.Op == K::ArrayAppend, Load = N.Op == K::LoadArrayElem;
-        auto Boxed = A.new_label(), Done = A.new_label();
-        if (Append || N.Elements == ArrayLayout::Runtime) ObjectPointer(N.Inputs[0]);
+        const bool Runtime = N.Elements == ArrayLayout::Runtime;
+        if (Append || Runtime) ObjectPointer(N.Inputs[0]);
+        if (Runtime) A.movzx(eax, byte_ptr(r11, Layout::Kind));
         Read(r10, Input(Append ? 1 : 2));
-        if (N.Elements == ArrayLayout::Runtime) A.cmp(byte_ptr(r11, Layout::Kind), 0);
         if (Append) A.mov(r11, qword_ptr(r11, Layout::Data));
         else Read(r11, Input(1));
-        if (!Load) Read(rax, Input(Append ? 2 : 3));
-        if (N.Elements == ArrayLayout::Runtime) A.je(Boxed);
-        if (N.Elements != ArrayLayout::Boxed) {
-            if (Load) {
-                A.movzx(eax, byte_ptr(r11, r10));
-                if (N.Type != Repr::Bool) A.or_(rax, LiteralWord(VmValue::BoolTag));
-            } else A.mov(byte_ptr(r11, r10), al);
-            if (N.Elements == ArrayLayout::Runtime) A.jmp(Done);
-        }
-        A.bind(Boxed);
-        if (N.Elements != ArrayLayout::Bool8) {
-            if (Load) A.mov(rax, qword_ptr(r11, r10, 3));
-            else A.mov(qword_ptr(r11, r10, 3), rax);
-        }
-        A.bind(Done);
+        DispatchStorage(N.Elements, [&](StorageKind Kind) {
+            if (!Load) Read(rax, Input(Append ? 2 : 3));
+            AccessCell(Kind, N.Type, Load, byte_ptr(r11, r10), qword_ptr(r11, r10, 3));
+        });
         if (Append) {
             ObjectPointer(N.Inputs[0]);
             A.inc(qword_ptr(r11, Layout::Count));
@@ -1609,7 +1746,6 @@ void Emitter::Emit(ValueId V) {
         }
         break;
     case K::CheckStore: {
-        if ((I.Code == Op::ArrayAppend || I.Code == Op::ArraySet) && (I.Flags & Instruction::Proven)) return;
         if (I.Code == Op::StoreSlot) {
             ObjectPointer(N.Inputs[0]);
             A.mov(r10, qword_ptr(r11, Layout::Shape));
@@ -1626,7 +1762,7 @@ void Emitter::Emit(ValueId V) {
             A.movzx(r10d, byte_ptr(r11, offsetof(ShapeSite, AcceptedTypes)));
         } else {
             ObjectPointer(N.Inputs[0]);
-            A.movzx(r10d, byte_ptr(r11, Layout::ElementMask));
+            A.movzx(r10d, byte_ptr(r11, Layout::StoreMask));
             auto Primitive = A.new_label();
             A.test(r10d, r10d);
             A.jnz(Primitive);
@@ -1707,20 +1843,40 @@ void Emitter::Emit(ValueId V) {
             return;
         }
         auto Base = r10;
+        auto Kind = StorageKind::Runtime;
         if (Dynamic) {
             ObjectPointer(N.Inputs[0]);
             A.mov(Base, qword_ptr(r11, Layout::Fields));
             ShapeCache(F.Nodes[N.Inputs[0]]);
+            if (N.Type == Repr::F64) {
+                A.test(byte_ptr(r11, offsetof(ShapeSite, AcceptedTypes)), TypeBit(ValueType::Number));
+                A.jz(Miss());
+                Kind = StorageKind::Boxed;
+            } else if (N.Op == K::StoreDynField && F.Nodes[N.Inputs.back()].Fact.Tag == Bytecode::Kind::Number)
+                Kind = StorageKind::Boxed; // CheckStore excludes both narrow layouts.
+            else
+                A.movzx(eax, byte_ptr(r11, offsetof(ShapeSite, FieldKind)));
             A.mov(r11d, dword_ptr(r11, offsetof(ShapeSite, Index)));
-        } else Base = GpOperand(Input(1), r10);
-        auto Cell = Dynamic ? qword_ptr(Base, r11, 3) : qword_ptr(Base, 8 * Key);
-        if (N.Op == K::StoreSlot || N.Op == K::StoreDynField) {
-            Read(rax, Loc(N.Inputs.back()));
-            A.mov(Cell, rax);
+            A.add(Base, r11);
         } else {
-            A.mov(rax, Cell);
-            if (N.Effects & MayThrow) GuardRange(0, VmValue::RaisedTag, Miss());
+            auto Field = F.Owner->FieldStorage(I.BC.C);
+            Kind = Field.Kind;
+            if (Kind == StorageKind::Runtime) {
+                ObjectPointer(N.Inputs[0]);
+                A.mov(r11, qword_ptr(r11, Layout::Shape));
+                A.mov(r11, qword_ptr(r11, Layout::Locations));
+                A.movzx(eax, byte_ptr(r11, int(Key * sizeof(FieldLocation) + offsetof(FieldLocation, Kind))));
+            }
+            Read(Base, Input(1));
+            if (Field.Offset) A.add(Base, Field.Offset);
         }
+        bool Load = N.Op == K::LoadSlot || N.Op == K::LoadDynField;
+        DispatchStorage(Kind, [&](StorageKind Knd) {
+            if (!Load) Read(rax, Loc(N.Inputs.back()));
+            AccessCell(Knd, N.Type, Load, byte_ptr(Base), qword_ptr(Base));
+        });
+        if (Dynamic && N.Type == Repr::F64) GuardRange(0, VmValue::NullTag, Miss());
+        else if (Load && (N.Effects & MayThrow)) GuardRange(0, VmValue::RaisedTag, Miss());
         if (N.Type == Repr::Void) return;
         break;
     }
@@ -1752,8 +1908,8 @@ void Emitter::Emit(ValueId V) {
         auto Target = Fn(N.Function).Constants[N.Target].Bits;
         Left();
         if (I.Code == Op::CallVirtual) {
-            ScriptObject(Miss());
-            A.mov(r10, qword_ptr(r10, Layout::Shape));
+            ObjectPointer(N.Inputs.front());
+            A.mov(r10, qword_ptr(r11, Layout::Shape));
             auto& Method = Fn(N.Function).MethodCache.at(N.Pc);
             auto Hit = A.new_label();
             A.mov(r11, reinterpret_cast<uintptr_t>(&Method));
@@ -1800,6 +1956,15 @@ void Emitter::Emit(ValueId V) {
         A.jz(Miss());
         break;
     case K::CallForeign: ForeignCall(V); return;
+    case K::LoadGlobal: {
+        A.mov(r11, reinterpret_cast<uintptr_t>(&Fn(N.Function).GlobalCache.at(N.Pc)));
+        A.mov(r11, qword_ptr(r11));
+        A.test(r11, r11);
+        A.jz(Miss());
+        A.mov(rax, qword_ptr(r11));
+        GuardRange(0, VmValue::RaisedTag, Miss());
+        break;
+    }
     case K::RuntimeOp:
         if (I.Code == Op::JumpIfTrue || I.Code == Op::JumpIfFalse) {
             Left();
@@ -1874,13 +2039,26 @@ void Emitter::Emit(ValueId V) {
                     A.cmp(r11d, unsigned(Expected >> 48));
                 };
                 if (!StringL && !StringR) {
-                    auto Num = A.new_label();
+                    auto Num = A.new_label(), Identity = A.new_label(), CompareBits = A.new_label();
                     A.cmp(rax, LiteralWord(VmValue::NullTag));
                     A.jb(Num);
                     Tag(rax, VmValue::BoolTag);
-                    A.jne(Strings);
+                    A.jne(Identity);
                     Tag(r10, VmValue::BoolTag);
                     A.jne(Strings);
+                    A.jmp(CompareBits);
+                    A.bind(Identity);
+                    auto RightIdentity = A.new_label();
+                    A.cmp(rax, LiteralWord(VmValue::NullTag));
+                    A.je(RightIdentity);
+                    Tag(rax, VmValue::ScriptTag);
+                    A.jne(Strings);
+                    A.bind(RightIdentity);
+                    A.cmp(r10, LiteralWord(VmValue::NullTag));
+                    A.je(CompareBits);
+                    Tag(r10, VmValue::ScriptTag);
+                    A.jne(Strings);
+                    A.bind(CompareBits);
                     A.cmp(rax, r10);
                     A.sete(al);
                     A.jmp(Done);
@@ -1950,29 +2128,26 @@ void Emitter::Emit(ValueId V) {
             }
             break;
         }
-        if (I.Code == Op::GetGlobal) {
-            A.mov(r11, reinterpret_cast<uintptr_t>(&Fn(N.Function).GlobalCache.at(N.Pc)));
-            A.mov(r11, qword_ptr(r11));
-            A.test(r11, r11);
-            A.jz(Miss());
-            A.mov(rax, qword_ptr(r11));
-            GuardRange(0, VmValue::RaisedTag, Miss());
-            break;
-        }
         [[fallthrough]];
     case K::CallDynamic:
         Step(V);
         return;
     case K::NewArray:
     case K::NewInstance:
-        if (I.Code == Op::NewTypedInstance) {
-            Step(V);
-            return;
-        }
         ActivationArg();
         ImmArg(1, N.Function);
         ImmArg(2, N.Pc);
-        Call(N.Op == K::NewArray ? Abi->TryNewArray : Abi->TryNewInstance, 3);
+        if (I.Code == Op::NewInstance) Call(Abi->TryNewInstance, 3);
+        else {
+            if (!Fast && F.States[N.State].Caller == NoId && !F.Owner->IsClosedType(I.Bx)) {
+                A.mov(rax, qword_ptr(r15, offsetof(FeatherNativeActivation, TypeEnvironment)));
+                Arg(3, rax);
+            } else ImmArg(3, 0);
+            if (N.Inputs.empty()) ImmArg(4, VmValue::NullTag);
+            else { Left(); Arg(4, rax); }
+            ImmArg(5, uint32_t(N.Elements));
+            Call(Abi->TryNewTyped, 6);
+        }
         A.cmp(rax, -1);
         A.je(Miss());
         break;
@@ -2070,7 +2245,7 @@ class X64Backend final : public Backend {
         Result->Rows.push_back(Generate.UnwindRow);
 #endif
         Label Direct;
-        if (HasDirectEntry(*Owner, Id)) {
+        if (!Function.Body->CaptureCount && HasDirectEntry(*Owner, Id)) {
             auto Graph = BuildIr(Owner, Id, Owner->Verification(*Function.Body), Profile);
             OptimizeIr(Graph, Profile);
             Emitter Fast(Code, Graph, Functions, Pending, true);

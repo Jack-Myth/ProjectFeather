@@ -1,0 +1,478 @@
+// The benchmark in its current state is a derivation from the SOM version,
+// which is derived from Mario Wolczko's Smalltalk version of DeltaBlue.
+//
+// The original license details are availble here:
+// http://web.archive.org/web/20050825101121/http://www.sunlabs.com/people/mario/java_benchmarking/index.html
+
+var IDLER = 0;
+var WORKER = 1;
+var HANDLER_A = 2;
+var HANDLER_B = 3;
+var DEVICE_A = 4;
+var DEVICE_B = 5;
+var NUM_TYPES = 6;
+
+var DEVICE_PACKET_KIND = 0;
+var WORK_PACKET_KIND = 1;
+
+var DATA_SIZE = 4;
+
+var TRACING = false;
+
+typedef TaskFunction = (Packet, RBObject) -> TaskControlBlock;
+
+class TaskFunctionField extend LiteralField {
+  def TaskFunctionField(value: TaskFunction) { this.stored = value; }
+  def Get(): TaskFunction { return this.stored as TaskFunction; }
+}
+
+class TaskArrayField extend LiteralField {
+  def TaskArrayField(value: Array<TaskControlBlock>) { this.stored = value; }
+  def Get(): Array<TaskControlBlock> { return this.stored as Array<TaskControlBlock>; }
+}
+
+class RBObject {
+  def Append(packet: Packet, queueHead: Packet): Packet {
+    packet.link = null;
+    if (null == queueHead) {
+      return packet;
+    }
+
+    var mouse = queueHead;
+    var link: Packet = null;
+
+    while (null != (link = mouse.link)) {
+      mouse = link;
+    }
+    mouse.link = packet;
+    return queueHead;
+  }
+}
+
+class TaskState extend RBObject {
+  var packetPending_: bool;
+  var taskWaiting_: bool;
+  var taskHolding_: bool;
+
+  def TaskState() {
+    this.packetPending_ = false;
+    this.taskWaiting_ = false;
+    this.taskHolding_ = false;
+  }
+
+  def IsPacketPending(): bool { return this.packetPending_; }
+
+  def IsTaskHolding(): bool { return this.taskHolding_; }
+
+  def IsTaskWaiting(): bool { return this.taskWaiting_; }
+
+  def SetTaskHolding(b: bool): void { this.taskHolding_ = b; }
+
+  def SetTaskWaiting(b: bool): void { this.taskWaiting_ = b; }
+
+  def SetPacketPending(b: bool): void { this.packetPending_ = b; }
+
+  def PacketPending(): void {
+    this.packetPending_ = true;
+    this.taskWaiting_ = false;
+    this.taskHolding_ = false;
+  }
+
+  def Running(): void {
+    this.packetPending_ = false;
+    this.taskWaiting_ = false;
+    this.taskHolding_ = false;
+  }
+
+  def Waiting(): void {
+    this.packetPending_ = false;
+    this.taskHolding_ = false;
+    this.taskWaiting_ = true;
+  }
+
+  def WaitingWithPacket(): void {
+    this.taskHolding_ = false;
+    this.taskWaiting_ = true;
+    this.packetPending_ = true;
+  }
+
+  def IsTaskHoldingOrWaiting(): bool {
+    return this.taskHolding_ || (!this.packetPending_ && this.taskWaiting_);
+  }
+
+  def IsWaitingWithPacket(): bool {
+    return this.packetPending_ && this.taskWaiting_ && !this.taskHolding_;
+  }
+
+  static def CreateRunning(): TaskState {
+    var t = TaskState();
+    t.Running();
+    return t;
+  }
+
+  static def CreateWaiting(): TaskState {
+    var t = TaskState();
+    t.Waiting();
+    return t;
+  }
+
+  static def CreateWaitingWithPacket(): TaskState {
+    var t = TaskState();
+    t.WaitingWithPacket();
+    return t;
+  }
+}
+
+class DeviceTaskDataRecord extend RBObject {
+  var pending: Packet;
+
+  def DeviceTaskDataRecord() {
+    this.pending = null;
+  }
+}
+
+class HandlerTaskDataRecord extend RBObject {
+  var workIn: Packet;
+  var deviceIn: Packet;
+
+  def HandlerTaskDataRecord() {
+    this.workIn = null;
+    this.deviceIn = null;
+  }
+
+  def DeviceInAdd(packet: Packet): void {
+    this.deviceIn = this.Append(packet, this.deviceIn);
+  }
+
+  def WorkInAdd(packet: Packet): void {
+    this.workIn = this.Append(packet, this.workIn);
+  }
+}
+
+class IdleTaskDataRecord extend RBObject {
+  var control: number;
+  var count: number;
+
+  def IdleTaskDataRecord() {
+    this.control = 1;
+    this.count = 10000;
+  }
+}
+
+class Packet extend RBObject {
+  var link: Packet;
+  var identity: number;
+  var kind: number;
+  var datum: number;
+  var data: NumberArrayField;
+
+  def Packet(link: Packet, identity: number, kind: number) {
+    this.link = link;
+    this.identity = identity;
+    this.kind = kind;
+    this.datum = 0;
+    this.data = NumberArrayField(Arrays<number>.Filled(DATA_SIZE, 0));
+  }
+}
+
+class TaskControlBlock extend TaskState {
+  var link: TaskControlBlock;
+  var identity: number;
+  var priority: number;
+  var input: Packet;
+  var handle: RBObject;
+  var action: TaskFunctionField;
+
+  def TaskControlBlock(link: TaskControlBlock, identity: number, priority: number, initialWorkQueue: Packet, initialState: TaskState, privateData: RBObject, fn: TaskFunction) {
+    this.link = link;
+    this.identity = identity;
+    this.priority = priority;
+    this.input = initialWorkQueue;
+    this.SetPacketPending(initialState.IsPacketPending());
+    this.SetTaskWaiting(initialState.IsTaskWaiting());
+    this.SetTaskHolding(initialState.IsTaskHolding());
+    this.handle = privateData;
+    this.action = TaskFunctionField(fn);
+  }
+
+  def AddInputAndCheckPriority(packet: Packet, oldTask: TaskControlBlock): TaskControlBlock {
+    if (null == this.input) {
+      this.input = packet;
+      this.SetPacketPending(true);
+      if (this.priority > oldTask.priority) { return this; }
+    } else {
+      this.input = this.Append(packet, this.input);
+    }
+    return oldTask;
+  }
+
+  def RunTask(): TaskControlBlock {
+    var message: Packet = null;
+    if (this.IsWaitingWithPacket()) {
+      message = this.input;
+      this.input = message.link;
+      if (null == this.input) {
+        this.Running();
+      } else {
+        this.PacketPending();
+      }
+    } else {
+      message = null;
+    }
+    var action = this.action.Get();
+    return action(message, this.handle);
+  }
+}
+
+class WorkerTaskDataRecord extend RBObject {
+  var destination: number;
+  var count: number;
+
+  def WorkerTaskDataRecord() {
+    this.destination = HANDLER_A;
+    this.count = 0;
+  }
+}
+
+class Scheduler extend RBObject {
+  var layout: number;
+  var queuePacketCount: number;
+  var holdCount: number;
+  var taskTable: TaskArrayField;
+  var taskList: TaskControlBlock;
+  var currentTask: TaskControlBlock;
+  var currentTaskIdentity: number;
+
+  def Scheduler() {
+    // init tracing
+    this.layout = 0;
+
+    // init scheduler
+    this.queuePacketCount = 0;
+    this.holdCount = 0;
+    this.taskTable = TaskArrayField(Arrays<TaskControlBlock>.Filled(NUM_TYPES, null));
+    this.taskList = null;
+
+    this.currentTask = null;
+    this.currentTaskIdentity = 0;
+  }
+
+  def CreateDevice(identity: number, priority: number, workPacket: Packet, state: TaskState): void {
+    var data = DeviceTaskDataRecord();
+
+    this.CreateTask(identity, priority, workPacket, state, data, @[this](workArg: Packet, wordArg: RBObject): TaskControlBlock {
+      var dataRecord = wordArg as DeviceTaskDataRecord;
+      var functionWork = workArg;
+      if (null == functionWork) {
+        if (null == (functionWork = dataRecord.pending)) {
+          return this.MarkWaiting();
+        }
+        dataRecord.pending = null;
+        return this.QueuePacket(functionWork);
+      }
+      dataRecord.pending = functionWork;
+      if (TRACING) {
+        this.Trace(functionWork.datum);
+      }
+      return this.HoldSelf();
+    });
+  }
+
+  def CreateHandler(identity: number, priority: number, workPacket: Packet, state: TaskState): void {
+    var data = HandlerTaskDataRecord();
+    this.CreateTask(identity, priority, workPacket, state, data, @[this](work: Packet, word: RBObject): TaskControlBlock {
+      var dataRecord = word as HandlerTaskDataRecord;
+      if (null != work) {
+        if (WORK_PACKET_KIND == work.kind) {
+          dataRecord.WorkInAdd(work);
+        } else {
+          dataRecord.DeviceInAdd(work);
+        }
+      }
+
+      var workPacket_: Packet = null;
+      if (null == (workPacket_ = dataRecord.workIn)) {
+        return this.MarkWaiting();
+      }
+      var count = workPacket_.datum;
+      if (count >= DATA_SIZE) {
+        dataRecord.workIn = workPacket_.link;
+        return this.QueuePacket(workPacket_);
+      }
+      var devicePacket: Packet = null;
+      if (null == (devicePacket = dataRecord.deviceIn)) {
+        return this.MarkWaiting();
+      }
+      dataRecord.deviceIn = devicePacket.link;
+      devicePacket.datum = workPacket_.data.Get()[count];
+      workPacket_.datum = count + 1;
+      return this.QueuePacket(devicePacket);
+    });
+  }
+
+  def CreateIdler(identity: number, priority: number, work: Packet, state: TaskState): void {
+    var data = IdleTaskDataRecord();
+    this.CreateTask(identity, priority, work, state, data, @[this](workArg: Packet, wordArg: RBObject): TaskControlBlock {
+      var dataRecord = wordArg as IdleTaskDataRecord;
+      dataRecord.count -= 1;
+      if (0 == dataRecord.count) {
+        return this.HoldSelf();
+      }
+      if (0 == (dataRecord.control & 1)) {
+        dataRecord.control /= 2;
+        return this.Release(DEVICE_A);
+      }
+      dataRecord.control = (dataRecord.control / 2) ^ 53256;
+      return this.Release(DEVICE_B);
+    });
+  }
+
+  def CreatePacket(link: Packet, identity: number, kind: number): Packet {
+    return Packet(link, identity, kind);
+  }
+
+  def CreateTask(identity: number, priority: number, work: Packet, state: TaskState, data: RBObject, fn: TaskFunction): void {
+    var t = TaskControlBlock(
+      this.taskList,
+      identity,
+      priority,
+      work,
+      state,
+      data,
+      fn
+    );
+    this.taskList = t;
+    this.taskTable.Get()[identity] = t;
+  }
+
+  def CreateWorker(identity: number, priority: number, workPacket: Packet, state: TaskState): void {
+    var dataRecord = WorkerTaskDataRecord();
+
+    this.CreateTask(
+      identity,
+      priority,
+      workPacket,
+      state,
+      dataRecord,
+      @[this](work: Packet, word: RBObject): TaskControlBlock {
+        var data = word as WorkerTaskDataRecord;
+        if (null == work) {
+          return this.MarkWaiting();
+        }
+
+        if (HANDLER_A == data.destination) { data.destination = HANDLER_B; }
+        else { data.destination = HANDLER_A; }
+        work.identity = data.destination;
+        work.datum = 0;
+        for (var i = 0; i < DATA_SIZE; i += 1) {
+          data.count += 1;
+          if (data.count > 26) { data.count = 1; }
+          work.data.Get()[i] = 65 + data.count - 1;
+        }
+        return this.QueuePacket(work);
+      }
+    );
+  }
+
+  def Start(): bool {
+    var workQ: Packet = null;
+
+    this.CreateIdler(IDLER, 0, null, TaskState.CreateRunning());
+    workQ = this.CreatePacket(null, WORKER, WORK_PACKET_KIND);
+    workQ = this.CreatePacket(workQ, WORKER, WORK_PACKET_KIND);
+
+    this.CreateWorker(WORKER, 1000, workQ, TaskState.CreateWaitingWithPacket());
+    workQ = this.CreatePacket(null, DEVICE_A, DEVICE_PACKET_KIND);
+    workQ = this.CreatePacket(workQ, DEVICE_A, DEVICE_PACKET_KIND);
+    workQ = this.CreatePacket(workQ, DEVICE_A, DEVICE_PACKET_KIND);
+
+    this.CreateHandler(HANDLER_A, 2000, workQ, TaskState.CreateWaitingWithPacket());
+    workQ = this.CreatePacket(null, DEVICE_B, DEVICE_PACKET_KIND);
+    workQ = this.CreatePacket(workQ, DEVICE_B, DEVICE_PACKET_KIND);
+    workQ = this.CreatePacket(workQ, DEVICE_B, DEVICE_PACKET_KIND);
+
+    this.CreateHandler(HANDLER_B, 3000, workQ, TaskState.CreateWaitingWithPacket());
+    this.CreateDevice(DEVICE_A, 4000, null, TaskState.CreateWaiting());
+    this.CreateDevice(DEVICE_B, 5000, null, TaskState.CreateWaiting());
+
+    this.Schedule();
+
+    return this.queuePacketCount == 23246 && this.holdCount == 9297;
+  }
+
+  def FindTask(identity: number): TaskControlBlock {
+    var t = this.taskTable.Get()[identity];
+    if (null == t) { throw Error("findTask failed"); }
+    return t;
+  }
+
+  def HoldSelf(): TaskControlBlock {
+    this.holdCount += 1;
+    this.currentTask.SetTaskHolding(true);
+    return this.currentTask.link;
+  }
+
+  def QueuePacket(packet: Packet): TaskControlBlock {
+    var t = this.FindTask(packet.identity);
+    if (null == t) { return null; }
+
+    this.queuePacketCount += 1;
+
+    packet.link = null;
+    packet.identity = this.currentTaskIdentity;
+    return t.AddInputAndCheckPriority(packet, this.currentTask);
+  }
+
+  def Release(identity: number): TaskControlBlock {
+    var t = this.FindTask(identity);
+    if (null == t) { return null; }
+    t.SetTaskHolding(false);
+    if (t.priority > this.currentTask.priority) {
+      return t;
+    }
+    return this.currentTask;
+  }
+
+  def Trace(id: number): void {
+    this.layout -= 1;
+    if (0 >= this.layout) {
+      io.Console.Print("\n");
+      this.layout = 50;
+    }
+    io.Console.Print(id);
+  }
+
+  def MarkWaiting(): TaskControlBlock {
+    this.currentTask.SetTaskWaiting(true);
+    return this.currentTask;
+  }
+
+  def Schedule(): void {
+    this.currentTask = this.taskList;
+    while (null != this.currentTask) {
+      if (this.currentTask.IsTaskHoldingOrWaiting()) {
+        this.currentTask = this.currentTask.link;
+      } else {
+        this.currentTaskIdentity = this.currentTask.identity;
+        if (TRACING) { this.Trace(this.currentTaskIdentity); }
+        this.currentTask = this.currentTask.RunTask();
+      }
+    }
+  }
+}
+
+class Richards {
+  def Benchmark(): bool {
+    return (Scheduler()).Start();
+  }
+
+  def VerifyResult(result: bool): bool {
+    return result;
+  }
+  def InnerBenchmarkLoop(iterations: number): bool {
+    for (var i = 0; i < iterations; i += 1) {
+      if (!this.VerifyResult(this.Benchmark())) { return false; }
+    }
+    return true;
+  }
+}

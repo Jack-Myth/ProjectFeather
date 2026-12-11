@@ -35,16 +35,14 @@ private:
     double Last = 0;
 };
 
+template<class ClockType> double ClockSeconds() noexcept {
+    return std::chrono::duration<double>(ClockType::now().time_since_epoch()).count();
+}
+
 class SystemTimeHost final : public TimeHost {
 public:
-    double Monotonic() override {
-        return std::chrono::duration<double>(
-            std::chrono::steady_clock::now().time_since_epoch()).count();
-    }
-    double UnixTime() override {
-        return std::chrono::duration<double>(
-            std::chrono::system_clock::now().time_since_epoch()).count();
-    }
+    double Monotonic() override { return ClockSeconds<std::chrono::steady_clock>(); }
+    double UnixTime() override { return ClockSeconds<std::chrono::system_clock>(); }
     void Sleep(double Seconds) override {
         std::this_thread::sleep_for(std::chrono::duration<double>(Seconds));
     }
@@ -63,7 +61,7 @@ std::shared_ptr<TimeHost> CreateSystemTimeHost() {
 TimeLibrary::TimeLibrary(Vm& Machine)
     : TimeLibrary(Machine, CreateSystemTimeHost()) {}
 
-void ExportTime(NativeRegistry& Registry) {
+void ExportTime(NativeRegistry& Registry, bool SystemClock) {
     ExportCalendar(Registry);
     using Type = NativeValueType;
     auto Clocks = Registry.Class<Clock>("Clock");
@@ -72,12 +70,17 @@ void ExportTime(NativeRegistry& Registry) {
     auto HostFor = [](NativeCallFrame& Frame) {
         return std::any_cast<std::shared_ptr<TimeHost>>(Frame.Machine().ModuleState(TimeModuleGuid));
     };
-    Registry.Function("Monotonic", {Type::Number, {}}, [HostFor](NativeCallFrame& Frame) {
-        return Value::Number(HostFor(Frame)->Monotonic());
-    });
-    Registry.Function("UnixTime", {Type::Number, {}}, [HostFor](NativeCallFrame& Frame) {
-        return Value::Number(HostFor(Frame)->UnixTime());
-    });
+    if (SystemClock) {
+        Registry.FastFunction("Monotonic", &ClockSeconds<std::chrono::steady_clock>);
+        Registry.FastFunction("UnixTime", &ClockSeconds<std::chrono::system_clock>);
+    } else {
+        Registry.Function("Monotonic", {Type::Number, {}}, [HostFor](NativeCallFrame& Frame) {
+            return Value::Number(HostFor(Frame)->Monotonic());
+        });
+        Registry.Function("UnixTime", {Type::Number, {}}, [HostFor](NativeCallFrame& Frame) {
+            return Value::Number(HostFor(Frame)->UnixTime());
+        });
+    }
     Registry.Function("Sleep", {Type::Void, {{"seconds", Type::Number}}}, [HostFor](NativeCallFrame& Frame) {
         auto Host = HostFor(Frame);
         return Frame.Machine().Idle(Duration(Frame.Argument(0), "Sleep"), [Host] { return Host->Monotonic(); },
@@ -96,7 +99,7 @@ void ExportTime(NativeRegistry& Registry) {
 TimeLibrary::TimeLibrary(Vm& Machine, std::shared_ptr<TimeHost> Host) {
     if (!Host) throw std::invalid_argument("time requires a host clock");
     NativeRegistry Registry(TimeModuleGuid, "time");
-    ExportTime(Registry);
+    ExportTime(Registry, dynamic_cast<SystemTimeHost*>(Host.get()) != nullptr);
     ModuleObject = Registry.Install(Machine);
     Machine.ModuleState(TimeModuleGuid) = std::move(Host);
 }

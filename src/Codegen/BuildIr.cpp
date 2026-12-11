@@ -110,21 +110,20 @@ struct Builder {
         if (Proof.Tag != Kind::Number) V = Emit(K::GuardNumber, Repr::Boxed, {V}, 0, {Kind::Number});
         return Emit(K::Unbox, Repr::F64, {V}, 0, {Kind::Number});
     }
-    ArrayLayout LayoutOf(Fact Receiver) const {
-        if (Receiver.Tag != Kind::Contract) return ArrayLayout::Runtime;
-        const auto& T = IR.Owner->Types.at(Receiver.Id);
-        if (T.Kind != TypeKind::Apply) return ArrayLayout::Runtime;
-        const auto& E = IR.Owner->Types.at(T.Children.at(1));
-        if (E.Kind == TypeKind::TypeParam) return ArrayLayout::Runtime;
-        return E.Kind == TypeKind::Primitive && E.Name == "bool" ? ArrayLayout::Bool8 : ArrayLayout::Boxed;
+    ValueId StorageInput(ValueId V, StorageKind Layout) {
+        auto R = StorageRepr(Layout);
+        auto Tag = IR.Nodes[V].Fact.Tag;
+        if ((R == Repr::F64 && Tag == Kind::Number) || (R == Repr::Bool && Tag == Kind::Bool) ||
+            (R == Repr::I64 && Tag == Kind::Byte))
+            return Emit(K::Unbox, R, {V}, 0, IR.Nodes[V].Fact);
+        return V;
     }
     ValueId Literal(unsigned Index) {
         const auto& C = IR.Owner->Constants[Index];
         if (C.Type == Constant::Kind::Number)
             return Box(Emit(K::Constant, Repr::F64, {}, std::bit_cast<uint64_t>(C.Numeric), {Kind::Number}));
         if (C.Type == Constant::Kind::Byte) return Box(Emit(K::Constant, Repr::I64, {}, C.ByteValue, {Kind::Byte}));
-        return Emit(K::Constant, Repr::Boxed, {}, Index,
-                    {C.Type == Constant::Kind::String ? Kind::String : Kind::Dynamic});
+        return Emit(K::Constant, Repr::Boxed, {}, Index, At(*After, I().A));
     }
     ValueId Numeric(Op Operation, ValueId L, ValueId R) {
         if (Operation >= Op::BitAnd && Operation <= Op::ShiftRight) {
@@ -145,6 +144,7 @@ struct Builder {
         auto O = Inst.Code;
         auto W = std::ranges::lower_bound(Verified.Calls, Pc, {}, &CallWindow::Pc);
         std::vector<ValueId> Args;
+        if (O == Op::CallGlobal) Args.push_back(Emit(K::LoadGlobal, Repr::Boxed, {}, Inst.BC.B));
         for (unsigned R = W->Base; R < W->End; ++R)
             Args.push_back(Read(R));
         bool Direct = O == Op::CallDirect && !(Inst.Flags & Instruction::ImportTarget);
@@ -157,7 +157,7 @@ struct Builder {
         auto Id = Emit(Direct || Guarded      ? K::CallDirect
                        : O == Op::CallVirtual ? K::CallVirtual
                                               : K::CallDynamic,
-                       Repr::Boxed, std::move(Args), Inst.BC.B, {Kind::Dynamic}, Guarded);
+                       Repr::Boxed, std::move(Args), Inst.BC.B, At(*After, Inst.A), Guarded);
         IR.Nodes[Id].Target = Direct ? Inst.BC.B : Guarded ? Site->Target : NoId;
         auto& S = IR.States[IR.Nodes[Id].State];
         S.ReturnDest = Inst.A;
@@ -225,6 +225,9 @@ struct Builder {
             Write(A, V);
             break;
         }
+        case Op::GetGlobal:
+            Write(A, Emit(K::LoadGlobal, Repr::Boxed, {}, Inst.Bx, Out));
+            break;
         case Op::LoadConst:
             Write(A, Literal(Inst.Bx));
             break;
@@ -246,10 +249,17 @@ struct Builder {
             Write(A, Box(Num(B)));
             break;
         case Op::CheckType:
-        case Op::Cast:
+        case Op::Cast: {
+            std::vector<ValueId> Inputs{Read(A)};
+            // A method's current slot zero supplies its substitution unless the
+            // physical frame carries an explicit factory/closure environment.
+            if (!IR.Owner->IsClosedType(static_cast<TypeId>(Inst.Bx)) && F.ParameterCount)
+                Inputs.push_back(Read(0));
+            Write(A, Emit(K::GuardType, Repr::Boxed, std::move(Inputs), Inst.Bx, Out));
+            break;
+        }
         case Op::CheckNonNull:
-            Write(A, Emit(O == Op::CheckNonNull ? K::GuardNonNull : K::GuardType, Repr::Boxed, {Read(A)},
-                          O == Op::CheckNonNull ? 0 : Inst.Bx, Out));
+            Write(A, Emit(K::GuardNonNull, Repr::Boxed, {Read(A)}, 0, Out));
             break;
         case Op::LoadSlot:
         case Op::StoreSlot:
@@ -271,32 +281,39 @@ struct Builder {
             auto Key = Fixed ? IR.Owner->FieldSlot(C) : Names.at(IR.Owner->Constants[C].Text);
             std::vector<ValueId> Access{Self};
             if (Fixed) Access.push_back(Emit(K::LoadFieldBase, Repr::Ptr, {Self}));
+            auto Layout = Fixed ? IR.Owner->FieldStorage(C).Kind : StorageKind::Boxed;
             if (Load) {
-                Write(A, Emit(Fixed ? K::LoadSlot : K::LoadDynField, Repr::Boxed, std::move(Access), Key, Out, Fast));
+                Write(A, Box(Emit(Fixed ? K::LoadSlot : K::LoadDynField, StorageRepr(Layout), std::move(Access), Key, Out, Fast)));
             } else {
                 auto V = Read(A);
                 bool PreBarrier = Fixed && !(Inst.Flags & Instruction::Proven);
                 if (PreBarrier || Fast) Emit(K::CheckStore, Repr::Void, {Self, V}, Key, {}, Fast);
-                if (PreBarrier) Emit(K::WriteBarrier, Repr::Void, {Self, V});
-                Access.push_back(V);
-                auto Store = Emit(Fixed ? K::StoreSlot : K::StoreDynField, Repr::Boxed, std::move(Access), Key, {}, Fast);
-                if ((Fixed || Fast) && !PreBarrier) Emit(K::WriteBarrier, Repr::Void, {Self, V});
+                if (PreBarrier && StorageRepr(Layout) == Repr::Boxed) Emit(K::WriteBarrier, Repr::Void, {Self, V});
+                Access.push_back(StorageInput(V, Layout));
+                auto Store = Emit(Fixed ? K::StoreSlot : K::StoreDynField, Fixed ? Repr::Void : Repr::Boxed, std::move(Access), Key, {}, Fast);
+                if ((Fixed || Fast) && !PreBarrier && StorageRepr(Layout) == Repr::Boxed) Emit(K::WriteBarrier, Repr::Void, {Self, V});
                 if (!Fixed && !(Inst.Flags & Instruction::Discard)) Write(A, Store);
             }
             break;
         }
         case Op::NewArray:
         case Op::NewInstance:
-        case Op::NewTypedInstance:
-            Write(A, Emit(O == Op::NewArray ? K::NewArray : K::NewInstance, Repr::Boxed, {}, Inst.Bx, Out));
+        case Op::NewTypedInstance: {
+            std::vector<ValueId> Inputs;
+            if (O != Op::NewInstance && !IR.Owner->IsClosedType(static_cast<TypeId>(Inst.Bx)) && F.ParameterCount)
+                Inputs.push_back(Read(0));
+            Write(A, Emit(O == Op::NewArray ? K::NewArray : K::NewInstance, Repr::Boxed, std::move(Inputs), Inst.Bx, Out));
             break;
+        }
         case Op::ArrayAppend: {
             auto Self = Read(A), Value = Read(B);
-            Emit(K::CheckStore, Repr::Void, {Self, Value});
+            auto Layout = ArrayStorageFor(*IR.Owner, At(*Facts, A));
+            if (Layout == ArrayLayout::Runtime || !(Inst.Flags & Instruction::Proven)) Emit(K::CheckStore, Repr::Void, {Self, Value});
+            Value = StorageInput(Value, Layout);
             auto Index = Emit(K::GuardAppendCapacity, Repr::I64, {Self});
-            Emit(K::WriteBarrier, Repr::Void, {Self, Value});
+            if (StorageRepr(Layout) == Repr::Boxed) Emit(K::WriteBarrier, Repr::Void, {Self, Value});
             auto Append = Emit(K::ArrayAppend, Repr::Void, {Self, Index, Value});
-            IR.Nodes[Append].Elements = LayoutOf(At(*Facts, A));
+            IR.Nodes[Append].Elements = Layout;
             break;
         }
         case Op::IsBuiltinBuffer:
@@ -307,6 +324,32 @@ struct Builder {
         case Op::CheckStringReceiver:
             Emit(K::GuardString, Repr::Boxed, {Read(A)});
             break;
+        case Op::ResolveNative: {
+            auto Target = Emit(K::LoadNativeExport, Repr::Boxed, {Read(B)});
+            Write(A, Null);
+            Write(A + 1, Target);
+            break;
+        }
+        case Op::CallScalar: {
+            std::vector<ValueId> Args{Read(A), Read(A + 1)};
+            for (unsigned J = 0; J < C; ++J) {
+                unsigned Reg = A + 2 + J;
+                if (!NativeScalarAbi::IsBool(B, J + 1)) {
+                    Args.push_back(Num(Reg));
+                } else {
+                    auto V = Read(Reg);
+                    if (IR.Nodes[V].Fact.Tag != Kind::Bool)
+                        V = Emit(K::GuardBool, Repr::Boxed, {V}, 0, {Kind::Bool});
+                    Args.push_back(Emit(K::Unbox, Repr::Bool, {V}, 0, {Kind::Bool}));
+                }
+            }
+            bool Bool = NativeScalarAbi::IsBool(B, 0);
+            auto Result = Emit(K::CallScalar, Bool ? Repr::Bool : Repr::F64, std::move(Args), B,
+                               {Bool ? Kind::Bool : Kind::Number});
+            std::fill(Regs.begin() + A, Regs.end(), Absent);
+            if (!(Inst.Flags & Instruction::Discard)) Write(A, Box(Result));
+            break;
+        }
         case Op::CallForeign: {
             std::vector<ValueId> Args;
             for (unsigned J = 0; J < C; ++J) Args.push_back(Read(A + 1 + J));
@@ -404,17 +447,17 @@ struct Builder {
             auto Len = Emit(K::LoadArrayLen, Repr::I64, {Self});
             Emit(K::GuardBounds, Repr::Void, {Index, Len});
             auto Data = Emit(K::LoadArrayData, Repr::Ptr, {Self});
-            auto Layout = (O == Op::ArrayGet || O == Op::ArraySet) ? LayoutOf(At(*Facts, B)) : ArrayLayout::Runtime;
+            auto Layout = (O == Op::ArrayGet || O == Op::ArraySet) ? ArrayStorageFor(*IR.Owner, At(*Facts, B)) : ArrayLayout::Runtime;
             if (O != Op::ArraySet && O != Op::SetIndex) {
-                auto Value = Emit(K::LoadArrayElem, Layout == ArrayLayout::Bool8 ? Repr::Bool : Repr::Boxed,
+                auto Value = Emit(K::LoadArrayElem, StorageRepr(Layout),
                                   {Self, Data, Index}, 0, Out);
                 IR.Nodes[Value].Elements = Layout;
                 Write(A, Box(Value));
             } else {
                 auto V = Read(A);
-                Emit(K::CheckStore, Repr::Void, {Self, V});
-                Emit(K::WriteBarrier, Repr::Void, {Self, V});
-                auto Store = Emit(K::StoreArrayElem, Repr::Void, {Self, Data, Index, V});
+                if (Layout == ArrayLayout::Runtime || O != Op::ArraySet || !(Inst.Flags & Instruction::Proven)) Emit(K::CheckStore, Repr::Void, {Self, V});
+                if (StorageRepr(Layout) == Repr::Boxed) Emit(K::WriteBarrier, Repr::Void, {Self, V});
+                auto Store = Emit(K::StoreArrayElem, Repr::Void, {Self, Data, Index, StorageInput(V, Layout)});
                 IR.Nodes[Store].Elements = Layout;
                 if (O == Op::SetIndex && !(Inst.Flags & Instruction::Discard)) Write(A, V);
             }
@@ -642,9 +685,8 @@ bool ReplayableCallback(const FunctionIR& F) {
 bool MayCollectOnDirectPath(const FunctionIR& F) {
     return std::ranges::any_of(F.Nodes, [](const IrNode& N) {
         if (!(N.Effects & (MayGC | MayCall))) return false;
-        if (N.Op == IrOp::InlineEnter || N.Op == IrOp::SafepointPoll || N.Op == IrOp::CallDirect) return false;
-        // A bound global load reads the cell. Its miss leaves the direct entry.
-        return N.Op != IrOp::RuntimeOp || N.Key != unsigned(Op::GetGlobal);
+        return N.Op != IrOp::InlineEnter && N.Op != IrOp::SafepointPoll &&
+               N.Op != IrOp::CallDirect && N.Op != IrOp::CallScalar;
     });
 }
 unsigned CallDepth(const FunctionIR& F, StateId S) {
@@ -656,13 +698,16 @@ unsigned CallDepth(const FunctionIR& F, StateId S) {
 bool HasDirectEntry(const Module& Owner, unsigned Id) {
     if (Id >= Owner.Constants.size() || Owner.Constants[Id].Type != Constant::Kind::Function) return false;
     const auto& Body = *Owner.Constants[Id].Function;
-    return !Body.CaptureCount && Body.Handlers.empty() && Body.RestType.empty() &&
+    return Body.Handlers.empty() && Body.RestType.empty() &&
+           std::ranges::none_of(Body.ParameterTypes, [](const auto& T) {
+               return T.starts_with("byref ") || T.starts_with("ffi byref ");
+           }) &&
            Owner.Verification(Body).AddressTaken.empty();
 }
 std::span<const ValueId> CallArguments(const FunctionIR& F, const IrNode& N) {
     const auto O = F.Owner->Constants[N.Function].Function->Code[N.Pc].Code;
     // The callable identity guard excludes the [null, field] method convention.
-    return std::span(N.Inputs).subspan(O == Op::Call || O == Op::CallMethod);
+    return std::span(N.Inputs).subspan(O == Op::Call || O == Op::CallMethod || O == Op::CallGlobal);
 }
 bool CallReceiverProven(const FunctionIR& F, const IrNode& N) {
     const auto& I = F.Owner->Constants[N.Function].Function->Code[N.Pc];
@@ -683,8 +728,10 @@ bool CanCallDirect(const FunctionIR& F, const IrNode& N) {
     if (N.Op != IrOp::CallDirect || !HasDirectEntry(*F.Owner, N.Target)) return false;
     auto& I = F.Owner->Constants[N.Function].Function->Code[N.Pc];
     auto& Target = *F.Owner->Constants[N.Target].Function;
-    return (N.Guarded || I.Code == Op::CallDirect) && !(I.Flags & Instruction::ImportTarget) &&
-           (!(I.Flags & Instruction::Tail) || (I.Code == Op::CallDirect && N.Target != N.Function)) &&
+    const bool FunctionCall = I.Code == Op::CallDirect || I.Code == Op::Call || I.Code == Op::CallGlobal;
+    if (Target.CaptureCount && (N.Guarded || I.Code != Op::Call)) return false;
+    if ((I.Flags & Instruction::Tail) && (!FunctionCall || N.Target == N.Function)) return false;
+    return (FunctionCall || N.Guarded) && !(I.Flags & Instruction::ImportTarget) &&
            Target.ParameterCount == CallArguments(F, N).size();
 }
 IrProfile PredictIrSites(const Module& Owner) {

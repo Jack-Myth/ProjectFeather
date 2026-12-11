@@ -1,7 +1,7 @@
 import middle from "./oop-main";
 import combat from "./oop-base";
 class FinalBoss extend middle.Boss {}
-def main() {
+def main(): dynamic {
     var boss = FinalBoss();
     var target: combat.Damageable = boss;
     if (combat.Apply(target) != 14) { return byte(-1); }

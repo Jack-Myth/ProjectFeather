@@ -1,0 +1,117 @@
+// SOM identity dictionary. The key supplies a stable hash and identity
+// equality decides matches within each bucket chain.
+interface HashKey { def CustomHash(): number; }
+
+class DictEntry<V> {
+  var key: HashKey;
+  var hash: number;
+  var value: V;
+  var next: DictEntry<V>;
+  def DictEntry(key: HashKey, hash: number, value: V) {
+    this.key = key;
+    this.hash = hash;
+    this.value = value;
+  }
+  def SetNext(node: DictEntry<V>): void { this.next = node; }
+  def Match(hash: number, key: HashKey): bool { return this.hash == hash && this.key == key; }
+}
+
+class IdentityDictionary<V> extend LiteralField {
+  private def Buckets(): Array<DictEntry<V>> { return this.stored as Array<DictEntry<V>>; }
+  private def SetBuckets(values: Array<DictEntry<V>>): void { this.stored = values; }
+  var count: number;
+  var empty: V;
+  def IdentityDictionary() { this.Allocate(16); }
+  def Allocate(capacity: number): void {
+    var buckets: Array<DictEntry<V>> = [];
+    while (buckets.Length < capacity) { buckets.Add(null); }
+    this.SetBuckets(buckets);
+  }
+  def Hash(key: HashKey): number {
+    if (key == null) { return 0; }
+    var h = key.CustomHash();
+    return h ^ ((h >> 16) & 65535);
+  }
+  def At(key: HashKey): V {
+    var hash = this.Hash(key);
+    var buckets = this.Buckets();
+    var e = buckets[(buckets.Length - 1) & hash];
+    while (e != null) {
+      if (e.Match(hash, key)) { return e.value; }
+      e = e.next;
+    }
+    return this.empty;
+  }
+  def AtPut(key: HashKey, value: V): void {
+    var hash = this.Hash(key);
+    var buckets = this.Buckets();
+    var i = (buckets.Length - 1) & hash;
+    var current = buckets[i];
+    if (current == null) {
+      buckets[i] = DictEntry<V>(key, hash, value);
+      this.count += 1;
+    } else {
+      this.InsertBucketEntry(key, value, hash, current);
+    }
+    if (this.count > buckets.Length) { this.Resize(); }
+  }
+  def InsertBucketEntry(key: HashKey, value: V, hash: number, head: DictEntry<V>): void {
+    var current = head;
+    while (true) {
+      if (current.Match(hash, key)) { current.value = value; return; }
+      if (current.next == null) {
+        this.count += 1;
+        current.next = DictEntry<V>(key, hash, value);
+        return;
+      }
+      current = current.next;
+    }
+  }
+  def Resize(): void {
+    var old = this.Buckets();
+    this.Allocate(old.Length * 2);
+    var buckets = this.Buckets();
+    for (var i = 0; i < old.Length; i += 1) {
+      var entry = old[i];
+      if (entry != null) {
+        old[i] = null;
+        if (entry.next == null) { buckets[entry.hash & (buckets.Length - 1)] = entry; }
+        else { this.SplitBucket(old.Length, i, entry); }
+      }
+    }
+  }
+  def Link(tail: DictEntry<V>, next: DictEntry<V>): void { tail.next = next; }
+  def SplitBucket(length: number, i: number, head: DictEntry<V>): void {
+    var loHead: DictEntry<V> = null;
+    var hiHead: DictEntry<V> = null;
+    var loTail: DictEntry<V> = null;
+    var hiTail: DictEntry<V> = null;
+    var e = head;
+    while (e != null) {
+      if ((e.hash & length) == 0) {
+        if (loTail == null) { loHead = e; } else { this.Link(loTail, e); }
+        loTail = e;
+      } else {
+        if (hiTail == null) { hiHead = e; } else { this.Link(hiTail, e); }
+        hiTail = e;
+      }
+      e = e.next;
+    }
+    this.FinishSplit(i, length, loHead, loTail, hiHead, hiTail);
+  }
+  def FinishSplit(i: number, length: number, loHead: DictEntry<V>, loTail: DictEntry<V>, hiHead: DictEntry<V>, hiTail: DictEntry<V>): void {
+    var buckets = this.Buckets();
+    if (loTail != null) { loTail.SetNext(null); buckets[i] = loHead; }
+    if (hiTail != null) { hiTail.SetNext(null); buckets[i + length] = hiHead; }
+  }
+  def RemoveAll(): void { this.Allocate(this.Buckets().Length); this.count = 0; }
+  def GetKeys(): Vector<HashKey> {
+    var keys = Vector<HashKey>(this.count);
+    var buckets = this.Buckets();
+    for (var i = 0; i < buckets.Length; i += 1) {
+      var entry = buckets[i];
+      while (entry != null) { keys.Append(entry.key); entry = entry.next; }
+    }
+    return keys;
+  }
+}

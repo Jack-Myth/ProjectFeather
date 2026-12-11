@@ -31,7 +31,7 @@ constexpr std::size_t MaxConstants = 65'536;
 } // namespace
 
 bool FunctionPrototype::NeedsParameterCheck() const {
-    return PrimitiveTypeMask(RestType) != UINT8_MAX ||
+    return (!RestType.empty() && PrimitiveTypeMask(RestType) != UINT8_MAX) ||
         std::ranges::any_of(ParameterTypes, [](const auto& Type) { return PrimitiveTypeMask(Type) != UINT8_MAX; });
 }
 
@@ -59,6 +59,12 @@ std::shared_ptr<const Module> Module::FreezeModule() const {
         if (Item.Function) Item.Function = std::make_shared<const FunctionPrototype>(*Item.Function);
     Snapshot.Validate(&Snapshot);
     return std::make_shared<const Module>(std::move(Snapshot));
+}
+
+bool Module::IsClosedType(TypeId Id) const {
+    const auto& Type = Types.at(Id);
+    return Type.Kind != TypeKind::TypeParam &&
+        std::ranges::all_of(Type.Children, [&](TypeId Child) { return IsClosedType(Child); });
 }
 
 std::uint32_t Module::AddNumber(double Input) {
@@ -126,6 +132,8 @@ bool Module::Accepts(std::string_view Type, const Value& Input, bool ResolveImpo
                                        [&](const auto& Entry) { return Entry.Value == Input.AsNumber(); });
         }
     }
+    // Arrays and class instances both carry an instance descriptor. Open objects never do.
+    if (Type == "object") return Input.IsScriptObject() && !Input.AsScriptObject()->GetTypeDescriptor();
     if (Type == "Array") {
         return Input.IsScriptObject() && Input.AsScriptObject()->IsArray();
     }
@@ -153,6 +161,14 @@ bool Module::Accepts(std::string_view Type, const Value& Input, bool ResolveImpo
         if (Input.GetType() != ValueType::Object) {
             return false;
         }
+        if (auto* Host = dynamic_cast<const DeclaredHostFunction*>(Input.AsObject())) {
+            auto* Actual = Host->Signature();
+            auto& Machine = Host->GetNativeObjectType()->GetVm();
+            for (unsigned I = 0; I < Types.size(); ++I)
+                if (Types[I].Kind == TypeKind::FunctionSignature && TypeName(static_cast<TypeId>(I)) == Type)
+                    return Machine.BindType(*this, static_cast<TypeId>(I)) == Actual;
+            return false;
+        }
         auto* Function = CallablePrototype(Input.AsObject());
         auto* Member = Function ? nullptr : dynamic_cast<const ScriptMemberInvoker*>(Input.AsObject());
         if (!Function && !Member) return false;
@@ -177,10 +193,9 @@ bool Module::Accepts(std::string_view Type, const Value& Input, bool ResolveImpo
                 P = (Ref ? "byref " : "") + std::string(Abi->Script);
             }
 #endif
-            Actual.Parameters.push_back(P.empty() ? "dynamic" : P);
+            Actual.Parameters.push_back(std::move(P));
         }
-        Actual.Parameters.resize(Body.ParameterCount, "dynamic");
-        Actual.Result = Body.ReturnType.empty() ? "dynamic" : Body.ReturnType;
+        Actual.Result = Body.ReturnType;
         std::string RequiredSignature;
         if (Body.CaptureCount && !Body.Defaults.empty() && Body.Defaults.back()) {
             auto Required = FunctionType::Parse(Type);
@@ -299,7 +314,8 @@ TypeId Module::AddType(std::string_view Text, std::string_view Scope) {
         if (Depth > MaxTypeDepth) Invalid("type expression too deep");
         TypeExpression T{TypeKind::DeclRef, std::string(S)};
         auto Child = [&](std::string_view Part) { T.Children.push_back(Self(Self, Part, Depth + 1)); };
-        if (S.empty() || S == "dynamic") T = {TypeKind::Dynamic, "dynamic"};
+        if (S.empty()) Invalid("missing type expression");
+        if (S == "dynamic") T = {TypeKind::Dynamic, "dynamic"};
         else if (S.starts_with("byref ") || S.starts_with("ffi ") || S.ends_with('?')) {
             T.Kind = TypeKind::Qualified;
             if (S.ends_with('?')) { T.Name = "?"; Child(S.substr(0, S.size()-1)); }
@@ -339,7 +355,6 @@ TypeId Module::AddType(std::string_view Text, std::string_view Scope) {
 }
 
 void Module::DeclareBinding(std::string Name, BindingKind Kind, std::uint32_t Target) {
-    if (Target == UINT32_MAX && Kind == BindingKind::Var) Target = AddType("dynamic");
     if (Target == UINT32_MAX && Kind == BindingKind::Import) Target = 0;
     if (Target > UINT16_MAX || (Kind == BindingKind::Import && Target)) Invalid("invalid declaration target");
     if (!Bindings.emplace(std::move(Name), DeclarationBinding{Kind, static_cast<TypeId>(Target)}).second)
@@ -433,7 +448,7 @@ void Module::Validate(Module* Snapshot) const {
                 Invalid("invalid supertype reference");
         }
         for (const auto& F : Type.Fields)
-            if (F.Contract && *F.Contract >= Types.size()) Invalid("invalid field type reference");
+            if (F.Contract >= Types.size()) Invalid("invalid field type reference");
         ValidateUtf8(Type.DirectParent);
         if (Type.PartialImport && Type.ImportAlias.empty()) Invalid("local class has a partial layout");
         if (Type.DeclaredMethods.size() > MaxConstants) Invalid("too many method declarations");
@@ -457,13 +472,13 @@ void Module::Validate(Module* Snapshot) const {
         for (const auto& F : Type.Fields) {
             ValidateUtf8(F.Name);
             ValidateUtf8(F.Type);
-            if (F.Default.GetType() == ValueType::Object || !Fields.insert(F.Name).second ||
+            if (F.Type.empty() || F.Default.GetType() == ValueType::Object || !Fields.insert(F.Name).second ||
                 Type.Methods.contains(F.Name)) Invalid("invalid field");
             // Imported enum declarations carry their member table before runtime linking.
-            if (F.Contract && !(F.ImplicitDefault && F.Default.GetType() == ValueType::Null)) {
-                const auto& E = Types[*F.Contract];
+            if (!(F.ImplicitDefault && F.Default.GetType() == ValueType::Null)) {
+                const auto& E = Types[F.Contract];
                 const auto& Base = E.Kind == TypeKind::Apply ? Types[E.Children.front()] : E;
-                if (Base.Kind != TypeKind::TypeParam && !Accepts(E.Kind == TypeKind::Apply ? Base.Name : TypeName(*F.Contract), F.Default, false))
+                if (Base.Kind != TypeKind::TypeParam && !Accepts(E.Kind == TypeKind::Apply ? Base.Name : TypeName(F.Contract), F.Default, false))
                     throw std::invalid_argument("invalid default for " + Type.Name + "." + F.Name);
             }
             if (!Accepts(F.Type, F.Default, false))
@@ -497,7 +512,9 @@ void Module::Validate(Module* Snapshot) const {
         if (static_cast<unsigned>(Item.Type) > static_cast<unsigned>(Constant::Kind::ImportedMethod)) Invalid("invalid constant kind");
         if (Item.Type == Constant::Kind::ImportedMethod && (!Item.Function || !Item.Function->Code.empty() ||
             Item.Function->CaptureCount || Item.Function->Defaults.size() != Item.Function->ParameterCount ||
-            Item.Function->ParameterTypes.size() != Item.Function->ParameterCount)) Invalid("invalid imported method signature");
+            Item.Function->ParameterTypes.size() != Item.Function->ParameterCount || Item.Function->ReturnType.empty() ||
+            Item.Function->ProvenResult || std::ranges::any_of(Item.Function->ParameterTypes, &std::string::empty)))
+            Invalid("invalid imported method signature");
         if (Item.Type == Constant::Kind::String) ValidateUtf8(Item.Text);
         if (Item.Type == Constant::Kind::Function) {
             if (!Item.Function) Invalid("null function prototype");

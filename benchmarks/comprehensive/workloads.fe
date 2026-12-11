@@ -275,7 +275,7 @@ class Reader {
 }
 def Parse(s: string): dynamic {
     var r = Reader(s);
-    var value = r.Value();
+    var value: dynamic = r.Value();
     r.Space();
     if (r.pos != s.Length) { throw Error("trailing JSON"); }
     return value;
@@ -304,7 +304,7 @@ def Quote(s: string): string {
     return result + s.Substring(start) + "\"";
 }
 
-def Write(value: dynamic, parts: Array<string>) {
+def Write(value: dynamic, parts: Array<string>): void {
     if (value is null) { parts.Add("null"); }
     else if (value is bool) { if (value as bool) { parts.Add("true"); } else { parts.Add("false"); } }
     else if (value is number) { parts.Add(text.FormatNumber(value as number)); }
@@ -348,10 +348,10 @@ def CheckDocument(encoded: string, source: string): number {
 }
 
 def NativeJson(doc: string) {
-    var graph = json.Parse(doc);
+    var graph: dynamic = json.Parse(doc);
     for (var batch = 0; batch < 2; batch += 1) {
         var start = time.Monotonic();
-        var parsed = json.Parse(doc);
+        var parsed: dynamic = json.Parse(doc);
         var dt = time.Monotonic() - start;
         Report("json_native_parse", dt, CheckDocument(json.Stringify(parsed), doc));
 
@@ -363,7 +363,7 @@ def NativeJson(doc: string) {
 }
 
 def SteadyJson(doc: string, parsing: bool) {
-    var graph = Parse(doc);
+    var graph: dynamic = Parse(doc);
     var encoded = Stringify(graph);
     if (encoded != doc) { throw Error("warm-up mismatch"); }
     var times: Array<number> = [];
@@ -395,12 +395,12 @@ def main() {
         NativeJson(doc);
         return;
     }
-    var probe = Parse(" \r\n[{},[],\"\\u96ea\\ud83d\\ude00\",-1.25e2,true,false,null]\t");
+    var probe: dynamic = Parse(" \r\n[{},[],\"\\u96ea\\ud83d\\ude00\",-1.25e2,true,false,null]\t");
     if (Stringify(probe) != "[{},[],\"雪😀\",-125,true,false,null]") { throw Error("JSON grammar"); }
     var corpus = Numbers(doc.Substring(0, 65536));
     var reference = Compress(corpus);
     stdio.Console.PrintLine(text.Format("fixture {} {} {}", doc.Length, corpus.Length, reference.Length));
-    var graph = Parse(doc);
+    var graph: dynamic = Parse(doc);
     for (var batch = 0; batch < 2; batch += 1) {
         var start = time.Monotonic();
         var packed = Compress(corpus);
@@ -415,7 +415,7 @@ def main() {
         Report("lzss_decompress", dt, HashBytes(decoded));
 
         start = time.Monotonic();
-        var parsed = Parse(doc);
+        var parsed: dynamic = Parse(doc);
         dt = time.Monotonic() - start;
         Report("json_parse_script", dt, CheckDocument(Stringify(parsed), doc));
 

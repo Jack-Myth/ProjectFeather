@@ -34,7 +34,7 @@ function Invoke-Checked($Bin, $Arguments, $Expected = '') {
 try {
     Push-Location $Source
     try {
-        'export def Twice(n) { return n * 2; }' | Set-Content a.fe -Encoding ascii
+        'export def Twice(n:number):number { return n * 2; }' | Set-Content a.fe -Encoding ascii
         # A distributed featherc carries its AOT backend. Supply the runtime for shared builds.
         $IsolatedCompiler = Join-Path $Run (Split-Path -Leaf $Compiler)
         Copy-Item $Compiler $IsolatedCompiler
@@ -52,15 +52,16 @@ try {
         if ($InvalidCpu.ExitCode -eq 0) { throw 'accepted unknown CPU' }
         # Keep 160 values live across allocation to exercise large SSA frames in a freestanding FNC.
         $Params = (0..159 | ForEach-Object { "p$_" }) -join ','
+        $TypedParams = (0..159 | ForEach-Object { "p${_}: string" }) -join ','
         $Values = (0..159 | ForEach-Object { '"v' + $_ + '"' }) -join ','
         @"
 import io from "stdio";
-def Wide($Params) { var o = object(); o.value = [$Params]; return o.value[159]; }
+def Wide($TypedParams) { var o = object(); o.value = [$Params]; return (o.value as Array<string>)[159]; }
 def main() { io.Console.PrintLine(Wide($Values)); }
 "@ | Set-Content wide.fe -Encoding ascii
         Invoke-Checked $Compiler @('--aot', 'wide.fe', '-o', 'wide.fnc')
         Invoke-Checked $Vm @('--jit=off', 'wide.fnc') 'v159'
-        'import a from "./a"; export def Four(n) { return a.Twice(a.Twice(n)); }' | Set-Content b.fe -Encoding ascii
+        'import a from "./a"; export def Four(n:number):number { return a.Twice(a.Twice(n)); }' | Set-Content b.fe -Encoding ascii
         'import stdio; import a from "./a"; import b from "./b"; def main() { stdio.Console.PrintLine(a.Twice(3) + b.Four(9)); }' | Set-Content entry.fe -Encoding ascii
         Invoke-Checked $Feather @('run', '--jit=off', 'entry.fe') '42'
         foreach ($Name in @('a', 'b', 'entry')) {

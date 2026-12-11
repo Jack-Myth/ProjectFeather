@@ -48,11 +48,11 @@ class NumberSink : Sink<number> {
 }
 def ThroughRaw(s:Sink, x:dynamic):number { return s.Size(x) + 1; }
 // The handler keeps this call out of the SSA inliner.
-def DynamicWalk(target, depth) {
+def DynamicWalk(target: Open, depth: number) {
     try { return target.WalkOpen(depth, false) + 1; }
     catch (e) { throw e; }
 }
-def DynamicMarker(target, flag) {
+def DynamicMarker(target: Open, flag: bool) {
     try { return target.Marker(flag) + 1; }
     catch (e) { throw e; }
 }
@@ -75,9 +75,9 @@ def main() {
     try { Node(-1); } catch (e) { if (e.message == "constructor") { catches += 1; } }
     try { local.Walk(42, true); } catch (e) { if (e.message == "private recursion") { catches += 1; } }
     try { exposed.WalkOpen(42, true); } catch (e) { if (e.message == "virtual recursion") { catches += 1; } }
-    try { DynamicWalk(exposed, "wrong"); } catch (e) { catches += 1; }
+    try { vm.Invoke(DynamicWalk, [exposed, "wrong"]); } catch (e) { catches += 1; }
     if (DynamicMarker(exposed, true) != 8) { throw Error("bool argument"); }
-    try { DynamicMarker(exposed, byte(1)); } catch (e) { catches += 1; }
+    try { vm.Invoke(DynamicMarker, [exposed, byte(1)]); } catch (e) { catches += 1; }
     var sink:dynamic = NumberSink();
     if (ThroughRaw(sink as Sink, 7) != 6) { throw Error("generic interface"); }
     try { ThroughRaw(sink as Sink, "wrong"); } catch (e) { catches += 1; }

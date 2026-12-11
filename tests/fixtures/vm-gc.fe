@@ -7,13 +7,13 @@ def Churn() {
 }
 def Nested() {
     var live = [37];
-    var result = vm.GC.RunSuppressed(@[live]{
+    var result: dynamic = vm.GC.RunSuppressed(@[live]{
         vm.GC.RunSuppressed(Churn);
         vm.Invoke(snapshot, []);
         return [live[0] + 5];
     });
     vm.Invoke(snapshot, []);
-    return (result as Array)[0];
+    return (result as Array<number>)[0];
 }
 def Fail() {
     vm.GC.RunSuppressed(@{
@@ -24,7 +24,7 @@ def Fail() {
 }
 def Explicit() {
     var parent = [23];
-    var returned = vm.GC.RunSuppressed(@{
+    var returned: dynamic = vm.GC.RunSuppressed(@{
         var kept = [19];
         Churn();
         vm.Invoke(snapshot, []);
@@ -32,7 +32,7 @@ def Explicit() {
         vm.Invoke(snapshot, []);
         return kept;
     });
-    return parent[0] + (returned as Array)[0];
+    return parent[0] + (returned as Array<number>)[0];
 }
 def Emergency() {
     var parent = [42];
@@ -64,4 +64,3 @@ def Callables() {
 def BadCallable() { vm.GC.RunSuppressed(123); }
 def BadCount() { vm.Invoke(vm.GC.Collect, [1]); }
 def MissingCallback() { vm.Invoke(vm.GC.RunSuppressed, []); }
-def ReadOnly(gc) { gc.Collect = 0; }

@@ -17,7 +17,7 @@ typedef struct FeatherNativeContext FeatherNativeContext;
 typedef struct FeatherFrame FeatherFrame;
 #endif
 
-enum { FeatherRuntimeAbiVersion = 23 };
+enum { FeatherRuntimeAbiVersion = 29 };
 #define FEATHER_NATIVE_TRANSFER UINT32_MAX
 // Nested native calls consume DepthBudget. On transfer, the host resumes the active VM frame.
 typedef struct FeatherRootSpan {
@@ -30,6 +30,7 @@ typedef struct FeatherNativeActivation {
     uint32_t DepthBudget;
     uint32_t TailReusable;
     const FeatherRootSpan* Roots;
+    const void* TypeEnvironment;
 } FeatherNativeActivation;
 enum FeatherStepStatus { FeatherContinue, FeatherReturned, FeatherFault };
 typedef struct FeatherStepResult {
@@ -40,14 +41,16 @@ typedef struct FeatherStepResult {
 
 // Byte offsets supplied by the host. The artifact never embeds a C++ object layout.
 typedef struct FeatherObjectOffsets {
-    uint32_t Shape, Fields, Indexed, Data, Count;
+    uint32_t Shape, Locations, Fields, Indexed, Data, Count;
     uint32_t StringLength, BufferView, BufferData, BufferSize;
     uint32_t StringNul, StringData, ForeignAddress;
-    uint32_t Age, OwnerVm, ElementMask, Capacity, Kind, RememberedNext, RememberedHead;
+    uint32_t CallableSites, Captures, FastNative;
+    uint32_t Age, OwnerVm, ElementMask, StoreMask, Capacity, Kind, RememberedNext, RememberedHead;
+    uint32_t InstanceType, VerifiedSignature, ClosureEnvironment;
 } FeatherObjectOffsets;
 // Passed through native direct calls. Bindings and constants belong to the
-// physical caller's frozen module. Each direct entry receives the remaining
-// depth and one uint64_t argument per verified parameter after this pointer.
+// physical caller's frozen module. Workers receive the remaining depth and verified
+// parameters. A capturing LLVM worker also receives its current closure box.
 typedef struct FeatherDirectContext {
     struct FeatherRuntimeAbi const* Abi;
     const void* const* Functions;
@@ -92,10 +95,13 @@ typedef struct FeatherRuntimeAbi {
     uint64_t* (*StateBuffer)(FeatherNativeActivation*, uint64_t* Buffer, uint32_t Count);
     // Warmed allocations can proceed while collection is clear. UINT64_MAX requests the original VM operation.
     uint64_t (*TryNewInstance)(FeatherNativeActivation*, uint32_t Function, uint32_t Pc);
-    uint64_t (*TryNewArray)(FeatherNativeActivation*, uint32_t Function, uint32_t Pc);
+    uint64_t (*TryNewTyped)(FeatherNativeActivation*, uint32_t Function, uint32_t Pc,
+                            const void* Environment, uint64_t Receiver, uint32_t StorageHint);
+    // Check a module-dependent argument against the callee contract without running script or GC.
+    uint32_t (*AcceptsParameter)(FeatherNativeActivation*, uint32_t Function, uint32_t Parameter, uint64_t Value);
     // Reserve the original actuals followed by the register window on a cold return.
     uint64_t* (*BeginDirectExit)(FeatherNativeActivation*, uint32_t Function, uint32_t Pc,
-                                 uint32_t Arguments, uint32_t Registers);
+                                 const void* ClosureBox);
     uint64_t (*ForeignResult)(void* Binding, uint32_t Position, uint64_t Bits, uint64_t Previous);
     uint32_t (*ResumeDirect)(FeatherNativeActivation*, uint32_t CallPc);
     // Misses return UINT64_MAX. ResolveMethod writes the second word of its prepared pair.
@@ -105,6 +111,8 @@ typedef struct FeatherRuntimeAbi {
     // Owner is a checked, full array. Growing its backing storage cannot run VM collection
     // or enter script. Zero requests a cold exit before committing the append.
     uint32_t (*TryGrowArray)(FeatherNativeActivation*, uint64_t Owner);
+    // A positive result preserves the boxed value. Zero resumes the original cast/check.
+    uint32_t (*MatchType)(void* Guard, uint64_t Value, const void* Environment, uint64_t Receiver);
 } FeatherRuntimeAbi;
 
 FEATHER_API const FeatherRuntimeAbi* FeatherGetRuntimeAbi(void);

@@ -18,8 +18,10 @@ bool IsError(const Value& Input) {
 std::uint32_t Function(std::shared_ptr<Module> Program, Builder Code,
                        std::uint32_t Parameters = 0) {
     auto Body = std::make_shared<FunctionPrototype>();
+    Body->ReturnType = "dynamic";
     Body->Code = std::move(Code).Finish();
     Body->ParameterCount = Parameters;
+    Body->ParameterTypes.assign(Parameters, "dynamic");
     Body->LocalCount = Parameters;
     Body->MaxRegisters = 3;
     Body->Defaults.resize(Parameters);
@@ -53,6 +55,7 @@ void MemberInstructions() {
     Code.ABC(Op::GetIndex, 1, 0, 1);
     Code.ABC(Op::Return, 1);
     auto Body = std::make_shared<FunctionPrototype>();
+    Body->ReturnType = "number";
     Body->Code = std::move(Code).Finish(); Body->LocalCount = 1; Body->MaxRegisters = 3;
     auto Id = Program->AddFunction(Body);
     Vm Machine(Program);

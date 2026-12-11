@@ -6,15 +6,17 @@
 namespace Feather {
 
 struct NativeValueType {
-    enum Kind { Void, Bool, Number, Byte, String, Dynamic, Buffer, Instance, Unspecified, Array, Enumeration, Pointer, Expression } Tag;
+    enum Kind { Void, Bool, Number, Byte, String, Dynamic, Buffer, Instance, Array, Enumeration, Pointer, Expression } Tag;
     std::optional<NativeTypeId> Class;
     NativeValueType(Kind Tag) : Tag(Tag) {
-        if (Tag == Instance || Tag == Enumeration) throw std::invalid_argument("native class ID required");
+        if (Tag == Instance || Tag == Enumeration || Tag == Expression) throw std::invalid_argument("native class ID required");
     }
-    NativeValueType(NativeTypeId Id) : Tag(Instance), Class(std::move(Id)) {}
+    NativeValueType(NativeTypeId Id) : Tag(Instance), Class(std::move(Id)) {
+        if (Class->Name.empty()) throw std::invalid_argument("empty native type name");
+    }
     static NativeValueType Generic(NativeModuleGuid Module, std::string Spelling) {
-        NativeValueType Type(Expression);
-        Type.Class = NativeTypeId{Module, std::move(Spelling)};
+        NativeValueType Type(NativeTypeId{Module, std::move(Spelling)});
+        Type.Tag = Expression;
         return Type;
     }
     bool operator==(const NativeValueType&) const = default;
@@ -75,12 +77,17 @@ class FEATHER_API NativeBinding final {
 public:
     using Callback = std::function<Value(NativeCallFrame&)>;
     NativeBinding(NativeSignature Signature, Callback Body, NativeCallMode Mode = NativeCallMode::Framed);
+    // Register only leaves that cannot enter Feather, collect, or throw.
+    template<class R, class... A>
+    static NativeBinding Scalar(R (*Entry)(A...) noexcept, std::vector<std::string> Names);
+    const FastNativeTarget* FastTarget() const { return Fast.Entry ? &Fast : nullptr; }
     NativeCallMode CallMode() const { return Mode; }
     const NativeSignature& GetSignature() const { return Declaration; }
     Value Call(Vm& Machine, const Value& Self, std::span<const Value> Args) const;
     Value CallMember(Vm& Machine, const Value& Self, std::span<const Value> Args, std::string_view Name) const;
 private:
     NativeSignature Declaration;
+    FastNativeTarget Fast;
     Callback Body;
     NativeCallMode Mode;
 };
@@ -165,6 +172,36 @@ template<auto F> void ValidateMember(const NativeSignature& Sig) {
             !Matches(NativeDetail::Type<R>(), Sig.Result)) throw std::invalid_argument("C++ member signature mismatch");
     }(std::make_index_sequence<std::tuple_size_v<A>>{});
 }
+}
+
+template<class R, class... A>
+NativeBinding NativeBinding::Scalar(R (*Entry)(A...) noexcept, std::vector<std::string> Names) {
+    constexpr auto IsScalar = []<class T>() { return std::is_same_v<T, double> || std::is_same_v<T, bool>; };
+    static_assert(IsScalar.template operator()<R>() && (IsScalar.template operator()<A>() && ...));
+    static_assert(sizeof...(A) <= NativeScalarAbi::MaxArguments);
+    if (!Entry || Names.size() != sizeof...(A)) throw std::invalid_argument("invalid native scalar binding");
+    return [&]<size_t... I>(std::index_sequence<I...>) {
+        NativeSignature Sig{NativeDetail::Type<R>(), {{std::move(Names[I]), NativeDetail::Type<A>()}...}};
+        NativeBinding Binding(std::move(Sig), [Entry](NativeCallFrame& F) {
+            return NativeDetail::Write(Entry(NativeDetail::Read<A>(F.Argument(I))...));
+        });
+        constexpr unsigned Mask = unsigned(std::is_same_v<R, bool>) |
+            (0u | ... | (unsigned(std::is_same_v<A, bool>) << (I + 1)));
+        Binding.Fast = {reinterpret_cast<FastNativeTarget::Pointer>(Entry), NativeScalarAbi::Encode(sizeof...(A), Mask),
+            [](FastNativeTarget::Pointer Ptr, const VmValue* Args, size_t Count, VmValue& Result) noexcept {
+                if (Count != sizeof...(A) || !(... && (std::is_same_v<A, bool> ? Args[I].IsBool() : Args[I].IsNumeric())))
+                    return false;
+                auto Read = []<class T>(VmValue V) -> T {
+                    if constexpr (std::is_same_v<T, bool>) return V.AsBool();
+                    else return V.NumericValue();
+                };
+                auto Value = reinterpret_cast<R (*)(A...) noexcept>(Ptr)(Read.template operator()<A>(Args[I])...);
+                if constexpr (std::is_same_v<R, bool>) Result = VmValue::FromBool(Value);
+                else Result = VmValue::FromNumber(Value);
+                return true;
+            }};
+        return Binding;
+    }(std::index_sequence_for<A...>{});
 }
 
 class FEATHER_API NativeClassInstance : public NativeObject {

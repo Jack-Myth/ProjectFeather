@@ -41,12 +41,15 @@ static uint64_t* FeatherStateBuffer(FeatherNativeActivation* A, uint64_t* Buffer
 const FeatherRuntimeAbi* FeatherGetRuntimeAbi(void) {
 #if FEATHER_ENABLE_AOT
     using Layout = Feather::NativeObjectLayout;
-    static constexpr FeatherObjectOffsets Offsets{Layout::Shape, Layout::Fields,
+    static constexpr FeatherObjectOffsets Offsets{Layout::Shape, Layout::Locations, Layout::Fields,
         Layout::Indexed, Layout::Data, Layout::Count,
         offsetof(Feather::VmString, Length), offsetof(Feather::VmNativeBox, Buffer),
         offsetof(Feather::ByteBufferStorage, Data), offsetof(Feather::ByteBufferStorage, Size),
-        offsetof(Feather::VmString, Nul), offsetof(Feather::VmString, Data), offsetof(Feather::VmNativeBox, ForeignAddress), Layout::Age, Layout::OwnerVm, Layout::ElementMask,
-        Layout::Capacity, Layout::Kind, Layout::RememberedNext, Layout::RememberedHead};
+        offsetof(Feather::VmString, Nul), offsetof(Feather::VmString, Data), offsetof(Feather::VmNativeBox, ForeignAddress),
+        offsetof(Feather::VmNativeBox, CallableSites), offsetof(Feather::VmNativeBox, Captures), offsetof(Feather::VmNativeBox, FastNative),
+        Layout::Age, Layout::OwnerVm, Layout::ElementMask, Layout::StoreMask,
+        Layout::Capacity, Layout::Kind, Layout::RememberedNext, Layout::RememberedHead, Layout::InstanceType,
+        offsetof(Feather::VmNativeBox, VerifiedSignature), offsetof(Feather::VmNativeBox, ClosureEnvironment)};
 #endif
     static constexpr FeatherRuntimeAbi Abi{FeatherRuntimeAbiVersion,
                                            sizeof(FeatherRuntimeAbi),
@@ -78,7 +81,8 @@ const FeatherRuntimeAbi* FeatherGetRuntimeAbi(void) {
                                            Feather::RuntimeBridge::StepState,
                                            FeatherStateBuffer,
                                            Feather::RuntimeBridge::TryNewInstance,
-                                           Feather::RuntimeBridge::TryNewArray,
+                                           Feather::RuntimeBridge::TryNewTyped,
+                                           Feather::RuntimeBridge::AcceptsParameter,
                                            Feather::RuntimeBridge::BeginDirectExit,
 #ifdef FEATHER_ENABLE_FFI
                                            Feather::Foreign::BoxResult,
@@ -88,7 +92,16 @@ const FeatherRuntimeAbi* FeatherGetRuntimeAbi(void) {
                                            Feather::RuntimeBridge::ResumeDirect,
                                            Feather::RuntimeBridge::TryNativeMember,
                                            Feather::RuntimeBridge::TryCallNative,
-                                           Feather::RuntimeBridge::TryGrowArray};
+                                           Feather::RuntimeBridge::TryGrowArray,
+                                           [](void* Site, uint64_t Bits, const void* Hidden, uint64_t Self) -> uint32_t {
+                                               auto& G = *static_cast<Feather::Codegen::TypeGuard*>(Site);
+                                               auto* Env = static_cast<const Feather::TypeDescriptor*>(Hidden);
+                                               Feather::VmValue Receiver{Self};
+                                               if (!Env && G.Open && Receiver.IsScriptObject())
+                                                   Env = Receiver.AsScriptObject()->GetTypeDescriptor();
+                                               try { return Feather::MatchesGuard(G, Feather::VmValue{Bits}, Env); }
+                                               catch (...) { return 0; }
+                                           }};
     return &Abi;
 }
 }

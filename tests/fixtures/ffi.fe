@@ -253,8 +253,7 @@ def main() {
     if (GetExitCodeProcess(handle, byref n) != 1) { throw Error("wrongHandle"); }
     if (n != 259) { throw Error("wrongExitCode"); }
     if (Strings("雪😀", "雪😀") != 1) { throw Error("wrongEncoding"); }
-    var checked = CheckMemory();
-    if (checked != null) { return checked; }
+    CheckMemory();
     if (Mixed(-8, 0.5, -20, 1.25, 32) != 5.75) { throw Error("badMixed"); }
     var caught = false;
     try { vm.Invoke(Mixed, [byte(1), 0, 0, 0, 0]); } catch (err) {

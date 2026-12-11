@@ -15,7 +15,7 @@ NativeClassBase* NativeObject::GetInstanceClass() const noexcept {
 
 bool NativeValueType::Accepts(const Value& V) const {
     switch (Tag) {
-    case Unspecified: case Dynamic: return true;
+    case Dynamic: return true;
     case Expression: {
         auto Open = Class->Name.find('<');
         if (Open == std::string::npos) return true;
@@ -61,13 +61,13 @@ std::string NativeValueType::Name() const {
     if (Tag == Pointer) return "pointer";
     if (Tag == Array) return "Array";
     constexpr const char* Names[] = {"void","bool","number","byte","string","dynamic","ByteBuffer"};
-    return Tag == Unspecified ? "" : Names[Tag];
+    return Names[Tag];
 }
 void NativeSignature::Validate() const {
     std::unordered_set<std::string> Names;
     bool Optional = false;
     auto Check = [&](const NativeParameter& P) {
-        if (P.Name.empty() || !Names.emplace(P.Name).second || P.Type.Tag == NativeValueType::Void || P.Type.Tag == NativeValueType::Unspecified)
+        if (P.Name.empty() || !Names.emplace(P.Name).second || P.Type.Tag == NativeValueType::Void)
             throw std::invalid_argument("invalid native parameter: " + P.Name);
     };
     for (const auto& P : Parameters) {

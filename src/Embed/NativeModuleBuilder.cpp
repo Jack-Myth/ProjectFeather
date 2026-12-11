@@ -9,18 +9,19 @@ namespace {
 
 class ExportedFunction final : public NativeObject {
 public:
-    ExportedFunction(NativeObjectType& Type, NativeModuleBuilder::Function Body, NativeCallMode Mode)
-        : NativeObject(Type, Mode), Body(std::move(Body)) {}
+    ExportedFunction(NativeObjectType& Type, NativeBinding Body)
+        : NativeObject(Type, Body.CallMode()), Body(std::move(Body)) {}
 
     ObjectType GetObjectType() const override { return ObjectType::Host; }
+    const FastNativeTarget* GetFastNativeTarget() const noexcept override { return Body.FastTarget(); }
     bool IsCallable() const override { return true; }
     Value Call(std::span<const Value> Arguments) override {
-        try { return Body(Arguments); }
+        try { return Body.Call(GetNativeObjectType()->GetVm(), {}, Arguments); }
         catch (const IdleCallbackFault&) { throw; }
         catch (const std::exception& Failure) { return Value::Error(Failure.what()); }
     }
 private:
-    NativeModuleBuilder::Function Body;
+    NativeBinding Body;
 };
 
 } // namespace
@@ -71,18 +72,15 @@ void NativeModuleBuilder::BindFunction(std::string Name, NativeBinding::Callback
     const auto& Signature = Declaration->Functions.at(Name);
     AddFunction(std::move(Name), Signature, std::move(Body), Mode);
 }
-void NativeModuleBuilder::AddFunction(std::string Name, Function Body, NativeCallMode Mode) {
-    if (!Body) throw std::invalid_argument("empty native module function");
-    if (Name.empty() || Module->Members.contains(Name)) throw std::invalid_argument("invalid or duplicate export: " + Name);
-    auto& Type = Machine.CreateNativeObjectType<NativeSingletonType>(Id, Name);
-    Module->Members.emplace(std::move(Name), Value::FromObject(Type.Create<ExportedFunction>(std::move(Body), Mode)));
-}
-
 void NativeModuleBuilder::AddFunction(std::string Name, NativeSignature Signature, NativeBinding::Callback Body, NativeCallMode Mode) {
-    AddFunction(Name, [Binding = NativeBinding(Signature, std::move(Body)), Vm = &Machine](std::span<const Value> Args) {
-        return Binding.Call(*Vm, Value{}, Args);
-    }, Mode);
-    Module->Functions.emplace(std::move(Name), Signature);
+    AddFunction(std::move(Name), NativeBinding(std::move(Signature), std::move(Body), Mode));
+}
+void NativeModuleBuilder::AddFunction(std::string Name, NativeBinding Binding) {
+    if (Name.empty() || Module->Members.contains(Name)) throw std::invalid_argument("invalid or duplicate export: " + Name);
+    auto Signature = Binding.GetSignature();
+    auto& Type = Machine.CreateNativeObjectType<NativeSingletonType>(Id, Name);
+    Module->Members.emplace(Name, Value::FromObject(Type.Create<ExportedFunction>(std::move(Binding))));
+    Module->Functions.emplace(std::move(Name), std::move(Signature));
 }
 
 void NativeModuleBuilder::AddClass(NativeClassBase& Type) {
@@ -91,7 +89,7 @@ void NativeModuleBuilder::AddClass(NativeClassBase& Type) {
     const auto& Name = Type.GetId().Name;
     if (Module->Classes.contains(Name)) throw std::invalid_argument("duplicate class: " + Name);
     auto Object = Type.ClassValue();
-    if (Name.find('.') == Name.npos) AddValue(Name, Object);
+    if (Name.find('.') == Name.npos) AddMember(Name, Object);
     else Module->AddNested(Name, Object);
     Module->ClassObjects.emplace(Name, Object);
     Module->Classes.emplace(Name, &Type);
@@ -105,6 +103,8 @@ void NativeModuleBuilder::AddEnum(const std::string& Name, const NativeEnumEntri
     Machine.CreateNativeObjectType<NativeEnumType>(Id, Name, Owner);
     Module->AddNested(Name, Machine.CreateEnumNamespace(std::move(Owner), 0));
 }
+
+bool NativeModuleBuilder::IsNamespace(const NativeObject& Object) { return dynamic_cast<const Namespace*>(&Object) != nullptr; }
 
 void NativeModuleBuilder::LinkEnums(const NativeObject& Object, const Feather::Module& Consumer, const std::string& Alias) {
     auto* Native = dynamic_cast<const Namespace*>(&Object);
@@ -133,6 +133,10 @@ std::string NativeModuleDeclaration::Describe(const NativeEnums& Enums) const {
         default: return "null";
         }
     };
+    auto FieldType = [](const NativeValueType& Type) {
+        if (Type.Tag == NativeValueType::Void) throw std::invalid_argument("void native value type");
+        return Type.Name();
+    };
     auto Function = [&](const std::string& Name, const NativeSignature& S) {
         S.Validate();
         Out << "def " << Name << "(";
@@ -147,7 +151,7 @@ std::string NativeModuleDeclaration::Describe(const NativeEnums& Enums) const {
         for (const auto& P : S.Parameters) Param(P, false);
         if (S.Rest) Param(*S.Rest, true);
         Out << ")";
-        if (S.Result.Tag != NativeValueType::Unspecified) Out << ": " << S.Result.Name();
+        Out << ": " << S.Result.Name();
         Out << " {}\n";
     };
     Out << "// Feather native ";
@@ -160,7 +164,7 @@ std::string NativeModuleDeclaration::Describe(const NativeEnums& Enums) const {
         Out << Indent << (Dot == Name.npos ? "export class " : "class ") << Name.substr(Dot == Name.npos ? 0 : Dot + 1);
         if (!Type.Parent.empty()) Out << " extend " << Type.Parent;
         Out << " {\n";
-        for (const auto& [Field, T] : Type.Fields) Out << Indent << "    var " << Field << ": " << T.Name() << ";\n";
+        for (const auto& [Field, T] : Type.Fields) Out << Indent << "    var " << Field << ": " << FieldType(T) << ";\n";
         for (const auto& [Method, Signature] : Type.Methods) {
             Out << Indent << "    ";
             Function(Method, Signature);
@@ -191,7 +195,7 @@ std::string NativeModuleDeclaration::Describe(const NativeEnums& Enums) const {
         Out << "export ";
         Function(Name, S);
     }
-    for (const auto& [Name, T] : Values) Out << "export var " << Name << ": " << T.Name() << ";\n";
+    for (const auto& [Name, T] : Values) Out << "export var " << Name << ": " << FieldType(T) << ";\n";
     return Out.str();
 }
 
@@ -207,6 +211,12 @@ Value NativeModuleBuilder::Build() const {
             if (It == Module->Classes.end() || It->second->GetFields() != Schema.Fields || It->second->GetStaticMethods().size() != Schema.StaticMethods.size() ||
                 It->second->GetMethods().size() != Schema.Methods.size())
                 throw std::logic_error("members do not match declarations for " + Name);
+            for (const auto& [Method, Signature] : Schema.StaticMethods) {
+                const auto& Methods = It->second->GetStaticMethods();
+                auto Binding = Methods.find(Method);
+                if (Binding == Methods.end() || Binding->second.GetSignature() != Signature)
+                    throw std::logic_error("static method binding does not match declaration for " + Name + "." + Method);
+            }
             for (const auto& [Method, Signature] : Schema.Methods) {
                 auto Binding = It->second->GetMethods().find(Method);
                 if (Binding == It->second->GetMethods().end() || Binding->second.GetSignature() != Signature)
@@ -217,7 +227,14 @@ Value NativeModuleBuilder::Build() const {
     return Value::FromObject(Module);
 }
 
-void NativeModuleBuilder::AddValue(std::string Name, Value Member) {
+void NativeModuleBuilder::AddValue(std::string Name, NativeValueType Type, Value Member) {
+    if (Type.Tag == NativeValueType::Void || !Type.Accepts(Member, Machine) ||
+        (Declaration && (!Declaration->Values.contains(Name) || Declaration->Values.at(Name) != Type)))
+        throw std::invalid_argument("invalid native export type: " + Name);
+    AddMember(std::move(Name), std::move(Member));
+}
+
+void NativeModuleBuilder::AddMember(std::string Name, Value Member) {
     if (Name.empty() || Module->Members.contains(Name)) throw std::invalid_argument("invalid or duplicate export: " + Name);
     Module->SetGcVisibleMember(Name, Member);
     Module->Members.emplace(std::move(Name), std::move(Member));

@@ -1,2 +1,2 @@
 import util from "../util";
-export def Sum(x) { return util.answer + x; }
+export def Sum(x:number):number { return util.answer + x; }

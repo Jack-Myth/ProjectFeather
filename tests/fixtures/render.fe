@@ -8,18 +8,18 @@ class ScriptMatrix {
     def ToArray() { return math.Mat4.Ortho(0, 1280, 720, 0, 0, 1).ToArray(); }
 }
 
-def Check(ok, message: string) {
+def Check(ok: bool, message: string) {
     if (ok == false) { throw Error(message); }
 }
 
-def Reject(which, d: render.Device, r) {
+def Reject(which: number, d: render.Device, r: object) {
     try {
         if (which == 0) { d.EndFrame(); }
         if (which == 1) { d.Draw(); }
         if (which == 2) { render.VertexBuffer.Create(d, r.Layout as render.VertexLayout, ByteBuffer(1)); }
-        if (which == 3) { r.Static.Update(0, ByteBuffer(12)); }
-        if (which == 4) { r.Dynamic.Update(3, ByteBuffer(12)); }
-        if (which == 5) { r.Image.Update(1, 1, 4, 4, ByteBuffer(64)); }
+        if (which == 3) { (r.Static as render.VertexBuffer).Update(0, ByteBuffer(12)); }
+        if (which == 4) { (r.Dynamic as render.VertexBuffer).Update(3, ByteBuffer(12)); }
+        if (which == 5) { (r.Image as render.Texture).Update(1, 1, 4, 4, ByteBuffer(64)); }
         if (which == 6) { render.IndexBuffer.Create(d, ByteBuffer(3)); }
         if (which == 7) { render.Device.Create(); }
         if (which == 8) { d.SetUniform(r.Vec as render.Uniform, ByteBuffer(16)); }
@@ -31,15 +31,15 @@ def Reject(which, d: render.Device, r) {
         if (which == 14) { d.SetVertexBuffer(r.Static as render.VertexBuffer, 2, 2); }
         if (which == 15) { d.EndFrame(); }
         if (which == 16) { d.Draw(); }
-        if (which == 17) { r.Target.GetColorTexture(); }
-        if (which == 18) { r.Image.Update(0, 0, 1, 1, ByteBuffer(4)); }
+        if (which == 17) { (r.Target as render.RenderTarget).GetColorTexture(); }
+        if (which == 18) { (r.Image as render.Texture).Update(0, 0, 1, 1, ByteBuffer(4)); }
         if (which == 19) { d.BeginFrame(); }
-        if (which == 21) { r.Dynamic.Update(0, ByteBuffer(36), 1, 12); }
-        if (which == 22) { r.Dynamic.Update(2, ByteBuffer(36), 12, 24); }
-        if (which == 23) { r.Index.Update(0, ByteBuffer(12), 8, 8); }
-        if (which == 24) { r.Index.Update(0, ByteBuffer(12), 0, -2); }
-        if (which == 25) { r.Index.Update(0, ByteBuffer(12), -1); }
-        if (which == 26) { r.Index.Update(0, ByteBuffer(12), 0, 1.5); }
+        if (which == 21) { (r.Dynamic as render.VertexBuffer).Update(0, ByteBuffer(36), 1, 12); }
+        if (which == 22) { (r.Dynamic as render.VertexBuffer).Update(2, ByteBuffer(36), 12, 24); }
+        if (which == 23) { (r.Index as render.IndexBuffer).Update(0, ByteBuffer(12), 8, 8); }
+        if (which == 24) { (r.Index as render.IndexBuffer).Update(0, ByteBuffer(12), 0, -2); }
+        if (which == 25) { (r.Index as render.IndexBuffer).Update(0, ByteBuffer(12), -1); }
+        if (which == 26) { (r.Index as render.IndexBuffer).Update(0, ByteBuffer(12), 0, 1.5); }
         if (which == 27) { d.SetViewTransform(null, ByteBuffer(60)); }
         if (which == 28) { d.SetViewTransform(array()); }
         if (which == 29) { d.DrawText(r.Font as render.Font, "x", 0, 0, 24, array()); }

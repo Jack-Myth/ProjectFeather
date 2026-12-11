@@ -5,11 +5,11 @@ import json;
 import text;
 import type;
 
-def Check(ok, message: string) {
+def Check(ok: bool, message: string) {
     if (ok == false) { throw Error(message); }
 }
 
-def Reject(which, executable: string) {
+def Reject(which: number, executable: string) {
     var a = array();
     var o = object();
     try {
@@ -47,8 +47,8 @@ def Child(args: Array<string>) {
     Check(os.GetEnv("FEATHER_P0_NEW") == "追加", "new child environment variable");
     Check(os.GetEnv("FEATHER_P0_KEEP") == "保留", "inherited environment variable");
     Check(stdio.Paths.RealPath(os.Cwd()) == args[4], "child cwd");
-    var manifest = json.Parse(stdio.IO.ReadAllText(args[5]));
-    Check(manifest.Files[0] == "雪42.txt", "child manifest");
+    var manifest = json.Parse(stdio.IO.ReadAllText(args[5])) as object;
+    Check(((manifest.Files as Array)[0] as string) == "雪42.txt", "child manifest");
     var block = Payload();
     stdio.Console.PrintError(block);
     stdio.Console.Print(block);
@@ -82,7 +82,7 @@ def main() {
     Check(usage.Stderr.Length > 0, "captured usage message");
     Check(json.Stringify(json.Parse("[]")) == "[]", "empty array");
     Check(json.Stringify(json.Parse("{}")) == "{}", "empty object");
-    var shared = json.Parse("[null,true,42,\"\\ud83d\\ude00\"]");
+    var shared: dynamic = json.Parse("[null,true,42,\"\\ud83d\\ude00\"]");
     var repeated = array();
     repeated.Add(shared);
     repeated.Add(shared);
@@ -118,7 +118,7 @@ def main() {
     stdio.IO.WriteAllText(temp, json.Stringify(manifest, 2));
     stdio.IO.Rename(temp, finalPath);
     Check(stdio.IO.Exists(temp) == false, "renamed temporary file");
-    Check(json.Parse(stdio.IO.ReadAllText(finalPath)).Files[0] == name, "readback");
+    Check(((((json.Parse(stdio.IO.ReadAllText(finalPath)) as object).Files) as Array)[0] as string) == name, "readback");
 
     os.SetEnv("FEATHER_P0_ENV", "");
     Check(os.GetEnv("FEATHER_P0_ENV") == "" && os.HasEnv("FEATHER_P0_ENV"), "empty environment value");

@@ -88,6 +88,7 @@ CompiledProgram CompileSourceFile(const std::filesystem::path& SourcePath, std::
         if (Active.size() == 1 && Source) Text = *Source;
         else { Bytes = ReadSource(Canonical); Text = Bytes; }
         auto P = Compile(Text, [&](std::string_view Spec) -> std::optional<CompiledProgram> {
+            auto Candidate = Canonical.parent_path() / FileModulePath::FromUtf8(Spec);
             if (!Spec.starts_with("./") && !Spec.starts_with("../")) {
                 if (Spec.empty() || Spec.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789") != Spec.npos) return {};
                 auto Decl = DefaultModulePath() / (std::string(Spec) + ".fdecl");
@@ -97,9 +98,8 @@ CompiledProgram CompileSourceFile(const std::filesystem::path& SourcePath, std::
                     auto Text = NativeModules::Export(Spec, Library);
                     if (Text) return CompileNativeDeclarations(*Text);
                 }
-                return {};
+                Candidate = DefaultModulePath() / std::string(Spec);
             }
-            auto Candidate = Canonical.parent_path() / FileModulePath::FromUtf8(Spec);
             if (Candidate.extension().empty()) Candidate += ".fe";
 #if FEATHER_ENABLE_AOT
             if (Candidate.extension() == ".fnc" && std::filesystem::is_regular_file(Candidate))

@@ -63,6 +63,8 @@ struct DebugTarget::Impl final {
     struct ExpressionPlan {
         CompiledProgram Compiled;
         std::vector<std::uint32_t> LocalSlots;
+        std::string Source;
+        std::unordered_map<std::string, std::string> Globals;
     };
     struct Breakpoint {
         std::uint64_t Id = 0;
@@ -187,11 +189,22 @@ struct DebugTarget::Impl final {
         return "<invalid key>";
     }
 
+    static std::string_view ExpressionType(const Value& Input) {
+        switch (Input.GetType()) {
+        case ValueType::Number: return "number";
+        case ValueType::Byte: return "byte";
+        case ValueType::String: return "string";
+        case ValueType::Bool: return "bool";
+        default: return "dynamic";
+        }
+    }
+
     std::shared_ptr<ExpressionPlan> CompileExpressionPlan(
-        const VmDebugContext& Context, std::size_t FrameId, std::string_view Expression) {
+        const VmDebugContext& Context, std::size_t FrameId, std::string_view Expression,
+        const std::shared_ptr<ExpressionPlan>& Cached = {}) {
 #if FEATHER_ENABLE_COMPILER
         if (Expression.empty()) throw std::invalid_argument("expression must not be empty");
-        auto Frame = Context.GetFrame(FrameId, false);
+        auto Frame = Context.GetFrame(FrameId);
         auto Plan = std::make_shared<ExpressionPlan>();
         std::vector<std::string> Names;
         std::unordered_set<std::string> SeenNames;
@@ -206,24 +219,23 @@ struct DebugTarget::Impl final {
         std::string Source = "def __debug_expression(";
         for (std::size_t I = 0; I < Names.size(); ++I) {
             if (I) Source += ',';
-            Source += Names[I];
+            Source += Names[I] + ":";
+            Source += ExpressionType(LocalReference::Read(Frame.Locals[Plan->LocalSlots[I]]));
         }
-        Source += ") { return (";
+        Source += "): dynamic { return (";
         Source += Expression;
         Source += "); }";
         GlobalDeclarations Globals;
         for (const auto& [Name, Data] : Context.GetGlobals(FrameId)) {
             if (Expression.find(Name) == std::string_view::npos || SeenNames.contains(Name) ||
                 Name == "#" || Name == "import" || Name == "ByteBuffer" || Name == "array") continue;
-            switch (Data.GetType()) {
-            case ValueType::Number: Globals[Name] = "number"; break;
-            case ValueType::Bool: Globals[Name] = "bool"; break;
-            case ValueType::String: Globals[Name] = "string"; break;
-            case ValueType::Byte: Globals[Name] = "byte"; break;
-            default: Globals[Name] = "dynamic"; break;
-            }
+            Globals[Name] = ExpressionType(Data);
         }
-        Plan->Compiled = Compile(Source, {}, Globals);
+        if (Cached && Cached->Source == Source && Cached->Globals == Globals && Cached->LocalSlots == Plan->LocalSlots)
+            return Cached;
+        Plan->Source = std::move(Source);
+        Plan->Globals = std::move(Globals);
+        Plan->Compiled = Compile(Plan->Source, {}, Plan->Globals);
         return Plan;
 #else
         throw std::runtime_error("debug expression evaluation requires compiler support");
@@ -655,7 +667,7 @@ struct DebugTarget::Impl final {
 
         if (!Condition.empty() && Reason.empty()) {
             try {
-                if (!ConditionPlan) ConditionPlan = CompileExpressionPlan(Context, 0, Condition);
+                ConditionPlan = CompileExpressionPlan(Context, 0, Condition, ConditionPlan);
                 if (EvaluateExpression(Context, 0, ConditionPlan).IsTruthy()) Reason = "breakpoint";
             } catch (const std::exception& Failure) {
                 ConditionError = Failure.what();
@@ -668,7 +680,7 @@ struct DebugTarget::Impl final {
                     if (Breakpoint.Id != ConditionalBreakpointId || Breakpoint.Condition != Condition)
                         continue;
                     StillPresent = true;
-                    if (ConditionPlan && !Breakpoint.ConditionPlan)
+                    if (ConditionPlan)
                         Breakpoint.ConditionPlan = ConditionPlan;
                     break;
                 }
