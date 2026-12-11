@@ -26,10 +26,9 @@ public:
         for (std::size_t I = 0; I < Objects.size(); ++I) {
             if (!Objects[I].IsScriptObject()) continue;
             const auto* Object = Objects[I].AsScriptObject();
-            Object->VisitBoxedFields([&](VmValue Data) { Track(Source, Vm::ExportValue(Data)); });
-            if (Object->Members)
-                Object->Members->ForEach([&](VmValue, VmValue Data) { Track(Source, Vm::ExportValue(Data)); });
-            if (Object->IsArray()) for (auto Element : Object->Elements.BoxedValues()) Track(Source, Vm::ExportValue(Element));
+            Object->VisitReferences([&](VmValue Data) {
+                if (Data.IsScriptObject() || Data.IsNativeObject()) Track(Source, Vm::ExportValue(Data));
+            });
         }
 
         auto Format = MessageFormat;
@@ -85,7 +84,7 @@ public:
             if (!Item.IsScriptObject()) continue;
             auto* Object = Item.AsScriptObject();
             const auto Count = ReadCount();
-            if (Object->GetClassModule() && Count != Object->GetClassModule()->Classes[Object->ClassIndex].Fields.size())
+            if (Object->GetClassModule() && Count != Object->GetClassModule()->Classes[Object->GetClassIndex()].Fields.size())
                 throw std::invalid_argument("message class field count mismatch");
             if (Object->IsArray()) {
                 for (std::uint32_t I = 0; I < Count; ++I) Object->AppendArray(ReadValue(Target));
@@ -126,13 +125,13 @@ private:
             }
             if (Object->IsArray()) {
                 WriteTag(Tag::Array);
-                WriteType(Source, *Object->Elements.ElementType, 0);
+                WriteType(Source, *Object->ArrayElementType(), 0);
             } else WriteTag(Tag::Object);
             return;
         }
         const auto* Buffer = ByteBufferData(Input);
         const auto& Native = Input.AsNativeObject();
-        if (!Buffer || static_cast<ByteBufferView*>(Native.get())->PointerFields || !Native->GcVisibleMembers.empty())
+        if (!Buffer || static_cast<ByteBufferView*>(Native.get())->PointerFields || (Native->GcVisibleMembers && !Native->GcVisibleMembers->empty()))
             throw std::invalid_argument("object type is not supported by message archives");
         const auto& Id = Native->GetNativeObjectType()->GetId();
         WriteTag(Tag::Native);

@@ -21,16 +21,6 @@ var TRACING = false;
 
 typedef TaskFunction = (Packet, RBObject) -> TaskControlBlock;
 
-class TaskFunctionField extend LiteralField {
-  def TaskFunctionField(value: TaskFunction) { this.stored = value; }
-  def Get(): TaskFunction { return this.stored as TaskFunction; }
-}
-
-class TaskArrayField extend LiteralField {
-  def TaskArrayField(value: Array<TaskControlBlock>) { this.stored = value; }
-  def Get(): Array<TaskControlBlock> { return this.stored as Array<TaskControlBlock>; }
-}
-
 class RBObject {
   def Append(packet: Packet, queueHead: Packet): Packet {
     packet.link = null;
@@ -164,14 +154,14 @@ class Packet extend RBObject {
   var identity: number;
   var kind: number;
   var datum: number;
-  var data: NumberArrayField;
+  var data: Array<number> = [];
 
   def Packet(link: Packet, identity: number, kind: number) {
     this.link = link;
     this.identity = identity;
     this.kind = kind;
     this.datum = 0;
-    this.data = NumberArrayField(Arrays<number>.Filled(DATA_SIZE, 0));
+    for (var i = 0; i < DATA_SIZE; i += 1) { this.data.Add(0); }
   }
 }
 
@@ -181,7 +171,7 @@ class TaskControlBlock extend TaskState {
   var priority: number;
   var input: Packet;
   var handle: RBObject;
-  var action: TaskFunctionField;
+  private var action: dynamic;
 
   def TaskControlBlock(link: TaskControlBlock, identity: number, priority: number, initialWorkQueue: Packet, initialState: TaskState, privateData: RBObject, fn: TaskFunction) {
     this.link = link;
@@ -192,7 +182,7 @@ class TaskControlBlock extend TaskState {
     this.SetTaskWaiting(initialState.IsTaskWaiting());
     this.SetTaskHolding(initialState.IsTaskHolding());
     this.handle = privateData;
-    this.action = TaskFunctionField(fn);
+    this.action = fn;
   }
 
   def AddInputAndCheckPriority(packet: Packet, oldTask: TaskControlBlock): TaskControlBlock {
@@ -219,7 +209,7 @@ class TaskControlBlock extend TaskState {
     } else {
       message = null;
     }
-    var action = this.action.Get();
+    var action = this.action as TaskFunction;
     return action(message, this.handle);
   }
 }
@@ -238,7 +228,7 @@ class Scheduler extend RBObject {
   var layout: number;
   var queuePacketCount: number;
   var holdCount: number;
-  var taskTable: TaskArrayField;
+  var taskTable: Array<TaskControlBlock> = [];
   var taskList: TaskControlBlock;
   var currentTask: TaskControlBlock;
   var currentTaskIdentity: number;
@@ -250,7 +240,7 @@ class Scheduler extend RBObject {
     // init scheduler
     this.queuePacketCount = 0;
     this.holdCount = 0;
-    this.taskTable = TaskArrayField(Arrays<TaskControlBlock>.Filled(NUM_TYPES, null));
+    for (var i = 0; i < NUM_TYPES; i += 1) { this.taskTable.Add(null); }
     this.taskList = null;
 
     this.currentTask = null;
@@ -304,7 +294,7 @@ class Scheduler extend RBObject {
         return this.MarkWaiting();
       }
       dataRecord.deviceIn = devicePacket.link;
-      devicePacket.datum = workPacket_.data.Get()[count];
+      devicePacket.datum = workPacket_.data[count];
       workPacket_.datum = count + 1;
       return this.QueuePacket(devicePacket);
     });
@@ -342,7 +332,7 @@ class Scheduler extend RBObject {
       fn
     );
     this.taskList = t;
-    this.taskTable.Get()[identity] = t;
+    this.taskTable[identity] = t;
   }
 
   def CreateWorker(identity: number, priority: number, workPacket: Packet, state: TaskState): void {
@@ -367,7 +357,7 @@ class Scheduler extend RBObject {
         for (var i = 0; i < DATA_SIZE; i += 1) {
           data.count += 1;
           if (data.count > 26) { data.count = 1; }
-          work.data.Get()[i] = 65 + data.count - 1;
+          work.data[i] = 65 + data.count - 1;
         }
         return this.QueuePacket(work);
       }
@@ -401,7 +391,7 @@ class Scheduler extend RBObject {
   }
 
   def FindTask(identity: number): TaskControlBlock {
-    var t = this.taskTable.Get()[identity];
+    var t = this.taskTable[identity];
     if (null == t) { throw Error("findTask failed"); }
     return t;
   }

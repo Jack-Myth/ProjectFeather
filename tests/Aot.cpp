@@ -28,6 +28,88 @@ uint32_t Count(const FeatherRuntimeAbi* Abi, const Codegen::SiteView* Sites, voi
     ++Entries;
     return Original(Abi, Sites, R, Pending, Activation, Constants, Pc);
 }
+// Count transitions on the real native ABI, including nested fastcc workers.
+struct WorkerProbe {
+    static inline FeatherAotEntry Entry;
+    static inline unsigned Exits, Steps, FrameSteps, Closures;
+    static inline const VmValue* ModuleConstants;
+    static inline bool ForceCollection;
+    static uint32_t Run(const FeatherRuntimeAbi* Abi, const Codegen::SiteView* Sites, void* R,
+                        const bool* Pending, FeatherNativeActivation* A, const void* Constants, uint32_t Pc) {
+        ModuleConstants = static_cast<const VmValue*>(Constants);
+        auto Hooks = *Abi;
+        Hooks.BeginDirectExit = [](FeatherNativeActivation* A, uint32_t F, uint32_t Pc, const void* Box) {
+            ++Exits;
+            return FeatherGetRuntimeAbi()->BeginDirectExit(A, F, Pc, Box);
+        };
+        Hooks.WorkerOp = [](FeatherNativeActivation* A, uint32_t F, uint32_t Pc, const void* Env,
+                            const uint64_t* Inputs, uint32_t Hint) {
+            ++Steps;
+            if (ForceCollection && ModuleConstants[F].NativeBox()->Script->Code[Pc].Code == Op::NewObject) {
+                auto& Machine = A->Context->Machine;
+                auto Threshold = Machine.GetGcStatistics().NextCollectionObjectCount;
+                while (Machine.GetScriptObjectCount() < Threshold) Machine.CreateScriptObject();
+                ForceCollection = false;
+            }
+            return FeatherGetRuntimeAbi()->WorkerOp(A, F, Pc, Env, Inputs, Hint);
+        };
+        Hooks.StepState = [](FeatherNativeActivation* A, uint32_t Pc, const uint64_t* Roots,
+                             uint32_t Count, uint32_t Poll, uint32_t* Next) {
+            ++FrameSteps;
+            return FeatherGetRuntimeAbi()->StepState(A, Pc, Roots, Count, Poll, Next);
+        };
+        Hooks.MaterializeClosure = [](FeatherNativeActivation* A, uint32_t F, const uint64_t* Inputs, const void* Env) {
+            ++Closures;
+            return FeatherGetRuntimeAbi()->MaterializeClosure(A, F, Inputs, Env);
+        };
+        return Entry(&Hooks, Sites, R, Pending, A, Constants, Pc);
+    }
+    static Value Call(Vm& Machine, const char* Name, std::vector<Value> Args = {}) {
+        auto Function = Machine.GetGlobal(Name);
+        auto& Fn = FunctionObject::FromObject(Function.AsObject())->Runtime;
+        Entry = std::exchange(Fn.AotEntry, Run);
+        Exits = Steps = FrameSteps = Closures = 0;
+        auto Result = Machine.Call(Function, Args);
+        Fn.AotEntry = Entry;
+        return Result;
+    }
+};
+
+void TestWorkers(Vm& Machine, Vm& Reference) {
+    auto Observe = [&](const char* Name, std::vector<Value> Args = {}) {
+        Machine.Call(Machine.GetGlobal(Name), Args); // Fill global binding sites.
+        return WorkerProbe::Call(Machine, Name, std::move(Args));
+    };
+    Check(Observe("DefaultWorkerCaller").AsNumber() == 8 && !WorkerProbe::Exits && !WorkerProbe::FrameSteps && !WorkerProbe::Steps,
+          "default worker left native code");
+    Check(Observe("ReflectDefaultCaller").AsNumber() == 14, "lost omitted argument count or value");
+    Check(Observe("SnapshotCallback", {Value::Number(7)}).AsNumber() == 35 &&
+          !WorkerProbe::Exits && !WorkerProbe::FrameSteps && !WorkerProbe::Steps && !WorkerProbe::Closures, "literal callback allocation or snapshot");
+    for (auto Name : {"DefaultFaultCaller", "FaultCallback"}) {
+        std::vector<Value> Args{Value::FromObject(std::make_shared<ErrorObject>("worker fault"))};
+        auto A = Reference.Call(Reference.GetGlobal(Name), Args), B = Observe(Name, Args);
+        Check(A.IsError() && B.IsError() &&
+              Machine.GetErrorLocation(B).value().ByteOffset == Reference.GetErrorLocation(A).value().ByteOffset,
+              "callback or default argument fault PC");
+    }
+    Observe("RootedCallback", {Value::Number(7)});
+    Machine.CollectGarbage();
+    auto Collections = Machine.GetGcStatistics().CollectionCount;
+    WorkerProbe::ForceCollection = true;
+    Check(WorkerProbe::Call(Machine, "RootedCallback", {Value::Number(7)}).AsNumber() == 35 &&
+          !WorkerProbe::ForceCollection && Machine.GetGcStatistics().CollectionCount > Collections &&
+          !WorkerProbe::Closures, "virtual capture across a collecting worker helper");
+    auto NewCell = [&](const char* Name) { return Machine.AddToRoot(Machine.Call(Machine.GetGlobal(Name), {})); };
+    auto Byte = NewCell("ByteCell"), Bool = NewCell("BoolCell");
+    Observe("WorkerClosureCaller", {Byte.Get(), Value::Byte(8)});
+    auto Escaped = Machine.AddToRoot(WorkerProbe::Call(Machine, "WorkerClosureCaller", {Bool.Get(), Value::Bool(true)}));
+    Check(!WorkerProbe::Exits && !WorkerProbe::FrameSteps && WorkerProbe::Steps >= 2 && Bool.Get().AsScriptObject()->GetRaw(Value::String("right"))->AsBool(),
+          "worker failed to continue after field cache miss and escaping closure");
+    Machine.CollectGarbage();
+    Check(Machine.Call(Escaped.Get(), {Value::Number(3)}).AsNumber() == 10, "escaping closure lifetime");
+    Check(WorkerProbe::Call(Machine, "WorkerClosureCaller", {Bool.Get(), Value::Byte(1)}).IsError() &&
+          Bool.Get().AsScriptObject()->GetRaw(Value::String("right"))->AsBool(), "failed worker store committed");
+}
 void Test(const std::filesystem::path& File, const char* Symbols) {
     auto Loaded = Aot::NativeImage::Load(File);
     const auto& OriginalDescriptor = Aot::ImageLoader::Descriptor(*Loaded);
@@ -79,6 +161,7 @@ void Test(const std::filesystem::path& File, const char* Symbols) {
         else Check(A.Equals(B), Name);
     };
     Image->Bind(Machine);
+    TestWorkers(Machine, Reference);
     TestFastNative(Reference);
     TestFastNative(Machine, [](const FunctionRuntime& F, VmValue* Slots) {
         bool Pending = false;

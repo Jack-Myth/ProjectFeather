@@ -30,9 +30,8 @@ class TowersDisk {
   }
 }
 
-class Towers extend LiteralField {
-  private def SetValue(value: Array<TowersDisk>): void { this.stored = value; }
-  private def Get(): Array<TowersDisk> { return this.stored as Array<TowersDisk>; }
+class Towers {
+  private var piles: Array<TowersDisk> = [];
 
   var movesDone: number;
 
@@ -41,7 +40,7 @@ class Towers extend LiteralField {
   }
 
   def Benchmark(): number {
-    this.SetValue(Arrays<TowersDisk>.Filled(3, null));
+    this.piles = Arrays<TowersDisk>.Filled(3, null);
     this.BuildTowerAt(0, 13);
     this.movesDone = 0;
     this.MoveDisks(13, 0, 1);
@@ -53,7 +52,7 @@ class Towers extend LiteralField {
   }
 
   def PushDisk(disk: TowersDisk, pile: number): void {
-    var piles = this.Get();
+    var piles = this.piles;
     var top = piles[pile];
     if (top != null && disk.size >= top.size) {
       throw Error("Cannot put a big disk on a smaller one");
@@ -64,7 +63,7 @@ class Towers extend LiteralField {
   }
 
   def PopDiskFrom(pile: number): TowersDisk {
-    var piles = this.Get();
+    var piles = this.piles;
     var top = piles[pile];
     if (top == null) {
       throw Error("Attempting to remove a disk from an empty pile");

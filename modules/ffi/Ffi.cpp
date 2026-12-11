@@ -354,7 +354,7 @@ public:
         if (!Position && K == Kind::U8) return Objects.GetVm().ImportValue(Value::Error("expected return type number"));
 #endif
         if (K == Kind::Ptr && Previous.IsNativeObject()) {
-            auto Slot = Previous.NativeBox()->ForeignAddress;
+            auto Slot = Previous.NativeBox()->GetForeignAddress();
             if (Slot && *Slot == Data.Get<void*>()) return Previous;
         }
         try { return Objects.GetVm().ImportValue(ReadScalar(Data, K, Objects, Library)); }
@@ -417,9 +417,10 @@ bool IsPointer(const Value& Input) { return Input.GetType() == ValueType::Null |
 const void* PointerSlot(VmValue V) noexcept {
     static void* const Null = nullptr;
     if (V.IsNull()) return &Null;
-    if (V.IsNativeObject() && V.NativeBox()->ForeignAddress) return V.NativeBox()->ForeignAddress;
+    if (V.IsNativeObject())
+        if (auto Slot = V.NativeBox()->GetForeignAddress()) return Slot;
     auto* P = V.IsNativeObject() ? dynamic_cast<Pointer*>(V.AsNativeObject()) : nullptr;
-    if (P) V.NativeBox()->ForeignAddress = &P->Address;
+    if (P) V.NativeBox()->BindForeignAddress(&P->Address);
     return P ? &P->Address : nullptr;
 }
 uint64_t BoxResult(void* Binding, uint32_t Position, uint64_t Bits, uint64_t Previous) {

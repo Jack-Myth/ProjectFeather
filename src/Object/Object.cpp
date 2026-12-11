@@ -37,23 +37,53 @@ void NativeObjectType::RegisterObject(const std::shared_ptr<NativeObject>& Input
 Value NativeObject::Call(std::span<const Value>) { return Value::Error("object is not callable"); }
 Value NativeObject::GetMember(const Value&) { return Value::Error("member does not exist"); }
 Value NativeObject::SetMember(const Value&, const Value&) { return Value::Error("member is not writable"); }
+NativeObject::NativeObject(const NativeObject& Other)
+    : Object(Other), Type(Other.Type),
+      GcVisibleMembers(Other.GcVisibleMembers ? std::make_unique<GcMembers>(*Other.GcVisibleMembers) : nullptr) {}
+NativeObject& NativeObject::operator=(const NativeObject& Other) {
+    if (this != &Other) {
+        GcVisibleMembers = Other.GcVisibleMembers ? std::make_unique<GcMembers>(*Other.GcVisibleMembers) : nullptr;
+        Type = Other.Type;
+    }
+    return *this;
+}
 void NativeObject::SetGcVisibleMember(std::string Name, Value Input) {
-    GcVisibleMembers.insert_or_assign(std::move(Name), std::move(Input));
+    if (!GcVisibleMembers) GcVisibleMembers = std::make_unique<GcMembers>();
+    GcVisibleMembers->insert_or_assign(std::move(Name), std::move(Input));
 }
 void NativeObject::RemoveGcVisibleMember(const std::string& Name) {
-    GcVisibleMembers.erase(Name);
+    if (GcVisibleMembers && GcVisibleMembers->erase(Name) && GcVisibleMembers->empty()) GcVisibleMembers.reset();
 }
 
-ScriptObject::ScriptObject(Vm* InputOwner) noexcept
+ScriptObject::ScriptObject(Vm* InputOwner, const TypeDescriptor* ArrayType) noexcept
     : Owner(InputOwner), AllocationId(InputOwner->TotalAllocatedScriptObjects),
-      Shape(InputOwner->RootShape) {}
+      InstanceType(ArrayType), Shape(ArrayType ? nullptr : InputOwner->RootShape) {
+    if (ArrayType) {
+        State = ScriptIndexed;
+        const auto& Element = *ArrayElementType();
+        std::construct_at(&Elements, Element);
+        Elements.StoreMask = ElementMask = Element.Kind == TypeKind::Dynamic ? UINT8_MAX :
+            Element.Kind == TypeKind::Primitive ? PrimitiveTypeMask(Element.Name) : 0;
+    } else std::construct_at(&Slots);
+}
+
+const std::shared_ptr<const Module>& ScriptObject::GetClassOwner() const {
+    static const std::shared_ptr<const Module> Empty;
+    return Shape && Shape->Class ? std::get<0>(Shape->Class->first) : Empty;
+}
+const Module* ScriptObject::GetClassModule() const { return GetClassOwner().get(); }
+std::uint32_t ScriptObject::GetClassIndex() const {
+    return Shape && Shape->Class ? std::get<1>(Shape->Class->first) : 0;
+}
 
 ScriptObject::~ScriptObject() {
-    if (IsArray()) std::destroy_at(&Elements);
+    if (Shape) std::destroy_at(&Slots);
+    else if (IsArray()) std::destroy_at(&Elements);
+    else std::destroy_at(&Members);
 }
 
 ScriptObject::ArrayStorage::ArrayStorage(const TypeDescriptor& Element) noexcept
-    : ElementType(&Element), Kind(Element.Kind == TypeKind::Primitive ? PrimitiveStorage(Element.Name) : StorageKind::Boxed) {}
+    : Kind(Element.Kind == TypeKind::Primitive ? PrimitiveStorage(Element.Name) : StorageKind::Boxed) {}
 
 ScriptObject::ArrayStorage::~ArrayStorage() { Release(); }
 
@@ -93,28 +123,26 @@ void ScriptObject::ArrayStorage::Erase(std::size_t Index) {
     std::memmove(Position, Position + Stride(), (--Size - Index) * Stride());
 }
 
-void ScriptObject::ResizeSlots(std::size_t Count) {
-    if (Count > SlotCapacity) {
-        const auto Capacity = std::max(Count, Slots.Count * 2);
-        auto Storage = std::make_unique<VmValue[]>(Capacity);
-        std::copy_n(Slots.Data, Slots.Count, Storage.get());
-        ExtraSlots = std::move(Storage);
-        SlotCapacity = Capacity;
-    }
-    // Shape-guarded native field accesses read this base for both inline and overflow storage.
-    Slots = {ExtraSlots ? ExtraSlots.get() : InlineSlots, Count};
+void ScriptObject::ReserveSlots(std::size_t Count) {
+    if (Count <= SlotCapacity) return;
+    const auto OldCount = Shape->FieldSlots.size();
+    const auto Capacity = std::max(Count, OldCount * 2);
+    if (Capacity > UINT32_MAX) throw std::length_error("object field capacity overflow");
+    auto Storage = std::make_unique<VmValue[]>(Capacity);
+    std::copy_n(Slots.Data, OldCount, Storage.get());
+    if (Slots.Data != Slots.Inline) delete[] Slots.Data;
+    Slots.Data = Storage.release();
+    SlotCapacity = static_cast<std::uint32_t>(Capacity);
 }
 
 void ScriptObject::TransitionToDictionary() {
-    auto Dictionary = std::make_unique<MemberTable>(Slots.Count);
+    auto Dictionary = std::make_unique<MemberTable>(Shape->FieldSlots.size());
     for (const auto& [Name, Slot] : Shape->FieldSlots) {
         auto Key = Name.Type == ValueType::String ? Owner->BoxString(Name.Text) : VmValue::FromNumber(Name.Number);
         Dictionary->Set(LookupKey(Key), Slots.Data[Slot], [&] { return Key; });
     }
-    Members = std::move(Dictionary);
-    Slots = {InlineSlots, 0};
-    ExtraSlots.reset();
-    SlotCapacity = std::size(InlineSlots);
+    std::destroy_at(&Slots);
+    std::construct_at(&Members, std::move(Dictionary));
     Shape = nullptr;
 }
 
@@ -190,14 +218,14 @@ Value ScriptObject::SetRawString(std::string_view Key, const Value& Input) {
     return Vm::ExportValue(SetFieldValue(LookupKey(Key), Owner->ImportValue(Input)));
 }
 VmValue ScriptObject::StoreClassSlot(unsigned Slot, VmValue Input) {
-    const auto& Contract = *FieldContracts->at(Slot);
+    const auto& Contract = *Shape->Class->second.Fields.at(Slot);
     if (!Owner->Accepts(Contract, Vm::ExportValue(Input)))
         return Owner->ImportValue(Value::Error("expected " + Contract.Text()));
     WriteSlot(Slot, Input);
     return Input;
 }
 VmValue ScriptObject::SetFieldValue(const LookupKey& InputKey, VmValue Input) {
-    if (ClassModule) {
+    if (Shape && Shape->Class) {
         if (Input.IsRaised()) return Input;
         if (InputKey.Type != ValueType::String) return Owner->ImportValue(Value::Error("expected class field name"));
         auto Slot = Shape->FieldSlots.find(InputKey.Text);
@@ -229,8 +257,8 @@ VmValue ScriptObject::SetFieldValue(const LookupKey& InputKey, VmValue Input) {
             }
         }
         if (const auto Next = Shape->Transitions.find(*Key); Next != Shape->Transitions.end()) {
-            ResizeSlots(Slots.Count + 1);
-            Slots.Values().back() = Input;
+            ReserveSlots(Shape->FieldSlots.size() + 1);
+            Slots.Data[Shape->FieldSlots.size()] = Input;
             Shape = Next->second;
             return Input;
         }
@@ -243,13 +271,13 @@ VmValue ScriptObject::SetFieldValue(const LookupKey& InputKey, VmValue Input) {
         }
         auto NewShape = std::make_unique<ObjectShape>();
         NewShape->FieldSlots = Shape->FieldSlots;
-        const auto NewSlot = static_cast<std::uint32_t>(Slots.Count);
+        const auto NewSlot = static_cast<std::uint32_t>(Shape->FieldSlots.size());
         NewShape->FieldSlots.emplace(*Key, NewSlot);
         auto* NextShape = NewShape.get();
         Owner->Shapes.push_back(std::move(NewShape));
         Shape->Transitions.emplace(std::move(*Key), NextShape);
-        ResizeSlots(Slots.Count + 1);
-        Slots.Values().back() = Input;
+        ReserveSlots(Shape->FieldSlots.size() + 1);
+        Slots.Data[Shape->FieldSlots.size()] = Input;
         Shape = NextShape;
         return Input;
     }
@@ -342,7 +370,7 @@ std::vector<Value> ScriptObject::ExportArrayElements() const {
 std::vector<std::pair<Value, Value>> ScriptObject::GetOwnEntries() const {
     if (IsArray()) throw std::logic_error("GetOwnEntries requires a non-array object");
     std::vector<std::pair<Value, Value>> Entries;
-    Entries.reserve(Shape ? Slots.Count : Members->Count);
+    Entries.reserve(Shape ? Shape->FieldSlots.size() : Members->Count);
     auto Append = [&](const Key& Name, VmValue Field) {
         Entries.emplace_back(Name.Type == ValueType::String ? Value::String(Name.Text) : Value::Number(Name.Number),
                              Vm::ExportValue(Field));

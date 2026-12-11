@@ -152,6 +152,10 @@ enum class NativeCallMode { Framed, Replayable };
 
 class FEATHER_API NativeObject : public Object {
 public:
+    NativeObject(const NativeObject&);
+    NativeObject& operator=(const NativeObject&);
+    NativeObject(NativeObject&&) noexcept = default;
+    NativeObject& operator=(NativeObject&&) noexcept = default;
     NativeObjectType* GetNativeObjectType() const noexcept { return Type; }
     virtual NativeClassBase* GetRepresentedClass() const { return nullptr; }
     NativeClassBase* GetInstanceClass() const noexcept;
@@ -166,8 +170,9 @@ public:
     void RemoveGcVisibleMember(const std::string& Name);
 protected:
     const Value* FindGcVisibleMember(const std::string& Name) const {
-        auto It = GcVisibleMembers.find(Name);
-        return It == GcVisibleMembers.end() ? nullptr : &It->second;
+        if (!GcVisibleMembers) return nullptr;
+        auto It = GcVisibleMembers->find(Name);
+        return It == GcVisibleMembers->end() ? nullptr : &It->second;
     }
     NativeObject() = default;
     explicit NativeObject(NativeObjectType& InputType, NativeCallMode Mode = NativeCallMode::Framed)
@@ -179,7 +184,8 @@ private:
     friend class VmDebugContext;
     friend class MessageValueArchive;
     NativeObjectType* Type = nullptr;
-    std::unordered_map<std::string, Value> GcVisibleMembers;
+    using GcMembers = std::unordered_map<std::string, Value>;
+    std::unique_ptr<GcMembers> GcVisibleMembers;
 };
 
 class FEATHER_API NativeObjectType : public std::enable_shared_from_this<NativeObjectType> {
@@ -238,17 +244,17 @@ public:
     bool RemoveArrayAt(std::size_t Index);
     void SwapArrayElements(std::size_t First, std::size_t Second);
     std::size_t GetArrayLength() const;
-    bool IsArray() const noexcept { return Indexed; }
+    bool IsArray() const noexcept { return (State & ScriptIndexed) != 0; }
     Value GetArrayElement(std::size_t Index) const;
     Value JoinArrayStrings(std::string_view Separator) const;
     std::vector<Value> ExportArrayElements() const;
     // Unordered shallow snapshot of stored fields. Script references follow Value::FromScript
     // lifetime rules. Use ExportArrayElements() for arrays.
     std::vector<std::pair<Value, Value>> GetOwnEntries() const;
-    const std::shared_ptr<const Module>& GetClassOwner() const { return ClassModule; }
+    const std::shared_ptr<const Module>& GetClassOwner() const;
     const TypeDescriptor* GetTypeDescriptor() const { return InstanceType; }
-    const Module* GetClassModule() const { return ClassModule.get(); }
-    std::uint32_t GetClassIndex() const { return ClassIndex; }
+    const Module* GetClassModule() const;
+    std::uint32_t GetClassIndex() const;
 private:
     friend class Vm;
     friend class VmDebugContext;
@@ -256,10 +262,10 @@ private:
     friend struct ObjectShape;
     friend struct NativeObjectLayout;
     friend class Value;
-    explicit ScriptObject(Vm* Owner) noexcept;
+    ScriptObject(Vm* Owner, const TypeDescriptor* ArrayType) noexcept;
     ScriptObject(const ScriptObject&) = delete;
     ScriptObject& operator=(const ScriptObject&) = delete;
-    void ResizeSlots(std::size_t Count);
+    void ReserveSlots(std::size_t Count);
     void TransitionToDictionary();
     struct Key {
         ValueType Type;
@@ -303,19 +309,24 @@ private:
     std::optional<VmValue> GetFieldValue(const LookupKey& Key) const;
     VmValue ReadSlot(unsigned Slot) const;
     void WriteSlot(unsigned Slot, VmValue Input);
-    template<class Visit> void VisitBoxedFields(Visit Visitor) const;
+    template<class Visit> void VisitReferences(Visit Visitor) const;
     VmValue StoreClassSlot(unsigned Slot, VmValue Input);
     VmValue SetFieldValue(const LookupKey& Key, VmValue Input);
     Vm* Owner;
     std::size_t AllocationId;
-    std::shared_ptr<const Module> ClassModule;
-    std::uint32_t ClassIndex = 0;
     const TypeDescriptor* InstanceType = nullptr;
-    const std::vector<const TypeDescriptor*>* FieldContracts = nullptr;
     ObjectShape* Shape = nullptr;
-    bool Marked = false;
-    bool Indexed = false;
+    ScriptObject* RememberedNext = nullptr;
+    static constexpr std::uint32_t InlineSlotCount = 3;
+    std::uint32_t SlotCapacity = InlineSlotCount;
+    std::uint8_t State = 0;
+    bool ClearMark() noexcept {
+        const bool WasMarked = (State & ScriptMarked) != 0;
+        State &= ~ScriptMarked;
+        return WasMarked;
+    }
     ScriptAge Age = ScriptAge::New;
+    std::uint8_t ElementMask = 0;
     struct ArrayStorage {
         explicit ArrayStorage(const TypeDescriptor& Element) noexcept;
         ~ArrayStorage();
@@ -324,8 +335,8 @@ private:
 
         void* Data = nullptr;
         std::size_t Size = 0, Capacity = 0;
-        const TypeDescriptor* const ElementType;
         StorageKind Kind;
+        std::uint8_t StoreMask = 0;
 
         std::size_t Stride() const { return StorageWidth(Kind); }
         std::span<const VmValue> BoxedValues() const {
@@ -351,23 +362,23 @@ private:
         void Grow();
         void Release() noexcept;
     };
-    struct StorageView {
-        VmValue* Data;
-        size_t Count;
-        std::span<VmValue> Values() const { return {Data, Count}; }
+    struct FieldStorage {
+        FieldStorage() = default;
+        FieldStorage(const FieldStorage&) = delete;
+        FieldStorage& operator=(const FieldStorage&) = delete;
+        VmValue* Data = Inline;
+        VmValue Inline[InlineSlotCount];
+        ~FieldStorage() { if (Data != Inline) delete[] Data; }
     };
-    union {
-        VmValue InlineSlots[7]{};
-        ArrayStorage Elements;
-    };
-    StorageView Slots{InlineSlots, 0};
-    std::unique_ptr<VmValue[]> ExtraSlots;
-    std::size_t SlotCapacity = std::size(InlineSlots);
     struct MemberTable;
-    std::unique_ptr<MemberTable> Members;
-    ScriptObject* RememberedNext = nullptr;
-    std::uint8_t ElementMask = 0, StoreMask = 0;
-    const std::map<const TypeDescriptor*, std::vector<unsigned>>* InterfaceSlots = nullptr;
+    // Shape selects fields. With a null shape, Indexed selects the array or dictionary.
+    union {
+        FieldStorage Slots;
+        ArrayStorage Elements;
+        std::unique_ptr<MemberTable> Members;
+    };
+    bool IsDictionary() const noexcept { return !Shape && !IsArray(); }
+    const TypeDescriptor* ArrayElementType() const noexcept;
 };
 
 class FEATHER_API RootHandle final {
@@ -581,12 +592,13 @@ struct FEATHER_API Constant {
     static Constant FunctionRef(std::shared_ptr<FunctionPrototype> Input);
 };
 
+enum class FieldDefault : std::uint8_t { Literal, Implicit, EmptyArray };
 struct ClassField {
     std::string Name;
     std::string Type;
     Value Default;
     TypeId Contract;
-    bool ImplicitDefault = false;
+    FieldDefault Initializer = FieldDefault::Literal;
 };
 struct EnumEntry {
     std::string Name;
@@ -645,6 +657,7 @@ struct ClassLayout {
 struct MemberReference {
     std::uint16_t Owner;
     std::string Name;
+    std::optional<TypeId> Application;
     bool operator==(const MemberReference&) const = default;
 };
 struct ImportedFunctionRef {
@@ -657,6 +670,14 @@ struct FieldStorageLayout {
     std::vector<unsigned> TracedOffsets;
     unsigned StorageBytes = 0;
     bool DependsOnType = false;
+    void Append(StorageKind Kind) {
+        auto Width = StorageWidth(Kind);
+        auto Offset = (StorageBytes + Width - 1) & ~(Width - 1);
+        Locations.push_back({DependsOnType ? UINT32_MAX : Offset, Kind});
+        if (Kind == StorageKind::Boxed) TracedOffsets.push_back(Offset);
+        StorageBytes = Offset + Width;
+        DependsOnType |= Kind == StorageKind::Runtime;
+    }
 };
 struct BoundClassLayout : FieldStorageLayout {
     std::map<std::string, std::uint32_t, std::less<>> FieldSlots, MethodSlots;
@@ -675,6 +696,7 @@ public:
     std::map<std::string, DeclarationBinding, std::less<>> Bindings;
     std::vector<TypeExpression> Types;
     const Bytecode::VerifiedFunction& Verification(const FunctionPrototype& Body) const { return *Verified.at(&Body); }
+    TypeId InternType(TypeExpression Type);
     TypeId AddType(std::string_view Text, std::string_view Scope = {});
     std::string TypeName(TypeId Id) const;
     bool IsClosedType(TypeId Id) const;
@@ -696,7 +718,7 @@ public:
     std::uint32_t AddFunction(std::shared_ptr<FunctionPrototype> Input);
     void Validate() const;
     std::shared_ptr<const Module> FreezeModule() const;
-    FieldLocation FieldStorage(unsigned Ref) const { return BoundClasses.at(FieldRefs.at(Ref).Owner).Locations.at(FieldSlot(Ref)); }
+    FieldLocation FieldStorage(unsigned Ref) const { return FieldLocations.at(Ref); }
     unsigned FieldSlot(unsigned Ref) const { return FieldSlots.at(Ref); }
     static std::uint64_t Fingerprint(std::span<const std::uint8_t> Bytes);
     bool Accepts(std::string_view Type, const Value& Input) const;
@@ -706,6 +728,7 @@ private:
     std::map<const FunctionPrototype*, std::shared_ptr<const Bytecode::VerifiedFunction>> Verified;
     mutable std::vector<std::weak_ptr<ModuleInstance>> FunctionImports;
     std::vector<BoundClassLayout> BoundClasses;
+    std::vector<FieldLocation> FieldLocations;
     std::vector<std::uint32_t> FieldSlots, MethodSlots;
     void Validate(Module* Snapshot) const;
     bool Accepts(std::string_view Type, const Value& Input, bool ResolveImports) const;
@@ -849,9 +872,11 @@ private:
     friend class ByteBufferLibrary;
     friend class NativeObjectType;
     friend class ScriptObject;
+    friend struct ObjectShape;
     friend class VmDebugContext;
     friend class MessageValueArchive;
-    ScriptObject* AllocateScriptObject();
+    VmValue MakeClosure(std::shared_ptr<FunctionObject>, std::span<const VmValue>, const TypeDescriptor* = nullptr);
+    ScriptObject* AllocateScriptObject(const TypeDescriptor* ArrayType = nullptr);
     static constexpr std::size_t ShortStringLength = 32;
     static constexpr std::size_t ShortStringCapacity = 4096;
     VmValue BoxString(std::string_view Text, const std::shared_ptr<const std::string>& Storage = {});
@@ -913,13 +938,14 @@ private:
         std::unique_ptr<ObjectShape> Shape;
         std::unique_ptr<FieldStorageLayout> ResolvedStorage;
         std::vector<VmValue> Defaults;
+        std::vector<unsigned> ArrayDefaults;
         std::vector<const TypeDescriptor*> Fields;
         std::map<const TypeDescriptor*, std::vector<unsigned>> Interfaces;
     };
     using LayoutKey = std::tuple<std::shared_ptr<const Module>, std::uint32_t, const TypeDescriptor*>;
     using InstanceBinding = std::pair<const LayoutKey, ClassLayout>;
     ScriptObject* AllocateArray(const TypeDescriptor& Application);
-    ScriptObject* AllocateInstance(const InstanceBinding& Binding);
+    ScriptObject* AllocateInstance(const InstanceBinding& Binding, bool WarmOnly = false);
     std::map<LayoutKey, ClassLayout> ClassLayouts;
     std::unordered_map<const TypeDescriptor*, const InstanceBinding*> TypedLayouts;
     std::unordered_map<const TypeDescriptor*, const TypeDescriptor*> ArrayApplications;
@@ -943,7 +969,7 @@ private:
         union Slot;
         std::vector<std::unique_ptr<Slot[]>> Slabs;
         Slot* Free = nullptr;
-        ScriptObject* Create(Vm&);
+        ScriptObject* Create(Vm&, const TypeDescriptor* ArrayType);
         void Release(ScriptObject*) noexcept;
     } Pool;
     // Sweeping a generation heap entry destroys the object and returns its slot to the VM freelist.

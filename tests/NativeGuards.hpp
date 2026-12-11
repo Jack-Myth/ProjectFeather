@@ -86,6 +86,16 @@ void TestLayoutGuards(Vm& Machine, Enter RunNative) {
         return Slots;
     };
 
+    for (auto [Factory, Good, Bad] : {std::tuple{"ByteCell", Value::Byte(19), Value::Bool(true)},
+                                      std::tuple{"BoolCell", Value::Bool(true), Value::Byte(19)}}) {
+        auto Cell = Machine.AddToRoot(Call(Factory));
+        auto* Shape = NativeObjectLayout::ShapeOf(*Cell.Get().AsScriptObject());
+        Require(Shape->Locations[1].Offset == 1 && Shape->Layout->StorageBytes == 2, "packed generic fields");
+        Require(Call("StoreCell", {Cell.Get(), Good}).Equals(Good), "generic store cache refill");
+        Native("StoreCell", {Cell.Get(), Good}, Op::Return, Good);
+        Native("StoreCell", {Cell.Get(), Bad}, Op::StoreSlot);
+        Require(Cell.Get().AsScriptObject()->GetRaw(Value::String("right"))->Equals(Good), "invalid cached write");
+    }
     auto Holder = Machine.AddToRoot(Call("MakeHolder"));
     for (auto Name : {"MakeBase", "MakeSecond"}) {
         auto Child = Machine.AddToRoot(Call(Name));
@@ -877,6 +887,20 @@ void TestNativeFrames(Vm& Machine, Vm& Reference, WithProbe Observe) {
     auto Function = [&](const char* Name) -> const FunctionRuntime& {
         return FunctionObject::FromObject(Machine.GetGlobal(Name).AsObject())->Runtime;
     };
+    for (auto Factory : {"NumberCallbacks", "StringCallbacks"}) {
+        auto Test = [&](Vm& M) {
+            auto Owner = M.AddToRoot(Run(M, Factory, {}));
+            auto ValueToMatch = std::string_view(Factory) == "NumberCallbacks" ? Value::Number(8) : Value::String("bound");
+            for (unsigned J = 0; J < 3; ++J)
+                Require(Run(M, "BoundMatch", {Owner.Get(), ValueToMatch}).AsBool(), "bound generic predicate");
+            return std::string_view(Factory) == "NumberCallbacks" ? Run(M, "BoundMatch", {Owner.Get(), Value::String("invalid")}) : Value{};
+        };
+        auto Expected = Test(Reference), Actual = Test(Machine);
+        if (std::string_view(Factory) == "NumberCallbacks")
+            Require(Expected.IsError() && Actual.IsError() &&
+                    Reference.GetErrorLocation(Expected).value().ByteOffset == Machine.GetErrorLocation(Actual).value().ByteOffset,
+                    "bound generic predicate fault");
+    }
     Run(Machine, "FrameOwner", {Value::Number(1)});
     const auto& Owner = Function("FrameOwner");
     auto New = std::ranges::find(Owner.Body->Code, Op::NewInstance, &Instruction::Code);
@@ -893,7 +917,8 @@ void TestNativeFrames(Vm& Machine, Vm& Reference, WithProbe Observe) {
         Require(NativeFrameProbe::Exit < Owner.Body->Code.size() && Owner.Code[NativeFrameProbe::Exit].Code == Op::Return,
                 "native caller did not resume at return");
     }
-    Require(NativeFrameProbe::Grew, "nested frames did not grow the register window");
+    if (NativeFrameProbe::Exit == FEATHER_NATIVE_TRANSFER)
+        Require(NativeFrameProbe::Grew, "reconstructed nested frames did not grow the register window");
     Require(Machine.GetGcStatistics().CollectionCount > Collections, "nested allocations did not collect");
 
     std::vector<Value> Args(12, Value::Number(0));
@@ -950,6 +975,26 @@ void TestNativeFrames(Vm& Machine, Vm& Reference, WithProbe Observe) {
                 Reference.GetErrorLocation(Expected).value().ByteOffset, "uncaught framed throw location");
     });
     Require(Trace->Frames.size() == 3 && Trace->Frames == NativeFrameProbe::Fault, "uncaught framed stack trace");
+    for (auto Name : {"DefaultFaultCaller", "FaultCallback"}) {
+        std::vector<Value> Args{Value::String("worker fault")};
+        Run(Machine, Name, Args);
+        Trace->Frames.clear();
+        Reference.SetDebugController(Trace);
+        auto Error = Run(Reference, Name, Args);
+        Reference.SetDebugController(nullptr);
+        Observe(Function(Name), 0, [&] {
+            auto Actual = Run(Machine, Name, Args);
+            Require(Actual.IsError() && Error.IsError() &&
+                Machine.GetErrorLocation(Actual).value().ByteOffset == Reference.GetErrorLocation(Error).value().ByteOffset,
+                "worker fault source");
+        });
+        if (Trace->Frames.empty() || Trace->Frames != NativeFrameProbe::Fault) {
+            std::string Difference = Name;
+            for (const auto& [Function, Pc] : Trace->Frames) Difference += " ref=" + Function + "." + std::to_string(Pc);
+            for (const auto& [Function, Pc] : NativeFrameProbe::Fault) Difference += " native=" + Function + "." + std::to_string(Pc);
+            throw std::runtime_error(Difference + " exit=" + std::to_string(NativeFrameProbe::Exit));
+        }
+    }
     for (auto Name : {"LocalMethodDepth", "PublicMethodDepth"}) {
         Run(Machine, Name, {Value::Number(6), Value::Number(1)});
         Trace->Frames.clear();

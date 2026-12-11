@@ -1,5 +1,5 @@
 #pragma once
-#include <Feather/Runtime.h>
+#include "../Vm/Internal.h"
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -88,4 +88,17 @@ struct ScriptObject::MemberTable {
             if (!B.Key.IsNull()) Visit(B.Key, B.Value);
     }
 };
+template<class Visit> void ScriptObject::VisitReferences(Visit Visitor) const {
+    if (Shape) {
+        if (Shape->Layout) {
+            for (auto Offset : Shape->Layout->TracedOffsets) Visitor(Slots.Data[Offset / sizeof(VmValue)]);
+        } else {
+            for (auto Entry : std::span(Slots.Data, Shape->FieldSlots.size())) Visitor(Entry);
+        }
+    } else if (IsArray()) {
+        for (auto Entry : Elements.BoxedValues()) Visitor(Entry);
+    } else {
+        Members->ForEach([&](VmValue Key, VmValue Entry) { Visitor(Key); Visitor(Entry); });
+    }
+}
 } // namespace Feather

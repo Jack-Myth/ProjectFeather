@@ -52,7 +52,7 @@ void ContextAttributes(llvm::Function& Fn, size_t Bytes) {
     Fn.addDereferenceableParamAttr(0, Bytes);
 }
 
-V* ParameterFits(IR& B, V* Context, unsigned Function, unsigned Index, std::string_view Type, V* Bits) {
+V* ParameterFits(IR& B, V* Context, unsigned Function, unsigned Index, std::string_view Type, V* Bits, V* First, V* Callable = nullptr) {
     auto Range = PrimitiveRange(Type);
     if (Range.Limit)
         return B.CreateICmpULT(B.CreateSub(Bits, B.getInt64(Range.First)), B.getInt64(Range.Limit - Range.First));
@@ -64,8 +64,9 @@ V* ParameterFits(IR& B, V* Context, unsigned Function, unsigned Index, std::stri
     auto Activation = Pointer(Context, offsetof(FeatherDirectContext, Activation));
     auto Check = Pointer(Abi, offsetof(FeatherRuntimeAbi, AcceptsParameter));
     auto U32 = B.getInt32Ty();
-    auto Signature = llvm::FunctionType::get(U32, {P, U32, U32, B.getInt64Ty()}, false);
-    return B.CreateIsNotNull(B.CreateCall(Signature, Check, {Activation, B.getInt32(Function), B.getInt32(Index), Bits}));
+    auto Signature = llvm::FunctionType::get(U32, {P, U32, U32, B.getInt64Ty(), B.getInt64Ty(), P}, false);
+    return B.CreateIsNotNull(B.CreateCall(Signature, Check, {Activation, B.getInt32(Function), B.getInt32(Index), Bits,
+                                                          First, Callable ? Callable : llvm::ConstantPointerNull::get(P)}));
 }
 
 struct FunctionEmitter {
@@ -79,6 +80,7 @@ struct FunctionEmitter {
     V* ClearFlag() { return KnownClear ? B.getTrue() : B.CreateIsNull(Load(Arg(3), B.getInt8Ty(), RuntimeTag)); }
     std::vector<Block*> Blocks, Cold;
     std::vector<V*> Values;
+    std::map<ValueId, V*> ClosureCells;
     std::set<V*> DynamicArrays;
     V *Window, *Scratch, *Next, *RootRecord, *Operands;
     V* DirectContext = nullptr;
@@ -243,16 +245,49 @@ struct FunctionEmitter {
             throw std::logic_error("invalid frame representation");
         }
     }
-    void Spill(V* Base, const FrameState& S) {
+    using RecoveredValues = std::map<ValueId, V*>;
+    V* Recover(ValueId Id, RecoveredValues& Recovered) {
+        auto Source = F.Nodes[Id].VirtualClosure;
+        if (Source == NoId) return Box(Id);
+        if (auto Found = Recovered.find(Source); Found != Recovered.end()) return Found->second;
+        auto Def = LiteralDefinition(F, Source);
+        const auto& N = F.Nodes[Def];
+        auto CellPtr = ClosureCells.at(Source);
+        auto Cached = Load(CellPtr, B.getInt64Ty());
+        auto Hit = B.GetInsertBlock(), Create = NewBlock("closure.materialize"), Done = NewBlock();
+        B.CreateCondBr(B.CreateICmpEQ(Cached, B.getInt64(VmValue::NullTag)), Create, Done);
+        B.SetInsertPoint(Create);
+        for (unsigned J = 0; J < N.Inputs.size(); ++J)
+            B.CreateStore(Box(N.Inputs[J]), Cell(Operands, J));
+        auto Target = F.Owner->Constants[N.Function].Function->Code[N.Pc].BC.B;
+        auto Bits = Helper(offsetof(FeatherRuntimeAbi, MaterializeClosure), B.getInt64Ty(),
+                           {Arg(4), B.getInt32(Target), Operands, Def == Source ? llvm::ConstantPointerNull::get(B.getPtrTy())
+                             : Field(Box(Source), offsetof(FeatherObjectOffsets, ClosureEnvironment), B.getPtrTy())});
+        Continue(B.CreateICmpNE(Bits, B.getInt64(UINT64_MAX)), Transfer);
+        B.CreateStore(Bits, CellPtr);
+        auto Created = B.GetInsertBlock();
+        B.CreateBr(Done);
+        B.SetInsertPoint(Done);
+        auto Result = B.CreatePHI(B.getInt64Ty(), 2);
+        Result->addIncoming(Cached, Hit);
+        Result->addIncoming(Bits, Created);
+        Recovered.emplace(Source, Result);
+        return Result;
+    }
+    void Spill(V* Base, const FrameState& S, RecoveredValues& Recovered) {
         for (auto& Slot : S.Slots) {
             if (Slot.Home) continue;
-            auto Bits = Box(Slot.Value);
+            auto Bits = Recover(Slot.Value, Recovered);
             if (Slot.Present != NoId) Bits = B.CreateSelect(Values[Slot.Present], Bits, B.getInt64(VmValue::NullTag));
             B.CreateStore(Bits, Cell(Base, Slot.Register));
         }
     }
-    void Pack(const std::vector<ValueId>& Input) {
-        for (unsigned J = 0; J < Input.size(); ++J) B.CreateStore(Box(Input[J]), Cell(Scratch, J));
+    void PackRoots(const std::vector<ValueId>& Roots) {
+        for (unsigned J = 0; J < Roots.size(); ++J) {
+            auto Id = Roots[J], Source = F.Nodes[Id].VirtualClosure;
+            auto Bits = Source == NoId ? Box(Id) : Load(ClosureCells.at(Source), B.getInt64Ty());
+            B.CreateStore(Bits, Cell(Scratch, J));
+        }
     }
     llvm::MDNode* ColdWeights() { return llvm::MDBuilder(B.getContext()).createBranchWeights(1, 1024); }
     void Continue(V* Ok, Block* Fail) {
@@ -265,15 +300,17 @@ struct FunctionEmitter {
         for (auto S = Id; S != NoId; S = F.States.at(S).Caller) Chain.push_back(&F.States[S]);
         std::ranges::reverse(Chain);
         V* Base = Registers();
-        Spill(Base, *Chain.front());
+        RecoveredValues Recovered;
+        Spill(Base, *Chain.front(), Recovered);
         for (size_t J = 1; J < Chain.size(); ++J) {
             const auto& Child = *Chain[J];
-            Pack(Child.Arguments);
+            for (unsigned K = 0; K < Child.Arguments.size(); ++K)
+                B.CreateStore(Recover(Child.Arguments[K], Recovered), Cell(Scratch, K));
             Base = Helper(offsetof(FeatherRuntimeAbi, RestoreInline), B.getPtrTy(),
                           {Arg(4), B.getInt32(Chain[J - 1]->Pc), B.getInt32(Child.Function), Scratch,
                            B.getInt32(static_cast<unsigned>(Child.Arguments.size()))});
             Continue(B.CreateIsNotNull(Base), Transfer);
-            Spill(Base, Child);
+            Spill(Base, Child, Recovered);
         }
         return static_cast<unsigned>(Chain.size() - 1);
     }
@@ -294,11 +331,14 @@ struct FunctionEmitter {
     V* Environment() { return Entry.getArg(unsigned(Entry.arg_size() - 1)); }
     V* HiddenEnvironment(const IrNode& N) {
         auto P = B.getPtrTy();
+        if (auto Id = InlineClosure(F, N.State); Id != NoId)
+            return Field(Box(Id), offsetof(FeatherObjectOffsets, ClosureEnvironment), P);
         if (F.States[N.State].Caller != NoId) return llvm::ConstantPointerNull::get(P);
         return Fast ? Load(LayoutField(Environment(), offsetof(FeatherObjectOffsets, ClosureEnvironment)), P, ImmutableTag)
                     : At(Arg(4), offsetof(FeatherNativeActivation, TypeEnvironment), P);
     }
     void SaveFrames(StateId Id) {
+        RecoveredValues Recovered;
         for (auto S = Id; S != NoId; S = F.States[S].Caller) {
             auto& State = F.States[S];
             const auto& Body = *F.Owner->Constants[State.Function].Function;
@@ -308,11 +348,11 @@ struct FunctionEmitter {
                                   State.Caller == NoId ? Environment() : llvm::ConstantPointerNull::get(B.getPtrTy())});
             Continue(B.CreateIsNotNull(Buffer),Transfer);
             for (unsigned J = 0; J < Count; ++J) {
-                auto Bits = State.Caller == NoId ? ScalarBits(B, Actuals[J]) : Box(State.Arguments[J]);
+                auto Bits = State.Caller == NoId ? ScalarBits(B, Actuals[J]) : Recover(State.Arguments[J], Recovered);
                 B.CreateStore(Bits, Cell(Buffer, J));
             }
             auto Window = Cell(Buffer,Count);
-            Spill(Window,State);
+            Spill(Window, State, Recovered);
         }
         ReturnDirect();
     }
@@ -364,25 +404,53 @@ struct FunctionEmitter {
         }
         return Fields[Key];
     }
-    enum class StepPath { Ordinary, ColdFallback, Poll };
+    V* WorkerOperation(const IrNode& N, std::span<const ValueId> Inputs, V* Environment = nullptr) {
+        for (unsigned J = 0; J < Inputs.size(); ++J)
+            B.CreateStore(Box(Inputs[J]), Cell(Operands, J));
+        auto Parent = PushRoots(N);
+        auto P = B.getPtrTy();
+        auto Bits = Helper(offsetof(FeatherRuntimeAbi, WorkerOp), B.getInt64Ty(),
+                           {Arg(4), B.getInt32(N.Function), B.getInt32(N.Pc),
+                            Environment ? Environment : llvm::ConstantPointerNull::get(P),
+                            Inputs.empty() ? llvm::ConstantPointerNull::get(P) : Operands,
+                            B.getInt32(unsigned(N.Elements))});
+        PopRoots(Parent);
+        Continue(B.CreateICmpNE(Bits, B.getInt64(UINT64_MAX)), ExitBlock(N.State));
+        return Bits;
+    }
+    enum class StepPath { Ordinary, ColdFallback };
     V* Step(const IrNode& N, StepPath Path = StepPath::Ordinary) {
         const auto& S = F.States.at(N.State);
-        if (Fast) {
+        const auto Opcode = F.Owner->Constants[N.Function].Function->Code[N.Pc].Code;
+        if (Opcode == Op::BindFactory) {
+            const auto& I = F.Owner->Constants[N.Function].Function->Code[N.Pc];
+            auto Env = F.Owner->IsClosedType(I.Bx) ? nullptr : HiddenEnvironment(N);
+            return WorkerOperation(N, N.Inputs, Env);
+        }
+        if (Opcode == Op::MakeClosure || Opcode == Op::NewObject)
+            return WorkerOperation(N, N.Inputs);
+        if (Opcode == Op::SetField) {
+            std::array<ValueId, 2> Args{N.Inputs[0], N.Inputs[1]};
+            if (N.Op == K::RuntimeOp) std::swap(Args[0], Args[1]);
+            return WorkerOperation(N, Args);
+        }
+        // Publishing a tail caller may replace its physical frame. Transfer ownership
+        // to dispatch before executing any operation that needs that frame.
+        if (Fast || HasInlineTailCaller(F, N.State)) {
             B.CreateBr(ExitBlock(N.State));
             B.SetInsertPoint(NewBlock());
             return N.Type == Repr::Void ? nullptr : llvm::PoisonValue::get(Type(N.Type));
         }
-        const bool Poll = Path == StepPath::Poll;
         unsigned Frames = Publish(N.State);
-        Pack(N.Roots);
+        PackRoots(N.Roots);
         auto W = Helper(offsetof(FeatherRuntimeAbi, StepState), B.getPtrTy(),
                         {Arg(4), B.getInt32(N.Pc), Scratch, B.getInt32(static_cast<unsigned>(N.Roots.size())),
-                         B.getInt32(Poll), Next});
+                         B.getInt32(0), Next});
         if (Path != StepPath::Ordinary) W->addFnAttr(llvm::Attribute::Cold);
         Continue(B.CreateIsNotNull(W), Transfer);
         const auto& I = F.Owner->Constants[N.Function].Function->Code[N.Pc];
         V* Result = nullptr;
-        if (!Poll && N.Type != Repr::Void) {
+        if (N.Type != Repr::Void) {
             Result = N.Type == Repr::Bool ? B.CreateICmpNE(Load(Next, B.getInt32Ty()), B.getInt32(N.Pc + 1))
                                           : Load(Cell(W, I.A), B.getInt64Ty());
             auto Capture = [&](unsigned Slot) {
@@ -436,12 +504,13 @@ struct FunctionEmitter {
             auto Miss = ExitBlock(N.State);
             const auto& Type = Target.ParameterTypes[J];
             if (IsOpenObjectContract(*F.Owner, Type)) GuardOpenObject(Bits, Miss);
-            else Continue(ParameterFits(B, DirectContext, TargetId, J, Type, Bits), Miss);
+            else Continue(ParameterFits(B, DirectContext, TargetId, J, Type, Bits, Box(Args.front()),
+                                        Target.CaptureCount ? Object(Box(N.Inputs.front())) : nullptr), Miss);
         }
     }
     V* PushRoots(const IrNode& N) {
         if (N.Roots.empty()) return nullptr;
-        Pack(N.Roots);
+        PackRoots(N.Roots);
         auto Head = Addr(Arg(4), offsetof(FeatherNativeActivation, Roots));
         auto Parent = Load(Head, B.getPtrTy(), RuntimeTag);
         B.CreateStore(Parent, Addr(RootRecord, offsetof(FeatherRootSpan, Parent)));
@@ -459,6 +528,7 @@ struct FunctionEmitter {
         const auto& Target = *F.Owner->Constants[TargetId].Function;
 #ifndef FEATHER_TYPE_CONTRACTS
         if (I.Flags & Instruction::Tail && TargetId == F.Function && S.Caller == NoId && I.Code == Op::CallDirect &&
+            std::ranges::none_of(Target.Defaults, [](const auto& D) { return D.has_value(); }) &&
             Target.ParameterCount == N.Inputs.size() && F.Owner->Verification(Target).AddressTaken.empty() &&
             (I.Flags & Instruction::ArgumentsProven || !Target.NeedsParameterCheck())) {
             auto Active = Arg(4);
@@ -771,8 +841,9 @@ struct FunctionEmitter {
                     Address = Field(Bits, offsetof(FeatherObjectOffsets, StringData), P);
                 } else {
                     Guard(Tagged(Bits, VmValue::NativeTag));
-                    auto Slot = Field(Bits, offsetof(FeatherObjectOffsets, ForeignAddress), P);
-                    Guard(B.CreateIsNotNull(Slot));
+                    Guard(B.CreateICmpEQ(Field(Bits, offsetof(FeatherObjectOffsets, NativeMemoryKind), B.getInt8Ty()),
+                                         B.getInt8(unsigned(VmNativeBox::MemoryKind::ForeignPointer))));
+                    auto Slot = Field(Bits, offsetof(FeatherObjectOffsets, NativeMemory), P);
                     Address = B.CreateLoad(P, Slot);
                 }
                 auto Valid = B.GetInsertBlock();
@@ -845,12 +916,16 @@ struct FunctionEmitter {
                 BoxC(S.Params[J].Base, J + 1, B.CreateLoad(CType(S.Params[J].Base), Cells[J]), Values[N.Inputs[J]]);
         return BoxC(S.Result, 0, Raw, B.getInt64(VmValue::NullTag));
     }
+    V* IsArray(V* Bits) {
+        auto State = Field(Bits, offsetof(FeatherObjectOffsets, ScriptState), B.getInt8Ty());
+        return B.CreateIsNotNull(B.CreateAnd(State, B.getInt8(ScriptIndexed)));
+    }
     V* MatchesArray(V* Bits, uint8_t Mask) {
         auto Source = B.GetInsertBlock();
         auto Object = NewBlock(), Done = NewBlock();
         B.CreateCondBr(Tagged(Bits, VmValue::ScriptTag), Object, Done);
         B.SetInsertPoint(Object);
-        V* Matches = B.CreateIsNotNull(Field(Bits, offsetof(FeatherObjectOffsets, Indexed), B.getInt8Ty()));
+        V* Matches = IsArray(Bits);
         if (Mask) Matches = B.CreateAnd(Matches, B.CreateICmpEQ(
             Field(Bits, offsetof(FeatherObjectOffsets, ElementMask), B.getInt8Ty()), B.getInt8(Mask)));
         B.CreateBr(Done);
@@ -903,11 +978,17 @@ struct FunctionEmitter {
         case K::CatchSlot:
             return Load(Cell(Registers(), Key), U64);
         case K::Projection:
-            if (Fast && !Projections.contains({N.Inputs.front(), Key})) return llvm::PoisonValue::get(Type(N.Type));
+            if (!Projections.contains({N.Inputs.front(), Key}) &&
+                (Fast || HasInlineTailCaller(F, F.Nodes[N.Inputs.front()].State)))
+                return llvm::PoisonValue::get(Type(N.Type));
             return Projections.at({N.Inputs.front(), Key});
         case K::HomeStore:
             B.CreateStore(L, Cell(Registers(), Key));
             return nullptr;
+        case K::StringDefault: {
+            auto Defaults = At(Sites(unsigned(N.Key >> 32)), offsetof(SiteView, StringDefaults), P);
+            return Load(Cell(Defaults, Key), U64, ImmutableTag);
+        }
         case K::Constant:
             if (N.Type == Repr::F64) return llvm::ConstantFP::get(B.getDoubleTy(), std::bit_cast<double>(N.Key));
             if (N.Type == Repr::Bool) return B.getInt1(N.Key != 0);
@@ -1094,7 +1175,8 @@ struct FunctionEmitter {
             return L;
         case K::GuardBuffer:
             Guard(Tagged(L, VmValue::NativeTag));
-            Guard(B.CreateIsNotNull(Field(L, offsetof(FeatherObjectOffsets, BufferView), P)));
+            Guard(B.CreateICmpEQ(Field(L, offsetof(FeatherObjectOffsets, NativeMemoryKind), B.getInt8Ty()),
+                                 B.getInt8(unsigned(VmNativeBox::MemoryKind::Buffer))));
             return L;
         case K::LoadStringByte: {
             auto Data = Field(L, offsetof(FeatherObjectOffsets, StringData), P);
@@ -1102,7 +1184,7 @@ struct FunctionEmitter {
         }
         case K::StringLength: return Field(L, offsetof(FeatherObjectOffsets, StringLength), U64);
         case K::BufferLength: case K::LoadBufferByte: case K::StoreBufferByte: {
-            auto View = Field(L, offsetof(FeatherObjectOffsets, BufferView), P);
+            auto View = Field(L, offsetof(FeatherObjectOffsets, NativeMemory), P);
             if (N.Op == K::BufferLength)
                 return Load(LayoutField(View, offsetof(FeatherObjectOffsets, BufferSize)), U64, ImmutableTag);
             auto Data = Load(LayoutField(View, offsetof(FeatherObjectOffsets, BufferData)), P, ImmutableTag);
@@ -1204,7 +1286,7 @@ struct FunctionEmitter {
                 return L;
             Guard(Tagged(L, VmValue::ScriptTag));
             if (I.Code == Op::GetIndex || I.Code == Op::GetIndexOffset || I.Code == Op::SetIndex)
-                Guard(B.CreateIsNotNull(Field(L, offsetof(FeatherObjectOffsets, Indexed), B.getInt8Ty())));
+                Guard(IsArray(L));
             else {
                 auto Shape = At(Cache(N), offsetof(ShapeSite, Shape), P);
                 Guard(B.CreateAnd(B.CreateIsNotNull(Shape),
@@ -1213,6 +1295,8 @@ struct FunctionEmitter {
             return L;
         }
         case K::CheckStore: {
+            auto Slow = I.Code == Op::StoreSlot ? NewBlock("slot.check") : nullptr;
+            auto Guard = [&](V* Ok) { Continue(Ok, Slow ? Slow : ExitBlock(N.State)); };
             using T = Bytecode::Kind;
             auto Fact = F.Nodes[N.Inputs[1]].Fact.Tag;
             std::optional<ValueType> Known;
@@ -1251,6 +1335,12 @@ struct FunctionEmitter {
                             ? At(Site, offsetof(ShapeSite, AcceptedTypes), B.getInt8Ty())
                             : Field(L, offsetof(FeatherObjectOffsets, StoreMask), B.getInt8Ty());
             auto Done = NewBlock();
+            if (Slow) {
+                IR::InsertPointGuard Save(B);
+                B.SetInsertPoint(Slow);
+                WorkerOperation(N, N.Inputs);
+                B.CreateBr(Done);
+            }
             if (!FieldStore) {
                 auto Checked = NewBlock(), Primitive = NewBlock();
                 B.CreateCondBr(B.CreateIsNull(Mask), Checked, Primitive);
@@ -1280,9 +1370,9 @@ struct FunctionEmitter {
                 B.CreateCondBr(Accepted, Done, Typed);
                 B.SetInsertPoint(Typed);
                 Guard(Tagged(R, VmValue::ScriptTag));
-                auto Shape = At(Site, offsetof(ShapeSite, AcceptedShape), P);
-                Guard(B.CreateAnd(B.CreateIsNotNull(Shape),
-                                  B.CreateICmpEQ(Shape, Field(R, offsetof(FeatherObjectOffsets, Shape), P))));
+                auto Type = At(Site, offsetof(ShapeSite, AcceptedInstance), P);
+                Guard(B.CreateAnd(B.CreateIsNotNull(Type),
+                                  B.CreateICmpEQ(Type, Field(R, offsetof(FeatherObjectOffsets, InstanceType), P))));
             } else Guard(Accepted);
             B.CreateBr(Done);
             B.SetInsertPoint(Done);
@@ -1328,10 +1418,18 @@ struct FunctionEmitter {
                 return Bits;
             }
             auto Field = F.Owner->FieldStorage(I.BC.C);
-            auto A = Addr(R, Field.Offset);
-            if (Field.Kind == StorageKind::Runtime) {
+            V* A = R;
+            V* Locations = nullptr;
+            if (Field.Kind == StorageKind::Runtime || Field.Offset == UINT32_MAX) {
                 auto Shape = this->Field(L, offsetof(FeatherObjectOffsets, Shape), P);
-                auto Locations = Load(LayoutField(Shape, offsetof(FeatherObjectOffsets, Locations)), P, ImmutableTag);
+                Locations = Load(LayoutField(Shape, offsetof(FeatherObjectOffsets, Locations)), P, ImmutableTag);
+            }
+            if (Field.Offset == UINT32_MAX) {
+                auto Offset = Load(Addr(Locations, Key * sizeof(FieldLocation) + offsetof(FieldLocation, Offset)),
+                                   B.getInt32Ty(), ImmutableTag);
+                A = B.CreateGEP(B.getInt8Ty(), R, B.CreateZExt(Offset, B.getInt64Ty()));
+            } else A = Addr(R, Field.Offset);
+            if (Field.Kind == StorageKind::Runtime) {
                 auto Kind = Load(Addr(Locations, Key * sizeof(FieldLocation) + offsetof(FieldLocation, Kind)),
                                  B.getInt8Ty(), ImmutableTag);
                 auto Bits = DispatchStorage(Kind, N.Op == K::LoadSlot, [&](StorageKind Actual) -> V* {
@@ -1375,10 +1473,24 @@ struct FunctionEmitter {
             Flag->setMetadata(llvm::LLVMContext::MD_tbaa, RuntimeTag);
             B.CreateCondBr(B.CreateIsNotNull(Flag), Slow, Done, ColdWeights());
             B.SetInsertPoint(Slow);
-            Step(N, StepPath::Poll);
-            ExitState(N.State);
+            if (!Fast || ModuleMayCollect[F.Function]) {
+                auto Parent = PushRoots(N);
+                auto Ok = Helper(offsetof(FeatherRuntimeAbi, Poll), B.getInt32Ty(), {Arg(4)});
+                PopRoots(Parent);
+                Continue(B.CreateIsNotNull(Ok), ExitBlock(N.State));
+                B.CreateBr(Done);
+            } else ExitState(N.State); // A replayable callback may have no activation.
             B.SetInsertPoint(Done);
             return nullptr;
+        }
+        case K::GuardClosure:
+            Guard(Tagged(L, VmValue::NativeTag));
+            Guard(B.CreateICmpEQ(Field(L, offsetof(FeatherObjectOffsets, CallableSites), P), Sites(N.Target)));
+            Guard(B.CreateIsNull(Field(L, offsetof(FeatherObjectOffsets, ClosureEnvironment), P)));
+            return L;
+        case K::LoadCapture: {
+            auto Data = Load(ObjectField(L, offsetof(FeatherObjectOffsets, Captures)), P, ImmutableTag);
+            return Load(Cell(Data, Key), U64, ImmutableTag);
         }
         case K::GuardCallable: {
             auto Expected = Load(Cell(Arg(5), N.Target), U64, ImmutableTag);
@@ -1455,6 +1567,21 @@ struct FunctionEmitter {
             return Bits;
         }
         case K::RuntimeOp: {
+            if (N.VirtualClosure != NoId) {
+                auto Slot = Stack(U64);
+                ClosureCells.emplace(N.VirtualClosure, Slot);
+                B.CreateStore(B.getInt64(VmValue::NullTag), Slot);
+                if (I.Code == Op::BindFactory) {
+                    const auto& Literal = F.Nodes[LiteralDefinition(F, N.VirtualClosure)];
+                    auto Target = F.Owner->Constants[Literal.Function].Function->Code[Literal.Pc].BC.B;
+                    auto Env = F.Owner->IsClosedType(I.Bx) ? llvm::ConstantPointerNull::get(P) : HiddenEnvironment(N);
+                    auto Model = Helper(offsetof(FeatherRuntimeAbi, ClosurePrototype), U64,
+                        {Arg(4), B.getInt32(N.Function), B.getInt32(N.Pc), B.getInt32(Target), Env, R ? R : B.getInt64(VmValue::NullTag)});
+                    Guard(B.CreateICmpNE(Model, B.getInt64(UINT64_MAX)));
+                    return Model;
+                }
+                return Load(Cell(Arg(5), I.BC.B), U64, ImmutableTag);
+            }
             if (I.Code == Op::BranchEqual || I.Code == Op::BranchNotEqual || I.Code == Op::NotEqual ||
                 I.Code == Op::Equal) {
                 V* Eq = BoxedEqual(N, L, R);
@@ -1483,8 +1610,7 @@ struct FunctionEmitter {
                 B.CreateBr(Done);
                 B.SetInsertPoint(Script);
                 auto Shape = Field(L, offsetof(FeatherObjectOffsets, Shape), P);
-                auto Indexed = Field(L, offsetof(FeatherObjectOffsets, Indexed), B.getInt8Ty());
-                Guard(B.CreateOr(B.CreateIsNotNull(Shape), B.CreateIsNotNull(Indexed)));
+                Guard(B.CreateOr(B.CreateIsNotNull(Shape), IsArray(L)));
                 auto View = Sites(N.Function);
                 auto Key = B.CreateSelect(B.CreateIsNotNull(Shape), Shape, At(View, offsetof(SiteView, ArrayReceiver), P));
                 auto Target = CachedMethod(N, Key, ExitBlock(N.State));
@@ -1513,16 +1639,28 @@ struct FunctionEmitter {
         case K::NewArray:
         case K::NewInstance: {
             V* Bits;
+            V* Env = nullptr;
             if (I.Code == Op::NewInstance) {
                 Bits = Helper(offsetof(FeatherRuntimeAbi, TryNewInstance), U64,
                               {Arg(4), B.getInt32(N.Function), B.getInt32(N.Pc)});
             } else {
-                auto Env = F.Owner->IsClosedType(I.Bx) ? llvm::ConstantPointerNull::get(P) : HiddenEnvironment(N);
+                Env = F.Owner->IsClosedType(I.Bx) ? llvm::ConstantPointerNull::get(P) : HiddenEnvironment(N);
                 Bits = Helper(offsetof(FeatherRuntimeAbi, TryNewTyped), U64,
                               {Arg(4), B.getInt32(N.Function), B.getInt32(N.Pc), Env,
                                L ? L : B.getInt64(VmValue::NullTag), B.getInt32(uint32_t(N.Elements))});
             }
-            Continue(B.CreateICmpNE(Bits, B.getInt64(UINT64_MAX)), ExitBlock(N.State));
+            auto Hit = B.GetInsertBlock();
+            auto Slow = NewBlock("allocation.slow"), Done = NewBlock();
+            B.CreateCondBr(B.CreateICmpEQ(Bits, B.getInt64(UINT64_MAX)), Slow, Done, ColdWeights());
+            B.SetInsertPoint(Slow);
+            auto Allocated = WorkerOperation(N, N.Inputs, Env);
+            auto From = B.GetInsertBlock();
+            B.CreateBr(Done);
+            B.SetInsertPoint(Done);
+            auto Result = B.CreatePHI(U64, 2);
+            Result->addIncoming(Bits, Hit);
+            Result->addIncoming(Allocated, From);
+            Bits = Result;
             if (I.Code == Op::NewArray && N.Elements == ArrayLayout::Runtime && F.Owner->Types.at(N.Key).Kind == TypeKind::Dynamic)
                 DynamicArrays.insert(Bits);
             return Bits;
@@ -1584,7 +1722,9 @@ struct FunctionEmitter {
         unsigned MaxOperands = 0;
         for (auto& N : F.Nodes) {
             Capacity = std::max(Capacity, unsigned(N.Roots.size()));
-            if (N.Op == K::ConcatStrings || N.Op == K::TryConcat || N.Op == K::CallDynamic) MaxOperands = std::max(MaxOperands, unsigned(N.Inputs.size()));
+            if (N.Op == K::RuntimeOp || N.Op == K::CheckStore || N.Op == K::StoreDynField ||
+                N.Op == K::NewInstance || N.Op == K::NewArray || N.Op == K::ConcatStrings ||
+                N.Op == K::TryConcat || N.Op == K::CallDynamic) MaxOperands = std::max(MaxOperands, unsigned(N.Inputs.size()));
         }
         RootRecord = Stack(B.getInt64Ty(), sizeof(FeatherRootSpan) / 8);
         for (auto& S : F.States) Capacity = std::max(Capacity, unsigned(S.Arguments.size()));
@@ -1599,7 +1739,7 @@ struct FunctionEmitter {
             Continue(B.CreateIsNotNull(Scratch), Transfer);
             Start = B.GetInsertBlock();
         }
-        if (MaxOperands) Operands = Cell(Scratch, Capacity);
+        Operands = MaxOperands ? Cell(Scratch, Capacity) : llvm::ConstantPointerNull::get(B.getPtrTy());
         Next = B.CreateAlloca(B.getInt32Ty());
         auto Resume = NewBlock("resume");
         auto Dispatch = B.CreateSwitch(Arg(6), Resume);
@@ -1720,8 +1860,8 @@ std::vector<bool> CollectionSummary(const Graphs& Functions, const std::vector<l
     std::vector<unsigned> Pending;
     for (unsigned I = 0; I < Functions.size(); ++I) {
         if (!Workers[I]) continue;
-        // The backend's bound GetGlobal hit is a load, and a direct poll
-        // transfers on a set flag. Neither services GC on the worker stack.
+        // Polls may service GC in place only when this transitive summary
+        // guarantees every caller published its roots before entering.
         Collects[I] = MayCollectOnDirectPath(*Functions[I]);
         for (const auto& N : Functions[I]->Nodes) {
             if (N.Op != K::CallDirect) continue;
@@ -1784,7 +1924,8 @@ llvm::Function* BoxedAdapter(llvm::Function& Worker, IR& B, const FunctionProtot
                 B.CreateRet(B.getInt64(ArgumentMiss));
             }
             auto Next = Block::Create(B.getContext(), "checked", Adapter);
-            B.CreateCondBr(ParameterFits(B, Args[0], Function, J, Body.ParameterTypes[J], Bits), Next, Miss);
+            B.CreateCondBr(ParameterFits(B, Args[0], Function, J, Body.ParameterTypes[J], Bits,
+                                         Adapter->getArg(First), Adapter->getArg(2)), Next, Miss);
             B.SetInsertPoint(Next);
         }
         Args.push_back(UnboxScalar(B, Bits, Worker.getArg(2 + J)->getType()));

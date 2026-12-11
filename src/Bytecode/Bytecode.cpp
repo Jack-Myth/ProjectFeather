@@ -307,6 +307,15 @@ std::string FormatType(const TypeExpression& T, const Module& M) {
 
 std::string Module::TypeName(TypeId Id) const { return FormatType(Types.at(Id), *this); }
 
+TypeId Module::InternType(TypeExpression Type) {
+    auto It = std::ranges::find(Types, Type);
+    if (It != Types.end()) return static_cast<TypeId>(It - Types.begin());
+    if (Types.size() >= MaxConstants) Invalid("too many type expressions");
+    auto Id = static_cast<TypeId>(Types.size());
+    Types.push_back(std::move(Type));
+    return Id;
+}
+
 TypeId Module::AddType(std::string_view Text, std::string_view Scope) {
     if (Text.size() > MaxTypeText) Invalid("type expression too long");
     auto C = std::ranges::find(Classes, Scope, &ClassLayout::Name);
@@ -344,12 +353,7 @@ TypeId Module::AddType(std::string_view Text, std::string_view Scope) {
         } else if (auto Alias = ClassAliases.find(S); Alias != ClassAliases.end()) {
             T.Name = Alias->second.first;
         }
-        auto It = std::ranges::find(Types, T);
-        if (It != Types.end()) return static_cast<TypeId>(It - Types.begin());
-        if (Types.size() >= MaxConstants) Invalid("too many type expressions");
-        auto Id = static_cast<TypeId>(Types.size());
-        Types.push_back(std::move(T));
-        return Id;
+        return InternType(std::move(T));
     };
     return Parse(Parse, Text, 1);
 }
@@ -472,10 +476,17 @@ void Module::Validate(Module* Snapshot) const {
         for (const auto& F : Type.Fields) {
             ValidateUtf8(F.Name);
             ValidateUtf8(F.Type);
-            if (F.Type.empty() || F.Default.GetType() == ValueType::Object || !Fields.insert(F.Name).second ||
+            if (F.Initializer > FieldDefault::EmptyArray || F.Type.empty() || F.Default.GetType() == ValueType::Object || !Fields.insert(F.Name).second ||
                 Type.Methods.contains(F.Name)) Invalid("invalid field");
             // Imported enum declarations carry their member table before runtime linking.
-            if (!(F.ImplicitDefault && F.Default.GetType() == ValueType::Null)) {
+            if (F.Initializer == FieldDefault::EmptyArray) {
+                const auto& E = Types.at(F.Contract);
+                const auto& Base = E.Kind == TypeKind::Apply ? Types.at(E.Children.front()) : E;
+                if (Base.Kind != TypeKind::DeclRef || Base.Name != "Array" || F.Type != "Array" || F.Default.GetType() != ValueType::Null)
+                    Invalid("invalid empty array field initializer");
+                continue;
+            }
+            if (!(F.Initializer == FieldDefault::Implicit && F.Default.GetType() == ValueType::Null)) {
                 const auto& E = Types[F.Contract];
                 const auto& Base = E.Kind == TypeKind::Apply ? Types[E.Children.front()] : E;
                 if (Base.Kind != TypeKind::TypeParam && !Accepts(E.Kind == TypeKind::Apply ? Base.Name : TypeName(F.Contract), F.Default, false))
@@ -506,6 +517,7 @@ void Module::Validate(Module* Snapshot) const {
         Snapshot->BoundClasses = std::move(Layouts.Classes);
         Snapshot->MethodSlots = std::move(Layouts.MethodSlots);
         Snapshot->FieldSlots = std::move(Layouts.FieldSlots);
+        Snapshot->FieldLocations = std::move(Layouts.FieldLocations);
     }
     if (Constants.size() > MaxConstants) Invalid("too many constants");
     for (const auto& Item : Constants) {

@@ -601,6 +601,10 @@ def ChangeReadField(p: PackedGeneric): dynamic {
 
 class PackedGeneric<T> { var data:T; }
 class PackedByte : PackedGeneric<byte> { var flag:bool; }
+class CacheCell<T> { var left:T; var right:T; }
+def ByteCell() { return CacheCell<byte>(); }
+def BoolCell() { return CacheCell<bool>(); }
+def StoreCell(cell:CacheCell, value:dynamic):dynamic { cell.right=value; return value; }
 def MakePackedByte() { return PackedByte(); }
 def PackedBytes(x:byte):byte {
     var bytes:Array<byte> = [byte(0), byte(0)];
@@ -611,3 +615,54 @@ def PackedBytes(x:byte):byte {
 }
 
 def NativeScalarProbe(moduleValue:dynamic, pick:bool, x:number):number { return x; }
+
+def SumCallback(fn: (number)->number): number {
+    var sum = 0;
+    for (var i=0; i<4; i+=1) { sum += fn(i); }
+    return sum;
+}
+def SnapshotCallback(bias: number): number {
+    var fn = @[bias](x: number): number { return bias + x; };
+    bias = 90;
+    return 1 + SumCallback(fn);
+}
+def FaultCallback(value: dynamic): number {
+    var fn = @[value](x: number): number { if (x == 2) { return value as number; } return x; };
+    return 1 + SumCallback(fn);
+}
+def DefaultWorker(bias: number = 7): number { return bias + 1; }
+def DefaultWorkerCaller(): number { return DefaultWorker(); }
+def ReflectDefaults(a: number = 7, label: string = "omitted"): number {
+    return 100 * (vm.GetArgumentCount() as number) + a + label.Length;
+}
+def ReflectDefaultCaller(): number { return ReflectDefaults(); }
+def DefaultFault(value: dynamic, zero: number = 0): number { return (value as number) + zero; }
+def DefaultFaultCaller(value: dynamic): number { return 1 + DefaultFault(value); }
+def WorkerClosure(cell: CacheCell, input: dynamic) {
+    cell.right = input;
+    var x = 7;
+    return @[x](n: number): number { return x + n; };
+}
+def WorkerClosureCaller(cell: CacheCell, input: dynamic) { return WorkerClosure(cell, input); }
+
+def RootedCallback(seed: number): number {
+    var cell: Array<number> = [seed];
+    var fn = @[cell](x: number): number {
+        var temporary = object();
+        return cell[0] + x;
+    };
+    cell = [99];
+    return 1 + SumCallback(fn);
+}
+
+interface CallbackDispatch { def Same(x: dynamic): bool; }
+class BoundCallbacks<T> implement CallbackDispatch {
+    def Same(x: dynamic): bool { return this.Matches(x as T); }
+    def ApplyOne(fn: (T)->bool, x: T): bool { return fn(x); }
+    def Matches(x: T): bool {
+        return this.ApplyOne(@[x](v: T): bool { return v == x; }, x);
+    }
+}
+def NumberCallbacks(): dynamic { return BoundCallbacks<number>(); }
+def StringCallbacks(): dynamic { return BoundCallbacks<string>(); }
+def BoundMatch(owner: CallbackDispatch, x: dynamic): bool { return owner.Same(x); }

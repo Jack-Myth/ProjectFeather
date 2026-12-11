@@ -506,6 +506,13 @@ int RunJitTests(int Count, char** Args) {
         auto Cell = GuardVm.AddToRoot(GuardVm.Call(GuardVm.GetGlobal("MakePoint")));
         Require(GuardVm.Call(GuardVm.GetGlobal("AliasCells"), {Cell.Get(),Cell.Get(),Value::Number(7)}).AsNumber() == 8,
                 "aliased field store");
+        auto Snapshot = GuardVm.GetGlobal("SnapshotCallback");
+        GuardVm.Call(Snapshot, {Value::Number(7)});
+        GuardVm.CollectGarbage();
+        const auto Registry = GuardVm.GetGcStatistics().NativeRegistryEntries;
+        for (unsigned I = 0; I < 16; ++I)
+            Require(GuardVm.Call(Snapshot, {Value::Number(7)}).AsNumber() == 35, "JIT capture snapshot");
+        Require(GuardVm.GetGcStatistics().NativeRegistryEntries == Registry, "JIT allocated a non-escaping callback");
         TestNativeFrames(GuardVm, Interpreter, Observe);
         CheckNativeExit();
         CheckNativeOsr();

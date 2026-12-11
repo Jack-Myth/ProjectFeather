@@ -507,6 +507,8 @@ struct Builder {
                 Args.push_back(Read(A));
             if (D.B == Role::Register) Args.push_back(Read(B));
             if (D.C == Role::Register) Args.push_back(Read(C));
+            if (O == Op::BindFactory && !IR.Owner->IsClosedType(static_cast<TypeId>(Inst.Bx)) && F.ParameterCount)
+                Args.push_back(Read(0));
             if (O == Op::MakeClosure)
                 for (unsigned R = 0; R < IR.Owner->Constants[B].Function->CaptureCount; ++R)
                     Args.push_back(Read(C + R));
@@ -688,6 +690,13 @@ bool MayCollectOnDirectPath(const FunctionIR& F) {
         return N.Op != IrOp::InlineEnter && N.Op != IrOp::SafepointPoll &&
                N.Op != IrOp::CallDirect && N.Op != IrOp::CallScalar;
     });
+}
+bool HasInlineTailCaller(const FunctionIR& F, StateId S) {
+    for (auto Parent = F.States[S].Caller; Parent != NoId; Parent = F.States[Parent].Caller) {
+        const auto& Frame = F.States[Parent];
+        if (BodyOf(F, Frame.Function).Code[Frame.Pc].Flags & Instruction::Tail) return true;
+    }
+    return false;
 }
 unsigned CallDepth(const FunctionIR& F, StateId S) {
     unsigned Depth = 0;

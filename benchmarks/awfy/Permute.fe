@@ -20,9 +20,8 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 // THE SOFTWARE.
 
-class Permute extend LiteralField {
-  private def SetValue(value: Array<number>): void { this.stored = value; }
-  private def Get(): Array<number> { return this.stored as Array<number>; }
+class Permute {
+  private var values: Array<number> = [];
 
   var count: number;
 
@@ -33,7 +32,7 @@ class Permute extend LiteralField {
 
   def Benchmark(): number {
     this.count = 0;
-    this.SetValue(Arrays<number>.Filled(6, 0));
+    this.values = Arrays<number>.Filled(6, 0);
     this.ComputePermute(6);
     return this.count;
   }
@@ -56,7 +55,7 @@ class Permute extend LiteralField {
   }
 
   def Swap(i: number, j: number): void {
-    var v = this.Get();
+    var v = this.values;
     var tmp = v[i];
     v[i] = v[j];
     v[j] = tmp;

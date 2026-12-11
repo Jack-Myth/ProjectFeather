@@ -27,9 +27,12 @@ inline std::string EraseType(const std::string& Name, std::span<const std::strin
         else if (!Depth) Bare += C;
         Prev = C;
     }
-    return MapTypeNames(Bare, [&](const auto& T) {
+    auto Representation = MapTypeNames(Bare, [&](const auto& T) {
         return std::ranges::find(Params, T) != Params.end() ? std::string("dynamic") : T;
     });
+    // A function application has no sound textual partial erasure. Its
+    // structural descriptor is checked in the callee's type environment.
+    return Name.starts_with("(") && Name != Representation ? "Function" : Representation;
 }
 struct BuiltinGeneric {
     std::vector<std::string> Parameters;

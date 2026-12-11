@@ -21,14 +21,14 @@ class SomSet<T> {
     if (!this.Contains(value)) { this.items.Append(value); }
   }
   def Contains(value: T): bool {
-    return this.items.HasSome(Field<(T)->bool>(@[value](item: T): bool { return item == value; }));
+    return this.items.HasSome(@[value](item: T): bool { return item == value; });
   }
   def Size(): number { return this.items.Size(); }
-  def ForEach(fn: Field<(T)->void>): void { this.items.ForEach(fn); }
+  def ForEach(fn: (T)->void): void { this.items.ForEach(fn); }
 }
 class IdentitySet<T> extend SomSet<T> {
   override def Contains(value: T): bool {
-    return this.items.HasSome(Field<(T)->bool>(@[value](item: T): bool { return item == value; }));
+    return this.items.HasSome(@[value](item: T): bool { return item == value; });
   }
 }
 
@@ -227,13 +227,13 @@ class LoopStructureGraph {
 
   def CalculateNestingLevel(): void {
     // link up all 1st level loops to artificial root node.
-    this.loops.ForEach(Field<(SimpleLoop)->void>(@[this](liter: SimpleLoop): void {
+    this.loops.ForEach(@[this](liter: SimpleLoop): void {
       if (!liter.IsRoot()) {
         if (!liter.GetParent()) {
           liter.SetParent(this.root);
         }
       }
-    }));
+    });
 
     // recursively traverse the tree and assign levels.
     this.CalculateNestingLevelRec(this.root, 0);
@@ -241,7 +241,7 @@ class LoopStructureGraph {
 
   def CalculateNestingLevelRec(loop: SimpleLoop, depth: number): void {
     loop.SetDepthLevel(depth);
-    loop.GetChildren().ForEach(Field<(SimpleLoop)->void>(@[this,loop,depth](liter: SimpleLoop): void {
+    loop.GetChildren().ForEach(@[this,loop,depth](liter: SimpleLoop): void {
       this.CalculateNestingLevelRec(liter, depth + 1);
 
       loop.SetNestingLevel(
@@ -250,7 +250,7 @@ class LoopStructureGraph {
           1 + liter.GetNestingLevel()
         )
       );
-    }));
+    });
   }
 
   def GetNumLoops(): number {
@@ -290,7 +290,7 @@ class UnionFindNode {
     }
 
     // Path Compression, all nodes' parents point to the 1st level parent.
-    nodeList.ForEach(Field<(UnionFindNode)->void>(@[this](iter: UnionFindNode): void { iter.Union(this.parent); }));
+    nodeList.ForEach(@[this](iter: UnionFindNode): void { iter.Union(this.parent); });
     return node;
   }
 
@@ -325,20 +325,15 @@ class UnionFindNode {
 var UNVISITED = 2147483647; // Marker for uninitialized nodes.
 var MAXNONBACKPREDS = (32 * 1024); // Safeguard against pathological algorithm behavior.
 
-class NodeArrayField extend LiteralField {
-  def NodeArrayField(value: Array<UnionFindNode>) { this.stored = value; }
-  def Get(): Array<UnionFindNode> { return this.stored as Array<UnionFindNode>; }
-}
-
 class HavlakLoopFinder {
   var nonBackPreds: Vector<SomSet<number>>;
   var backPreds: Vector<Vector<number>>;
   var numbers: IdentityDictionary<number>;
   var maxSize: number;
-  var header: NumberArrayField;
-  var blockType: StringArrayField;
-  var last: NumberArrayField;
-  var nodes: NodeArrayField;
+  var header: Array<number> = [];
+  var blockType: Array<string> = [];
+  var last: Array<number> = [];
+  var nodes: Array<UnionFindNode> = [];
   var cfg: ControlFlowGraph;
   var lsg: LoopStructureGraph;
 
@@ -347,12 +342,6 @@ class HavlakLoopFinder {
     this.backPreds = Vector<Vector<number>>();
     this.numbers = IdentityDictionary<number>();
     this.maxSize = 0;
-
-    this.header = null;
-    this.blockType = null;
-    this.last = null;
-    this.nodes = null;
-
     this.cfg = cfg;
     this.lsg = lsg;
   }
@@ -364,7 +353,7 @@ class HavlakLoopFinder {
   // for depth-first spanning trees. This is why DFS is the first
   // thing we run below.
   def IsAncestor(w: number, v: number): bool {
-    return w <= v && v <= this.last.Get()[w];
+    return w <= v && v <= this.last[w];
   }
 
   // DFS - Depth-First-Search
@@ -372,7 +361,7 @@ class HavlakLoopFinder {
   // DESCRIPTION:
   // Simple depth first traversal along out edges with node numbering.
   def DoDFS(currentNode: BasicBlock, current: number): number {
-    this.nodes.Get()[current].InitNode(currentNode, current);
+    this.nodes[current].InitNode(currentNode, current);
     this.numbers.AtPut(currentNode, current);
 
     var lastId = current;
@@ -385,7 +374,7 @@ class HavlakLoopFinder {
       }
     }
 
-    this.last.Get()[current] = lastId;
+    this.last[current] = lastId;
     return lastId;
   }
 
@@ -395,7 +384,7 @@ class HavlakLoopFinder {
     //   - depth-first traversal and numbering.
     //   - unreached BB's are marked as dead.
     this.cfg.GetBasicBlocks().ForEach(
-      Field<(BasicBlock)->void>(@[this](bb: BasicBlock): void { this.numbers.AtPut(bb, UNVISITED); })
+      @[this](bb: BasicBlock): void { this.numbers.AtPut(bb, UNVISITED); }
     );
 
     this.DoDFS(this.cfg.GetStartBasicBlock(), 0);
@@ -412,12 +401,12 @@ class HavlakLoopFinder {
     //     - the list of backedges (backPreds) or
     //     - the list of non-backedges (nonBackPreds)
     for (var w = 0; w < size; w += 1) {
-      this.header.Get()[w] = 0;
-      this.blockType.Get()[w] = "BB_NONHEADER";
+      this.header[w] = 0;
+      this.blockType[w] = "BB_NONHEADER";
 
-      var nodeW = this.nodes.Get()[w].GetBb();
+      var nodeW = this.nodes[w].GetBb();
       if (!nodeW) {
-        this.blockType.Get()[w] = "BB_DEAD";
+        this.blockType[w] = "BB_DEAD";
       } else {
         this.ProcessEdges(nodeW, w);
       }
@@ -426,7 +415,7 @@ class HavlakLoopFinder {
 
   def ProcessEdges(nodeW: BasicBlock, w: number): void {
     if (nodeW.GetNumPred() > 0) {
-      nodeW.GetInEdges().ForEach(Field<(BasicBlock)->void>(@[this,w](nodeV: BasicBlock): void {
+      nodeW.GetInEdges().ForEach(@[this,w](nodeV: BasicBlock): void {
         var v = this.numbers.At(nodeV);
         if (v != UNVISITED) {
           if (this.IsAncestor(w, v)) {
@@ -435,7 +424,7 @@ class HavlakLoopFinder {
             this.nonBackPreds.At(w).Add(v);
           }
         }
-      }));
+      });
     }
   }
 
@@ -454,32 +443,32 @@ class HavlakLoopFinder {
     this.backPreds.RemoveAll();
     this.numbers.RemoveAll();
     if (size > this.maxSize) {
-      var header: Array<number> = [];
-      for (var i = 0; i < size; i += 1) { header.Add(0); }
-      this.header = NumberArrayField(header);
-      var blockType: Array<string> = [];
-      for (var i = 0; i < size; i += 1) { blockType.Add(""); }
-      this.blockType = StringArrayField(blockType);
-      var last: Array<number> = [];
-      for (var i = 0; i < size; i += 1) { last.Add(0); }
-      this.last = NumberArrayField(last);
-      var nodes: Array<UnionFindNode> = [];
-      for (var i = 0; i < size; i += 1) { nodes.Add(null); }
-      this.nodes = NodeArrayField(nodes);
+      if (this.maxSize > 0) {
+        this.header = [];
+        this.blockType = [];
+        this.last = [];
+        this.nodes = [];
+      }
+      for (var i = 0; i < size; i += 1) {
+        this.header.Add(0);
+        this.blockType.Add("");
+        this.last.Add(0);
+        this.nodes.Add(null);
+      }
       this.maxSize = size;
     }
 
     for (var i = 0; i < size; i += 1) {
       this.nonBackPreds.Append(SomSet<number>());
       this.backPreds.Append(Vector<number>());
-      this.nodes.Get()[i] = UnionFindNode();
+      this.nodes[i] = UnionFindNode();
     }
 
     this.InitAllNodes();
     this.IdentifyEdges(size);
 
     // Start node is root of all other loops.
-    this.header.Get()[0] = 0;
+    this.header[0] = 0;
 
     // Step c:
     //
@@ -497,16 +486,16 @@ class HavlakLoopFinder {
       // this is "P" in Havlak's paper
       var nodePool = Vector<UnionFindNode>();
 
-      var nodeW = this.nodes.Get()[w].GetBb();
+      var nodeW = this.nodes[w].GetBb();
       if (nodeW) {
         this.StepD(w, nodePool);
 
         // Copy nodePool to workList.
         var workList = Vector<UnionFindNode>();
-        nodePool.ForEach(Field<(UnionFindNode)->void>(@[workList](niter: UnionFindNode): void { workList.Append(niter); }));
+        nodePool.ForEach(@[workList](niter: UnionFindNode): void { workList.Append(niter); });
 
         if (nodePool.Size() != 0) {
-          this.blockType.Get()[w] = "BB_REDUCIBLE";
+          this.blockType[w] = "BB_REDUCIBLE";
         }
 
         // work the list...
@@ -533,8 +522,8 @@ class HavlakLoopFinder {
         // Collapse/Unionize nodes in a SCC to a single node
         // For every SCC found, create a loop descriptor and link it in.
         //
-        if ((nodePool.Size() > 0) || (this.blockType.Get()[w] == "BB_SELF")) {
-          var loop = this.lsg.CreateNewLoop(nodeW, this.blockType.Get()[w] != "BB_IRREDUCIBLE");
+        if ((nodePool.Size() > 0) || (this.blockType[w] == "BB_SELF")) {
+          var loop = this.lsg.CreateNewLoop(nodeW, this.blockType[w] != "BB_IRREDUCIBLE");
           this.SetLoopAttributes(w, nodePool, loop);
         }
       }
@@ -542,20 +531,20 @@ class HavlakLoopFinder {
   } // findLoops
 
   def StepEProcessNonBackPreds(w: number, nodePool: Vector<UnionFindNode>, workList: Vector<UnionFindNode>, x: UnionFindNode): void {
-    this.nonBackPreds.At(x.GetDfsNumber()).ForEach(Field<(number)->void>(@[this,w,nodePool,workList](iter: number): void {
-      var y = this.nodes.Get()[iter];
+    this.nonBackPreds.At(x.GetDfsNumber()).ForEach(@[this,w,nodePool,workList](iter: number): void {
+      var y = this.nodes[iter];
       var ydash = y.FindSet();
 
       if (!this.IsAncestor(w, ydash.GetDfsNumber())) {
-        this.blockType.Get()[w] = "BB_IRREDUCIBLE";
+        this.blockType[w] = "BB_IRREDUCIBLE";
         this.nonBackPreds.At(w).Add(ydash.GetDfsNumber());
       } else if (ydash.GetDfsNumber() != w) {
-        if (!nodePool.HasSome(Field<(UnionFindNode)->bool>(@[ydash](e: UnionFindNode): bool { return e == ydash; }))) {
+        if (!nodePool.HasSome(@[ydash](e: UnionFindNode): bool { return e == ydash; })) {
           workList.Append(ydash);
           nodePool.Append(ydash);
         }
       }
-    }));
+    });
   }
 
   def SetLoopAttributes(w: number, nodePool: Vector<UnionFindNode>, loop: SimpleLoop): void {
@@ -571,12 +560,12 @@ class HavlakLoopFinder {
     // whether this loop is reducible:
     //    type[w] != BasicBlockClass.BB_IRREDUCIBLE
     //
-    this.nodes.Get()[w].SetLoop(loop);
+    this.nodes[w].SetLoop(loop);
 
-    nodePool.ForEach(Field<(UnionFindNode)->void>(@[this,w,loop](node: UnionFindNode): void {
+    nodePool.ForEach(@[this,w,loop](node: UnionFindNode): void {
       // Add nodes to loop descriptor.
-      this.header.Get()[node.GetDfsNumber()] = w;
-      node.Union(this.nodes.Get()[w]);
+      this.header[node.GetDfsNumber()] = w;
+      node.Union(this.nodes[w]);
 
       // Nested loops are not added, but linked together.
       if (node.GetLoop()) {
@@ -584,17 +573,17 @@ class HavlakLoopFinder {
       } else {
         loop.AddNode(node.GetBb());
       }
-    }));
+    });
   }
 
   def StepD(w: number, nodePool: Vector<UnionFindNode>): void {
-    this.backPreds.At(w).ForEach(Field<(number)->void>(@[this,w,nodePool](v: number): void {
+    this.backPreds.At(w).ForEach(@[this,w,nodePool](v: number): void {
       if (v != w) {
-        nodePool.Append(this.nodes.Get()[v].FindSet());
+        nodePool.Append(this.nodes[v].FindSet());
       } else {
-        this.blockType.Get()[w] = "BB_SELF";
+        this.blockType[w] = "BB_SELF";
       }
-    }));
+    });
   }
 }
 

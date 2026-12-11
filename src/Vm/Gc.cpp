@@ -84,9 +84,9 @@ std::size_t Vm::CollectGarbageImpl(Collection Kind) {
         int Exceptions = std::uncaught_exceptions();
         ~MarkReset() {
             if (Exceptions == std::uncaught_exceptions()) return;
-            for (auto& Entry : Machine.YoungScriptHeap) Entry->Marked = false;
+            for (auto& Entry : Machine.YoungScriptHeap) Entry->ClearMark();
             if (!Major) return;
-            for (auto& Entry : Machine.OldScriptHeap) Entry->Marked = false;
+            for (auto& Entry : Machine.OldScriptHeap) Entry->ClearMark();
             for (auto& Entry : Machine.StringHeap) Entry->Marked = false;
             for (auto& [_, Entry] : Machine.NativeHeap) Entry.Marked = false;
         }
@@ -102,8 +102,8 @@ std::size_t Vm::CollectGarbageImpl(Collection Kind) {
     std::size_t Promotions = 0;
     auto MarkScript = [&](ScriptObject* Input) {
         if (Input->Owner != this) throw std::invalid_argument("foreign ScriptObject in GC graph");
-        if (Input->Marked || (!Major && Input->Age >= ScriptAge::Old)) return;
-        Input->Marked = true;
+        if ((Input->State & ScriptMarked) || (!Major && Input->Age >= ScriptAge::Old)) return;
+        Input->State |= ScriptMarked;
         Promotions += Major ? Input->Age < ScriptAge::Old : Input->Age == ScriptAge::Survival;
         ScriptWork.push_back(Input);
     };
@@ -201,20 +201,15 @@ std::size_t Vm::CollectGarbageImpl(Collection Kind) {
         if (Native.use_count() > (NativeHeap.contains(Native.get()) ? 2 : 1) &&
             SeenNative.insert(Native.get()).second) NativeWork.push_back(std::move(Native));
     }
-    auto VisitChildren = [](const ScriptObject& Object, auto Visit) {
-        Object.VisitBoxedFields(Visit);
-        if (Object.Members) Object.Members->ForEach([&](VmValue Key, VmValue Entry) { Visit(Key); Visit(Entry); });
-        if (Object.IsArray()) for (auto Entry : Object.Elements.BoxedValues()) Visit(Entry);
-    };
     std::pmr::vector<ScriptObject*> NextRemembered(&Scratch);
     auto TraceChildren = [&](ScriptObject* Object) {
         if (Major || Object->Age == ScriptAge::New) {
-            VisitChildren(*Object, MarkValue);
+            Object->VisitReferences(MarkValue);
             return;
         }
         // After this minor, only today's New children will still be young. Record their old or promoting owners.
         bool HasNew = false;
-        VisitChildren(*Object, [&](VmValue V) {
+        Object->VisitReferences([&](VmValue V) {
             MarkValue(V);
             if (V.IsScriptObject() && V.AsScriptObject()->Age == ScriptAge::New) HasNew = true;
         });
@@ -223,7 +218,7 @@ std::size_t Vm::CollectGarbageImpl(Collection Kind) {
     if (!Major) {
         // An old script can be the sole owner of a native box. Its mutable public members still root young scripts.
         for (const auto& [_, Box] : NativeHeap)
-            if ((Box.Object->HasFlag(Object::Flag::Closure) || !Box.Object->GcVisibleMembers.empty() || (Box.Script && (!Box.Script->MethodCache.empty() || !Box.Script->NativeExports.empty()))) &&
+            if ((Box.Object->HasFlag(Object::Flag::Closure) || Box.Object->GcVisibleMembers || (Box.Script && (!Box.Script->MethodCache.empty() || !Box.Script->NativeExports.empty()))) &&
                 SeenNative.insert(Box.Object.get()).second)
                 NativeWork.push_back(Box.Object);
         for (auto* Object = RememberedHead; Object; Object = Object->RememberedNext) TraceChildren(Object);
@@ -238,6 +233,8 @@ std::size_t Vm::CollectGarbageImpl(Collection Kind) {
             if (auto* F = FunctionObject::FromObject(Native.get())) {
                 if (F->GetOwner() != Program && !ModuleByProgram.contains(F->GetOwner().get()))
                     throw std::invalid_argument("foreign function in GC graph");
+                for (auto D : F->Runtime.StringDefaults) MarkValue(D);
+                for (auto& Entry : F->Runtime.ClosurePrototypes) MarkValue(Entry.second);
                 for (const auto& Site : F->Runtime.NativeExports) {
                     MarkValue(Site.Namespace);
                     MarkValue(Site.Callable);
@@ -247,8 +244,9 @@ std::size_t Vm::CollectGarbageImpl(Collection Kind) {
                         if (Entry.Receiver) MarkValue(Entry.Target);
             }
             if (auto* Closure = ClosureObject::FromObject(Native.get()))
-                for (auto Capture : Closure->Captures) MarkValue(Capture);
-            for (const auto& [_, Entry] : Native->GcVisibleMembers) MarkPublic(Entry);
+                for (auto Capture : Closure->Captures()) MarkValue(Capture);
+            if (Native->GcVisibleMembers)
+                for (const auto& [_, Entry] : *Native->GcVisibleMembers) MarkPublic(Entry);
         }
     }
     return Sweep(Kind, Promotions, NextRemembered);
@@ -266,8 +264,7 @@ std::size_t Vm::Sweep(Collection Kind, std::size_t Promotions, std::span<ScriptO
     const auto Before = GetScriptObjectCount();
     if (Major) {
         std::erase_if(OldScriptHeap, [](auto& Object) {
-            if (!Object->Marked) return true;
-            Object->Marked = false;
+            if (!Object->ClearMark()) return true;
             Object->Age = ScriptAge::Old;
             return false;
         });
@@ -282,7 +279,7 @@ std::size_t Vm::Sweep(Collection Kind, std::size_t Promotions, std::span<ScriptO
     }
     RememberedHead = nullptr;
     for (auto& Object : YoungScriptHeap) {
-        if (!std::exchange(Object->Marked, false)) {
+        if (!Object->ClearMark()) {
             Object.reset();
         } else if (Major || Object->Age == ScriptAge::Survival) {
             Object->Age = ScriptAge::Old;
@@ -316,10 +313,10 @@ GcStatistics Vm::GetGcStatistics() const {
     Result.EstimatedScriptBytes = Result.ScriptObjectCount * sizeof(ScriptObject);
     auto CountObject = [&](const auto& Script) {
         if (Script->IsArray()) Result.EstimatedScriptBytes += Script->Elements.Capacity * Script->Elements.Stride();
-        if (Script->Shape) {
-            Result.ScriptMemberCount += Script->Shape->Layout ? Script->Shape->Layout->Locations.size() : Script->Slots.Count;
-            if (Script->ExtraSlots) Result.EstimatedScriptBytes += Script->SlotCapacity * sizeof(VmValue);
-        } else if (Script->Members) {
+        else if (Script->Shape) {
+            Result.ScriptMemberCount += Script->Shape->Layout ? Script->Shape->Layout->Locations.size() : Script->Shape->FieldSlots.size();
+            if (Script->Slots.Data != Script->Slots.Inline) Result.EstimatedScriptBytes += Script->SlotCapacity * sizeof(VmValue);
+        } else {
             Result.ScriptMemberCount += Script->Members->Count;
             Result.EstimatedScriptBytes += sizeof(*Script->Members) +
                 Script->Members->Buckets.capacity() * sizeof(ScriptObject::MemberTable::Bucket);

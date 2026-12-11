@@ -131,11 +131,11 @@ int RunArtifactTests(int, char**) {
         Check(Unused.StartPc == Unused.EndPc, "scope dropped at the next instruction must have an empty debug range");
         auto Source = Compile("var base = 2; def score(x = 3) { return base + x; }");
         auto Bytes = SerializeProgram(Source);
-        Check(Bytes.size() > 16 && Bytes[8] == 28 && Bytes[9] == 0,
+        Check(Bytes.size() > 16 && Bytes[8] == 29 && Bytes[9] == 0,
               "unexpected current bytecode version");
         Check(Bytes == SerializeProgram(Source), "artifact is not deterministic");
         // Independent little-endian fixture. Load true into register 256 and return it.
-        std::vector<std::uint8_t> Wire{'F','T','H','R','R','G',0,0,28,0,0,0,127,0,0,0,
+        std::vector<std::uint8_t> Wire{'F','T','H','R','R','G',0,0,29,0,0,0,127,0,0,0,
             255,255,255,255,255,255,255,255, 1,0,0,0, 2,
             0,0,0,0, 0,0,0,0, 0,0,0,0, 1,1,0,0, 0,0,0,0, 2,0,0,0,
             3,0,0,1,1,0,0,0, 37,0,0,1,0,0,0,0,

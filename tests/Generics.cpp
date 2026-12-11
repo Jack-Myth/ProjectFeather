@@ -5,6 +5,7 @@
 #endif
 #include <Feather/Import.h>
 #include "GenericFixture.hpp"
+#include <algorithm>
 #include <fstream>
 #include <iostream>
 
@@ -32,6 +33,9 @@ int RunGenericsTests(int Count, char** Args) {
         Reject("var a:Array<string>=array(); a[0]=42;", "expected string");
         Reject("var a:Array<string>=array(); var x:number=a[0];", "expected number");
         Reject("var a:Array<string,number>=array();", "type argument count");
+        Reject("class V<T>{def Each(f:(T)->void):void{}} "
+               "var x=V<number>(); x.Each(@[](s:string):void{});", "expected (number)->void");
+        Reject("class Bad {var values:Array<number>=[1];}", "field initializer requires a literal");
         auto Library = Compile(R"(
             export interface Reader<T> { def Read(): T; }
             export class Holder<U> : Reader<U> {
@@ -40,6 +44,12 @@ int RunGenericsTests(int Count, char** Args) {
                 static def Create():Holder<U> { return Holder<U>(); }
             }
             export class Numbers : Holder<number> {}
+            export class Visitor<T> {
+                var items: Array<T> = [];
+                def Each(fn:(T)->void):void {
+                    for (var i=0; i<this.items.Length; i+=1) { fn(this.items[i]); }
+                }
+            }
             export def Make(): Holder<string> { return Holder<string>(); }
         )");
         Library = DeserializeProgram(SerializeProgram(Library));
@@ -49,6 +59,11 @@ int RunGenericsTests(int Count, char** Args) {
             def makeReader() { return lib.Numbers(); }
             def asReader(x:dynamic) { return x as lib.Reader<number>; }
             def verify() {
+                var visitor = lib.Visitor<number>();
+                visitor.items.Add(42);
+                var seen:Array<number> = [];
+                visitor.Each(@[seen](n:number):void { seen.Add(n); });
+                if (seen.Length != 1 || seen[0] != 42 || lib.Visitor<number>().items.Length != 0) { return false; }
                 var b = lib.Holder<string>.Create();
                 var d = lib.Numbers();
                 return b.Item == "" && b is lib.Reader<string> && !(b is lib.Holder<number>) &&
@@ -96,6 +111,35 @@ int RunGenericsTests(int Count, char** Args) {
             import vm;
             import m from "exportonly";
             class Enemy { var HP: number = 17; }
+            class RowsOf<T> {
+                var items:Array<T> = [];
+                var first:T;
+                var second:T;
+                def Add(x:T):void { this.items.Add(x); this.first=x; this.second=x; }
+                def Each(f:(T)->void):void {
+                    for (var i=0; i<this.items.Length; i+=1) { f(this.items[i]); }
+                }
+            }
+            class Rec<T> {
+                def Deeper(n:number):number {
+                    if (n==0) { return 0; }
+                    return 1+Rec<Array<T>>().Deeper(n-1);
+                }
+            }
+            def badVisitor(x:string):void {}
+            def bags():bool {
+                var a=RowsOf<byte>(); var b=RowsOf<byte>();
+                a.Add(byte(7));
+                var seen:Array<byte> = [];
+                a.Each(@[seen](x:byte):void { seen.Add(x); });
+                var nested=RowsOf<RowsOf<byte>>();
+                nested.Add(a);
+                return seen.Length==1 && seen[0]==byte(7) && b.items.Length==0 && a.second==byte(7) &&
+                    nested.items[0]==a && a is RowsOf<byte> && !(a is RowsOf<bool>) &&
+                    (a as RowsOf<byte>)==a && type.Of(a)==type.Of(b) && type.Of(a)==type.Of(nested) && type.Of(a)==type.From(RowsOf);
+            }
+            def byteRows() { return RowsOf<byte>(); }
+            def depth():number { return Rec<number>().Deeper(10); }
             class Seed<T> {
                 protected var value: T;
                 protected def Seed(v:T) { this.value = v; }
@@ -250,6 +294,18 @@ int RunGenericsTests(int Count, char** Args) {
                 return xs as Array<number>;
             }
         )", Resolve);
+        unsigned Instances = 0;
+        bool ClosedMethod = false;
+        for (const auto& K : P.Program->Constants) {
+            if (!K.Function) continue;
+            if (K.Function->DebugName.starts_with("Rec.Deeper [")) ++Instances;
+            if (K.Function->DebugName == "RowsOf.Add [RowsOf<byte>]") {
+                ClosedMethod = K.Function->DeclaredType && P.Program->IsClosedType(*K.Function->DeclaredType) &&
+                    K.Function->ParameterTypes.at(1) == "byte";
+            }
+        }
+        if (!ClosedMethod || Instances == 0 || Instances > 8)
+            throw std::runtime_error("missing closed method or unbounded specialization");
         auto Bytes = SerializeProgram(P);
         std::string_view Mode = Count > 2 ? Args[2] : "";
         if (Mode == "--emit" && Count == 4) {
@@ -276,6 +332,13 @@ int RunGenericsTests(int Count, char** Args) {
         auto Result = Init.IsError() ? Init : Machine.Run(Image.Functions.at("main"), {});
         if (Result.IsError()) throw std::runtime_error(static_cast<ErrorObject*>(Result.AsObject())->GetMessage());
         if (!Result.Equals(Value::Number(17))) throw std::runtime_error("generic native index round trip failed");
+        if (!Machine.Run(Image.Functions.at("bags")).Equals(Value::Bool(true)) ||
+            !Machine.Run(Image.Functions.at("depth")).Equals(Value::Number(10)))
+            throw std::runtime_error("closed array field, closure or recursive fallback failed");
+        auto Bag = Machine.AddToRoot(Machine.Run(Image.Functions.at("byteRows")));
+        const auto& Rows = *std::ranges::find(Image.Program->Classes, "RowsOf", &ClassLayout::Name);
+        if (!Machine.Run(Rows.Methods.at("Each"), {Bag.Get(), Machine.GetGlobal("badVisitor")}).IsError())
+            throw std::runtime_error("shared generic method accepted mismatched callback");
         auto Box = Machine.AddToRoot(Machine.Run(Image.Functions.at("boxes")));
         if (Box.Get().IsError()) throw std::runtime_error(static_cast<ErrorObject*>(Box.Get().AsObject())->GetMessage());
         auto Key = Value::String("Item"), Bad = Value::String("bad");

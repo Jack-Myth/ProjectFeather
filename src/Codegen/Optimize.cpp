@@ -114,13 +114,15 @@ void SimplifyPhis(FunctionIR& IR) {
         std::erase_if(B.Params, [&](auto V) { return R.Get(V) != V; });
 }
 
-void InlineAt(FunctionIR& IR, BlockId B, unsigned Offset, FunctionIR Child, Values Actual) {
+void InlineAt(FunctionIR& IR, BlockId B, unsigned Offset, FunctionIR Child, Values Actual, Values Captures) {
     auto CallId = IR.Blocks[B].Code[Offset];
     auto Call = IR.Nodes[CallId];
     auto Outer = IR.States[Call.State];
     const auto& Inst = BodyOf(IR, Call.Function).Code[Call.Pc];
     auto Base = Bytecode::Describe(Inst.Code).A == Bytecode::Role::Window ? Inst.A : Inst.BC.B;
     std::erase_if(Outer.Slots, [&](auto& S) { return S.Register >= Base; });
+    if (Inst.Code == Op::Call && BodyOf(IR, Call.Target).CaptureCount)
+        Outer.Slots.push_back({Base, Call.Inputs.front()});
     std::erase_if(Outer.Byrefs, [&](auto R) { return R >= Base; });
     auto Parent = static_cast<StateId>(IR.States.size());
     IR.States.push_back(std::move(Outer));
@@ -141,6 +143,16 @@ void InlineAt(FunctionIR& IR, BlockId B, unsigned Offset, FunctionIR Child, Valu
     Enter.Memory = Address::None;
     Original.Code.push_back(static_cast<ValueId>(IR.Nodes.size()));
     IR.Nodes.push_back(std::move(Enter));
+    if (Captures.empty() && BodyOf(IR, Call.Target).CaptureCount) {
+        // A resume entry may supply a different instance of the literal. Read
+        // its immutable environment only after checking the actual closure box.
+        for (unsigned J = 0; J < BodyOf(IR, Call.Target).CaptureCount; ++J) {
+            auto Id = static_cast<ValueId>(IR.Nodes.size());
+            IR.Nodes.push_back({K::LoadCapture, Repr::Boxed, Call.Function, Call.Pc, {Call.Inputs.front()}, J});
+            Original.Code.push_back(Id);
+            Captures.push_back(Id);
+        }
+    }
     Original.End = {Exit::Jump, NoId, NoId, {{First, {}}}};
     IR.Nodes[CallId] = {K::Phi, Repr::Boxed, Call.Function, Call.Pc};
     IR.Nodes[CallId].Fact = Call.Fact;
@@ -161,7 +173,7 @@ void InlineAt(FunctionIR& IR, BlockId B, unsigned Offset, FunctionIR Child, Valu
             // InlineEnter has checked the callee's contracts. Expose those
             // facts only inside its frame, even if the caller had a dynamic value.
             IR.Nodes.back().Op = K::InlineArgument;
-            IR.Nodes.back().Inputs = {Actual.at(N.Key)};
+            IR.Nodes.back().Inputs = {N.Key < Captures.size() ? Captures[N.Key] : Actual.at(N.Key - Captures.size())};
         }
     }
     for (ValueId V = 0; V < Map.size(); ++V)
@@ -212,21 +224,63 @@ void InlineAt(FunctionIR& IR, BlockId B, unsigned Offset, FunctionIR Child, Valu
 }
 // Follow only identity-preserving definitions. Entry slots, homes and polymorphic
 // phis stay dynamic. A named def read must still observe its publication in the VM.
-void SpecializeCallable(FunctionIR& IR, BlockId B, unsigned& P) {
+ValueId CallableSource(const FunctionIR& IR, ValueId V) {
+    for (;;) {
+        const auto& N = IR.Nodes[V];
+        if (N.Op != K::InlineArgument && N.Op != K::CheckValue &&
+            !(N.Op == K::GuardType && BodyOf(IR, N.Function).Code[N.Pc].Code == Op::CheckType)) return V;
+        V = N.Inputs.front();
+    }
+}
+bool LiteralClosure(const IrNode& N) { return N.Op == K::RuntimeOp && N.Key == unsigned(Op::MakeClosure); }
+// VM loop entries add an unconstrained incoming slot to otherwise literal phis.
+unsigned ResumeClosureTarget(const FunctionIR& IR, const std::vector<Values>& Incoming, ValueId Head) {
+    Values Pending{Head};
+    std::set<ValueId> Seen;
+    unsigned Target = NoId;
+    bool Resumed = false;
+    while (!Pending.empty()) {
+        auto V = CallableSource(IR, Pending.back());
+        Pending.pop_back();
+        if (!Seen.insert(V).second) continue;
+        const auto& N = IR.Nodes[V];
+        if (N.Op == K::EntrySlot) Resumed = true;
+        else if (LiteralClosure(N)) {
+            auto Id = BodyOf(IR, N.Function).Code[N.Pc].BC.B;
+            if (Target != NoId && Target != Id) return NoId;
+            Target = Id;
+        } else if (N.Op == K::Phi && V < Incoming.size() && !Incoming[V].empty())
+            Pending.insert(Pending.end(), Incoming[V].begin(), Incoming[V].end());
+        else return NoId;
+    }
+    return Resumed ? Target : NoId;
+}
+void SpecializeCallable(FunctionIR& IR, BlockId B, unsigned& P, const std::vector<Values>& Incoming) {
     auto& Code = IR.Blocks[B].Code;
     auto& Call = IR.Nodes[Code[P]];
     if (Call.Op != K::CallDynamic) return;
     const auto& I = BodyOf(IR, Call.Function).Code[Call.Pc];
     if (I.Code != Op::Call && I.Code != Op::CallGlobal) return;
-    auto Head = Identity(IR, Call.Inputs.front());
-    while (IR.Nodes[Head].Op == K::InlineArgument)
-        Head = Identity(IR, IR.Nodes[Head].Inputs.front());
+    auto Head = CallableSource(IR, Call.Inputs.front());
     const auto& Value = IR.Nodes[Head];
     if (Value.Op == K::Constant && Value.Type == Repr::Boxed &&
         IR.Owner->Constants[Value.Key].Type == Constant::Kind::Function) {
         Call.Target = unsigned(Value.Key);
-    } else if (Value.Op == K::RuntimeOp && Value.Key == unsigned(Op::MakeClosure)) {
-        Call.Target = BodyOf(IR, Value.Function).Code[Value.Pc].BC.B;
+    } else if (auto Def = LiteralDefinition(IR, Head); Def != NoId) {
+        const auto& Literal = IR.Nodes[Def];
+        Call.Target = BodyOf(IR, Literal.Function).Code[Literal.Pc].BC.B;
+    } else if (Value.Op == K::Phi && I.Code == Op::Call) {
+        auto Target = ResumeClosureTarget(IR, Incoming, Head);
+        if (Target == NoId || !BodyOf(IR, Target).CaptureCount) return;
+        IrNode Guard{K::GuardClosure, Repr::Boxed, Call.Function, Call.Pc, {Call.Inputs.front()}, Target};
+        Guard.Target = Call.Target = Target;
+        Guard.State = Call.State;
+        Guard.Effects = RequiredEffects(Guard, I);
+        Call.Op = K::CallDirect;
+        Call.Inputs.front() = ValueId(IR.Nodes.size());
+        Code.insert(Code.begin() + P++, Call.Inputs.front());
+        IR.Nodes.push_back(std::move(Guard));
+        return;
     } else if (Value.Op == K::LoadGlobal) {
         auto It = IR.Owner->Bindings.find(IR.Owner->Constants[Value.Key].Text);
         if (It == IR.Owner->Bindings.end() || It->second.Kind != BindingKind::Def) return;
@@ -246,20 +300,88 @@ void SpecializeCallable(FunctionIR& IR, BlockId B, unsigned& P) {
     }
 }
 
+// Keep the bytecode call window (and observable argument count) intact.
+void CompleteDefaults(FunctionIR& IR, BlockId B, unsigned& Offset) {
+    auto& Code = IR.Blocks[B].Code;
+    auto Id = Code[Offset];
+    const auto& Call = IR.Nodes[Id];
+    if (Call.Op != K::CallDirect || Call.Target == NoId) return;
+    const auto Function = Call.Function, Pc = Call.Pc, Target = Call.Target;
+    const auto& I = BodyOf(IR, Function).Code[Pc];
+    if (I.Code != Op::CallDirect && I.Code != Op::Call && I.Code != Op::CallGlobal) return;
+    const auto& Body = BodyOf(IR, Target);
+    auto Count = CallArguments(IR, Call).size();
+    if (!Body.RestType.empty() || Count >= Body.ParameterCount ||
+        !std::ranges::all_of(std::span(Body.Defaults).subspan(Count), [](auto& D) { return D.has_value(); }))
+        return;
+    const bool Guarded = Call.Guarded;
+    Values Added, Defaults;
+    auto Add = [&](IrNode N) {
+        auto V = ValueId(IR.Nodes.size());
+        IR.Nodes.push_back(std::move(N));
+        Added.push_back(V);
+        return V;
+    };
+    for (unsigned J = unsigned(Count); J < Body.ParameterCount; ++J) {
+        const auto& D = *Body.Defaults[J];
+        IrNode N{K::Constant, Repr::Boxed, Function, Pc};
+        using T = Bytecode::Kind;
+        switch (D.GetType()) {
+        case ValueType::Number: N.Type = Repr::F64; N.Key = std::bit_cast<uint64_t>(D.AsNumber()); N.Fact = {T::Number}; break;
+        case ValueType::Byte: N.Type = Repr::I64; N.Key = D.AsByte(); N.Fact = {T::Byte}; break;
+        case ValueType::Bool: N.Type = Repr::Bool; N.Key = D.AsBool(); N.Fact = {T::Bool}; break;
+        case ValueType::Null: N.Op = K::Null; N.Fact = {T::Null}; break;
+        case ValueType::String: N.Op = K::StringDefault; N.Key = (uint64_t(Target) << 32) | J; N.Fact = {T::String}; break;
+        default: throw std::logic_error("invalid default literal");
+        }
+        auto V = Add(N);
+        if (N.Type != Repr::Boxed) {
+            IrNode Box{K::Box, Repr::Boxed, Function, Pc, {V}, unsigned(N.Type), N.Fact};
+            Box.CanonicalNaN = N.Type == Repr::F64;
+            V = Add(std::move(Box));
+        }
+        Defaults.push_back(V);
+    }
+    auto& Inputs = IR.Nodes[Id].Inputs;
+    Inputs.insert(Inputs.end(), Defaults.begin(), Defaults.end());
+    if (Guarded) IR.Nodes[Code[Offset - 1]].Inputs = Inputs;
+    Code.insert(Code.begin() + Offset - unsigned(Guarded), Added.begin(), Added.end());
+    Offset += unsigned(Added.size());
+}
 void Inline(FunctionIR& IR, const IrProfile& Profile, IrOptimizationStats& Stats) {
     constexpr size_t MaxNodes = 600, MaxGrowth = 3000;
     size_t Growth = 0;
+    std::vector<Values> Incoming(IR.Nodes.size());
+    for (const auto& B : IR.Blocks)
+        for (const auto& E : B.End.Edges)
+            for (unsigned J = 0; J < E.Args.size(); ++J)
+                Incoming[IR.Blocks[E.To].Params[J]].push_back(E.Args[J]);
     for (BlockId B = 0; B < IR.Blocks.size(); ++B) {
         for (unsigned P = 0; P < IR.Blocks[B].Code.size(); ++P) {
-            SpecializeCallable(IR, B, P);
+            SpecializeCallable(IR, B, P, Incoming);
+            CompleteDefaults(IR, B, P);
             const auto& N = IR.Nodes[IR.Blocks[B].Code[P]];
             if (N.Op != K::CallDirect || N.Target == NoId) continue;
             const auto& Parent = BodyOf(IR, N.Function);
             auto& Inst = Parent.Code[N.Pc];
-            if (Inst.Flags & Instruction::Tail || !Parent.Handlers.empty() || !IR.Blocks[B].Exceptions.empty()) continue;
+            if (!Parent.Handlers.empty() || !IR.Blocks[B].Exceptions.empty()) continue;
+            auto Literal = [&](ValueId V) {
+                auto Id = CallableSource(IR, V);
+                const auto& Head = IR.Nodes[Id];
+                return LiteralDefinition(IR, Id) != NoId || (Head.Op == K::Constant && Head.Type == Repr::Boxed &&
+                    IR.Owner->Constants[Head.Key].Type == Constant::Kind::Function);
+            };
+            const bool Callback = std::ranges::any_of(CallArguments(IR, N), Literal) ||
+                (Inst.Code == Op::Call && BodyOf(IR, N.Target).CaptureCount);
+            if ((Inst.Flags & Instruction::Tail) && (N.Target == N.Function || !Callback)) continue;
             auto& F = BodyOf(IR, N.Target);
+            // A worker which owns its literals gets a fresh budget for the traversal and
+            // its callbacks. Partial copies in large callers can leave the hot call indirect.
+            if (!Callback && CanCallDirect(IR, N) &&
+                std::ranges::any_of(F.Code, [](const auto& I) { return I.Code == Op::MakeClosure; }))
+                continue;
             auto& Verified = IR.Owner->Verification(F);
-            if (!HasDirectEntry(*IR.Owner, N.Target) || F.CaptureCount || F.Code.size() > MaxNodes)
+            if (!HasDirectEntry(*IR.Owner, N.Target) || F.Code.size() > MaxNodes)
                 continue;
             unsigned Depth = 0;
             unsigned Repetitions = 0;
@@ -269,7 +391,7 @@ void Inline(FunctionIR& IR, const IrProfile& Profile, IrOptimizationStats& Stats
             }
             // Inline small direct recurrences within the existing depth and growth limits. The
             // ordinary inline state chain records the extra logical frame.
-            if (Depth > MaxInlineDepth ||
+            if (Depth > (Callback ? MaxInlineDepth : OrdinaryInlineDepth) ||
                 (Repetitions && (F.Code.size() > 24 || !CanCallDirect(IR,N) ||
                   std::ranges::any_of(F.Code,[](auto& Op) {
                       return Op.Code == Feather::Op::CallDirect && (Op.Flags & Instruction::Tail);
@@ -277,6 +399,14 @@ void Inline(FunctionIR& IR, const IrProfile& Profile, IrOptimizationStats& Stats
             auto Inputs = CallArguments(IR, N);
             Values Args(Inputs.begin(), Inputs.end());
             if (Args.size() != F.ParameterCount) continue;
+            Values Captures;
+            if (F.CaptureCount) {
+                if (Inst.Code != Op::Call || N.Guarded) continue;
+                auto Head = CallableSource(IR, N.Inputs.front());
+                const auto& Source = IR.Nodes[Head];
+                if (auto Def = LiteralDefinition(IR, Head); Def != NoId) Captures = IR.Nodes[Def].Inputs;
+                else if (Source.Op != K::GuardClosure || Source.Target != N.Target) continue;
+            }
             auto Child = BuildIr(IR.Owner, N.Target, Verified, Profile);
             SimplifyPhis(Child);
             PackIr(Child, false);
@@ -286,11 +416,40 @@ void Inline(FunctionIR& IR, const IrProfile& Profile, IrOptimizationStats& Stats
                 Child.Blocks, [](const auto& C) { return C.End.Kind == Exit::Return; });
             if (Count > MaxNodes || Growth + Count > MaxGrowth) continue;
             Growth += Count;
-            InlineAt(IR, B, P, std::move(Child), std::move(Args));
+            InlineAt(IR, B, P, std::move(Child), std::move(Args), Captures);
             ++Stats.CallsInlined;
             break;
         }
     }
+}
+
+// Only identity-preserving checks, inlined arguments and recovery states may
+// refer to a scalar-replaced closure. A phi can join different loop iterations.
+void IdentifyVirtualClosures(FunctionIR& IR) {
+    std::vector<ValueId> Origin(IR.Nodes.size(), NoId);
+    std::vector<bool> Escapes(IR.Nodes.size());
+    for (ValueId V = 0; V < IR.Nodes.size(); ++V) {
+        auto Source = CallableSource(IR, V);
+        if (LiteralDefinition(IR, Source) != NoId) Origin[V] = Source;
+    }
+    auto Escape = [&](ValueId V) {
+        if (V != NoId && Origin[V] != NoId) Escapes[Origin[V]] = true;
+    };
+    for (ValueId V = 0; V < IR.Nodes.size(); ++V) {
+        const auto& N = IR.Nodes[V];
+        for (unsigned J = 0; J < N.Inputs.size(); ++J)
+            if (N.Op != K::InlineEnter && !(J == 0 && Origin[V] != NoId &&
+                (V != Origin[V] || LiteralDefinition(IR, V) != V))) Escape(N.Inputs[J]);
+    }
+    for (const auto& B : IR.Blocks) {
+        Escape(B.End.Input);
+        for (const auto& E : B.End.Edges)
+            for (auto V : E.Args) Escape(V);
+    }
+    for (ValueId V = 0; V < IR.Nodes.size(); ++V)
+        if (Origin[V] == V && Escapes[V]) Escapes[LiteralDefinition(IR, V)] = true;
+    for (ValueId V = 0; V < IR.Nodes.size(); ++V)
+        if (Origin[V] != NoId && !Escapes[Origin[V]]) IR.Nodes[V].VirtualClosure = Origin[V];
 }
 
 bool Field(K O) { return O == K::LoadSlot || O == K::LoadDynField || O == K::StoreSlot || O == K::StoreDynField; }
@@ -1833,6 +1992,7 @@ IrOptimizationStats OptimizeIr(FunctionIR& IR, const IrProfile& Profile) {
     PackIr(IR, true);
     LowerRecoveryPhis(IR);
     PackIr(IR, true);
+    IdentifyVirtualClosures(IR);
     ComputeRoots(IR);
     VerifyIr(IR);
     return Stats;

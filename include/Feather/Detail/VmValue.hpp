@@ -13,6 +13,7 @@
 namespace Feather {
 
 // The old states are distinct so a native store can test a single byte for an unremembered owner.
+enum ScriptFlag : std::uint8_t { ScriptIndexed = 1, ScriptMarked = 2 };
 enum class ScriptAge : std::uint8_t { New, Survival, Old, Remembered };
 enum class ValueType { Null, Bool, Number, String, Object, Byte };
 class ScriptObject;
@@ -58,12 +59,26 @@ struct VmNativeBox {
     const struct TypeDescriptor* VerifiedSignature = nullptr;
     const FastNativeTarget* FastNative = nullptr;
     const FunctionRuntime* Script = nullptr;
-    const ByteBufferStorage* Buffer = nullptr;
-    void* const* ForeignAddress = nullptr;
+    enum class MemoryKind : std::uint8_t { None, Buffer, ForeignPointer };
+    union {
+        const ByteBufferStorage* Buffer = nullptr;
+        void* const* ForeignAddress;
+    };
+    const ByteBufferStorage* GetBuffer() const noexcept {
+        return Memory == MemoryKind::Buffer ? Buffer : nullptr;
+    }
+    void* const* GetForeignAddress() const noexcept {
+        return Memory == MemoryKind::ForeignPointer ? ForeignAddress : nullptr;
+    }
+    void BindForeignAddress(void* const* Slot) noexcept {
+        ForeignAddress = Slot;
+        Memory = MemoryKind::ForeignPointer;
+    }
     // Only ordinary script callables have a worker binding. Captures belong to this box's object.
     const Codegen::SiteView* CallableSites = nullptr;
     const VmValue* Captures = nullptr;
     const struct TypeDescriptor* ClosureEnvironment = nullptr;
+    MemoryKind Memory = MemoryKind::None;
     bool PreparedArrayAdd = false;
     bool Marked = false;
 };

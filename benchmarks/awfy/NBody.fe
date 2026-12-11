@@ -89,23 +89,16 @@ class Body {
     return Body(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0);
   }
 }
-class NBodySystem extend LiteralField {
-  private def SetValue(value: Array<Body>): void { this.stored = value; }
-  private def Get(): Array<Body> { return this.stored as Array<Body>; }
-
+class NBodySystem {
+  private var bodies: Array<Body> = [];
 
   def NBodySystem() {
-    this.SetValue(this.CreateBodies());
-  }
-
-  def CreateBodies(): Array<Body> {
-    var bodies: Array<Body> = [
-      Body.Sun(),
-      Body.Jupiter(),
-      Body.Saturn(),
-      Body.Uranus(),
-      Body.Neptune()
-    ];
+    var bodies = this.bodies;
+    bodies.Add(Body.Sun());
+    bodies.Add(Body.Jupiter());
+    bodies.Add(Body.Saturn());
+    bodies.Add(Body.Uranus());
+    bodies.Add(Body.Neptune());
 
     var px = 0.0;
     var py = 0.0;
@@ -119,12 +112,10 @@ class NBodySystem extend LiteralField {
     }
 
     bodies[0].OffsetMomentum(px, py, pz);
-
-    return bodies;
   }
 
   def Advance(dt: number): void {
-    var bodies = this.Get();
+    var bodies = this.bodies;
     for (var i = 0; i < bodies.Length; i += 1) {
       var iBody = bodies[i];
 
@@ -157,7 +148,7 @@ class NBodySystem extend LiteralField {
   }
 
   def Energy(): number {
-    var bodies = this.Get();
+    var bodies = this.bodies;
     var e = 0.0;
 
     for (var i = 0; i < bodies.Length; i += 1) {

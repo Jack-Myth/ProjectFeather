@@ -485,6 +485,7 @@ struct Analysis {
         }
         auto Receiver = [&](Fact Value, const MemberReference& Ref) {
             Require(Value.Tag == Kind::NonNullClass);
+            if (Ref.Application) Require(Value.Application == *Ref.Application && Value.Id == Ref.Owner);
             if (Value.Id != Ref.Owner) {
                 const auto& Bases = M.Classes[Value.Id].Supertypes;
                 Require(std::ranges::find(Bases, M.Classes[Ref.Owner].Name) != Bases.end());

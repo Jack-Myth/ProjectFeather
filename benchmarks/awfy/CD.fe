@@ -311,11 +311,10 @@ class RedBlackTree<V> {
     return node.value;
   }
 
-  def ForEach(visitor: Field<(Entry<V>)->void>): void {
+  def ForEach(callback: (Entry<V>)->void): void {
     if (!this.root) {
       return;
     }
-    var callback = visitor.Get();
     var current = this.root.Minimum();
     while (current != null) {
       callback(Entry<V>(current.key, current.value));
@@ -637,14 +636,14 @@ def DrawMotionOnVoxelMap(voxelMap: RedBlackTree<Vector<Motion>>, motion: Motion)
 
 def ReduceCollisionSet(motions: Vector<Motion>): Vector<Vector<Motion>> {
   var voxelMap = RedBlackTree<Vector<Motion>>();
-  motions.ForEach(Field<(Motion)->void>(@[voxelMap](motion: Motion): void { DrawMotionOnVoxelMap(voxelMap, motion); }));
+  motions.ForEach(@[voxelMap](motion: Motion): void { DrawMotionOnVoxelMap(voxelMap, motion); });
 
   var result = Vector<Vector<Motion>>();
-  voxelMap.ForEach(Field<(Entry<Vector<Motion>>)->void>(@[result](e: Entry<Vector<Motion>>): void {
+  voxelMap.ForEach(@[result](e: Entry<Vector<Motion>>): void {
     if (e.value.Size() > 1) {
       result.Append(e.value);
     }
-  }));
+  });
   return result;
 }
 
@@ -767,7 +766,7 @@ class CollisionDetector {
     var motions = Vector<Motion>();
     var seen = RedBlackTree<bool>();
 
-    frame.ForEach(Field<(Aircraft)->void>(@[this, seen, motions](aircraft: Aircraft): void {
+    frame.ForEach(@[this, seen, motions](aircraft: Aircraft): void {
       var oldPosition = this.state.Put(aircraft.callsign, aircraft.position);
       var newPosition = aircraft.position;
       seen.Put(aircraft.callsign, true);
@@ -777,22 +776,22 @@ class CollisionDetector {
         oldPosition = newPosition;
       }
       motions.Append(Motion(aircraft.callsign, oldPosition, newPosition));
-    }));
+    });
 
     // Remove aircraft that are no longer present.
     var toRemove = Vector<CallSign>();
-    this.state.ForEach(Field<(Entry<Vector3D>)->void>(@[seen, toRemove](e: Entry<Vector3D>): void {
+    this.state.ForEach(@[seen, toRemove](e: Entry<Vector3D>): void {
       if (!seen.Get(e.key)) {
         toRemove.Append(e.key as CallSign);
       }
-    }));
+    });
 
-    toRemove.ForEach(Field<(CallSign)->void>(@[this](e: CallSign): void { this.state.Remove(e); }));
+    toRemove.ForEach(@[this](e: CallSign): void { this.state.Remove(e); });
 
     var allReduced = ReduceCollisionSet(motions);
     var collisions = Vector<Collision>();
 
-    allReduced.ForEach(Field<(Vector<Motion>)->void>(@[collisions](reduced: Vector<Motion>): void {
+    allReduced.ForEach(@[collisions](reduced: Vector<Motion>): void {
       for (var i = 0; i < reduced.Size(); i += 1) {
         var motion1 = reduced.At(i);
         for (var j = i + 1; j < reduced.Size(); j += 1) {
@@ -803,7 +802,7 @@ class CollisionDetector {
           }
         }
       }
-    }));
+    });
 
     return collisions;
   }

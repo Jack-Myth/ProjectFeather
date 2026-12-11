@@ -21,10 +21,10 @@
 // THE SOFTWARE.
 
 class Queens {
-  var freeMaxs: BooleanArrayField;
-  var freeRows: BooleanArrayField;
-  var freeMins: BooleanArrayField;
-  var queenRows: NumberArrayField;
+  var freeMaxs: Array<bool> = [];
+  var freeRows: Array<bool> = [];
+  var freeMins: Array<bool> = [];
+  var queenRows: Array<number> = [];
 
   def Benchmark(): bool {
     var result = true;
@@ -39,10 +39,10 @@ class Queens {
   }
 
   def ComputeQueens(): bool {
-    this.freeRows = BooleanArrayField(Arrays<bool>.Filled(8, true));
-    this.freeMaxs = BooleanArrayField(Arrays<bool>.Filled(16, true));
-    this.freeMins = BooleanArrayField(Arrays<bool>.Filled(16, true));
-    this.queenRows = NumberArrayField(Arrays<number>.Filled(8, -1));
+    this.freeRows = Arrays<bool>.Filled(8, true);
+    this.freeMaxs = Arrays<bool>.Filled(16, true);
+    this.freeMins = Arrays<bool>.Filled(16, true);
+    this.queenRows = Arrays<number>.Filled(8, -1);
 
     return this.PlaceQueen(0);
   }
@@ -50,7 +50,7 @@ class Queens {
   def PlaceQueen(c: number): bool {
     for (var r = 0; r < 8; r += 1) {
       if (this.GetRowColumn(r, c)) {
-        this.queenRows.Get()[r] = c;
+        this.queenRows[r] = c;
         this.SetRowColumn(r, c, false);
 
         if (c == 7) {
@@ -67,16 +67,16 @@ class Queens {
   }
 
   def GetRowColumn(r: number, c: number): bool {
-    var freeRows = this.freeRows.Get();
-    var freeMaxs = this.freeMaxs.Get();
-    var freeMins = this.freeMins.Get();
+    var freeRows = this.freeRows;
+    var freeMaxs = this.freeMaxs;
+    var freeMins = this.freeMins;
     return freeRows[r] && freeMaxs[c + r] && freeMins[c - r + 7];
   }
 
   def SetRowColumn(r: number, c: number, v: bool): void {
-    var freeRows = this.freeRows.Get();
-    var freeMaxs = this.freeMaxs.Get();
-    var freeMins = this.freeMins.Get();
+    var freeRows = this.freeRows;
+    var freeMaxs = this.freeMaxs;
+    var freeMins = this.freeMins;
     freeRows[r] = v;
     freeMaxs[c + r] = v;
     freeMins[c - r + 7] = v;

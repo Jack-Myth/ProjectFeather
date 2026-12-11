@@ -356,6 +356,22 @@ void Adversarial() {
             var f = @[n](x:number):number { return x+n; };
             return f(n)+1;
         }
+        def forwardValue(fn:(number)->number,n:number):number { return 1+invokeValue(fn,n); }
+        def nestedCallback(n:number):number {
+            return forwardValue(@[n](x:number):number {
+                return invokeValue(@[x](y:number):number { return x+y; },n);
+            },n);
+        }
+        class Matcher<T> {
+            def Apply(fn:(T)->bool,x:T):bool { return fn(x); }
+            def Match(x:T):bool { return this.Apply(@[x](v:T):bool { return v==x; },x); }
+        }
+        def resumeCallback(n:number):number {
+            var f = @[n](x:number):number { return x+n; };
+            var s = 0;
+            for (var i=0; i<8; i+=1) { s += f(i); }
+            return s;
+        }
         def storeRef(a:Array<dynamic>, child:dynamic) { a.Add(child); }
         def fault(c:Cell,n:number):number { c.x=n; return c.x/n; }
         def write(byref v:number) { v=7; }
@@ -496,8 +512,29 @@ void Adversarial() {
         OptimizeIr(Known);
         Check(!Count(Known, K::CallDynamic), "known callable was not propagated");
         if (std::string_view(Name) == "knownClosure")
-            Check(Count(Known, K::CallDirect) == 1, "known closure lost its environment call");
+            Check(!Count(Known, K::CallDirect) && std::ranges::any_of(Known.Nodes, [](const auto& N) {
+                return N.Op == K::RuntimeOp && N.Key == unsigned(Op::MakeClosure) && N.VirtualClosure != NoId;
+            }), "literal closure did not inline its captured SSA value");
     }
+    auto Nested = Build("nestedCallback");
+    OptimizeIr(Nested);
+    Check(!Count(Nested, K::CallDynamic) && !Count(Nested, K::CallDirect) &&
+          std::ranges::count_if(Nested.Nodes, [](const auto& N) {
+              return N.Op == K::RuntimeOp && N.Key == unsigned(Op::MakeClosure) && N.VirtualClosure != NoId;
+          }) == 2, "nested traversal retained a callback allocation or call");
+    const auto& Matcher = *std::ranges::find(M->Classes, "Matcher", &ClassLayout::Name);
+    auto MatchId = Matcher.Methods.at("Match");
+    auto MatchProfile = PredictIrSites(*M);
+    auto Bound = BuildIr(M, MatchId, M->Verification(*M->Constants[MatchId].Function), MatchProfile);
+    OptimizeIr(Bound, MatchProfile);
+    Check(!Count(Bound, K::CallDynamic) && std::ranges::any_of(Bound.Nodes, [](const auto& N) {
+        return N.Op == K::RuntimeOp && N.Key == unsigned(Op::BindFactory) && N.VirtualClosure != NoId;
+    }), "generic predicate retained a bound allocation or an indirect call");
+    auto ResumeId = P.Functions.at("resumeCallback");
+    auto Resume = BuildIr(M, ResumeId, M->Verification(*M->Constants[ResumeId].Function), {}, true);
+    OptimizeIr(Resume);
+    Check(Count(Resume, K::GuardClosure) && Count(Resume, K::LoadCapture) && !Count(Resume, K::CallDynamic),
+          "resumed callback must guard the instance and load its capture");
     auto Unknown = Build("afterCall");
     OptimizeIr(Unknown);
     Check(Count(Unknown, K::CallDynamic) > 0 && Count(Unknown, K::LoadDynField) == 2,

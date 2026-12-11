@@ -22,16 +22,18 @@ inline void ScriptObject::WriteBarrier(VmValue Input) noexcept {
     if (NeedsWriteBarrier(Input)) [[unlikely]] Owner->Remember(this);
 }
 
+inline const TypeDescriptor* ScriptObject::ArrayElementType() const noexcept { return InstanceType->Children[1]; }
+
 inline bool ScriptObject::AcceptsElement(VmValue Input) const {
     if (Input.IsRaised()) return false;
     if (ElementMask) return ElementMask == UINT8_MAX || (ElementMask & TypeBit(Input.ValueTypeTag()));
-    return Owner->Accepts(*Elements.ElementType, Vm::ExportValue(Input));
+    return Owner->Accepts(*ArrayElementType(), Vm::ExportValue(Input));
 }
 
 inline void ScriptObject::PrepareArrayWrite(VmValue Input) {
-    if (StoreMask != ElementMask && !(StoreMask & TypeBit(Input.ValueTypeTag()))) {
+    if (Elements.StoreMask != ElementMask && !(Elements.StoreMask & TypeBit(Input.ValueTypeTag()))) {
         Elements.Widen();
-        StoreMask = ElementMask;
+        Elements.StoreMask = ElementMask;
     }
 }
 
@@ -66,6 +68,8 @@ struct ObjectShape {
 
     const FieldStorageLayout* Layout = nullptr;
     const FieldLocation* Locations = nullptr;
+    // Points into the VM's stable ClassLayouts map for the lifetime of every instance.
+    const Vm::InstanceBinding* Class = nullptr;
     std::unordered_map<ScriptObject::Key, std::uint32_t, ScriptObject::KeyHash, std::equal_to<>> FieldSlots;
     std::unordered_map<ScriptObject::Key, ObjectShape*, ScriptObject::KeyHash, std::equal_to<>> Transitions;
 };
@@ -79,13 +83,6 @@ inline void ScriptObject::WriteSlot(unsigned Slot, VmValue Input) {
     auto Field = Shape->Layout->Locations[Slot];
     WriteStorage(reinterpret_cast<std::byte*>(Slots.Data) + Field.Offset, Field.Kind, Input);
     if (Field.Kind == StorageKind::Boxed) WriteBarrier(Input);
-}
-template<class Visit> void ScriptObject::VisitBoxedFields(Visit Visitor) const {
-    if (Shape && Shape->Layout) {
-        for (auto Offset : Shape->Layout->TracedOffsets) Visitor(Slots.Data[Offset / sizeof(VmValue)]);
-    } else {
-        for (auto Value : Slots.Values()) Visitor(Value);
-    }
 }
 
 // Interpreter and native calls share this argument window, including the implicit method receiver.
@@ -146,6 +143,9 @@ struct FunctionRuntime {
     // A null table selects eager clearing, including for hand-written code that reads an unwritten slot.
     std::unique_ptr<std::uint64_t[]> Initialized;
 
+    std::vector<VmValue> StringDefaults;
+    // Typed callable witnesses used only by native signature guards.
+    std::map<const TypeDescriptor*, VmValue> ClosurePrototypes;
     mutable std::vector<Codegen::NativeExportSite> NativeExports;
     Codegen::ForeignSite* ForeignSites = nullptr;
     mutable std::vector<Codegen::ShapeSite> ShapeCache;
@@ -194,9 +194,24 @@ public:
         return Object->HasFlag(Object::Flag::Closure) ? static_cast<const ClosureObject*>(Object) : nullptr;
     }
     const std::shared_ptr<FunctionObject> Function;
-    const std::vector<VmValue> Captures;
     const TypeDescriptor* const Environment;
+    ~ClosureObject() override;
+    ClosureObject(const ClosureObject&) = delete;
+    ClosureObject& operator=(const ClosureObject&) = delete;
+    std::span<const VmValue> Captures() const noexcept {
+        const auto Count = Function->GetBody().CaptureCount;
+        if (Count > 1) return {Many.get(), Count};
+        return Count ? std::span<const VmValue>(&Single, 1) : std::span<const VmValue>{};
+    }
+private:
+    // The frozen prototype fixes the number of captures for the whole lifetime of this closure.
+    union {
+        VmValue Single;
+        std::unique_ptr<VmValue[]> Many;
+    };
 };
+
+static_assert(sizeof(void*) != 8 || sizeof(ClosureObject) <= 64);
 
 inline FunctionObject* CallablePrototype(Object* Input) {
     if (auto* Closure = ClosureObject::FromObject(Input)) return Closure->Function.get();

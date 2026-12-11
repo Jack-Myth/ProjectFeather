@@ -81,7 +81,7 @@ enum class IrOp {
     LoadDictionaryValue,
     StoreDictionaryValue,
     LoadFieldBase,
-    GuardBuffer, GuardString, BufferLength, StringLength, LoadStringByte, LoadBufferByte, StoreBufferByte, IsType, CallForeign, ResolveForeign, LoadNativeExport, CallScalar, GuardBool
+    GuardBuffer, GuardString, BufferLength, StringLength, LoadStringByte, LoadBufferByte, StoreBufferByte, IsType, CallForeign, ResolveForeign, LoadNativeExport, CallScalar, GuardBool, GuardClosure, LoadCapture, StringDefault
 };
 enum Effect : unsigned { MayThrow = 1, MayGC = 2, MayCall = 4, MayResize = 8, MayWrite = 16, MayDeopt = 32 };
 enum class Address { None, ClassSlot, DynField, ArrayElem, ArrayMeta, Global, FrameHome, Dictionary, FieldBase, BufferBytes };
@@ -135,6 +135,8 @@ struct IrNode {
     // Live boxed references at a GC point, including SSA-only live ranges.
     // Frame homes and the physical actual-argument vector are rooted by State.
     std::vector<ValueId> Roots;
+    // Set after SSA packing. Aliases share one creation-site capture snapshot.
+    ValueId VirtualClosure = NoId;
 };
 struct Edge {
     BlockId To;
@@ -187,10 +189,15 @@ FEATHER_API FunctionIR BuildIr(std::shared_ptr<const Module> Owner, unsigned Fun
                                const Bytecode::VerifiedFunction& Verified, const IrProfile& Profile = {},
                                bool ResumeBlocks = false);
 // Both backends use the verified call window and the immutable target prototype.
-inline constexpr unsigned MaxInlineDepth = 3;
+inline constexpr unsigned OrdinaryInlineDepth = 3;
+// A nested traversal and its literal callback may use two additional logical frames.
+inline constexpr unsigned MaxInlineDepth = OrdinaryInlineDepth + 2;
 FEATHER_API bool ProvenScalarReturn(const FunctionIR&, unsigned Function, ValueId);
 FEATHER_API bool ReplayableCallback(const FunctionIR&);
 FEATHER_API bool MayCollectOnDirectPath(const FunctionIR&);
+FEATHER_API ValueId LiteralDefinition(const FunctionIR&, ValueId);
+FEATHER_API ValueId InlineClosure(const FunctionIR&, StateId);
+FEATHER_API bool HasInlineTailCaller(const FunctionIR&, StateId);
 FEATHER_API unsigned CallDepth(const FunctionIR&, StateId);
 FEATHER_API bool HasDirectEntry(const Module&, unsigned Function);
 FEATHER_API std::span<const ValueId> CallArguments(const FunctionIR&, const IrNode&);

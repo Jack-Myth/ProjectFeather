@@ -31,33 +31,32 @@ def StringHash(s: string): number {
   return s.Length * 1402589;
 }
 
-class HashIndexTable extend LiteralField {
-  private def SetValue(value: Array<number>): void { this.stored = value; }
-  private def Get(): Array<number> { return this.stored as Array<number>; }
+class HashIndexTable {
+  private var hashes: Array<number> = [];
 
 
   def HashIndexTable() {
-    this.SetValue(Arrays<number>.Filled(32, 0)); // must be a power of two
+    for (var i = 0; i < 32; i += 1) { this.hashes.Add(0); } // must be a power of two
   }
 
   def Add(name: string, index: number): void {
     var slot = this.HashSlotFor(name);
     if (index < 255) {
       // increment by 1, 0 stands for empty
-      this.Get()[slot] = (index + 1) & 255;
+      this.hashes[slot] = (index + 1) & 255;
     } else {
-      this.Get()[slot] = 0;
+      this.hashes[slot] = 0;
     }
   }
 
   def Lookup(name: string): number {
     var slot = this.HashSlotFor(name);
     // subtract 1, 0 stands for empty
-    return (this.Get()[slot] & 255) - 1;
+    return (this.hashes[slot] & 255) - 1;
   }
 
   def HashSlotFor(element: string): number {
-    return StringHash(element) & (this.Get().Length - 1);
+    return StringHash(element) & (this.hashes.Length - 1);
   }
 }
 

@@ -16,16 +16,15 @@ class DictEntry<V> {
   def Match(hash: number, key: HashKey): bool { return this.hash == hash && this.key == key; }
 }
 
-class IdentityDictionary<V> extend LiteralField {
-  private def Buckets(): Array<DictEntry<V>> { return this.stored as Array<DictEntry<V>>; }
-  private def SetBuckets(values: Array<DictEntry<V>>): void { this.stored = values; }
+class IdentityDictionary<V> {
+  private var buckets: Array<DictEntry<V>> = [];
   var count: number;
   var empty: V;
-  def IdentityDictionary() { this.Allocate(16); }
+  def IdentityDictionary() { for (var i = 0; i < 16; i += 1) { this.buckets.Add(null); } }
   def Allocate(capacity: number): void {
     var buckets: Array<DictEntry<V>> = [];
     while (buckets.Length < capacity) { buckets.Add(null); }
-    this.SetBuckets(buckets);
+    this.buckets = buckets;
   }
   def Hash(key: HashKey): number {
     if (key == null) { return 0; }
@@ -34,7 +33,7 @@ class IdentityDictionary<V> extend LiteralField {
   }
   def At(key: HashKey): V {
     var hash = this.Hash(key);
-    var buckets = this.Buckets();
+    var buckets = this.buckets;
     var e = buckets[(buckets.Length - 1) & hash];
     while (e != null) {
       if (e.Match(hash, key)) { return e.value; }
@@ -44,7 +43,7 @@ class IdentityDictionary<V> extend LiteralField {
   }
   def AtPut(key: HashKey, value: V): void {
     var hash = this.Hash(key);
-    var buckets = this.Buckets();
+    var buckets = this.buckets;
     var i = (buckets.Length - 1) & hash;
     var current = buckets[i];
     if (current == null) {
@@ -68,9 +67,9 @@ class IdentityDictionary<V> extend LiteralField {
     }
   }
   def Resize(): void {
-    var old = this.Buckets();
+    var old = this.buckets;
     this.Allocate(old.Length * 2);
-    var buckets = this.Buckets();
+    var buckets = this.buckets;
     for (var i = 0; i < old.Length; i += 1) {
       var entry = old[i];
       if (entry != null) {
@@ -100,14 +99,14 @@ class IdentityDictionary<V> extend LiteralField {
     this.FinishSplit(i, length, loHead, loTail, hiHead, hiTail);
   }
   def FinishSplit(i: number, length: number, loHead: DictEntry<V>, loTail: DictEntry<V>, hiHead: DictEntry<V>, hiTail: DictEntry<V>): void {
-    var buckets = this.Buckets();
+    var buckets = this.buckets;
     if (loTail != null) { loTail.SetNext(null); buckets[i] = loHead; }
     if (hiTail != null) { hiTail.SetNext(null); buckets[i + length] = hiHead; }
   }
-  def RemoveAll(): void { this.Allocate(this.Buckets().Length); this.count = 0; }
+  def RemoveAll(): void { this.Allocate(this.buckets.Length); this.count = 0; }
   def GetKeys(): Vector<HashKey> {
     var keys = Vector<HashKey>(this.count);
-    var buckets = this.Buckets();
+    var buckets = this.buckets;
     for (var i = 0; i < buckets.Length; i += 1) {
       var entry = buckets[i];
       while (entry != null) { keys.Append(entry.key); entry = entry.next; }

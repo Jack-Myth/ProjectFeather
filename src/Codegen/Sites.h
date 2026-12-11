@@ -16,10 +16,10 @@ inline constexpr unsigned PicEntries = 4;
 struct ShapeSite {
     const ObjectShape* Shape = nullptr;
     uint32_t Index = UINT32_MAX; // Byte offset for named field accesses.
-    // Nullable class fields admit null via the mask and objects via AcceptedShape.
+    // Nullable class fields admit null via the mask and script objects via AcceptedInstance.
     uint8_t AcceptedTypes = 0;
     StorageKind FieldKind = StorageKind::Boxed;
-    const ObjectShape* AcceptedShape = nullptr; // VM-validated local class field value.
+    const TypeDescriptor* AcceptedInstance = nullptr; // Stable, validated field value type.
 };
 struct MethodEntry {
     // Script shape, native class, or the VM's shared array-method key.
@@ -67,6 +67,7 @@ struct SiteView {
     const MethodSite* Methods = nullptr;
     TypeGuard* Types = nullptr;
     const void* ArrayReceiver = nullptr;
+    const VmValue* StringDefaults = nullptr;
 };
 static_assert(offsetof(MethodEntry, Receiver) == 0 && offsetof(MethodEntry, Target) == 8);
 static_assert(offsetof(MethodSite, Entries) == 0 && sizeof(MethodSite) == 16 * PicEntries);

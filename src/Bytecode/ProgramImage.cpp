@@ -13,7 +13,7 @@ namespace Feather {
 namespace {
 
 constexpr std::uint8_t Magic[8] = {'F', 'T', 'H', 'R', 'R', 'G', 0, 0};
-constexpr std::uint16_t FormatVersion = 28;
+constexpr std::uint16_t FormatVersion = 29;
 constexpr std::size_t HeaderSize = 16;
 constexpr std::uint32_t MaxEntries = 65'536;
 
@@ -244,7 +244,7 @@ std::vector<std::uint8_t> SerializeProgram(const CompiledProgram& Input, std::si
         Output.U32(static_cast<std::uint32_t>(Type.Fields.size()));
         for (const auto& F : Type.Fields) {
             Output.String(F.Name); Output.String(F.Type); WriteDefault(Output, F.Default);
-            Output.U16(F.Contract); Output.U8(F.ImplicitDefault);
+            Output.U16(F.Contract); Output.U8(static_cast<std::uint8_t>(F.Initializer));
         }
         Output.U32(static_cast<std::uint32_t>(Type.BaseContracts.size()));
         for (auto Id : Type.BaseContracts) Output.U16(Id);
@@ -310,7 +310,10 @@ std::vector<std::uint8_t> SerializeProgram(const CompiledProgram& Input, std::si
     }
     for (const auto* Refs : {&Input.Program->FieldRefs, &Input.Program->MethodRefs}) {
         Output.U32(static_cast<std::uint32_t>(Refs->size()));
-        for (const auto& R : *Refs) { Output.U16(R.Owner); Output.String(R.Name); }
+        for (const auto& R : *Refs) {
+            Output.U16(R.Owner); Output.String(R.Name);
+            if (Refs == &Input.Program->FieldRefs) Output.U32(R.Application ? *R.Application : UINT32_MAX);
+        }
     }
     Output.U32(static_cast<std::uint32_t>(Input.Program->ImportedFunctions.size()));
     for (auto& R : Input.Program->ImportedFunctions) {
@@ -452,8 +455,8 @@ CompiledProgram DeserializeProgram(std::span<const std::uint8_t> Bytes, std::siz
             if (!Default) Invalid("missing field default");
             auto Contract = Input.U16();
             auto Flag = Input.U8();
-            if (Flag > 1) Invalid("invalid implicit field default flag");
-            Type.Fields.push_back({std::move(Name), std::move(FieldType), std::move(*Default), Contract, Flag != 0});
+            if (Flag > static_cast<unsigned>(FieldDefault::EmptyArray)) Invalid("invalid field initializer");
+            Type.Fields.push_back({std::move(Name), std::move(FieldType), std::move(*Default), Contract, static_cast<FieldDefault>(Flag)});
         }
         for (auto N = CountEntries(); N; --N) Type.BaseContracts.push_back(Input.U16());
         for (auto N = CountEntries(); N; --N) {
@@ -526,7 +529,10 @@ CompiledProgram DeserializeProgram(std::span<const std::uint8_t> Bytes, std::siz
         if (!Result.Program->Bindings.emplace(std::move(Name), B).second) Invalid("duplicate declaration binding");
     }
     for (auto* Refs : {&Result.Program->FieldRefs, &Result.Program->MethodRefs})
-        for (auto N = CountEntries(); N; --N) Refs->push_back({Input.U16(), Input.String()});
+        for (auto N = CountEntries(); N; --N) {
+            auto& Ref = Refs->emplace_back(MemberReference{Input.U16(), Input.String()});
+            if (Refs == &Result.Program->FieldRefs) Ref.Application = OptionalType();
+        }
     for (auto N = CountEntries(); N; --N)
         Result.Program->ImportedFunctions.push_back({Input.String(), Input.U16(), Input.U16(), Input.U64()});
     if (!Input.Done()) {

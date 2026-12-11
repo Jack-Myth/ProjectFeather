@@ -122,15 +122,7 @@ BoundLayouts BindLayouts(const Module& M) {
             Layout.FieldSlots.emplace(C.Fields[F].Name, F);
             const auto& Contract = M.Types.at(C.Fields[F].Contract);
             auto Kind = Contract.Kind == TypeKind::Primitive ? PrimitiveStorage(Contract.Name) : StorageKind::Boxed;
-            if (Contract.Kind == TypeKind::TypeParam) {
-                Kind = StorageKind::Runtime;
-                Layout.DependsOnType = true;
-            }
-            auto Width = StorageWidth(Kind);
-            auto Offset = (Layout.StorageBytes + Width - 1) & ~(Width - 1);
-            Layout.Locations.push_back({Offset, Kind});
-            if (Kind == StorageKind::Boxed) Layout.TracedOffsets.push_back(Offset);
-            Layout.StorageBytes = Offset + Width;
+            Layout.Append(Contract.Kind == TypeKind::TypeParam ? StorageKind::Runtime : Kind);
         }
         for (auto Id : C.BaseContracts) {
             const auto& E = M.Types[Id];
@@ -242,6 +234,7 @@ BoundLayouts BindLayouts(const Module& M) {
             }
         }
     }
+    std::map<TypeId, FieldStorageLayout> Applications;
     for (const auto* Refs : {&M.FieldRefs, &M.MethodRefs}) {
         if (Refs->size() > 65536) Invalid("too many member references");
         for (const auto& R : *Refs) {
@@ -250,8 +243,33 @@ BoundLayouts BindLayouts(const Module& M) {
                 const auto& Slots = Result.Classes[R.Owner].FieldSlots;
                 auto It = Slots.find(R.Name);
                 if (It == Slots.end() || M.Classes[R.Owner].Interface) Invalid("invalid field reference " + R.Name);
+                const FieldStorageLayout* Storage = &Result.Classes[R.Owner];
+                if (R.Application) {
+                    const auto& App = M.Types.at(*R.Application);
+                    const auto& C = M.Classes[R.Owner];
+                    if (App.Kind != TypeKind::Apply || M.Types.at(App.Children.front()).Name != C.Name ||
+                        !M.IsClosedType(*R.Application)) Invalid("invalid field application");
+                    auto [Entry, New] = Applications.try_emplace(*R.Application);
+                    if (New) {
+                        TotalSlots += C.Fields.size();
+                        if (TotalSlots > (2u << 20)) Invalid("specialized layout size limit exceeded");
+                        for (const auto& F : C.Fields) {
+                            auto Id = F.Contract;
+                            const auto& E = M.Types.at(Id);
+                            if (E.Kind == TypeKind::TypeParam) {
+                                if (E.Name != C.Name) Invalid("invalid field parameter owner");
+                                Id = App.Children.at(1u + E.Parameter);
+                            }
+                            const auto& Bound = M.Types.at(Id);
+                            Entry->second.Append(Bound.Kind == TypeKind::Primitive ? PrimitiveStorage(Bound.Name) : StorageKind::Boxed);
+                        }
+                    }
+                    Storage = &Entry->second;
+                }
+                Result.FieldLocations.push_back(Storage->Locations.at(It->second));
                 Result.FieldSlots.push_back(It->second);
             } else {
+                if (R.Application) Invalid("unexpected virtual reference application");
                 const auto& Slots = Result.Classes[R.Owner].MethodSlots;
                 if (!Slots.contains(R.Name)) Invalid("invalid virtual reference " + R.Name);
                 Result.MethodSlots.push_back(Slots.at(R.Name));

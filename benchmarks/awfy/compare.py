@@ -25,10 +25,9 @@ INPUTS = dict(Bounce=400, List=256, Mandelbrot=370, NBody=250000, Permute=320,
 
 # The entry point and its support classes form one program image in every VM mode.
 SUPPORT = {
-    "NBody": ("Field",), "Permute": ("Field",), "Queens": ("Field", "ArrayFields"),
-    "Towers": ("Field",), "Richards": ("Field", "ArrayFields"),
-    "CD": ("Field", "Vector"), "Json": ("Field", "Vector"),
-    "DeltaBlue": ("Field", "Vector", "Dictionary"), "Havlak": ("Field", "ArrayFields", "Vector", "Dictionary"),
+    "Permute": ("Arrays",), "Queens": ("Arrays",), "Towers": ("Arrays",),
+    "CD": ("Vector",), "Json": ("Vector",),
+    "DeltaBlue": ("Vector", "Dictionary"), "Havlak": ("Vector", "Dictionary"),
 }
 
 

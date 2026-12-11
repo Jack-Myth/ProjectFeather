@@ -1,8 +1,8 @@
 // SOM Vector uses a growable backing array and a first/last cursor. Its
 // unused capacity contains the element type's default value.
-class Vector<T> extend LiteralField {
-  private def SetValue(value: Array<T>): void { this.stored = value; }
-  private def Get(): Array<T> { return this.stored as Array<T>; }
+class Vector<T> {
+  // Upstream keeps an unallocated backing store until the first insertion.
+  private var storage: dynamic;
 
   var empty: T;
   var firstIdx: number;
@@ -14,54 +14,52 @@ class Vector<T> extend LiteralField {
 
   def Resize(capacity: number): void {
     var data: Array<T> = [];
-    if (this.HasValue()) {
-      var previous = this.Get();
+    if (!(this.storage is null)) {
+      var previous = this.storage as Array<T>;
       for (var i = 0; i < previous.Length; i += 1) { data.Add(previous[i]); }
     }
     while (data.Length < capacity) { data.Add(this.empty); }
-    this.SetValue(data);
+    this.storage = data;
   }
 
   def Size(): number { return this.lastIdx - this.firstIdx; }
   def IsEmpty(): bool { return this.firstIdx == this.lastIdx; }
 
   def At(idx: number): T {
-    if (!this.HasValue() || idx >= this.Get().Length) { return this.empty; }
-    return this.Get()[idx];
+    if (this.storage is null || idx >= (this.storage as Array<T>).Length) { return this.empty; }
+    return (this.storage as Array<T>)[idx];
   }
 
   def AtPut(idx: number, value: T): void {
-    if (!this.HasValue()) {
+    if (this.storage is null) {
       var capacity = idx + 1;
       if (capacity < 10) { capacity = 10; }
       this.Resize(capacity);
-    } else if (idx >= this.Get().Length) {
-      var capacity = this.Get().Length;
+    } else if (idx >= (this.storage as Array<T>).Length) {
+      var capacity = (this.storage as Array<T>).Length;
       while (capacity <= idx) { capacity *= 2; }
       this.Resize(capacity);
     }
-    this.Get()[idx] = value;
+    (this.storage as Array<T>)[idx] = value;
     if (this.lastIdx < idx + 1) { this.lastIdx = idx + 1; }
   }
 
   def Append(value: T): void {
-    if (!this.HasValue()) { this.Resize(10); }
-    else if (this.lastIdx >= this.Get().Length) {
-      this.Resize(this.Get().Length * 2);
+    if (this.storage is null) { this.Resize(10); }
+    else if (this.lastIdx >= (this.storage as Array<T>).Length) {
+      this.Resize((this.storage as Array<T>).Length * 2);
     }
-    this.Get()[this.lastIdx] = value;
+    (this.storage as Array<T>)[this.lastIdx] = value;
     this.lastIdx += 1;
   }
 
-  def ForEach(callback: Field<(T)->void>): void {
-    var fn = callback.Get();
-    for (var i = this.firstIdx; i < this.lastIdx; i += 1) { fn(this.Get()[i]); }
+  def ForEach(fn: (T)->void): void {
+    for (var i = this.firstIdx; i < this.lastIdx; i += 1) { fn((this.storage as Array<T>)[i]); }
   }
 
-  def HasSome(callback: Field<(T)->bool>): bool {
-    var fn = callback.Get();
+  def HasSome(fn: (T)->bool): bool {
     for (var i = this.firstIdx; i < this.lastIdx; i += 1) {
-      if (fn(this.Get()[i])) { return true; }
+      if (fn((this.storage as Array<T>)[i])) { return true; }
     }
     return false;
   }
@@ -69,13 +67,13 @@ class Vector<T> extend LiteralField {
   def RemoveFirst(): T {
     if (this.IsEmpty()) { return this.empty; }
     this.firstIdx += 1;
-    return this.Get()[this.firstIdx - 1];
+    return (this.storage as Array<T>)[this.firstIdx - 1];
   }
 
   def Remove(obj: T): bool {
-    if (!this.HasValue() || this.IsEmpty()) { return false; }
+    if (this.IsEmpty()) { return false; }
     var data: Array<T> = [];
-    var previous = this.Get();
+    var previous = this.storage as Array<T>;
     for (var i = 0; i < previous.Length; i += 1) { data.Add(this.empty); }
     var last = 0;
     var found = false;
@@ -83,7 +81,7 @@ class Vector<T> extend LiteralField {
       if (previous[i] == obj) { found = true; }
       else { data[last] = previous[i]; last += 1; }
     }
-    this.SetValue(data);
+    this.storage = data;
     this.lastIdx = last;
     this.firstIdx = 0;
     return found;
@@ -92,9 +90,9 @@ class Vector<T> extend LiteralField {
   def RemoveAll(): void {
     this.firstIdx = 0;
     this.lastIdx = 0;
-    if (this.HasValue()) {
-      var capacity = this.Get().Length;
-      this.ClearValue();
+    if (!(this.storage is null)) {
+      var capacity = (this.storage as Array<T>).Length;
+      this.storage = null;
       this.Resize(capacity);
     }
   }
@@ -105,14 +103,13 @@ class Vector<T> extend LiteralField {
     return v;
   }
 
-  def Sort(compare: Field<(T, T)->bool>): void {
+  def Sort(compare: (T, T)->bool): void {
     if (this.Size() > 0) { this.SortRange(this.firstIdx, this.lastIdx - 1, compare); }
   }
-  def SortRange(i: number, j: number, comparator: Field<(T, T)->bool>): void {
+  def SortRange(i: number, j: number, compare: (T, T)->bool): void {
     var n = j + 1 - i;
     if (n <= 1) { return; }
-    var compare = comparator.Get();
-    var data = this.Get();
+    var data = this.storage as Array<T>;
     var di = data[i];
     var dj = data[j];
     if (compare(di, dj)) {
@@ -135,8 +132,8 @@ class Vector<T> extend LiteralField {
           if (k > l) { break; }
           this.Swap(data, k, l);
         }
-        this.SortRange(i, l, comparator);
-        this.SortRange(k, j, comparator);
+        this.SortRange(i, l, compare);
+        this.SortRange(k, j, compare);
       }
     }
   }

@@ -1,4 +1,5 @@
 #include "../Bytecode/Verifier.h"
+#include "../Bytecode/Instruction.h"
 #include <Feather/Config.h>
 #include "../FunctionType.hpp"
 #include "../TypeParameters.hpp"
@@ -280,6 +281,7 @@ struct Node {
     bool ByRef = false, CheckedRef = false;
     std::optional<TypeId> AppliedType, FactoryType, CallContract, RefContract, ArrayReceiver, ReadContract;
     std::optional<std::uint16_t> FixedOwner, DirectTarget, ImportRef;
+    std::optional<TypeId> ReceiverApplication;
     bool StringAddition = false;
     std::string Type, CallbackType, TypeArguments;
     std::uint32_t Index = 0;
@@ -1256,7 +1258,18 @@ private:
     const Node* ActiveSelect = nullptr;
 };
 
-struct ConstantIndices {
+// Specializations are private function constants. An application always retains
+// its original declaration identity for reflection, imports and virtual dispatch.
+struct MethodInstance {
+    unsigned Target;
+    TypeId Application;
+    unsigned Depth;
+};
+
+struct EmissionContext {
+    std::map<unsigned, FunctionAst*> Templates;
+    std::map<std::pair<unsigned, TypeId>, unsigned> Specialized;
+    std::vector<std::pair<unsigned, MethodInstance>> Pending;
     std::unordered_map<unsigned, std::string> Foreign;
     std::unordered_map<std::string, std::uint32_t> Strings;
     std::unordered_map<std::uint64_t, std::uint32_t> Numbers;
@@ -1265,28 +1278,46 @@ struct ConstantIndices {
 
 class Emitter {
 public:
-    Emitter(Module& Program, ConstantIndices& Indices, const Token& At)
-        : Program(Program), Indices(Indices), At(At), CurrentAt(&this->At) {
+    Emitter(Module& Program, EmissionContext& Emission, const Token& At, const MethodInstance* Instance = nullptr)
+        : Program(Program), Emission(Emission), Instance(Instance), At(At), CurrentAt(&this->At) {
         Scopes.emplace_back();
         ScopeSymbols.emplace_back();
     }
-    static void CompileFunction(Module& Program, ConstantIndices& Indices, const FunctionAst& Function,
-                                FunctionPrototype& Prototype) {
-        Emitter Output(Program, Indices, Function.At);
+    static void CompileFunction(Module& Program, EmissionContext& Emission, const FunctionAst& Function,
+                                FunctionPrototype& Prototype, const MethodInstance* Instance = nullptr,
+                                bool MethodBody = false) {
+        Emitter Output(Program, Emission, Function.At, Instance);
+        if (Instance && Prototype.DeclaredType) {
+            Prototype.DeclaredType = Output.Bind(*Prototype.DeclaredType);
+            if (MethodBody && !Function.Static) {
+                auto Type = Program.Types[*Prototype.DeclaredType];
+                Type.Children.front() = Instance->Application;
+                Prototype.DeclaredType = Program.InternType(std::move(Type));
+            }
+            if (Prototype.DeclaredRest) Prototype.DeclaredRest = Output.Bind(*Prototype.DeclaredRest);
+        }
         Output.AddParameters(Function);
         // The call ABI checks erased parameter names. Establish the full applied
         // contract once on entry, including for calls through a function value.
         if (Prototype.DeclaredType) {
-            const auto& Params = Program.Types.at(*Prototype.DeclaredType).Children;
+            const auto Params = Program.Types.at(*Prototype.DeclaredType).Children;
             for (unsigned I = 0; I < Function.Parameters.size(); ++I) {
                 auto Kind = Program.Types.at(Params[I]).Kind;
-                if (Kind == TypeKind::Apply || Kind == TypeKind::FunctionSignature)
+                if (Kind == TypeKind::Apply || Kind == TypeKind::FunctionSignature || Kind == TypeKind::TypeParam)
                     Output.ABx(Op::CheckType, static_cast<unsigned>(Function.Captures.size()) + I, Params[I]);
             }
         }
         Output.EmitFunctionBody(Function);
         SetSignature(Function, Prototype);
+        if (Instance && Prototype.DeclaredType) {
+            const auto& Parts = Program.Types[*Prototype.DeclaredType].Children;
+            for (unsigned I = 0; I < Prototype.ParameterCount; ++I)
+                Prototype.ParameterTypes[I] = EraseType(Program.TypeName(Parts[I]), {});
+            Prototype.ReturnType = EraseType(Program.TypeName(Parts.back()), {});
+            if (Prototype.DeclaredRest) Prototype.RestType = EraseType(Program.TypeName(*Prototype.DeclaredRest), {});
+        }
         Prototype.DebugName = Function.Name.empty() ? "<anonymous>" : Function.Name;
+        if (Instance) Prototype.DebugName += " [" + Program.TypeName(Instance->Application) + "]";
         Output.FinishFrame(Prototype);
     }
     static void SetSignature(const FunctionAst& Function, FunctionPrototype& Prototype) {
@@ -1483,15 +1514,15 @@ private:
     }
     std::uint32_t ConstantFor(const Value& Input, const Token& At) {
         if (Input.GetType() == ValueType::Number)
-            return Intern(Indices.Numbers, std::bit_cast<std::uint64_t>(Input.AsNumber()), At,
+            return Intern(Emission.Numbers, std::bit_cast<std::uint64_t>(Input.AsNumber()), At,
                           [&] { return Program.AddNumber(Input.AsNumber()); });
         if (Input.GetType() == ValueType::Byte)
-            return Intern(Indices.Bytes, Input.AsByte(), At, [&] { return Program.AddByte(Input.AsByte()); });
+            return Intern(Emission.Bytes, Input.AsByte(), At, [&] { return Program.AddByte(Input.AsByte()); });
         if (Input.GetType() == ValueType::String) return StringConstant(Input.AsString());
         Fail(At, "internal nonconstant literal");
     }
     std::uint32_t StringConstant(const std::string& Input) {
-        return Intern(Indices.Strings, Input, *CurrentAt, [&] { return Program.AddString(Input); });
+        return Intern(Emission.Strings, Input, *CurrentAt, [&] { return Program.AddString(Input); });
     }
     std::optional<std::uint32_t> FindLocal(const std::string& Name) const {
         for (auto Scope = Scopes.rbegin(); Scope != Scopes.rend(); ++Scope) {
@@ -1532,12 +1563,54 @@ private:
         FreeReg = Mark;
         Owning.resize(Mark);
     }
+    TypeId Bind(TypeId Id) {
+        if (!Instance || Program.IsClosedType(Id)) return Id;
+        if (auto It = BoundTypes.find(Id); It != BoundTypes.end()) return It->second;
+        auto Type = Program.Types[Id];
+        TypeId Bound;
+        if (Type.Kind == TypeKind::TypeParam) {
+            const auto& App = Program.Types[Instance->Application];
+            if (Program.Types[App.Children.front()].Name != Type.Name) return Id;
+            Bound = App.Children.at(1u + Type.Parameter);
+        } else {
+            for (auto& Child : Type.Children) Child = Bind(Child);
+            Bound = Program.InternType(std::move(Type));
+        }
+        return BoundTypes.emplace(Id, Bound).first->second;
+    }
+    unsigned DirectMethod(unsigned Target, std::optional<TypeId> Receiver) {
+        if (!Receiver) return Target;
+        auto Application = Bind(*Receiver);
+        if (!Program.IsClosedType(Application)) return Target;
+        auto Key = std::pair{Target, Application};
+        auto It = Emission.Specialized.find(Key);
+        if (It != Emission.Specialized.end()) return It->second;
+        // Bound both recursive expansion and the total code growth in one module.
+        unsigned Depth = Instance ? Instance->Depth + 1 : 1;
+        if (Depth > 8 || Emission.Pending.size() >= 1024 || Program.Constants.size() >= 65000) return Target;
+        unsigned Nodes = 0;
+        auto WithinBudget = [&](auto&& Self, TypeId Type, unsigned Level) -> bool {
+            if (++Nodes > 64 || Level > 12) return false;
+            for (auto Child : Program.Types[Type].Children)
+                if (!Self(Self, Child, Level + 1)) return false;
+            return true;
+        };
+        if (!WithinBudget(WithinBudget, Application, 1)) return Target;
+        auto Id = Program.AddFunction(std::make_shared<FunctionPrototype>());
+        Emission.Specialized.emplace(Key, Id);
+        Emission.Pending.push_back({Id, {Target, Application, Depth}});
+        return Id;
+    }
     void ABC(Op O, unsigned A, unsigned B = 0, unsigned C = 0, unsigned Flags = 0) {
         RecordLocation();
-        Code.ABC(O, A, B, C, Flags);
+        Code.ABC(O, A, B, O == Op::LocalRef ? Bind(static_cast<TypeId>(C)) : C, Flags);
         HasClears |= O == Op::Clear;
     }
-    void ABx(Op O, unsigned A, unsigned B) { RecordLocation(); Code.ABx(O, A, B); }
+    void ABx(Op O, unsigned A, unsigned B) {
+        if (Instance && Bytecode::Describe(O).B == Bytecode::Role::Type) B = Bind(static_cast<TypeId>(B));
+        RecordLocation();
+        Code.ABx(O, A, B);
+    }
     std::size_t Jump(Op O = Op::Jump, unsigned A = 0) { RecordLocation(); return Code.AsBx(O, A); }
     std::optional<unsigned> PlainLocal(const Node& N) const {
         if (N.Kind != NodeKind::Name || !N.CallbackType.empty() || N.ReadContract) return {};
@@ -1942,7 +2015,10 @@ private:
         auto Base = Reuse ? Dst : FreeReg;
         const auto Flags = Discard ? Instruction::Discard : Tail && (!Method || (Virtual && N.FixedOwner)) ? Instruction::Tail : 0;
         auto Direct = N.DirectTarget;
-        if (Target.Kind == NodeKind::FunctionRef && !Target.FactoryType) Direct = static_cast<std::uint16_t>(Target.Index);
+        if (Target.Kind == NodeKind::FunctionRef) {
+            auto Id = DirectMethod(Target.Index, N.ReceiverApplication);
+            if (!Target.FactoryType || Id != Target.Index) Direct = static_cast<std::uint16_t>(Id);
+        } else if (Direct) Direct = static_cast<std::uint16_t>(DirectMethod(*Direct, N.ReceiverApplication));
         if (Direct && Program.Constants[*Direct].Type == Constant::Kind::ImportedMethod) {
             if (!Reuse) Reserve();
             ABx(Op::LoadConst, Base, *Direct);
@@ -1968,8 +2044,8 @@ private:
             return;
         }
 #ifdef FEATHER_ENABLE_FFI
-        if (Direct && Indices.Foreign.contains(*Direct) && !Virtual) {
-            const auto& Signature = Indices.Foreign.at(*Direct);
+        if (Direct && Emission.Foreign.contains(*Direct) && !Virtual) {
+            const auto& Signature = Emission.Foreign.at(*Direct);
             if (!Reuse) Reserve();
             if (N.DirectTarget) ABx(Op::GetGlobal, Base, StringConstant(Target.Name));
             auto Types = Foreign::ParseSignature(Signature);
@@ -2079,12 +2155,13 @@ private:
             ABx(Op::CheckType, Temp, *N.ReadContract);
             if (Temp != Dst) ABC(Op::Move, Dst, Temp);
         } else Owns = EmitValue(N, Dst);
-        if (N.FactoryType) ABx(Op::BindFactory, Dst, *N.FactoryType);
+        if (N.FactoryType && !(Instance && N.Kind == NodeKind::AnonymousFunction)) ABx(Op::BindFactory, Dst, *N.FactoryType);
         Release(Mark, ClearTemps);
         if (Dst >= LocalCount) Owning[Dst] = Owns;
     }
-    unsigned MemberRef(std::vector<MemberReference>& Refs, unsigned Owner, const std::string& Name) {
-        MemberReference Ref{static_cast<std::uint16_t>(Owner), Name};
+    unsigned MemberRef(std::vector<MemberReference>& Refs, unsigned Owner, const std::string& Name,
+                       std::optional<TypeId> Application = {}) {
+        MemberReference Ref{static_cast<std::uint16_t>(Owner), Name, Application};
         auto It = std::ranges::find(Refs, Ref);
         if (It != Refs.end()) return static_cast<unsigned>(It - Refs.begin());
         if (Refs.size() >= 65536) Fail(*CurrentAt, "too many member references");
@@ -2110,8 +2187,16 @@ private:
             if (Named) ABC(Op::ArrayLength, Value, Receiver);
             else ABC(Store ? Op::ArraySet : Op::ArrayGet, Value, Receiver, Key);
         } else if (Target.FixedOwner) {
-            GuardReceiver(Receiver, *Target.FixedOwner);
-            auto Ref = MemberRef(Program.FieldRefs, *Target.FixedOwner, Target.Children[1]->Literal.AsString());
+            auto Application = Target.ReceiverApplication;
+            if (Application) {
+                Application = Bind(*Application);
+                if (!Program.IsClosedType(*Application)) Application.reset();
+            }
+            if (Application) {
+                ABx(Op::CheckType, Receiver, *Application);
+                ABC(Op::CheckNonNull, Receiver);
+            } else GuardReceiver(Receiver, *Target.FixedOwner);
+            auto Ref = MemberRef(Program.FieldRefs, *Target.FixedOwner, Target.Children[1]->Literal.AsString(), Application);
             ABC(Store ? Op::StoreSlot : Op::LoadSlot, Value, Receiver, Ref);
         } else {
             auto O = Store ? (Named ? Op::SetField : Op::SetIndex) : (Named ? Op::GetField : Op::GetIndex);
@@ -2250,7 +2335,7 @@ private:
             auto F = std::make_shared<FunctionPrototype>();
             F->DeclaredType = N.Function->DeclaredType;
             F->DeclaredRest = N.Function->DeclaredRest;
-            CompileFunction(Program, Indices, *N.Function, *F);
+            CompileFunction(Program, Emission, *N.Function, *F, Instance);
             if (Program.Constants.size() >= 65536) Fail(N.At, "too many constants");
             auto Index = Program.AddFunction(std::move(F));
             if (N.Children.empty()) {
@@ -2281,7 +2366,7 @@ private:
                 EmitArgument(*N.Children[I], Reserve());
             CheckCallArguments(N, Self + 1);
             if (Imported) ABC(Op::Call, 0, Base, static_cast<unsigned>(N.Children.size()), Instruction::Discard);
-            else ABC(Op::CallDirect, Base, Id, static_cast<unsigned>(N.Children.size()), Instruction::Discard);
+            else ABC(Op::CallDirect, Base, DirectMethod(Id, N.ReceiverApplication), static_cast<unsigned>(N.Children.size()), Instruction::Discard);
             ABC(Op::Move, Dst, Instance);
             break;
         }
@@ -2484,7 +2569,9 @@ private:
     std::unordered_map<const Node*, unsigned> Slots;
     std::vector<HandlerRegion> Handlers;
     Module& Program;
-    ConstantIndices& Indices;
+    EmissionContext& Emission;
+    const MethodInstance* Instance;
+    std::map<TypeId, TypeId> BoundTypes;
     Token At;
     const Token* CurrentAt;
     bool CurrentBreakable = true;
@@ -2567,9 +2654,9 @@ static CompiledProgram CompileUnit(std::string_view Source, const DeclarationRes
     auto Initializer = std::make_shared<FunctionPrototype>();
     Result.Initializer = Result.Program->AddFunction(Initializer);
     Result.Program->DeclarationInitializer = Result.Initializer;
-    ConstantIndices Indices;
+    EmissionContext Emission;
     for (const auto& F : Ast.Functions)
-        if (!F.ForeignSignature.empty()) Indices.Foreign.emplace(Result.Functions.at(F.Name), F.ForeignSignature);
+        if (!F.ForeignSignature.empty()) Emission.Foreign.emplace(Result.Functions.at(F.Name), F.ForeignSignature);
     ClassAnalysis Analyzer(Ast, *Result.Program, Native.has_value());
     Analyzer.Import(Resolve);
     auto Declarations = HostGlobals;
@@ -2578,7 +2665,7 @@ static CompiledProgram CompileUnit(std::string_view Source, const DeclarationRes
             auto [It, Added] = Declarations.emplace(Name, "(string)->void");
             if (!Added && It->second != "(string)->void") throw std::invalid_argument("invalid quick handler signature");
         }
-    Analyzer.Run(Indices, Declarations);
+    Analyzer.Run(Emission, Declarations);
     Result.Exports = std::move(Ast.Exports);
     for (auto& Function : Ast.Functions) {
         auto& Body = Result.Program->Constants[Result.Functions.at(Function.Name)].EditFunction();
@@ -2586,14 +2673,23 @@ static CompiledProgram CompileUnit(std::string_view Source, const DeclarationRes
         if (!Function.RestType.empty()) Body.DeclaredRest = Result.Program->AddType(Function.RestType);
         ClassAnalysis::EraseSignature(Function, {});
         auto& Prototype = Result.Program->Constants[Result.Functions.at(Function.Name)].EditFunction();
-        Emitter::CompileFunction(*Result.Program, Indices, Function, Prototype);
+        Emitter::CompileFunction(*Result.Program, Emission, Function, Prototype);
     }
     Token Start{TokenKind::End, {}, 0, 1, 1};
-    Emitter Output(*Result.Program, Indices, Start);
+    Emitter Output(*Result.Program, Emission, Start);
     Output.EmitInitializer(Ast);
     Initializer->DebugName = "<initializer>";
     Initializer->ReturnType = "void";
     Output.FinishFrame(*Initializer);
+    for (size_t I = 0; I < Emission.Pending.size(); ++I) {
+        auto [Id, Instance] = Emission.Pending[I];
+        auto& Body = Result.Program->Constants[Id].EditFunction();
+        const auto& Generic = *Result.Program->Constants[Instance.Target].Function;
+        Body.DeclaredType = Generic.DeclaredType;
+        Body.DeclaredRest = Generic.DeclaredRest;
+        Emitter::CompileFunction(*Result.Program, Emission, *Emission.Templates.at(Instance.Target),
+                                 Body, &Instance, true);
+    }
     try {
         Bytecode::Specialize(*Result.Program);
         Result.Program->Validate();

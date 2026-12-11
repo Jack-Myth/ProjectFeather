@@ -1,0 +1,7 @@
+class Arrays<T> {
+  static def Filled(size: number, value: T): Array<T> {
+    var values: Array<T> = [];
+    for (var i = 0; i < size; i += 1) { values.Add(value); }
+    return values;
+  }
+}

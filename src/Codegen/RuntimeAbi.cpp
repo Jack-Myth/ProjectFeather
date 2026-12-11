@@ -42,10 +42,10 @@ const FeatherRuntimeAbi* FeatherGetRuntimeAbi(void) {
 #if FEATHER_ENABLE_AOT
     using Layout = Feather::NativeObjectLayout;
     static constexpr FeatherObjectOffsets Offsets{Layout::Shape, Layout::Locations, Layout::Fields,
-        Layout::Indexed, Layout::Data, Layout::Count,
+        Layout::State, Layout::Data, Layout::Count,
         offsetof(Feather::VmString, Length), offsetof(Feather::VmNativeBox, Buffer),
         offsetof(Feather::ByteBufferStorage, Data), offsetof(Feather::ByteBufferStorage, Size),
-        offsetof(Feather::VmString, Nul), offsetof(Feather::VmString, Data), offsetof(Feather::VmNativeBox, ForeignAddress),
+        offsetof(Feather::VmString, Nul), offsetof(Feather::VmString, Data), offsetof(Feather::VmNativeBox, Memory),
         offsetof(Feather::VmNativeBox, CallableSites), offsetof(Feather::VmNativeBox, Captures), offsetof(Feather::VmNativeBox, FastNative),
         Layout::Age, Layout::OwnerVm, Layout::ElementMask, Layout::StoreMask,
         Layout::Capacity, Layout::Kind, Layout::RememberedNext, Layout::RememberedHead, Layout::InstanceType,
@@ -101,7 +101,11 @@ const FeatherRuntimeAbi* FeatherGetRuntimeAbi(void) {
                                                    Env = Receiver.AsScriptObject()->GetTypeDescriptor();
                                                try { return Feather::MatchesGuard(G, Feather::VmValue{Bits}, Env); }
                                                catch (...) { return 0; }
-                                           }};
+                                           },
+                                           Feather::RuntimeBridge::WorkerOp,
+                                           Feather::RuntimeBridge::Poll,
+                                           Feather::RuntimeBridge::MaterializeClosure,
+                                           Feather::RuntimeBridge::ClosurePrototype};
     return &Abi;
 }
 }

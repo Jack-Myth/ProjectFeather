@@ -7,6 +7,24 @@
 
 namespace Feather::Codegen {
 using K = IrOp;
+ValueId LiteralDefinition(const FunctionIR& F, ValueId Id) {
+    const auto& N = F.Nodes[Id];
+    if (N.Op != K::RuntimeOp) return NoId;
+    if (N.Key == unsigned(Op::MakeClosure)) return Id;
+    if (N.Key != unsigned(Op::BindFactory) || N.Inputs.empty()) return NoId;
+    auto V = N.Inputs.front();
+    return F.Nodes[V].Op == K::RuntimeOp && F.Nodes[V].Key == unsigned(Op::MakeClosure) ? V : NoId;
+}
+ValueId InlineClosure(const FunctionIR& F, StateId Id) {
+    auto Parent = F.States[Id].Caller;
+    if (Parent == NoId || !BodyOf(F, F.States[Id].Function).CaptureCount) return NoId;
+    auto& S = F.States[Parent];
+    const auto& I = BodyOf(F, S.Function).Code[S.Pc];
+    if (I.Code == Op::Call)
+        for (auto Slot : S.Slots)
+            if (Slot.Register == I.BC.B && !Slot.Home) return Slot.Value;
+    return NoId;
+}
 const char* IrName(K O) {
     static constexpr const char* Names[] = {
         "Parameter",     "Phi",           "Constant",      "Null",           "Absent",          "CatchSlot",
@@ -18,7 +36,7 @@ const char* IrName(K O) {
         "CallVirtual",   "CallDynamic",   "GuardAppendCapacity", "ArrayAppend", "NewArray",       "NewInstance",     "SafepointPoll",
         "LoadGlobal",    "RuntimeOp",     "InlineEnter",   "CheckReturn",   "InlineLeave",    "InlineArgument",  "CheckStore", "EntryAt", "EntrySlot", "F64MinAssign", "CounterStart",
         "TryConcat", "ConcatStrings", "StringSubstring", "LookupStringSlot", "LoadDictionaryValue", "StoreDictionaryValue", "LoadFieldBase",
-        "GuardBuffer", "GuardString", "BufferLength", "StringLength", "LoadStringByte", "LoadBufferByte", "StoreBufferByte", "IsType", "CallForeign", "ResolveForeign", "LoadNativeExport", "CallScalar", "GuardBool"};
+        "GuardBuffer", "GuardString", "BufferLength", "StringLength", "LoadStringByte", "LoadBufferByte", "StoreBufferByte", "IsType", "CallForeign", "ResolveForeign", "LoadNativeExport", "CallScalar", "GuardBool", "GuardClosure", "LoadCapture", "StringDefault"};
     return Names[static_cast<unsigned>(O)];
 }
 Address AddressOf(K Op) {
@@ -125,6 +143,7 @@ unsigned RequiredEffects(const IrNode& N, const Instruction& I) {
     case K::GuardBuffer: case K::GuardString:
     case K::GuardNumber:
     case K::GuardCallable:
+    case K::GuardClosure:
     case K::ResolveForeign:
     case K::CounterStart:
     case K::GuardShape:
@@ -358,6 +377,12 @@ void Signature(const FunctionIR& IR, const IrNode& N) {
     case K::Parameter:
         Match(R::Boxed, {});
         break;
+    case K::StringDefault: {
+        Match(R::Boxed, {});
+        const auto& D = BodyOf(IR, unsigned(N.Key >> 32)).Defaults.at(unsigned(N.Key));
+        Require(D && D->GetType() == ValueType::String, "string default");
+        break;
+    }
     case K::Constant:
         Require(N.Inputs.empty() && N.Type != R::Void && N.Type != R::Ptr, "constant");
         if (N.Type == R::Bool) Require(N.Key <= 1, "boolean literal");
@@ -435,6 +460,16 @@ void Signature(const FunctionIR& IR, const IrNode& N) {
         Match(R::Void, {R::Boxed, R::I64, R::I64});
         Require(IR.Nodes[N.Inputs[0]].Op == K::GuardBuffer, "unchecked builtin receiver");
         break;
+    case K::GuardClosure:
+        Require(N.Target == N.Key && BodyOf(IR, N.Target).CaptureCount, "closure target");
+        Match(R::Boxed, {R::Boxed});
+        break;
+    case K::LoadCapture: {
+        Match(R::Boxed, {R::Boxed});
+        const auto& Guard = IR.Nodes[N.Inputs.front()];
+        Require(Guard.Op == K::GuardClosure && N.Key < BodyOf(IR, Guard.Target).CaptureCount, "unchecked closure capture");
+        break;
+    }
     case K::InlineArgument:
     case K::LoadNativeExport:
     case K::GuardBool:
@@ -655,7 +690,15 @@ std::vector<std::vector<ValueId>> RootMaps(const FunctionIR& IR) {
                 Use(Live, A);
             Snapshot(Live, N.State);
             Exceptional(*I);
-            if (Save && (N.Effects & MayGC)) Result[*I].assign(Live.begin(), Live.end());
+            if (Save && (N.Effects & MayGC)) {
+                auto Roots = Live;
+                // Native code may keep a literal closure virtual through this safepoint.
+                // Its captured objects and any materialized identity must both survive.
+                for (auto V : Live)
+                    if (auto Source = IR.Nodes[V].VirtualClosure; Source != NoId)
+                        for (auto Capture : IR.Nodes[LiteralDefinition(IR, Source)].Inputs) Use(Roots, Capture);
+                Result[*I].assign(Roots.begin(), Roots.end());
+            }
         }
         return Live;
     };
@@ -1012,6 +1055,7 @@ std::string FormatIr(const FunctionIR& IR) {
             if (N.Effects) S << " effects=" << N.Effects;
             if (N.Previous != NoId) S << " after=%" << N.Previous;
             if (N.Target != NoId) S << " target=" << N.Target;
+            if (N.VirtualClosure != NoId) S << " virtual-closure=%" << N.VirtualClosure;
             if (N.Speculative) S << " speculative";
             if (N.State != NoId) S << " state=" << N.State;
             if (N.Committed != NoId) S << " commit=" << N.Committed;

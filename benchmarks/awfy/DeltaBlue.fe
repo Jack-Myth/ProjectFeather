@@ -11,7 +11,7 @@ class Plan extend Vector<AbstractConstraint> {
   }
 
   def Execute(): void {
-    this.ForEach(Field<(AbstractConstraint)->void>(@[](c: AbstractConstraint): void { c.Execute(); }));
+    this.ForEach(@[](c: AbstractConstraint): void { c.Execute(); });
   }
 }
 
@@ -84,9 +84,9 @@ class Strength {
 
   static def CreateStrengthConstants(): IdentityDictionary<Strength> {
     var strengthConstant = IdentityDictionary<Strength>();
-    allStrengths.GetKeys().ForEach(Field<(HashKey)->void>(@[strengthConstant](key: HashKey): void {
+    allStrengths.GetKeys().ForEach(@[strengthConstant](key: HashKey): void {
       strengthConstant.AtPut(key, Strength(key as Sym));
-    }));
+    });
     return strengthConstant;
   }
 
@@ -488,17 +488,17 @@ class Planner {
     c.RemoveFromGraph();
 
     var unsatisfied = this.RemovePropagateFrom(outputVar);
-    unsatisfied.ForEach(Field<(AbstractConstraint)->void>(@[this](u: AbstractConstraint): void { this.IncrementalAdd(u); }));
+    unsatisfied.ForEach(@[this](u: AbstractConstraint): void { this.IncrementalAdd(u); });
   }
 
   def ExtractPlanFromConstraints(constraints: Vector<AbstractConstraint>): Plan {
     var sources = Vector<AbstractConstraint>();
 
-    constraints.ForEach(Field<(AbstractConstraint)->void>(@[sources](c: AbstractConstraint): void {
+    constraints.ForEach(@[sources](c: AbstractConstraint): void {
       if (c.IsInput() && c.IsSatisfied()) {
         sources.Append(c);
       }
-    }));
+    });
 
     return this.MakePlan(sources);
   }
@@ -535,11 +535,11 @@ class Planner {
   def AddConstraintsConsumingTo(v: Variable, coll: Vector<AbstractConstraint>): void {
     var determiningC = v.determinedBy;
 
-    v.constraints.ForEach(Field<(AbstractConstraint)->void>(@[determiningC,coll](c: AbstractConstraint): void {
+    v.constraints.ForEach(@[determiningC,coll](c: AbstractConstraint): void {
       if (c != determiningC && c.IsSatisfied()) {
         coll.Append(c);
       }
-    }));
+    });
   }
 
   def AddPropagate(c: AbstractConstraint, mark: number): bool {
@@ -572,11 +572,11 @@ class Planner {
 
   def ConstraintsConsuming(v: Variable, fn: (AbstractConstraint)->void): void {
     var determiningC = v.determinedBy;
-    v.constraints.ForEach(Field<(AbstractConstraint)->void>(@[determiningC,fn](c: AbstractConstraint): void {
+    v.constraints.ForEach(@[determiningC,fn](c: AbstractConstraint): void {
       if (c != determiningC && c.IsSatisfied()) {
         fn(c);
       }
-    }));
+    });
   }
 
   def RemovePropagateFrom(outputVar: Variable): Vector<AbstractConstraint> {
@@ -591,9 +591,9 @@ class Planner {
     while (!todo.IsEmpty()) {
       var v = todo.RemoveFirst();
 
-      v.constraints.ForEach(Field<(AbstractConstraint)->void>(@[unsatisfied](c: AbstractConstraint): void {
+      v.constraints.ForEach(@[unsatisfied](c: AbstractConstraint): void {
         if (!c.IsSatisfied()) { unsatisfied.Append(c); }
-      }));
+      });
 
       this.ConstraintsConsuming(v, @[todo](c: AbstractConstraint): void {
         c.Recalculate();
@@ -601,7 +601,7 @@ class Planner {
       });
     }
 
-    unsatisfied.Sort(Field<(AbstractConstraint, AbstractConstraint)->bool>(@[](c1: AbstractConstraint, c2: AbstractConstraint): bool { return c1.strength.Stronger(c2.strength); }));
+    unsatisfied.Sort(@[](c1: AbstractConstraint, c2: AbstractConstraint): bool { return c1.strength.Stronger(c2.strength); });
     return unsatisfied;
   }
 

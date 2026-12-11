@@ -46,7 +46,7 @@ python benchmarks/awfy/compare.py --upstream $awfy --build build/aot-pgo-final -
 - 驱动先设置并核对 Windows 进程亲和掩码 `0x4`（从零编号的逻辑 CPU 2），再串行启动子进程。Node 使用 `--single-threaded`，Jitless 另加 `--jitless`。驱动调用已有 Feather 二进制，不触发引擎构建。
 - 每个“引擎 × 基准”启动一个进程。默认在进程内运行 1 次预热和 3 次正式样本，引擎启动顺序随基准轮换。计时涵盖算法和官方验证，编译、进程启动与打印在计时区外。Lua 使用 Windows QPC，其余语言使用 Feather Monotonic、Node hrtime 或 Python perf_counter_ns。
 - F-Interp 和 F-JIT 共用同一 FBC，分别使用 `--jit=off`、`--jit=auto`。F-AOT 从该 FBC 生成 FNC。JSON 保存样本、中位数、参数、输入源码与 Feather 二进制的哈希及错误。胜负按各项中位数比较，GeoMean 按基准等权，计算“对手耗时 ÷ F-AOT 耗时”的几何平均。
-- 此构建拒绝 `Array<T>` 和函数类型字段的隐式空默认值，也要求字段初值为字面量。字段适配集中在 `LiteralField` 的一个受保护 `dynamic` 槽内，每个读写入口都显式声明类型并在读取时执行类型检查。元素类型已知的字段使用具体返回类型（例如 `Array<number>`），SOM Vector 仍使用 `Array<T>`。泛型集合方法直接接收闭包会触发 `expected argument 2 of type (dynamic)->void`，因此回调通过带签名的 `Field<(T)->void>` 等类型传递。所有适配成本计入对应算法。
+- 数组字段可用 `= []` 为每个实例创建独立数组。SOM Vector 保留首次写入时分配存储的行为，泛型集合直接接收具体签名的闭包。
 - SOM Vector 保留前后游标、容量翻倍和复制，集合保留线性身份查找，字典保留分桶链和扩容分裂。CD 使用红黑树，Json 使用逐字符的脚本解析器。Storage 的节点和叶均为脚本数组，其递归数组或空槽用 `Array<dynamic>` 表示。
 
 移植保留各文件的原作者声明。许可和作者名录见 [LICENSE.md](LICENSE.md) 与 [AUTHORS.md](AUTHORS.md)。

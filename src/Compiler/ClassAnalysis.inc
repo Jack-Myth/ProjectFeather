@@ -405,6 +405,7 @@ class ClassAnalysis {
             if (T.Fields.contains(F->Name) || T.Methods.contains(F->Name)) Fail(F->At, "duplicate inherited field");
             Value Default;
             std::string InitialType;
+            auto Initializer = F->Children.empty() ? FieldDefault::Implicit : FieldDefault::Literal;
             if (!F->Children.empty()) {
                 auto& Init = *F->Children.front();
                 if (Init.Kind == NodeKind::Member) InitialType = Analyze(Init);
@@ -417,7 +418,11 @@ class ClassAnalysis {
                     catch (const std::exception&) { Fail(Init.At, "invalid byte field initializer"); }
                     Init.Kind = NodeKind::Literal;
                 }
-                if (F->Children.front()->Kind != NodeKind::Literal) Fail(F->At, "field initializer requires a literal");
+                if (Init.Kind == NodeKind::ArrayLiteral && Init.Children.empty() &&
+                    (F->Type.starts_with("Array<") || F->Type == "Array")) {
+                    Initializer = FieldDefault::EmptyArray;
+                    InitialType = F->Type;
+                } else if (Init.Kind != NodeKind::Literal) Fail(F->At, "field initializer requires a literal");
                 Default = F->Children.front()->Literal;
             }
             if (F->Children.empty()) {
@@ -442,7 +447,7 @@ class ClassAnalysis {
             }
             T.Fields.emplace(F->Name, Name);
             if (!Decl.NativeModule)
-                Layout.Fields.push_back({F->Name, EraseType(Name, Decl.TypeParameters), std::move(Default), {}, F->Children.empty()});
+                Layout.Fields.push_back({F->Name, EraseType(Name, Decl.TypeParameters), std::move(Default), {}, Initializer});
         }
         for (auto& M : Decl.Methods) {
             if (M.Name == "this") Fail(M.At, "reserved member name");
@@ -685,7 +690,9 @@ class ClassAnalysis {
             auto& Expected = I < Method.Parameters.size() ? Method.ParameterTypes[I] : Method.RestType;
             if (!Arg.ByRef && !Method.NativeParameters) {
                 auto Type = EraseType(Expected, Parameters);
-                if (Type == "number" || Type == "byte" || Type == "string" || Type == "bool" || Types.contains(Type))
+                if (std::ranges::find(Parameters, Expected) != Parameters.end())
+                    Arg.CallContract = Contract(Expected);
+                else if (Type == "number" || Type == "byte" || Type == "string" || Type == "bool" || Types.contains(Type))
                     Arg.CallContract = Contract(Type);
             }
             auto Actual = AnalyzeAs(Arg, Expected);
@@ -760,6 +767,16 @@ class ClassAnalysis {
         ValidateType(N.At, Target.substr(1) + N.TypeArguments);
         return Target + N.TypeArguments;
     }
+    std::optional<TypeId> MethodApplication(const Method& M, const std::string& Receiver) {
+        auto& Owner = *Types.at(M.Owner).Ast;
+        if (Owner.TypeParameters.empty() || !Owner.Alias.empty() || Owner.Interface || Owner.NativeModule ||
+            !M.Ast->ReferenceParameters.empty()) return {};
+        if (BaseName(Receiver) == M.Owner)
+            return Receiver.find('<') == Receiver.npos ? std::nullopt : std::optional(Contract(Receiver));
+        for (const auto& Parent : View(Receiver).Supertypes)
+            if (BaseName(Parent) == M.Owner && Parent.find('<') != Parent.npos) return Contract(Parent);
+        return {};
+    }
     std::string ClassExpression(Node& N, const std::string& Applied, bool Call) {
         Retain(Applied.substr(1));
         CheckNested(N.At, BaseName(Applied.substr(1)));
@@ -785,6 +802,7 @@ class ClassAnalysis {
                 CheckArgs(N, *C->second.Ast);
                 N.Children[0] = Make(NodeKind::FunctionRef, N.At);
                 N.Children[0]->Index = C->second.Body;
+                N.ReceiverApplication = MethodApplication(C->second, Instance);
             } else {
                 if (N.Children.size() != 1) Fail(N.At, "invalid constructor call");
                 N.Children.clear();
@@ -908,6 +926,8 @@ class ClassAnalysis {
                 Fail(N.At, "constructor cannot return a value");
             auto Actual = N.Children.empty() ? std::string("void") : AnalyzeAs(*N.Children[0], ReturnType);
             if (!ReturnType.empty()) Check(N.At, ReturnType, Actual);
+            if (!N.Children.empty() && ReturnType.starts_with("("))
+                N.Children.front()->ReadContract = Contract(ReturnType);
             if (ReturnType.starts_with("callback(") && Actual != ReturnType)
                 N.Children[0]->CallbackType = ReturnType;
             if (Inferred) {
@@ -1013,6 +1033,7 @@ class ClassAnalysis {
                 Self->CallContract = Contract(BaseName(CurrentClass->Parent));
                 N.Children[0] = Make(NodeKind::FunctionRef, N.At);
                 N.Children[0]->Index = M->second.Body;
+                N.ReceiverApplication = MethodApplication(M->second, CurrentClass->Parent);
                 N.Children.insert(N.Children.begin() + 1, std::move(Self));
                 return Read(N, M->second.Ast->ReturnType, Base.Erased);
             }
@@ -1299,8 +1320,10 @@ class ClassAnalysis {
                 if (Method == T.Methods.end()) {
                     if (Qualified) Fail(Key.At, "unknown member " + Name);
                     if (Known && T.Fields.contains(Name)) {
-                        if (!Call && !T.Ast->NativeModule && Member->At.Kind == TokenKind::Dot)
+                        if (!Call && !T.Ast->NativeModule && Member->At.Kind == TokenKind::Dot) {
                             Member->FixedOwner = static_cast<std::uint16_t>(T.Index);
+                            if (Instance.find('<') != Instance.npos) Member->ReceiverApplication = Contract(Instance);
+                        }
                         return Call ? CallResult(N, T.Fields.at(Name)) : Read(N, T.Fields.at(Name), Checked && (!Writing || GetterType));
                     }
                     auto Hook = T.Methods.find(Writing ? "meta:index_set" : "meta:index");
@@ -1341,12 +1364,17 @@ class ClassAnalysis {
                 if (Qualified && M.Ast->Static && (Instance.find('<') != Instance.npos || T.Erased))
                     Member->FactoryType = Contract(Instance);
                 if (Call) CheckArgs(N, *M.Ast);
+                if (Call && Qualified && M.Ast->Static && M.Owner == BaseName(Instance)) {
+                    N.ReceiverApplication = MethodApplication(M, Instance);
+                }
                 if (Call && !Qualified) {
                     auto Receiver = std::move(Member->Children[0]);
                     const auto& Access = Program.Classes[T.Index].Access;
                     if (!T.Ast->NativeModule && ((Access.contains(Name) && Access.at(Name).Level == Visibility::Private) ||
-                        FixedDispatch(T, Name)))
+                        FixedDispatch(T, Name))) {
                         N.DirectTarget = static_cast<std::uint16_t>(M.Body);
+                        N.ReceiverApplication = MethodApplication(M, Instance);
+                    }
                     N.Children[0] = std::move(Receiver);
                     N.Kind = NodeKind::VirtualCall; N.Name = Name;
                     if (!T.Ast->NativeModule) N.FixedOwner = static_cast<std::uint16_t>(T.Index);
@@ -1781,7 +1809,7 @@ public:
                 }
                 for (const auto& F : T.Fields) {
                     auto Field = Make(NodeKind::Var, C.At); Field->Name = F.Name; Field->Type = Qualify(Schema ? Schema->Fields.at(F.Name) : F.Type);
-                    C.ImportedFields.push_back({F.Name, Qualify(F.Type), F.Default, {}, F.ImplicitDefault});
+                    C.ImportedFields.push_back({F.Name, Qualify(F.Type), F.Default, {}, F.Initializer});
                     C.Fields.push_back(std::move(Field));
                 }
                 if ((T.NativeModule || T.Interface) && Schema) {
@@ -1841,7 +1869,7 @@ public:
         F.ReturnType = EraseType(F.ReturnType, Params);
         F.RestType = EraseType(F.RestType, Params);
     }
-    void Run(ConstantIndices& Indices, const GlobalDeclarations& HostGlobals) {
+    void Run(EmissionContext& Emission, const GlobalDeclarations& HostGlobals) {
         Program.Classes.reserve(Ast.Classes.size());
         for (auto& F : Ast.Functions) NormalizeFunction(F);
         for (auto& S : Ast.Statements) NormalizeNode(*S);
@@ -2079,8 +2107,10 @@ public:
                 if (!M.RestType.empty()) Body.DeclaredRest = Program.AddType(M.RestType, C.At.Text);
                 EraseSignature(M, C.TypeParameters);
                 M.Name = C.At.Text + "." + M.Name;
-                if (C.Alias.empty()) Emitter::CompileFunction(Program, Indices, M, Body);
-                else Emitter::SetSignature(M, Body);
+                if (C.Alias.empty()) {
+                    if (!C.TypeParameters.empty()) Emission.Templates.emplace(Id, &M);
+                    Emitter::CompileFunction(Program, Emission, M, Body);
+                } else Emitter::SetSignature(M, Body);
             }
         }
         for (auto& [Id, Wrapper, Method, Dispatch] : Wrappers) {
@@ -2093,7 +2123,7 @@ public:
             Body.DeclaredType = DeclarationType(Program, Wrapper, C.At.Text);
             if (!Wrapper.RestType.empty()) Body.DeclaredRest = Program.AddType(Wrapper.RestType, C.At.Text);
             EraseSignature(Wrapper, C.TypeParameters);
-            Emitter::CompileFunction(Program, Indices, Wrapper, Body);
+            Emitter::CompileFunction(Program, Emission, Wrapper, Body);
         }
     }
 };

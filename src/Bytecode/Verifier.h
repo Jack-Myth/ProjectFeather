@@ -41,6 +41,7 @@ void Specialize(Module& Owner);
 struct BoundLayouts {
     std::vector<BoundClassLayout> Classes;
     std::vector<unsigned> FieldSlots, MethodSlots;
+    std::vector<FieldLocation> FieldLocations;
 };
 BoundLayouts BindLayouts(const Module& Owner);
 }
