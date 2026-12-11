@@ -1,6 +1,7 @@
 /build/
 /.work/
 .wraplock
+.pyc
 /dist/
 /.dist-stage-*/
 /.dist-backup-*/
