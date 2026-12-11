@@ -66,6 +66,29 @@ bool Inlined(const FunctionIR& IR, std::string_view Target) {
 void Structure(const FunctionIR& IR, const Counts& Before, const IrOptimizationStats& Stats, bool Profiled) {
     const auto& F = *IR.Owner->Constants[IR.Function].Function;
     auto& Name = F.DebugName;
+    if (Name == "ScalarDiamond" || Name == "ScalarCarriedField" || Name == "ScalarPair" || Name == "ScalarReference") {
+        const bool Merge = Name == "ScalarDiamond" || Name == "ScalarCarriedField";
+        if (Stats.ObjectsReplaced != (Name == "ScalarPair" ? 2u : 1u) || Count(IR, K::NewInstance) ||
+            (Merge && !std::ranges::any_of(IR.Nodes, [](auto& N) { return N.Op == K::Phi && N.Type == Repr::F64; })))
+            throw std::runtime_error("missing scalar replacement or field merge in " + Name + "\n" + FormatIr(IR));
+    }
+    if (Name == "ScalarReplay")
+        Check(Stats.ObjectsReplaced == 1 && std::ranges::any_of(IR.Nodes, [](auto& N) {
+            return N.Op == K::GuardNonNull && N.Speculative;
+        }), "missing null check at original allocation replay point");
+    if (Name == "ScalarEscapeBranch" || Name == "ScalarCatch" || Name == "ScalarRecoveryOnly" || Name == "ScalarObjectPhi")
+        Check(!Stats.ObjectsReplaced && Count(IR, K::NewInstance) == 1, "removed observable identity");
+    if (Name == "ScalarLoop")
+        Check(Stats.ObjectsReplaced == 1 && Count(IR,K::NewInstance) == 0 && Count(IR,K::GuardAllocation) == 1 &&
+              Count(IR,K::WriteBarrier) == 0 && Count(IR,K::LoadSlot) == 0 && Count(IR,K::StoreSlot) == 0,
+              "loop retained private object storage");
+    if (Name == "FreshScalarCall")
+        Check(Stats.ObjectsReplaced == 1 && !Count(IR,K::CallVirtual) && !Count(IR,K::GuardCallable) &&
+              std::ranges::any_of(IR.Nodes, [&](const auto& N) {
+                  return N.Op == K::F64Bin && IR.Owner->Constants[N.Function].Function->DebugName == "ScalarPoint.Read";
+              }), "lost fresh receiver in base helper");
+    if (Name == "ReadScalarBase")
+        Check(!Stats.CallsInlined && !Stats.ObjectsReplaced, "inlined a method on a polymorphic parameter");
     if (Name == "BumpDictionary" || Name == "AcrossDictionaryCall") {
         if (Count(IR, K::LookupStringSlot) != (Name == "BumpDictionary" ? 1 : 2))
             throw std::runtime_error("dictionary probe reuse or call invalidation\n" + FormatIr(IR));
@@ -308,10 +331,72 @@ void ClassCalls() {
     }
     auto Id = P.Functions.at("local");
     auto IR = BuildIr(M, Id, M->Verification(*M->Constants[Id].Function));
-    OptimizeIr(IR);
-    for (auto Name : {"Pair.Make", "Pair.#ctor", "Pair.Sum"})
-        Check(Inlined(IR, Name), "missing class call inline without profile");
-    Check(Count(IR, K::GuardCallable) == 0 && Count(IR, K::StoreSlot) == 2, "closed constructor and method lowering");
+    const auto Stats = OptimizeIr(IR);
+    Check(Stats.CallsInlined == 3 && Stats.ObjectsReplaced == 1 && !Count(IR, K::CallVirtual) &&
+          !Count(IR, K::GuardCallable) && !Count(IR, K::StoreSlot), "factory, constructor and method lowering");
+}
+
+void ObjectEscapes() {
+    auto P = Compile(R"(
+        class Mark { var n:number = 5; }
+        class Holder { var item:Mark; }
+        class Wrapper { var item:Mark; def Wrapper(m:Mark) { this.item=m; } }
+        class Label { var text:string = "default"; }
+        class Bucket { var items:Array<number> = []; var n:number = 5; }
+        def partial(flag:bool, s:string):string {
+            var l=Label(); if (flag) { l.text=s; } var result=l.text; l=null; return result;
+        }
+        def compound():number { var b=Bucket(); var n=b.n; b=null; return n; }
+        class Tag<T> { var n:number = 7; }
+        def returned():Mark { return Mark(); }
+        def conditional(h:Holder, flag:bool):number {
+            var m=Mark(); if(flag) { h.item=m; } return m.n;
+        }
+        def stored(a:Array<Mark>):number { var m=Mark(); a.Add(m); return m.n; }
+        def field(h:Holder):number { var m=Mark(); h.item=m; return m.n; }
+        def alias(flag:bool, p:Mark):Mark { var m=Mark(); if(flag) { m=p; } return m; }
+        def pair(flag:bool):Mark { var m=Mark(); if(flag) { m=Mark(); } return m; }
+        def identity(p:Mark):bool { return Mark()==p; }
+        def capture():dynamic { var m=Mark(); return @[m]():number { return m.n; }; }
+        def unknown(f:(Mark)->number):number { return f(Mark()); }
+        def checked(x:dynamic):number {
+            var m=Mark(); try { m.n=x as number; } catch(e) { return m.n; } return m.n;
+        }
+        def carried(n:number):number {
+            var prev=Mark(); var sum=0;
+            for(var i=0;i<n;i+=1) { var m=Mark(); m.n=i; sum+=prev.n; prev=m; }
+            return sum+prev.n;
+        }
+        def typed(n:number):number {
+            var s=0; for(var i=0;i<n;i+=1) { s+=Tag<number>().n; } return s;
+        }
+        def wrap(m:Mark):Mark {
+            var w=Wrapper(m); var result=w.item; w=null; return result;
+        }
+        def recovery(m:Mark):Mark { return Wrapper(m).item; }
+        def recur(n:number):number { if(n<1) { return 0; } return 1+recur(n-1); }
+    )");
+    auto M = P.Program->FreezeModule();
+    for (std::string Name : {"returned", "conditional", "stored", "field", "alias", "pair", "identity",
+                             "capture", "unknown", "checked", "carried", "partial", "compound", "typed", "wrap", "recovery", "recur"}) {
+        auto Id = P.Functions.at(Name);
+        auto& F = *M->Constants[Id].Function;
+        auto IR = BuildIr(M, Id, M->Verification(F));
+        auto Before = Count(IR,K::NewInstance);
+        auto Stats = OptimizeIr(IR);
+        if (Name == "recur") {
+            Check(Count(IR,K::CallDirect) != 0 && Stats.CallsInlined <= OrdinaryInlineDepth,
+                  "unbounded recursive inline");
+        } else if (Name == "wrap") {
+            Check(Before == 1 && Stats.ObjectsReplaced == 1 && Count(IR,K::WriteBarrier) == 0 &&
+                  !Count(IR,K::NewInstance), "retained reference field or barrier");
+        } else if (Name == "typed") {
+            Check(Before == 1 && !Count(IR,K::NewInstance) && Stats.ObjectsReplaced == 1,
+                  "closed typed allocation with fixed fields");
+        } else if (!Before || Count(IR,K::NewInstance) != Before || Stats.ObjectsReplaced) {
+            throw std::runtime_error("removed observable allocation in " + Name);
+        }
+    }
 }
 void TypedContainers() {
     auto P = DeserializeProgram(SerializeProgram(Compile(R"(
@@ -716,6 +801,7 @@ int RunSsaIrTests(int argc, char** argv) {
         }
         TypedContainers();
         ClassCalls();
+        ObjectEscapes();
         ImportedMethodPredictions();
 #if FEATHER_ENABLE_FFI
         ForeignLoop();

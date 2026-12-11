@@ -1510,6 +1510,10 @@ struct FunctionEmitter {
             }
             return nullptr;
         }
+        case K::GuardAllocation:
+            Guard(Fast || !N.Key ? ClearFlag() :
+                B.CreateAnd(ClearFlag(), B.CreateICmpUGE(this->Depth(), B.getInt32(unsigned(N.Key)))));
+            return nullptr;
         case K::InlineEnter: {
             unsigned Depth = CallDepth(F, N.State);
             Guard(B.CreateAnd(ClearFlag(), Fast ? B.getTrue() : B.CreateICmpUGE(this->Depth(), B.getInt32(Depth))));
@@ -1978,6 +1982,7 @@ void BuildModule(llvm::Module& M, const CompiledProgram& Program, std::string_vi
             if (!DumpFunction.empty() && (DumpFunction == "*" || DumpFunction == Name(N)))
                 llvm::errs() << "Optimized Feather IR (" << (Resume ? "resume" : "entry")
                              << " " << Name(N) << ", hoisted loads=" << Stats.LoadsHoisted << ", integer counters=" << Stats.IntegerCounters
+                             << ", calls inlined=" << Stats.CallsInlined << ", objects replaced=" << Stats.ObjectsReplaced
                              << ")\n" << FormatIr(F);
             return F;
         } catch (const std::exception& Error) {

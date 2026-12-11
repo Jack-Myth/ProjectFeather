@@ -8,6 +8,7 @@
 namespace Feather {
 namespace {
 constexpr std::size_t MinimumCollectionGrowth = 1024;
+constexpr std::size_t MaximumNurseryAllowance = 64 * 1024;
 
 std::size_t NextSweepSize(std::size_t Live, std::size_t MinimumGrowth = MinimumCollectionGrowth) {
     auto Growth = std::max(MinimumGrowth, Live);
@@ -16,11 +17,9 @@ std::size_t NextSweepSize(std::size_t Live, std::size_t MinimumGrowth = MinimumC
 }
 }
 
-void Vm::UpdateCollectionThresholds(Collection Kind, std::size_t NurseryDemand) {
+void Vm::UpdateCollectionThresholds(Collection Kind) {
     // The young allocation limit also schedules a full collection at the combined heap limit.
-    const auto Nursery = std::max(NurseryDemand, Kind == Collection::Minor ? NextMinorCollectionCount / 2
-                                                : std::max(MinimumCollectionGrowth, NextMinorCollectionCount));
-    NextMinorCollectionCount = std::min(Nursery, ScriptObjectLimit - OldScriptHeap.size());
+    NextMinorCollectionCount = YoungScriptHeap.size() + std::min(NurseryAllowance, ScriptObjectLimit - GetScriptObjectCount());
     if (Kind == Collection::Major) {
         NextMajorCollectionCount = NextSweepSize(OldScriptHeap.size(), 2048);
         // A wrapper-triggered major traces every old object as well as the wrappers.
@@ -262,6 +261,7 @@ std::size_t Vm::Sweep(Collection Kind, std::size_t Promotions, std::span<ScriptO
         OldScriptHeap.reserve(Capacity);
     }
     const auto Before = GetScriptObjectCount();
+    const auto YoungBefore = YoungScriptHeap.size();
     if (Major) {
         std::erase_if(OldScriptHeap, [](auto& Object) {
             if (!Object->ClearMark()) return true;
@@ -278,30 +278,39 @@ std::size_t Vm::Sweep(Collection Kind, std::size_t Promotions, std::span<ScriptO
         for (auto* Object = RememberedHead; Object; Object = Object->RememberedNext) Object->Age = ScriptAge::Old;
     }
     RememberedHead = nullptr;
+    // Compact in allocation order for OwnsScript. Overwrite or truncate each dead owner once.
+    auto Keep = YoungScriptHeap.begin();
     for (auto& Object : YoungScriptHeap) {
-        if (!Object->ClearMark()) {
-            Object.reset();
-        } else if (Major || Object->Age == ScriptAge::Survival) {
+        if (!Object->ClearMark()) continue;
+        if (Major || Object->Age == ScriptAge::Survival) {
             Object->Age = ScriptAge::Old;
             OldScriptHeap.push_back(std::move(Object));
         } else {
             Object->Age = ScriptAge::Survival;
+            if (&Object != &*Keep) *Keep = std::move(Object);
+            ++Keep;
         }
     }
-    std::erase(YoungScriptHeap, nullptr);
+    YoungScriptHeap.erase(Keep, YoungScriptHeap.end());
     for (auto* Object : NextRemembered) Remember(Object);
     const auto Collected = Before - GetScriptObjectCount();
     if (Major) ++MajorCollectionCount;
     else ++MinorCollectionCount;
     TotalCollectedScriptObjects += Collected;
-    // A native call can fill both heaps before its first safepoint. A major
-    // then does the nursery's work too. Budget for similar surviving batches
-    // alongside ordinary allocations, just as a minor accounts for survivors.
-    size_t NurseryDemand = 0;
-    if (!Major) NurseryDemand = NextSweepSize(YoungScriptHeap.size() + Promotions);
-    else if (WrapperPressure && Promotions >= NextMinorCollectionCount)
-        NurseryDemand = NextSweepSize(Promotions, Promotions + MinimumCollectionGrowth);
-    UpdateCollectionThresholds(Kind, NurseryDemand);
+    if (!Major) {
+        // Give transient graphs time to die before their second minor. Hold the allowance
+        // steady between the two survival thresholds to avoid oscillation.
+        const auto Survivors = YoungScriptHeap.size() + Promotions;
+        if (Survivors > YoungBefore / 8)
+            NurseryAllowance = std::min(MaximumNurseryAllowance, NurseryAllowance * 2);
+        else if (Survivors <= YoungBefore / 64)
+            NurseryAllowance = std::max(MinimumCollectionGrowth, NurseryAllowance / 2);
+    } else if (WrapperPressure && Promotions >= NextMinorCollectionCount) {
+        // A deferred native batch filled both heaps. Leave room for two similar batches.
+        const auto Batch = std::min(Promotions, MaximumNurseryAllowance / 2);
+        NurseryAllowance = std::max(NurseryAllowance, std::min(MaximumNurseryAllowance, 2 * Batch + MinimumCollectionGrowth));
+    }
+    UpdateCollectionThresholds(Kind);
     return Collected;
 }
 
@@ -312,10 +321,12 @@ GcStatistics Vm::GetGcStatistics() const {
     for (auto* Object = RememberedHead; Object; Object = Object->RememberedNext) ++Result.RememberedObjectCount;
     Result.EstimatedScriptBytes = Result.ScriptObjectCount * sizeof(ScriptObject);
     auto CountObject = [&](const auto& Script) {
-        if (Script->IsArray()) Result.EstimatedScriptBytes += Script->Elements.Capacity * Script->Elements.Stride();
-        else if (Script->Shape) {
+        if (Script->IsArray()) {
+            Result.EstimatedScriptBytes += BufferPool::AllocationSize(Script->Elements.Capacity * Script->Elements.Stride());
+        } else if (Script->Shape) {
             Result.ScriptMemberCount += Script->Shape->Layout ? Script->Shape->Layout->Locations.size() : Script->Shape->FieldSlots.size();
-            if (Script->Slots.Data != Script->Slots.Inline) Result.EstimatedScriptBytes += Script->SlotCapacity * sizeof(VmValue);
+            if (Script->Slots.Data != Script->Slots.Inline)
+                Result.EstimatedScriptBytes += BufferPool::AllocationSize(Script->SlotCapacity * sizeof(VmValue));
         } else {
             Result.ScriptMemberCount += Script->Members->Count;
             Result.EstimatedScriptBytes += sizeof(*Script->Members) +

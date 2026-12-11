@@ -666,3 +666,90 @@ class BoundCallbacks<T> implement CallbackDispatch {
 def NumberCallbacks(): dynamic { return BoundCallbacks<number>(); }
 def StringCallbacks(): dynamic { return BoundCallbacks<string>(); }
 def BoundMatch(owner: CallbackDispatch, x: dynamic): bool { return owner.Same(x); }
+
+export class ScalarBase { def Read():number { return 99; } }
+class ScalarPoint : ScalarBase {
+    var x:number;
+    var bias:number = 3;
+    var zero:number;
+    def ScalarPoint(x:number) { this.x = x; }
+    override def Read():number { return this.x + this.bias + this.zero; }
+}
+def ScalarLoop(n:number):number {
+    var sum = 0;
+    for (var i=0; i<n; i+=1) { sum += ScalarPoint(i).Read(); }
+    return sum;
+}
+def ReadScalarBase(p:ScalarBase):number { return 1 + p.Read(); }
+def FreshScalarCall(n:number):number { return 1 + ReadScalarBase(ScalarPoint(n)); }
+
+def ScalarDiamond(flag:bool, n:number):number {
+    var p = ScalarPoint(n);
+    var bias = 0;
+    if (flag) { bias = p.bias; p.x = n + 1; }
+    else { bias = p.bias + 4; p.x = n - 1; }
+    var result = p.x + bias;
+    p = null;
+    return result;
+}
+def ScalarCarriedField(n:number):number {
+    var p = ScalarPoint(1);
+    var again = n > 1;
+    while (again) { p.x += 2; again = p.x < n; }
+    var result = p.x;
+    p = null;
+    return result;
+}
+def ScalarPair(n:number):number {
+    var a = ScalarPoint(n);
+    var b = ScalarPoint(n + 1);
+    a.x = b.x + a.x;
+    var result = a.x + b.x;
+    a = null; b = null;
+    return result;
+}
+class ScalarRecord {
+    var point:ScalarPoint;
+    var name:string = "unwritten";
+    def ScalarRecord(p:ScalarPoint, label:string) { this.point = p; this.name = label; }
+}
+def ScalarReference(p:ScalarPoint, label:string):string {
+    var record = ScalarRecord(p, label);
+    var item = record.point;
+    var result = record.name;
+    record = null;
+    item.x = 11;
+    return result;
+}
+def ScalarEscapeBranch(flag:bool, p:ScalarPoint):ScalarPoint {
+    var candidate = ScalarPoint(17);
+    if (flag) { return candidate; }
+    return p;
+}
+def ScalarCatch(x:dynamic):number {
+    var p = ScalarPoint(8);
+    try { p.x = x as number; } catch (e) { return p.x; }
+    return p.x;
+}
+def ScalarObjectPhi(n:number, other:ScalarPoint):number {
+    var p = ScalarPoint(4);
+    var sum = 0;
+    for (var i=0; i<n; i+=1) { sum += p.x; p = other; }
+    return sum + p.x;
+}
+
+def ScalarReplay(counter:ScalarPoint, maybe:ScalarPoint, use:bool):number {
+    counter.x += 1;
+    var p = ScalarPoint(6);
+    counter.x += 2;
+    if (use) { p.x += maybe.x; }
+    var result = p.x;
+    p = null;
+    return result;
+}
+def ScalarRecoveryOnly(input:dynamic):number {
+    var p = ScalarPoint(8);
+    var result = (input as number) + p.x;
+    p = null;
+    return result;
+}

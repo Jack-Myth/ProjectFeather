@@ -21,7 +21,7 @@ uint32_t Feather::RuntimeBridge::AcceptsArrayElement(ScriptObject* Owner, uint64
 uint32_t Feather::RuntimeBridge::TryGrowArray(FeatherNativeActivation* A, uint64_t Owner) noexcept {
     if (!A || !A->Context || A->Context->Machine.CollectionPending) return 0;
     // Grow replaces native backing storage. It cannot run GC or set the collection flag.
-    try { VmValue{Owner}.AsScriptObject()->Elements.Grow(); }
+    try { VmValue{Owner}.AsScriptObject()->GrowArray(); }
     catch (...) { return 0; }
     return 1;
 }

@@ -114,7 +114,8 @@ void SimplifyPhis(FunctionIR& IR) {
         std::erase_if(B.Params, [&](auto V) { return R.Get(V) != V; });
 }
 
-void InlineAt(FunctionIR& IR, BlockId B, unsigned Offset, FunctionIR Child, Values Actual, Values Captures) {
+void InlineAt(FunctionIR& IR, BlockId B, unsigned Offset, FunctionIR Child, Values Actual, Values Captures,
+              std::vector<Values>& Incoming) {
     auto CallId = IR.Blocks[B].Code[Offset];
     auto Call = IR.Nodes[CallId];
     auto Outer = IR.States[Call.State];
@@ -215,12 +216,41 @@ void InlineAt(FunctionIR& IR, BlockId B, unsigned Offset, FunctionIR Child, Valu
             Check.Effects = MayThrow;
             auto Result = static_cast<ValueId>(IR.Nodes.size());
             IR.Nodes.push_back(std::move(Check));
+            Incoming[CallId].push_back(Result);
             C.Code.push_back(Result);
             T = {Exit::Jump, NoId, NoId, {{Cont, {Result}}}};
         }
         IR.Blocks.push_back(std::move(C));
     }
     RebuildLinks(IR);
+}
+
+// Trace only identity-preserving definitions on a successful path. A class
+// contract on a parameter still admits subclasses. In particular it cannot
+// establish the target, even when this module contains only one override.
+unsigned ExactMethod(const FunctionIR& IR, const IrNode& Call, const std::vector<Values>& Incoming) {
+    const auto& I = BodyOf(IR, Call.Function).Code[Call.Pc];
+    if (I.Code != Op::CallVirtual) return NoId;
+    auto V = Call.Inputs.front();
+    for (unsigned Steps = 0; Steps < 64; ++Steps) {
+        const auto& N = IR.Nodes[V];
+        if (N.Op == K::NewInstance && N.Fact.Tag == Bytecode::Kind::NonNullClass) {
+            const auto& Layout = IR.Owner->Classes.at(N.Fact.Id);
+            if (!Layout.ImportAlias.empty() || Layout.NativeModule) return NoId;
+            const auto& Ref = IR.Owner->MethodRefs.at(I.BC.B);
+            const auto It = Layout.Methods.find(Ref.Name);
+            if (It == Layout.Methods.end() || IR.Owner->Constants[It->second].Type != Constant::Kind::Function)
+                return NoId;
+            return It->second;
+        }
+        if (N.Op == K::Phi && V < Incoming.size() && Incoming[V].size() == 1)
+            V = Incoming[V].front();
+        else if (N.Op == K::InlineArgument || N.Op == K::GuardNonNull || N.Op == K::CheckValue ||
+                 N.Op == K::CheckReturn || (N.Op == K::GuardType && BodyOf(IR,N.Function).Code[N.Pc].Code == Op::CheckType))
+            V = N.Inputs.front();
+        else break;
+    }
+    return NoId;
 }
 // Follow only identity-preserving definitions. Entry slots, homes and polymorphic
 // phis stay dynamic. A named def read must still observe its publication in the VM.
@@ -349,7 +379,7 @@ void CompleteDefaults(FunctionIR& IR, BlockId B, unsigned& Offset) {
     Offset += unsigned(Added.size());
 }
 void Inline(FunctionIR& IR, const IrProfile& Profile, IrOptimizationStats& Stats) {
-    constexpr size_t MaxNodes = 600, MaxGrowth = 3000;
+    constexpr size_t MaxNodes = 600, MaxExactMethodNodes = 128, MaxGrowth = 3000;
     size_t Growth = 0;
     std::vector<Values> Incoming(IR.Nodes.size());
     for (const auto& B : IR.Blocks)
@@ -360,8 +390,19 @@ void Inline(FunctionIR& IR, const IrProfile& Profile, IrOptimizationStats& Stats
         for (unsigned P = 0; P < IR.Blocks[B].Code.size(); ++P) {
             SpecializeCallable(IR, B, P, Incoming);
             CompleteDefaults(IR, B, P);
-            const auto& N = IR.Nodes[IR.Blocks[B].Code[P]];
-            if (N.Op != K::CallDirect || N.Target == NoId) continue;
+            const auto CallId = IR.Blocks[B].Code[P];
+            auto Kind = IR.Nodes[CallId].Op;
+            if (Kind != K::CallDirect && Kind != K::CallVirtual) continue;
+            auto N = IR.Nodes[CallId];
+            auto Exact = ExactMethod(IR, N, Incoming);
+            const auto CallOp = BodyOf(IR, N.Function).Code[N.Pc].Code;
+            if ((CallOp == Op::CallVirtual || CallOp == Op::CallMethod) && Exact == NoId) continue;
+            if (Exact != NoId) {
+                N.Op = K::CallDirect;
+                N.Target = Exact;
+                N.Guarded = false;
+            }
+            if (N.Target == NoId) continue;
             const auto& Parent = BodyOf(IR, N.Function);
             auto& Inst = Parent.Code[N.Pc];
             if (!Parent.Handlers.empty() || !IR.Blocks[B].Exceptions.empty()) continue;
@@ -373,15 +414,15 @@ void Inline(FunctionIR& IR, const IrProfile& Profile, IrOptimizationStats& Stats
             };
             const bool Callback = std::ranges::any_of(CallArguments(IR, N), Literal) ||
                 (Inst.Code == Op::Call && BodyOf(IR, N.Target).CaptureCount);
-            if ((Inst.Flags & Instruction::Tail) && (N.Target == N.Function || !Callback)) continue;
+            if ((Inst.Flags & Instruction::Tail) && (N.Target == N.Function || (!Callback && Exact == NoId))) continue;
             auto& F = BodyOf(IR, N.Target);
             // A worker which owns its literals gets a fresh budget for the traversal and
             // its callbacks. Partial copies in large callers can leave the hot call indirect.
             if (!Callback && CanCallDirect(IR, N) &&
                 std::ranges::any_of(F.Code, [](const auto& I) { return I.Code == Op::MakeClosure; }))
                 continue;
-            auto& Verified = IR.Owner->Verification(F);
-            if (!HasDirectEntry(*IR.Owner, N.Target) || F.Code.size() > MaxNodes)
+            const auto Budget = Exact != NoId ? MaxExactMethodNodes : MaxNodes;
+            if (!HasDirectEntry(*IR.Owner, N.Target) || F.Code.size() > Budget || Growth >= MaxGrowth)
                 continue;
             unsigned Depth = 0;
             unsigned Repetitions = 0;
@@ -407,16 +448,23 @@ void Inline(FunctionIR& IR, const IrProfile& Profile, IrOptimizationStats& Stats
                 if (auto Def = LiteralDefinition(IR, Head); Def != NoId) Captures = IR.Nodes[Def].Inputs;
                 else if (Source.Op != K::GuardClosure || Source.Target != N.Target) continue;
             }
-            auto Child = BuildIr(IR.Owner, N.Target, Verified, Profile);
+            auto Child = BuildIr(IR.Owner, N.Target, IR.Owner->Verification(F), Profile);
             SimplifyPhis(Child);
             PackIr(Child, false);
             // Enter and leave, all cloned definitions and one contract check
             // per returning path. The existing call ID becomes the return phi.
             size_t Count = 2 + Child.Nodes.size() + std::ranges::count_if(
                 Child.Blocks, [](const auto& C) { return C.End.Kind == Exit::Return; });
-            if (Count > MaxNodes || Growth + Count > MaxGrowth) continue;
+            if (Count > Budget || Growth + Count > MaxGrowth) continue;
             Growth += Count;
-            InlineAt(IR, B, P, std::move(Child), std::move(Args), Captures);
+            if (Exact != NoId && IR.Nodes[CallId].Guarded) {
+                auto& Code = IR.Blocks[B].Code;
+                --P;
+                Code.erase(Code.begin() + P); // Allocation provenance supersedes this site's prediction.
+            }
+            IR.Nodes[CallId] = std::move(N);
+            Incoming.resize(IR.Nodes.size());
+            InlineAt(IR, B, P, std::move(Child), std::move(Args), Captures, Incoming);
             ++Stats.CallsInlined;
             break;
         }
@@ -1851,6 +1899,12 @@ void SimplifyBounds(FunctionIR& IR, const IntegerRanges& Exact) {
     RemoveNodes(IR, Drop);
 }
 } // namespace
+void ForwardValues(FunctionIR& IR, const std::vector<std::pair<ValueId, ValueId>>& Copies) {
+    Renames R(IR.Nodes.size());
+    for (auto [From, To] : Copies) R.Map[From] = To;
+    R.Apply(IR);
+}
+
 void PackIr(FunctionIR& IR, bool EliminateDead) {
     std::vector<bool> Live(IR.Nodes.size()), StateLive(IR.States.size());
     std::vector<Values> Incoming(IR.Nodes.size());
@@ -1992,6 +2046,11 @@ IrOptimizationStats OptimizeIr(FunctionIR& IR, const IrProfile& Profile) {
     PackIr(IR, true);
     LowerRecoveryPhis(IR);
     PackIr(IR, true);
+    Stats.ObjectsReplaced = ReplaceLocalObjects(IR);
+    if (Stats.ObjectsReplaced) {
+        SimplifyPhis(IR);
+        PackIr(IR, true);
+    }
     IdentifyVirtualClosures(IR);
     ComputeRoots(IR);
     VerifyIr(IR);

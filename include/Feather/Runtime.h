@@ -6,6 +6,7 @@
 #include <Feather/Detail/VmValue.hpp>
 
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -266,6 +267,7 @@ private:
     ScriptObject(const ScriptObject&) = delete;
     ScriptObject& operator=(const ScriptObject&) = delete;
     void ReserveSlots(std::size_t Count);
+    void ReleaseSlots() noexcept;
     void TransitionToDictionary();
     struct Key {
         ValueType Type;
@@ -303,6 +305,8 @@ private:
     bool InsertArrayValue(std::size_t Index, VmValue Input);
     bool AcceptsElement(VmValue Input) const;
     void PrepareArrayWrite(VmValue Input);
+    void GrowArray();
+    void WidenArray();
     VmValue SetArrayValue(std::size_t Index, VmValue Input);
     std::optional<std::size_t> GetArrayIndex(double Key) const;
     std::optional<Value> GetArrayMethod(std::string_view Name) const;
@@ -329,7 +333,6 @@ private:
     std::uint8_t ElementMask = 0;
     struct ArrayStorage {
         explicit ArrayStorage(const TypeDescriptor& Element) noexcept;
-        ~ArrayStorage();
         ArrayStorage(const ArrayStorage&) = delete;
         ArrayStorage& operator=(const ArrayStorage&) = delete;
 
@@ -349,18 +352,7 @@ private:
         void Set(std::size_t Index, VmValue Input) {
             WriteStorage(static_cast<std::byte*>(Data) + Index * Stride(), Kind, Input);
         }
-        void Append(VmValue Input) {
-            if (Size == Capacity) Grow();
-            Set(Size, Input);
-            ++Size;
-        }
-        void Insert(std::size_t Index, VmValue Input);
         void Erase(std::size_t Index);
-        void Widen();
-    private:
-        friend struct RuntimeBridge;
-        void Grow();
-        void Release() noexcept;
     };
     struct FieldStorage {
         FieldStorage() = default;
@@ -368,7 +360,6 @@ private:
         FieldStorage& operator=(const FieldStorage&) = delete;
         VmValue* Data = Inline;
         VmValue Inline[InlineSlotCount];
-        ~FieldStorage() { if (Data != Inline) delete[] Data; }
     };
     struct MemberTable;
     // Shape selects fields. With a null shape, Indexed selects the array or dictionary.
@@ -402,7 +393,7 @@ private:
 struct GcStatistics {
     std::size_t ScriptObjectCount = 0;
     std::size_t ScriptMemberCount = 0;
-    std::size_t EstimatedScriptBytes = 0;
+    std::size_t EstimatedScriptBytes = 0; // Live objects and their storage, including buffer size-class rounding.
     std::size_t CollectionCount = 0;
     std::size_t TotalAllocatedScriptObjects = 0;
     std::size_t TotalCollectedScriptObjects = 0;
@@ -899,7 +890,7 @@ private:
     enum class Collection { Minor, Major };
     std::size_t CollectGarbageImpl(Collection Kind);
     std::size_t Sweep(Collection Kind, std::size_t Promotions, std::span<ScriptObject* const> NextRemembered);
-    void UpdateCollectionThresholds(Collection Kind, std::size_t NurseryDemand = 0);
+    void UpdateCollectionThresholds(Collection Kind);
     void Remember(ScriptObject* Object) noexcept;
     void RemoveFromRoot(std::uint64_t Token);
     void RegisterNativeObjectType(std::shared_ptr<NativeObjectType> Input);
@@ -972,6 +963,17 @@ private:
         ScriptObject* Create(Vm&, const TypeDescriptor* ArrayType);
         void Release(ScriptObject*) noexcept;
     } Pool;
+    // Both pools outlive the generation heaps whose destructors return their storage.
+    struct BufferPool {
+        struct Link { Link* Next; };
+        static constexpr std::size_t MaxBytes = 512;
+        static std::size_t SizeClass(std::size_t Bytes) noexcept;
+        static std::size_t AllocationSize(std::size_t Bytes) noexcept;
+        void* Allocate(std::size_t Bytes);
+        void Release(void* Data, std::size_t Bytes) noexcept;
+        std::array<Link*, std::bit_width(MaxBytes / sizeof(Link))> Free{};
+        std::vector<std::unique_ptr<std::byte[]>> Slabs;
+    } Buffers;
     // Sweeping a generation heap entry destroys the object and returns its slot to the VM freelist.
     struct RecycleObject {
         void operator()(ScriptObject* Object) const noexcept { Object->Owner->Pool.Release(Object); }
@@ -1028,6 +1030,7 @@ private:
     std::vector<std::string> ScriptArgs;
     int ExitCode = 0;
     std::size_t ScriptObjectLimit;
+    std::size_t NurseryAllowance = 1024;
     std::size_t NextMinorCollectionCount = 0, NextMajorCollectionCount = 0;
     std::size_t MinorCollectionCount = 0, MajorCollectionCount = 0;
     std::size_t TotalAllocatedScriptObjects = 0;

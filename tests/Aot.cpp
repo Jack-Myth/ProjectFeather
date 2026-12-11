@@ -76,6 +76,49 @@ struct WorkerProbe {
 };
 
 void TestWorkers(Vm& Machine, Vm& Reference) {
+    const auto Hot = Machine.GetGlobal("ScalarLoop");
+    const std::vector<Value> Size{Value::Number(1000)};
+    const auto Interpreted = Reference.GetGcStatistics().TotalAllocatedScriptObjects;
+    const auto Expected = Reference.Call(Reference.GetGlobal("ScalarLoop"), Size).AsNumber();
+    Check(Reference.GetGcStatistics().TotalAllocatedScriptObjects - Interpreted == 1000, "allocation control loop");
+    Check(Expected == 502500 && Machine.Call(Hot, Size).AsNumber() == Expected, "scalarized field defaults or constructor");
+    Machine.CollectGarbage();
+    const auto Allocations = Machine.GetGcStatistics().TotalAllocatedScriptObjects;
+    Check(WorkerProbe::Call(Machine, "ScalarLoop", Size).AsNumber() == Expected &&
+          Machine.GetGcStatistics().TotalAllocatedScriptObjects == Allocations && !WorkerProbe::Exits,
+          "scalar loop allocated a script object or left its native worker");
+    Check(Machine.Call(Machine.GetGlobal("FreshScalarCall"), {Value::Number(7)}).AsNumber() == 12,
+          "wrong exact method across inlined base parameter");
+    auto ScalarResult = [&](const char* Name, std::vector<Value> Args, double ExpectedResult) {
+        auto Before = Machine.GetGcStatistics().TotalAllocatedScriptObjects;
+        auto Actual = WorkerProbe::Call(Machine, Name, Args);
+        Check(Actual.AsNumber() == ExpectedResult && !WorkerProbe::Exits &&
+              Machine.GetGcStatistics().TotalAllocatedScriptObjects == Before, Name);
+    };
+    ScalarResult("ScalarDiamond", {Value::Bool(true), Value::Number(7)}, 11);
+    ScalarResult("ScalarDiamond", {Value::Bool(false), Value::Number(7)}, 13);
+    ScalarResult("ScalarCarriedField", {Value::Number(0)}, 1);
+    ScalarResult("ScalarCarriedField", {Value::Number(8)}, 9);
+    ScalarResult("ScalarPair", {Value::Number(5)}, 17);
+    auto Point = Machine.AddToRoot(Machine.Call(Machine.GetGlobal("ScalarEscapeBranch"), {Value::Bool(true), Value{}}));
+    Check(Machine.Call(Machine.GetGlobal("ScalarEscapeBranch"), {Value::Bool(false), Point.Get()}).AsObject() ==
+          Point.Get().AsObject(), "branch lost object identity");
+    Check(Machine.Call(Machine.GetGlobal("ScalarObjectPhi"), {Value::Number(2), Point.Get()}).AsNumber() == 38,
+          "loop-carried object identity");
+    Check(Machine.Call(Machine.GetGlobal("ScalarCatch"), {Value::String("bad")}).AsNumber() == 8,
+          "failed store lost private object at catch");
+    auto Recovery = Machine.GetGlobal("ScalarRecoveryOnly");
+    Check(Machine.Call(Recovery, {Value::Number(2)}).AsNumber() == 10 &&
+          Machine.Call(Recovery, {Value::String("bad")}).IsError(), "cast recovery with a live local object");
+    auto BeforeRecord = Machine.GetGcStatistics().TotalAllocatedScriptObjects;
+    Check(WorkerProbe::Call(Machine, "ScalarReference", {Point.Get(), Value::String("written")}).AsString() == "written" &&
+          Point.Get().AsScriptObject()->GetRaw(Value::String("x"))->AsNumber() == 11 &&
+          Machine.GetGcStatistics().TotalAllocatedScriptObjects == BeforeRecord, "reference or string field not forwarded");
+    auto Replay = Machine.GetGlobal("ScalarReplay");
+    Check(Machine.Call(Replay, {Point.Get(), Value{}, Value::Bool(false)}).AsNumber() == 6 &&
+          Point.Get().AsScriptObject()->GetRaw(Value::String("x"))->AsNumber() == 14, "speculative miss on untaken branch");
+    Check(Machine.Call(Replay, {Point.Get(), Value{}, Value::Bool(true)}).IsError() &&
+          Point.Get().AsScriptObject()->GetRaw(Value::String("x"))->AsNumber() == 17, "replayed a committed store");
     auto Observe = [&](const char* Name, std::vector<Value> Args = {}) {
         Machine.Call(Machine.GetGlobal(Name), Args); // Fill global binding sites.
         return WorkerProbe::Call(Machine, Name, std::move(Args));

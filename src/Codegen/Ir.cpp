@@ -33,7 +33,7 @@ const char* IrName(K O) {
         "Box",           "Unbox",         "GuardNonNull",  "GuardNumber",    "GuardShape",      "GuardBounds",
         "GuardType",     "GuardCallable", "LoadSlot",      "StoreSlot",      "LoadDynField",    "StoreDynField",
         "LoadArrayData", "LoadArrayLen",  "LoadArrayElem", "StoreArrayElem", "WriteBarrier",    "CallDirect",
-        "CallVirtual",   "CallDynamic",   "GuardAppendCapacity", "ArrayAppend", "NewArray",       "NewInstance",     "SafepointPoll",
+        "CallVirtual",   "CallDynamic",   "GuardAppendCapacity", "ArrayAppend", "NewArray",       "NewInstance", "GuardAllocation", "SafepointPoll",
         "LoadGlobal",    "RuntimeOp",     "InlineEnter",   "CheckReturn",   "InlineLeave",    "InlineArgument",  "CheckStore", "EntryAt", "EntrySlot", "F64MinAssign", "CounterStart",
         "TryConcat", "ConcatStrings", "StringSubstring", "LookupStringSlot", "LoadDictionaryValue", "StoreDictionaryValue", "LoadFieldBase",
         "GuardBuffer", "GuardString", "BufferLength", "StringLength", "LoadStringByte", "LoadBufferByte", "StoreBufferByte", "IsType", "CallForeign", "ResolveForeign", "LoadNativeExport", "CallScalar", "GuardBool", "GuardClosure", "LoadCapture", "StringDefault"};
@@ -135,6 +135,7 @@ unsigned RequiredEffects(const IrNode& N, const Instruction& I) {
     case K::CheckReturn:
         return MayThrow;
     case K::CallScalar: return MayCall | MayDeopt;
+    case K::GuardAllocation:
     case K::GuardBool:
     case K::LoadNativeExport:
     case K::IsType: return MayDeopt;
@@ -324,10 +325,6 @@ DominatorTree Dominators(const FunctionIR& IR) {
     }
     return T;
 }
-namespace {
-void Require(bool Ok, const char* Message) {
-    if (!Ok) throw std::invalid_argument(std::string("invalid SSA: ") + Message);
-}
 bool Implies(const Module& M, const IrNode& N, Bytecode::Fact Expected) {
     using T = Bytecode::Kind;
     const auto A = N.Fact;
@@ -345,6 +342,10 @@ bool Implies(const Module& M, const IrNode& N, Bytecode::Fact Expected) {
         return Actual.Kind == TypeKind::Apply && Actual.Children.front() == Expected.Id;
     }
     return false;
+}
+namespace {
+void Require(bool Ok, const char* Message) {
+    if (!Ok) throw std::invalid_argument(std::string("invalid SSA: ") + Message);
 }
 void Signature(const FunctionIR& IR, const IrNode& N) {
     using R = Repr;
@@ -580,6 +581,11 @@ void Signature(const FunctionIR& IR, const IrNode& N) {
         else Match(R::Boxed, {});
         break;
     }
+    case K::GuardAllocation:
+        Require(N.Key <= MaxInlineDepth && (BodyOf(IR,N.Function).Code[N.Pc].Code == Op::NewInstance ||
+                BodyOf(IR,N.Function).Code[N.Pc].Code == Op::NewTypedInstance), "scalar allocation guard");
+        Match(R::Void, {});
+        break;
     case K::InlineLeave:
     case K::SafepointPoll:
         Match(R::Void, {});

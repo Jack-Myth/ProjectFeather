@@ -2001,6 +2001,13 @@ void Emitter::Emit(ValueId V) {
         }
         return;
     }
+    case K::GuardAllocation:
+        CheckFlag(Miss());
+        if (!Fast && N.Key) {
+            A.cmp(dword_ptr(r15, offsetof(FeatherNativeActivation, DepthBudget)), Key);
+            A.jb(Miss());
+        }
+        return;
     case K::InlineEnter: {
         unsigned Depth = CallDepth(F, N.State);
         CheckFlag(Miss());

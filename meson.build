@@ -45,6 +45,7 @@ FeatherSources = files(
   'src/Codegen/Ir.cpp',
   'src/Codegen/BuildIr.cpp',
   'src/Codegen/Optimize.cpp',
+  'src/Codegen/ScalarReplacement.cpp',
   'src/Bytecode/ClassLayout.cpp',
   'src/Vm/TypeDescriptor.cpp',
   'src/Bytecode/ProgramImage.cpp',

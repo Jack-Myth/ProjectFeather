@@ -77,45 +77,68 @@ std::uint32_t ScriptObject::GetClassIndex() const {
 }
 
 ScriptObject::~ScriptObject() {
-    if (Shape) std::destroy_at(&Slots);
-    else if (IsArray()) std::destroy_at(&Elements);
+    if (Shape) ReleaseSlots();
+    else if (IsArray()) Owner->Buffers.Release(Elements.Data, Elements.Capacity * Elements.Stride());
     else std::destroy_at(&Members);
+}
+
+// The smallest class must hold a freelist link, even for a four-byte compact array.
+std::size_t Vm::BufferPool::SizeClass(std::size_t Bytes) noexcept {
+    return std::bit_width((Bytes - 1) / sizeof(Link));
+}
+
+std::size_t Vm::BufferPool::AllocationSize(std::size_t Bytes) noexcept {
+    return Bytes && Bytes <= MaxBytes ? sizeof(Link) << SizeClass(Bytes) : Bytes;
+}
+
+void* Vm::BufferPool::Allocate(std::size_t Bytes) {
+    if (!Bytes) return nullptr;
+    if (Bytes > MaxBytes) return ::operator new(Bytes);
+    const auto Index = SizeClass(Bytes);
+    const auto BlockBytes = sizeof(Link) << Index;
+    auto& Head = Free[Index];
+    if (!Head) {
+        constexpr std::size_t SlabBytes = 8192;
+        auto& Slab = Slabs.emplace_back(std::make_unique_for_overwrite<std::byte[]>(SlabBytes));
+        for (auto Offset = SlabBytes; Offset; Offset -= BlockBytes)
+            Head = ::new (Slab.get() + Offset - BlockBytes) Link{Head};
+    }
+    auto* Block = Head;
+    Head = Block->Next;
+    return ::new (Block) std::byte[BlockBytes];
+}
+
+void Vm::BufferPool::Release(void* Data, std::size_t Bytes) noexcept {
+    if (!Data) return;
+    if (Bytes > MaxBytes) {
+        ::operator delete(Data);
+        return;
+    }
+    auto& Head = Free[SizeClass(Bytes)];
+    Head = ::new (Data) Link{Head};
 }
 
 ScriptObject::ArrayStorage::ArrayStorage(const TypeDescriptor& Element) noexcept
     : Kind(Element.Kind == TypeKind::Primitive ? PrimitiveStorage(Element.Name) : StorageKind::Boxed) {}
 
-ScriptObject::ArrayStorage::~ArrayStorage() { Release(); }
-
-void ScriptObject::ArrayStorage::Release() noexcept {
-    ::operator delete(Data);
+void ScriptObject::GrowArray() {
+    const auto Stride = Elements.Stride();
+    if (Elements.Capacity > SIZE_MAX / Stride / 2) throw std::length_error("array capacity overflow");
+    const auto Next = Elements.Capacity ? Elements.Capacity * 2 : 4;
+    auto* Buffer = Owner->Buffers.Allocate(Next * Stride);
+    if (Elements.Size) std::memcpy(Buffer, Elements.Data, Elements.Size * Stride);
+    Owner->Buffers.Release(Elements.Data, Elements.Capacity * Stride);
+    Elements.Data = Buffer;
+    Elements.Capacity = Next;
 }
 
-void ScriptObject::ArrayStorage::Grow() {
-    if (Capacity > SIZE_MAX / Stride() / 2) throw std::length_error("array capacity overflow");
-    const auto Next = Capacity ? Capacity * 2 : 4;
-    auto* Buffer = ::operator new(Next * Stride());
-    if (Size) std::memcpy(Buffer, Data, Size * Stride());
-    Release();
-    Data = Buffer;
-    Capacity = Next;
-}
-
-void ScriptObject::ArrayStorage::Widen() {
-    if (Capacity > SIZE_MAX / sizeof(VmValue)) throw std::length_error("array capacity overflow");
-    auto* Buffer = static_cast<VmValue*>(::operator new(Capacity * sizeof(VmValue)));
-    for (size_t I = 0; I < Size; ++I) std::construct_at(Buffer + I, Get(I));
-    Release();
-    Data = Buffer;
-    Kind = StorageKind::Boxed;
-}
-
-void ScriptObject::ArrayStorage::Insert(std::size_t Index, VmValue Input) {
-    if (Size == Capacity) Grow();
-    auto* Position = static_cast<std::byte*>(Data) + Index * Stride();
-    std::memmove(Position + Stride(), Position, (Size - Index) * Stride());
-    Set(Index, Input);
-    ++Size;
+void ScriptObject::WidenArray() {
+    if (Elements.Capacity > SIZE_MAX / sizeof(VmValue)) throw std::length_error("array capacity overflow");
+    auto* Buffer = static_cast<VmValue*>(Owner->Buffers.Allocate(Elements.Capacity * sizeof(VmValue)));
+    for (size_t I = 0; I < Elements.Size; ++I) std::construct_at(Buffer + I, Elements.Get(I));
+    Owner->Buffers.Release(Elements.Data, Elements.Capacity * Elements.Stride());
+    Elements.Data = Buffer;
+    Elements.Kind = StorageKind::Boxed;
 }
 
 void ScriptObject::ArrayStorage::Erase(std::size_t Index) {
@@ -128,11 +151,15 @@ void ScriptObject::ReserveSlots(std::size_t Count) {
     const auto OldCount = Shape->FieldSlots.size();
     const auto Capacity = std::max(Count, OldCount * 2);
     if (Capacity > UINT32_MAX) throw std::length_error("object field capacity overflow");
-    auto Storage = std::make_unique<VmValue[]>(Capacity);
-    std::copy_n(Slots.Data, OldCount, Storage.get());
-    if (Slots.Data != Slots.Inline) delete[] Slots.Data;
-    Slots.Data = Storage.release();
+    auto* Storage = ::new (Owner->Buffers.Allocate(Capacity * sizeof(VmValue))) VmValue[Capacity];
+    std::copy_n(Slots.Data, OldCount, Storage);
+    ReleaseSlots();
+    Slots.Data = Storage;
     SlotCapacity = static_cast<std::uint32_t>(Capacity);
+}
+
+void ScriptObject::ReleaseSlots() noexcept {
+    if (Slots.Data != Slots.Inline) Owner->Buffers.Release(Slots.Data, SlotCapacity * sizeof(VmValue));
 }
 
 void ScriptObject::TransitionToDictionary() {
@@ -141,7 +168,7 @@ void ScriptObject::TransitionToDictionary() {
         auto Key = Name.Type == ValueType::String ? Owner->BoxString(Name.Text) : VmValue::FromNumber(Name.Number);
         Dictionary->Set(LookupKey(Key), Slots.Data[Slot], [&] { return Key; });
     }
-    std::destroy_at(&Slots);
+    ReleaseSlots();
     std::construct_at(&Members, std::move(Dictionary));
     Shape = nullptr;
 }
@@ -303,7 +330,12 @@ void ScriptObject::AppendArray(const Value& Input) {
 bool ScriptObject::InsertArrayValue(std::size_t Index, VmValue Input) {
     if (Index > Elements.Size || !AcceptsElement(Input)) return false;
     PrepareArrayWrite(Input);
-    Elements.Insert(Index, Input);
+    if (Elements.Size == Elements.Capacity) GrowArray();
+    const auto Stride = Elements.Stride();
+    auto* Position = static_cast<std::byte*>(Elements.Data) + Index * Stride;
+    std::memmove(Position + Stride, Position, (Elements.Size - Index) * Stride);
+    Elements.Set(Index, Input);
+    ++Elements.Size;
     if (Elements.Kind == StorageKind::Boxed) WriteBarrier(Input);
     return true;
 }

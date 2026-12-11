@@ -421,6 +421,29 @@ void SparseOwnershipAfterCollection() {
     Machine.ValidateOwnedValue(Fresh.Get());
     Reject([&] { Machine.ValidateOwnedValue(Gap); }, "collected ID in a compacted heap passed validation");
 }
+
+void AdaptiveNursery() {
+    auto Source = Compile("def idle() {}");
+    constexpr size_t Limit = 5000;
+    Vm Machine(Source.Program, Limit);
+    const auto Initial = Machine.GetGcStatistics().NextCollectionObjectCount;
+    auto Graph = Machine.AddToRoot(Value::FromScript(Machine.CreateArray()));
+    auto* Parent = Graph.Get().AsScriptObject();
+    while (Machine.GetScriptObjectCount() < Initial)
+        Parent->AppendArray(Value::FromScript(Machine.CreateScriptObject()));
+    Machine.Run(Source.Functions.at("idle"));
+    const auto Live = Machine.GetGcStatistics();
+    Check(Live.OldScriptObjectCount == 0 && Live.NextCollectionObjectCount <= Limit &&
+          Live.NextCollectionObjectCount - Live.ScriptObjectCount > Initial,
+          "nursery did not give surviving young objects more allocation headroom");
+    Graph.Reset();
+    while (Machine.GetScriptObjectCount() < Live.NextCollectionObjectCount) Machine.CreateScriptObject();
+    Machine.Run(Source.Functions.at("idle"));
+    const auto Dead = Machine.GetGcStatistics();
+    Check(Dead.ScriptObjectCount == 0 && Dead.MajorCollectionCount == 0 &&
+          Dead.NextCollectionObjectCount < Live.NextCollectionObjectCount - Live.ScriptObjectCount,
+          "transient graph survived or its nursery allowance did not decay");
+}
 void LargeOldGeneration() {
     auto Source = Compile("def idle() { return 0; }");
     auto Measure = [&](bool ForceMajor) {
@@ -566,6 +589,37 @@ void CompactArrayAccounting() {
     Machine.CollectGarbage();
     Check(Compact.Get().AsScriptObject()->GetArrayElement(50000).AsBool(), "compact payload after major collection");
 }
+void RecycledBuffers() {
+    Vm Machine(Program());
+    const auto* Bool = Machine.PrimitiveDescriptor(ValueType::Bool);
+    // Mix byte arrays, boxed arrays and six-slot fields in the same pool. Keep one
+    // array live across sweeps, and cross the pooled/global boundary in both rounds.
+    auto Root = Machine.AddToRoot(Value::FromScript(Machine.CreateArray()));
+    for (int Round = 0; Round < 2; ++Round) {
+        for (int I = 0; I < 300; ++I) {
+            auto* Bits = Machine.CreateArray(Bool);
+            auto* Items = Machine.CreateArray();
+            auto* Fields = Machine.CreateScriptObject();
+            for (int J = 0; J < 6; ++J) Fields->SetRaw(Value::Number(J), Value::Number(I + J));
+            for (int J = 0; J <= I % 80; ++J) {
+                Bits->AppendArray(Value::Bool(J % 2 == 0));
+                Items->AppendArray(Value::FromScript(Fields));
+            }
+            if (I == 79) {
+                Root.Get().AsScriptObject()->AppendArray(Value::FromScript(Bits));
+                Root.Get().AsScriptObject()->AppendArray(Value::FromScript(Items));
+            }
+        }
+        Machine.CollectGarbage();
+        for (int I = 0; I <= Round; ++I) {
+            auto* Bits = Root.Get().AsScriptObject()->GetArrayElement(2 * I).AsScriptObject();
+            auto* Items = Root.Get().AsScriptObject()->GetArrayElement(2 * I + 1).AsScriptObject();
+            auto* Fields = Items->GetArrayElement(79).AsScriptObject();
+            Check(Bits->GetArrayElement(78).AsBool() && !Bits->GetArrayElement(79).AsBool() &&
+                  Fields->GetRaw(Value::Number(5)).value().AsNumber() == 84, "recycled storage overlaps live payload");
+        }
+    }
+}
 void FatalAllocationPath() {
     auto ModuleValue = std::make_shared<Module>();
     auto Body = std::make_shared<FunctionPrototype>();
@@ -586,7 +640,7 @@ int RunM3Tests(int, char**) {
     try {
         CyclesAndRoots(); NativeVisibilityAndBoundaries(); GlobalRoots();
         GenerationalCollection(); MajorCollectionAfterBatch(); SparseOwnershipAfterCollection();
-        LargeOldGeneration(); CompactArrayAccounting();
+        AdaptiveNursery(); LargeOldGeneration(); CompactArrayAccounting(); RecycledBuffers();
         AutomaticCollection(); CollectionPendingAtThreshold(); NativeCollectionDeferral();
         CollectionAfterWindowReuse(JitMode::Off); SparseRegisterRoots(JitMode::Off);
 #if FEATHER_ENABLE_JIT

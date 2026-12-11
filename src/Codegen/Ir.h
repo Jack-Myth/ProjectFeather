@@ -64,6 +64,7 @@ enum class IrOp {
     ArrayAppend,
     NewArray,
     NewInstance,
+    GuardAllocation, // Replay at the original allocation on pending GC or insufficient inline depth.
     SafepointPoll,
     LoadGlobal,
     RuntimeOp,
@@ -205,6 +206,7 @@ FEATHER_API bool CallReceiverProven(const FunctionIR&, const IrNode&);
 FEATHER_API bool CanCallDirect(const FunctionIR&, const IrNode&);
 struct IrOptimizationStats {
     unsigned CallsInlined = 0, LoadsHoisted = 0, GuardsHoisted = 0, IntegerCounters = 0;
+    unsigned ObjectsReplaced = 0;
 };
 FEATHER_API IrOptimizationStats OptimizeIr(FunctionIR& IR, const IrProfile& Profile = {});
 FEATHER_API void VerifyIr(const FunctionIR& IR);

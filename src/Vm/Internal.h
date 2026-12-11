@@ -32,7 +32,7 @@ inline bool ScriptObject::AcceptsElement(VmValue Input) const {
 
 inline void ScriptObject::PrepareArrayWrite(VmValue Input) {
     if (Elements.StoreMask != ElementMask && !(Elements.StoreMask & TypeBit(Input.ValueTypeTag()))) {
-        Elements.Widen();
+        WidenArray();
         Elements.StoreMask = ElementMask;
     }
 }
@@ -48,7 +48,9 @@ inline VmValue ScriptObject::SetArrayValue(std::size_t Index, VmValue Input) {
 inline bool ScriptObject::AppendArrayValue(VmValue Input) {
     if (!AcceptsElement(Input)) return false;
     PrepareArrayWrite(Input);
-    Elements.Append(Input);
+    if (Elements.Size == Elements.Capacity) GrowArray();
+    Elements.Set(Elements.Size, Input);
+    ++Elements.Size;
     if (Elements.Kind == StorageKind::Boxed) WriteBarrier(Input);
     return true;
 }
