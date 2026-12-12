@@ -2,6 +2,7 @@
 #include "BoxedType.hpp"
 #include "../ForeignAbi.hpp"
 #include "../Bytecode/Instruction.h"
+#include "../Value/StringMembers.h"
 #include <algorithm>
 #include <sstream>
 
@@ -541,7 +542,7 @@ void Signature(const FunctionIR& IR, const IrNode& N) {
         break;
     case K::StringSubstring: {
         const auto& I = BodyOf(IR, N.Function).Code[N.Pc];
-        Require(I.Code == Op::CallStringMethod && IR.Owner->Constants.at(I.BC.C).Text == "Substring" &&
+        Require(I.Code == Op::CallStringMethod && I.BC.C == unsigned(StringMembers::Op::Substring) &&
                 (I.Flags == 1 || I.Flags == 2) && N.Inputs.size() == 1u + I.Flags && N.Type == R::Boxed &&
                 std::ranges::all_of(N.Inputs, [&](auto V) { return IR.Nodes.at(V).Type == R::Boxed; }),
                 "substring signature");

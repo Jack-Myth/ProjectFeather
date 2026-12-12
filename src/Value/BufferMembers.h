@@ -18,6 +18,11 @@ inline constexpr Method Methods[] = {
     {Op::CopyFrom, "CopyFrom", "void", 1, 4, {"ByteBuffer", "number", "number", "number"}},
     {Op::Slice, "Slice", "ByteBuffer", 1, 2, {"number", "number"}},
 };
+static_assert([] {
+    for (unsigned I = 0; I < std::size(Methods); ++I)
+        if (unsigned(Methods[I].Operation) != I) return false;
+    return true;
+}());
 const ByteBufferStorage* Storage(NativeObject* Object);
 Value Invoke(ByteBufferView& Owner, const Method& Member, std::span<const Value> Args);
 inline const Method* Find(std::string_view Name) {

@@ -1,5 +1,6 @@
 #include <Feather/Compiler.h>
 
+#include <algorithm>
 #include <cmath>
 #include <iostream>
 #include <stdexcept>
@@ -47,6 +48,8 @@ void CheckRegisterInstructions() {
         def score(o:object) { return ((o.value as number) * 3 + 4) - 2; }
         def scale(x:dynamic) { if (!(x is number) && !(x is byte)) { throw Error("invalid operands"); } return 0.5 * (x as number); }
         def fib(n:number):number { if (n < 2) { return n; } return fib(n - 1) + fib(n - 2); }
+        def widen(s:string):number { return s.ByteAt(0) as number; }
+        def convert(x:dynamic):number { return x as number; }
         def snapshot(x:number) { return x + (x = 8); }
         def recover(x:number, y:dynamic) { try { x = (x + 1) * (y as number); } catch (e) { return x; } return x; }
     )");
@@ -60,6 +63,8 @@ void CheckRegisterInstructions() {
           HasOp("score", Op::GetField) && HasOp("score", Op::MulConst) &&
           HasOp("score", Op::AddConst) && HasOp("score", Op::SubConst), "optimized opcodes missing");
     Check(HasOp("different", Op::NotEqual), "compiler did not emit NotEqual");
+    Check(HasOp("widen", Op::ByteToNum) && !HasOp("widen", Op::Cast) && HasOp("convert", Op::Cast),
+          "byte widening requires a proven operand");
     Check(HasOp("scale", Op::MulConst), "literal-left multiplication bytecode");
     Check(Source.Program->Constants.at(Source.Functions.at("fib")).Function->MaxRegisters <= 4, "fib temporary reuse");
     auto Bytes = SerializeProgram(Source);
@@ -67,6 +72,9 @@ void CheckRegisterInstructions() {
     AttachSymbols(Loaded, SerializeSymbols(Source));
     Vm Machine(Loaded.Program);
     Loaded.Initialize(Machine);
+    Check(Machine.Run(Loaded.Functions.at("widen"), {Value::String("A")}).AsNumber() == 65 &&
+          Machine.Run(Loaded.Functions.at("convert"), {Value::String("255")}).AsNumber() == 255,
+          "verified and dynamic numeric conversions");
     const auto Scale = Loaded.Functions.at("scale");
     Check(Machine.Run(Scale, {Value::Byte(5)}).AsNumber() == 2.5 &&
           std::signbit(Machine.Run(Scale, {Value::Number(-0.0)}).AsNumber()), "literal-left numeric promotion");
@@ -107,6 +115,17 @@ void CheckRegisterInstructions() {
     Reject([&] { Store.Program->Validate(); }, "invalid register destination accepted");
     Check(StoreVm.Run(Index, {Value::Number(17)}).AsNumber() == 2, "builder mutation changed a live VM");
 
+    for (auto Method : {Op::CallStringMethod, Op::CallBufferMethod}) {
+        auto Builtin = Compile(Method == Op::CallStringMethod
+            ? "def f(s:string) { return s.Substring(0); }"
+            : "def f(b:ByteBuffer) { return b.ToString(); }");
+        auto& Code = Builtin.Program->Constants[Builtin.Functions.at("f")].EditFunction().Code;
+        auto Call = std::find_if(Code.begin(), Code.end(), [&](auto I) { return I.Code == Method; });
+        Check(Call != Code.end(), "builtin method missing");
+        Call->BC.C = UINT16_MAX;
+        Reject([&] { Builtin.Program->Validate(); }, "invalid builtin method index accepted");
+    }
+
     auto Branch = Compile("def same(a:number,b:number) { if (a == b) { return true; } return false; }");
     auto& First = Branch.Program->Constants[Branch.Functions.at("same")].EditFunction().Code.front();
     First.Flags |= 2;
@@ -131,11 +150,11 @@ int RunArtifactTests(int, char**) {
         Check(Unused.StartPc == Unused.EndPc, "scope dropped at the next instruction must have an empty debug range");
         auto Source = Compile("var base = 2; def score(x = 3) { return base + x; }");
         auto Bytes = SerializeProgram(Source);
-        Check(Bytes.size() > 16 && Bytes[8] == 30 && Bytes[9] == 0,
+        Check(Bytes.size() > 16 && Bytes[8] == 31 && Bytes[9] == 0,
               "unexpected current bytecode version");
         Check(Bytes == SerializeProgram(Source), "artifact is not deterministic");
         // Independent little-endian fixture. Load true into register 256 and return it.
-        std::vector<std::uint8_t> Wire{'F','T','H','R','R','G',0,0,30,0,0,0,127,0,0,0,
+        std::vector<std::uint8_t> Wire{'F','T','H','R','R','G',0,0,31,0,0,0,127,0,0,0,
             255,255,255,255,255,255,255,255, 1,0,0,0, 2,
             0,0,0,0, 0,0,0,0, 0,0,0,0, 1,1,0,0, 0,0,0,0, 2,0,0,0,
             3,0,0,1,1,0,0,0, 36,0,0,1,0,0,0,0,

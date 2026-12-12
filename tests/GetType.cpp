@@ -244,7 +244,7 @@ void CheckReflectedModules() {
     });
     Root = DeserializeProgram(SerializeProgram(Root));
     const auto Image = SerializeProgram(Model);
-    Check(Image.at(8) == 30 && Image.at(9) == 0, "enum image version");
+    Check(Image.at(8) == 31 && Image.at(9) == 0, "enum image version");
     Model = DeserializeProgram(Image);
     Check(SerializeProgram(Model) == Image, "enum image round-trip");
     Vm Machine(Root.Program);

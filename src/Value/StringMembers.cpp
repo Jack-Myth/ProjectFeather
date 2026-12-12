@@ -4,24 +4,6 @@
 
 namespace Feather::StringMembers {
 namespace {
-constexpr Method Methods[] = {
-    {Op::Equals, "Equals", "bool", {"string"}},
-    {Op::Contains, "Contains", "bool", {"string"}},
-    {Op::StartsWith, "StartsWith", "bool", {"string"}},
-    {Op::EndsWith, "EndsWith", "bool", {"string"}},
-    {Op::IndexOf, "IndexOf", "number", {"string", "number"}, true},
-    {Op::LastIndexOf, "LastIndexOf", "number", {"string", "number"}, true},
-    {Op::ByteAt, "ByteAt", "byte", {"number"}},
-    {Op::Substring, "Substring", "string", {"number", "number"}, true},
-    {Op::Split, "Split", "Array", {"string"}},
-    {Op::Trim, "Trim", "string"},
-    {Op::TrimStart, "TrimStart", "string"},
-    {Op::TrimEnd, "TrimEnd", "string"},
-    {Op::ToLower, "ToLower", "string"},
-    {Op::ToUpper, "ToUpper", "string"},
-    {Op::Replace, "Replace", "string", {"string", "string"}},
-};
-
 bool Boundary(std::string_view Text, size_t Index) {
     return Index == Text.size() || (static_cast<unsigned char>(Text[Index]) & 0xc0) != 0x80;
 }
@@ -55,17 +37,11 @@ std::variant<uint8_t, const char*> ByteAt(std::string_view Text, std::optional<d
     return static_cast<uint8_t>(Text[static_cast<size_t>(*Index)]);
 }
 
-std::variant<std::string_view, const char*> Substring(std::string_view Text, std::span<const std::optional<double>> Args) {
-    if (Args.empty() || Args.size() > 2) return "string.Substring received the wrong number of arguments";
-    std::array<size_t, 2> Range{};
-    for (size_t I = 0; I < Args.size(); ++I) {
-        if (!Args[I]) return "string.Substring expects a number argument";
-        double N = *Args[I];
-        if (!InRange(N, Text.size())) return "string.Substring byte range out of bounds";
-        Range[I] = static_cast<size_t>(N);
-    }
-    const auto Start = Range[0], Remaining = Text.size() - Start;
-    const auto Length = Args.size() == 2 ? Range[1] : Remaining;
+std::variant<std::string_view, const char*> Substring(std::string_view Text, double First, std::optional<double> Count) {
+    if (!InRange(First, Text.size()) || (Count && !InRange(*Count, Text.size())))
+        return "string.Substring byte range out of bounds";
+    const auto Start = static_cast<size_t>(First), Remaining = Text.size() - Start;
+    const auto Length = Count ? static_cast<size_t>(*Count) : Remaining;
     if (Length > Remaining || !Boundary(Text, Start) || !Boundary(Text, Start + Length))
         return "string.Substring requires an in-range UTF-8 byte range";
     return Text.substr(Start, Length);
@@ -84,10 +60,9 @@ Value Invoke(Vm& Machine, const Value& Receiver, const Method& M, std::span<cons
         return Value::Error(std::get<const char*>(Result));
     }
     if (M.Action == Op::Substring) {
-        std::array<std::optional<double>, 2> Values;
-        for (size_t I = 0; I < Args.size(); ++I)
-            if (Args[I].GetType() == ValueType::Number) Values[I] = Args[I].AsNumber();
-        auto Result = Substring(Text, std::span(Values).first(Args.size()));
+        if (Args[0].GetType() != ValueType::Number || (Args.size() == 2 && Args[1].GetType() != ValueType::Number))
+            return Error(" expects a number argument");
+        auto Result = Substring(Text, Args[0].AsNumber(), Args.size() == 2 ? std::optional(Args[1].AsNumber()) : std::nullopt);
         if (auto* Slice = std::get_if<std::string_view>(&Result)) return Value::String(std::string(*Slice));
         return Value::Error(std::get<const char*>(Result));
     }
@@ -158,11 +133,6 @@ Value Invoke(Vm& Machine, const Value& Receiver, const Method& M, std::span<cons
     }
     }
     throw std::logic_error("invalid string method");
-}
-
-const Method* Find(std::string_view Name) {
-    for (const auto& M : Methods) if (M.Name == Name) return &M;
-    return nullptr;
 }
 
 Value Get(Vm& Machine, std::weak_ptr<void> Lifetime, Value Receiver, std::string_view Name) {

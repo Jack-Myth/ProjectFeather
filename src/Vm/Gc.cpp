@@ -30,10 +30,14 @@ void Vm::UpdateCollectionThresholds(Collection Kind) {
     RefreshCollectionPending();
 }
 
+bool Vm::MajorCollectionDue() const {
+    return GetScriptObjectCount() >= ScriptObjectLimit ||
+           (!GcSuppressionDepth && (OldScriptHeap.size() >= NextMajorCollectionCount ||
+                                    StringHeap.size() + NativeHeap.size() >= NextWrapperSweep));
+}
+
 void Vm::RefreshCollectionPending() {
-    CollectionPending = GcSuppressionDepth ? GetScriptObjectCount() >= ScriptObjectLimit :
-        YoungScriptHeap.size() >= NextMinorCollectionCount || OldScriptHeap.size() >= NextMajorCollectionCount ||
-        StringHeap.size() + NativeHeap.size() >= NextWrapperSweep;
+    CollectionPending = MajorCollectionDue() || (!GcSuppressionDepth && YoungScriptHeap.size() >= NextMinorCollectionCount);
 }
 
 void Vm::Remember(ScriptObject* Object) noexcept {
@@ -64,9 +68,7 @@ bool Vm::CanCollectDuringRun() const {
 
 void Vm::CollectGarbageIfSafe() {
     if (!CanCollectDuringRun()) return;
-    const bool Major = OldScriptHeap.size() >= NextMajorCollectionCount || GetScriptObjectCount() >= ScriptObjectLimit ||
-        StringHeap.size() + NativeHeap.size() >= NextWrapperSweep;
-    (void)CollectGarbageImpl(Major ? Collection::Major : Collection::Minor);
+    (void)CollectGarbageImpl(MajorCollectionDue() ? Collection::Major : Collection::Minor);
 }
 
 std::size_t Vm::CollectGarbage() {
@@ -259,6 +261,8 @@ std::size_t Vm::Sweep(Collection Kind, std::size_t Promotions, std::span<ScriptO
             return false;
         });
         ShortConcats.fill({});
+        for (auto& Box : ByteStrings)
+            if (Box && !Box->Marked) Box = nullptr;
         std::erase_if(ShortStrings, [](const auto& Entry) { return !Entry.second->Marked; });
         std::erase_if(StringHeap, [](auto& Entry) { return !std::exchange(Entry->Marked, false); });
         std::erase_if(NativeHeap, [](const auto& Entry) { return !Entry.second.Marked; });

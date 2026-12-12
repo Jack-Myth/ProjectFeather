@@ -40,6 +40,15 @@ struct Emitter {
     std::vector<unsigned> Uses;
     BlockId B = 0;
     bool ColdPath = false, Fast, KnownClear;
+    bool MayCollect = true;
+    // Published JIT entries are immutable. An unknown target stays conservative
+    // even if it warms later. Self edges share the current direct entry's proof.
+    bool TargetMayCollect(const IrNode& N) const {
+        if (N.Op != K::CallDirect) return true;
+        if (N.Target == F.Function) return MayCollect;
+        auto* Target = Functions[N.Target];
+        return !Target || !Target->Native || Target->Native->MayCollect;
+    }
     unsigned Actuals, Context, Depth, ParameterPrefix = 0;
     Label Entry, SelfDirect;
 #ifdef _WIN32
@@ -62,6 +71,11 @@ struct Emitter {
             const bool* Flag, bool Fast = false)
         : F(F), Functions(Functions), Pending(Flag), A(&Code), Places(F, Fast), Fast(Fast),
           KnownClear(Fast && !MayCollectOnDirectPath(F)) {
+        if (KnownClear) {
+            MayCollect = std::ranges::any_of(F.Nodes, [&](const IrNode& N) {
+                return N.Op == K::CallDirect && N.Target != F.Function && TargetMayCollect(N);
+            });
+        }
         if (Fast && !Capturing()) {
             for (auto V : F.Blocks.front().Code) {
                 auto& N = F.Nodes[V];
@@ -852,7 +866,8 @@ struct Emitter {
             A.test(r11, r11);
             A.jz(Slow);
         }
-        if (!N.Roots.empty()) {
+        const bool PublishRoots = !N.Roots.empty() && TargetMayCollect(N);
+        if (PublishRoots) {
             A.mov(Word(Next), r10);
             RootSpan(N, true);
             A.mov(r10, Word(Next));
@@ -883,7 +898,7 @@ struct Emitter {
         else
             A.call(r11);
         SaveVolatile(false);
-        if (!N.Roots.empty()) {
+        if (PublishRoots) {
             A.mov(r11, rax);
             RootSpan(N, false);
             A.mov(rax, r11);
@@ -2428,6 +2443,7 @@ class X64Backend final : public Backend {
             Fast.A.set_offset(Code.code_size());
             Fast.Entry = Fast.SelfDirect = Generate.SelfDirect;
             Fast.Run();
+            Result->MayCollect = Fast.MayCollect;
             Result->Replayable = !Function.Body->CaptureCount && ReplayableCallback(Graph);
             Direct = Fast.Entry;
 #ifdef _WIN32

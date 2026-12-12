@@ -1050,12 +1050,16 @@ VmNativeBox* Vm::BoxNative(const std::shared_ptr<NativeObject>& Native, ModuleIn
             Box.Captures = Closure->Captures().data();
         }
 #endif
-        if (StringHeap.size() + NativeHeap.size() >= NextWrapperSweep && !GcSuppressionDepth) CollectionPending = true;
+        CheckWrapperPressure();
     }
     return &It->second;
 }
 
 VmValue Vm::FindShortString(std::string_view Text) const {
+    if (Text.size() == 1) {
+        auto* Box = ByteStrings[static_cast<unsigned char>(Text.front())];
+        return Box ? VmValue::FromString(Box) : VmValue{};
+    }
     auto It = ShortStrings.find(Text);
     return It == ShortStrings.end() ? VmValue{} : VmValue::FromString(It->second);
 }
@@ -1073,8 +1077,10 @@ VmValue Vm::NewString(std::string_view Text, const std::shared_ptr<const std::st
     auto Box = std::make_unique<VmString>(Storage ? Storage : std::make_shared<const std::string>(Text), Hash);
     auto Result = VmValue::FromString(Box.get());
     StringHeap.push_back(std::move(Box));
-    if (StringHeap.size() + NativeHeap.size() >= NextWrapperSweep && !GcSuppressionDepth) CollectionPending = true;
-    if (Text.empty() || (Text.size() <= ShortStringLength && ShortStrings.size() < ShortStringCapacity))
+    CheckWrapperPressure();
+    if (Text.size() == 1)
+        ByteStrings[static_cast<unsigned char>(Text.front())] = Result.StringBox();
+    else if (Text.empty() || (Text.size() <= ShortStringLength && ShortStrings.size() < ShortStringCapacity))
         ShortStrings.emplace(Result.AsString(), Result.StringBox());
     return Result;
 }
@@ -2819,15 +2825,14 @@ FEATHER_NOINLINE void Vm::Dispatch::CallBuiltin(const Instruction& I) {
     bool String = I.Code == Op::CallStringMethod;
     if (String ? !Self.IsString() : !(Self.IsNativeObject() && Self.NativeBox()->Memory == VmNativeBox::MemoryKind::Buffer))
         Raise(Value::Error("value has no members"), DebugErrorOrigin::Operation);
-    const auto& Name = Context->Constants[I.BC.C].AsString();
-    const auto* Method = String ? StringMembers::Find(Name) : nullptr;
+    const auto* Method = String ? &StringMembers::Methods[I.BC.C] : nullptr;
     if (Method && Method->Action == StringMembers::Op::Substring) {
-        std::array<std::optional<double>, 2> Numbers;
-        for (unsigned J = 0; J < I.Flags; ++J) {
-            auto Arg = Checked(R[I.BC.B + J + 1]);
-            if (Arg.IsNumber()) Numbers[J] = Arg.AsNumber();
-        }
-        auto Result = StringMembers::Substring(Self.AsString(), std::span(Numbers).first(I.Flags));
+        auto First = Checked(R[I.BC.B + 1]);
+        auto Count = I.Flags == 2 ? Checked(R[I.BC.B + 2]) : VmValue{};
+        if (!First.IsNumber() || (I.Flags == 2 && !Count.IsNumber()))
+            Raise(Value::Error("string.Substring expects a number argument"), DebugErrorOrigin::FunctionReturn);
+        auto Result = StringMembers::Substring(Self.AsString(), First.AsNumber(),
+                                                I.Flags == 2 ? std::optional(Count.AsNumber()) : std::nullopt);
         if (auto* Error = std::get_if<const char*>(&Result))
             Raise(Value::Error(*Error), DebugErrorOrigin::FunctionReturn);
         const auto Slice = std::get<std::string_view>(Result);
@@ -2840,7 +2845,7 @@ FEATHER_NOINLINE void Vm::Dispatch::CallBuiltin(const Instruction& I) {
         Args[J] = Machine.ExportValue(Checked(R[I.BC.B + J + 1]));
     auto Span = std::span<const Value>(Args).first(I.Flags);
     auto Result = String ? StringMembers::Invoke(Machine, Machine.ExportValue(Self), *Method, Span)
-                         : BufferMembers::Invoke(*Self.NativeBox()->Buffer->Owner, *BufferMembers::Find(Name), Span);
+                         : BufferMembers::Invoke(*Self.NativeBox()->Buffer->Owner, BufferMembers::Methods[I.BC.C], Span);
     if (Result.IsError()) Raise(Result, DebugErrorOrigin::FunctionReturn);
     R[I.A] = Machine.ImportValue(Result);
 }
@@ -3311,8 +3316,8 @@ uint64_t RuntimeBridge::Substring(FeatherNativeActivation* A, uint64_t Self, uin
                                   uint32_t HasLength) noexcept {
     const VmValue Text{Self}, First{Start}, Count{Length};
     if (!Text.IsString() || !First.IsNumber() || (HasLength && !Count.IsNumber())) return UINT64_MAX;
-    std::array<std::optional<double>, 2> Args{First.AsNumber(), HasLength ? Count.AsNumber() : 0.0};
-    auto Slice = StringMembers::Substring(Text.AsString(), std::span(Args).first(HasLength ? 2 : 1));
+    auto Slice = StringMembers::Substring(Text.AsString(), First.AsNumber(),
+                                          HasLength ? std::optional(Count.AsNumber()) : std::nullopt);
     auto* Bytes = std::get_if<std::string_view>(&Slice);
     if (!Bytes) return UINT64_MAX;
     if (Bytes->size() == Text.StringBox()->Length) return Self;

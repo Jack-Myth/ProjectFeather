@@ -272,6 +272,7 @@ struct Node {
     Value Literal;
     const Node* Target = nullptr;
     std::optional<Op> Builtin;
+    uint16_t BuiltinMethod = 0;
     uint16_t ScalarAbi = 0;
     bool PromoteLeft = false, PromoteRight = false;
     bool HasFinally = false;
@@ -1927,7 +1928,6 @@ private:
         if (N.Builtin) {
             const auto Mark = FreeReg;
             const auto Operation = *N.Builtin;
-            const auto Name = ConstantFor(Target.Children[1]->Literal, Target.At);
             const auto Count = unsigned(N.Children.size() - 1);
             const bool Buffer = Operation != Op::CallStringMethod && Operation != Op::StringByteAt;
             // Snapshot the receiver and resolve host overrides before evaluating arguments.
@@ -1938,7 +1938,7 @@ private:
             if (Buffer) {
                 ABC(Op::IsBuiltinBuffer, Standard, Self);
                 auto Ready = Jump(Op::JumpIfTrue, Standard);
-                ABC(Op::ResolveMethod, Base, Self, Name);
+                ABC(Op::ResolveMethod, Base, Self, ConstantFor(Target.Children[1]->Literal, Target.At));
                 Code.PatchJump(Ready, Code.Offset());
             } else ABC(Op::CheckStringReceiver, Self);
             for (unsigned I = 1; I <= Count; ++I) EmitArgument(*N.Children[I], Reserve());
@@ -1948,7 +1948,7 @@ private:
             else if (Operation == Op::ByteBufferSet) {
                 ABC(Operation, Self + 2, Self, Self + 1);
                 if (!Discard) ABC(Op::LoadNull, Dst);
-            } else ABC(Operation, Discard ? Self : Dst, Self, Name, Count);
+            } else ABC(Operation, Discard ? Self : Dst, Self, N.BuiltinMethod, Count);
             if (Buffer) {
                 auto Done = Jump();
                 Code.PatchJump(Fallback, Code.Offset());

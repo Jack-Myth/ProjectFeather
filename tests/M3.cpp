@@ -220,6 +220,22 @@ void ShortStringReuse() {
     Machine.SetGlobal("key", {});
     Machine.CollectGarbage();
     Check(Lifetime.expired(), "short-string pool retained an unreachable string");
+
+    // One byte (including NUL) is distinct from an empty string. A full
+    // general intern table must not displace the direct byte entries.
+    for (unsigned I = 0; I < 4200; ++I)
+        Machine.ImportValue(Value::String("intern-" + std::to_string(I)));
+    const std::string Zero(1, '\0');
+    Machine.SetGlobal("byte", Value::String(Zero));
+    auto Byte = Machine.ImportValue(Value::String(Zero));
+    std::weak_ptr<const std::string> ByteLifetime = Byte.StringBox()->Text;
+    Check(Byte.StringBox() != Machine.ImportValue(Value::String("")).StringBox(), "NUL matched empty text");
+    Machine.CollectGarbage();
+    Check(Machine.ImportValue(Value::String(Zero)).StringBox() == Byte.StringBox(), "live byte lost its intern entry");
+    Machine.SetGlobal("byte", {});
+    Machine.CollectGarbage();
+    Check(ByteLifetime.expired(), "byte table retained unreachable text");
+    Check(Machine.ImportValue(Value::String(Zero)).AsString() == Zero, "dangling byte entry after sweep");
     Check(Machine.Run(Join, {Value::String(Key), Value::String("x")}).AsString() == Key + "x",
           "concatenation above the reuse limit");
 }

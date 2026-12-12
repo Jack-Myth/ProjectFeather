@@ -3,6 +3,7 @@
 #include "IrInternal.h"
 #include "BoxedType.hpp"
 #include "../Bytecode/Instruction.h"
+#include "../Value/StringMembers.h"
 #include <algorithm>
 #include <bit>
 
@@ -371,7 +372,7 @@ struct Builder {
         case Op::CallBufferMethod: case Op::CallStringMethod: {
             std::vector<ValueId> Args;
             for (unsigned J = 0; J <= Inst.Flags; ++J) Args.push_back(Read(B + J));
-            auto Substring = O == Op::CallStringMethod && IR.Owner->Constants[C].Text == "Substring";
+            auto Substring = O == Op::CallStringMethod && C == unsigned(StringMembers::Op::Substring);
             Write(A, Substring ? Emit(K::StringSubstring, Repr::Boxed, std::move(Args), 0, Out)
                                : Generic(std::move(Args)));
             break;

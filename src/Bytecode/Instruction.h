@@ -99,8 +99,8 @@ inline constexpr Descriptor Instructions[] = {
     {Form::ABC, Role::Destination, Role::Register, Role::Zero, 0, Flow::Next}, // IsBuiltinBuffer
     {Form::ABC, Role::Destination, Role::Register, Role::Register, 0, Flow::Next}, // ByteBufferGet
     {Form::ABC, Role::Register, Role::Register, Role::Register, 0, Flow::Next}, // ByteBufferSet
-    {Form::ABC, Role::Destination, Role::Temporary, Role::String, 3, Flow::Next}, // CallStringMethod
-    {Form::ABC, Role::Destination, Role::Temporary, Role::String, 7, Flow::Next}, // CallBufferMethod
+    {Form::ABC, Role::Destination, Role::Temporary, Role::Immediate, 3, Flow::Next}, // CallStringMethod
+    {Form::ABC, Role::Destination, Role::Temporary, Role::Immediate, 7, Flow::Next}, // CallBufferMethod
     {Form::ABC, Role::Destination, Role::Register, Role::Register, 0, Flow::Next}, // StringByteAt
     {Form::ABC, Role::Destination, Role::Register, Role::Immediate, 0, Flow::Next}, // ConcatStrings
     {Form::ABx, Role::Destination, Role::Type, Role::Zero, 0, Flow::Next}, // Cast

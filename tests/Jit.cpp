@@ -148,6 +148,16 @@ void CheckLeafCalls(const CompiledProgram& Program) {
     auto Run = [&](const char* Name, std::vector<Value> Args) {
         return Machine.Run(Program.Functions.at(Name), Args);
     };
+    auto MayCollect = [&](const char* Name) {
+        auto* Fn = FunctionObject::FromObject(Machine.GetGlobal(Name).AsObject())->Runtime.Native;
+        Require(Fn && Fn->DirectEntry, "missing direct entry");
+        return Fn->MayCollect;
+    };
+    auto Receiver = Run("MakeOffset", {});
+    Require(Run("Walk", {Receiver, Value::Number(8)}).AsNumber() == 45 && !MayCollect("Walk"),
+            "non-collecting recursion with a live receiver needs no root span");
+    Require(Run("RecurSlice", {Value::String("test"), Value::Number(2)}).AsString() == "st" &&
+            MayCollect("RecurSlice"), "recursive string allocation lost its GC roots");
     auto Pair = Machine.GetGlobal("Pair");
     for (unsigned N = 0; N < 3; ++N) {
         Require(Run("ApplyGlobal", {}).AsNumber() == 27, "global call arguments");
@@ -395,6 +405,10 @@ int RunJitTests(int Count, char** Args) {
         auto Program = Compile(R"(
             def Loop() { var n = 0; var sum = 0; while (n < 1000) { sum = sum + n; n = n + 1; } return sum; }
             def Fib(n:number):number { if (n < 2) { return n; } return Fib(n - 1) + Fib(n - 2); }
+            def RecurSlice(s:string,n:number):string {
+                if (n == 0) { return s; }
+                return RecurSlice(s.Substring(1), n - 1);
+            }
             def Join(a:dynamic,b:dynamic):dynamic {
                 if (a is string) { return (a as string) + (b as string); }
                 return (a as number) + (b as number);
@@ -416,6 +430,11 @@ int RunJitTests(int Count, char** Args) {
             def ApplyValue(f:(number,number)->number) { return f(2,7); }
             def ApplyField(f:(number,number)->number) { var holder = object(); holder.fn = f; return (holder.fn as (number,number)->number)(2,7); }
             class Offset { var n = 5; def Pair(a:number,b:number) { return this.n + a * 10 + b; } }
+            def MakeOffset():Offset { return Offset(); }
+            def Walk(c:Offset,n:number):number {
+                if (n == 0) { return c.n; }
+                return Walk(c,n-1) + c.n;
+            }
             def ApplyMethod() { var target = Offset(); return target.Pair(2,7); }
             def Recover(divisor: number) {
                 var n = 0;

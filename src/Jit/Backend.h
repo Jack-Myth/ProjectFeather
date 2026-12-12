@@ -10,6 +10,7 @@ struct NativeFunction {
     NativeEntry Entry = nullptr;
     const void* DirectEntry = nullptr;
     bool Replayable = false;
+    bool MayCollect = true;
     size_t Bytes = 0;
 };
 class Backend {

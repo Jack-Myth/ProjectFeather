@@ -886,7 +886,12 @@ private:
     }
     void CollectGarbageIfSafe();
     bool CanCollectDuringRun() const;
+    bool MajorCollectionDue() const;
     void RefreshCollectionPending();
+    void CheckWrapperPressure() {
+        if (!GcSuppressionDepth && StringHeap.size() + NativeHeap.size() >= NextWrapperSweep)
+            CollectionPending = true;
+    }
     Value RunGcSuppressed(const Value& Callable);
     Value CallNative(NativeObject& Target, std::span<const Value> Arguments);
     enum class Collection { Minor, Major };
@@ -977,6 +982,8 @@ private:
     friend struct NativeObjectLayout;
     ScriptObject* RememberedHead = nullptr;
     std::vector<std::unique_ptr<VmString>> StringHeap;
+    // Both intern tables are weak. Single bytes need no hashing or string comparison.
+    std::array<VmString*, 256> ByteStrings{};
     std::unordered_map<std::string_view, VmString*> ShortStrings;
     struct ConcatEntry { VmString *Left, *Right, *Result; };
     std::array<ConcatEntry, 512> ShortConcats{};

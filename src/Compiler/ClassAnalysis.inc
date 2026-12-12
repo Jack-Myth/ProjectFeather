@@ -1220,6 +1220,7 @@ class ClassAnalysis {
                 if (Name == "Length" && !Call && !Writing) { Member->Builtin = Op::StringLength; return "number"; }
                 if (auto* Method = StringMembers::Find(Name); Method && !Writing) {
                     if (!Call) return BuiltinSignature(*Method, std::identity{});
+                    N.BuiltinMethod = uint16_t(Method->Action);
                     N.Builtin = Method->Action == StringMembers::Op::ByteAt ? Op::StringByteAt : Op::CallStringMethod;
                     auto Count = N.Children.size() - 1;
                     if (!Method->AcceptsCount(Count))
@@ -1270,6 +1271,7 @@ class ClassAnalysis {
                 if (!Method) Fail(Key.At, "unknown ByteBuffer member " + Name);
                 if (!Call) return BuiltinSignature(*Method, std::identity{});
                 const auto Count = N.Children.size() - 1;
+                N.BuiltinMethod = uint16_t(Method->Operation);
                 if (Member->At.Kind == TokenKind::Dot)
                     N.Builtin = Method->Operation == BufferMembers::Op::Get ? Op::ByteBufferGet :
                                 Method->Operation == BufferMembers::Op::Set ? Op::ByteBufferSet : Op::CallBufferMethod;

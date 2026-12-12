@@ -147,14 +147,12 @@ static void VerifyStructure(const Module& Program, const FunctionPrototype& Func
             Invalid("invalid string concatenation window");
         if (I.Code == Op::CallStringMethod || I.Code == Op::CallBufferMethod) {
             if (I.BC.B + unsigned(I.Flags) >= Function.MaxRegisters) Invalid("invalid builtin argument window");
-            const auto& Name = Program.Constants[I.BC.C].Text;
+            auto Valid = [&](const auto& Methods) {
+                return I.BC.C < std::size(Methods) && I.Flags >= Methods[I.BC.C].Required && I.Flags <= Methods[I.BC.C].Count;
+            };
             if (I.Code == Op::CallStringMethod) {
-                auto* M = StringMembers::Find(Name);
-                if (!M || !M->AcceptsCount(I.Flags)) Invalid("invalid string method");
-            } else {
-                auto* M = BufferMembers::Find(Name);
-                if (!M || I.Flags < M->Required || I.Flags > M->Count) Invalid("invalid buffer method");
-            }
+                if (!Valid(StringMembers::Methods)) Invalid("invalid string method");
+            } else if (!Valid(BufferMembers::Methods)) Invalid("invalid buffer method");
         }
         if (D.B == Role::Window &&
             (I.BC.B + 1u + (I.Code == Op::CallMethod) + I.BC.C > Function.MaxRegisters ||
@@ -632,8 +630,8 @@ struct Analysis {
             Out = {Kind::Byte}; break;
         case Op::StringLength: Out = {Kind::Number}; break;
         case Op::ByteBufferGet: Out = {Kind::Byte}; break;
-        case Op::CallStringMethod: Out = Named(M, StringMembers::Find(M.Constants[C].Text)->Result); break;
-        case Op::CallBufferMethod: Out = Named(M, BufferMembers::Find(M.Constants[C].Text)->Result); break;
+        case Op::CallStringMethod: Out = Named(M, StringMembers::Methods[C].Result); break;
+        case Op::CallBufferMethod: Out = Named(M, BufferMembers::Methods[C].Result); break;
         case Op::NumNeg: case Op::ByteToNum:
             Require(L.Tag == (O == Op::NumNeg ? Kind::Number : Kind::Byte)); Out = {Kind::Number}; break;
         case Op::CheckNonNull:
@@ -773,6 +771,11 @@ struct Analysis {
         case Op::CheckType:
         case Op::Cast: {
             auto Required = Contract(M, static_cast<TypeId>(I.Bx));
+            // An explicit byte widening has the same semantics as numeric promotion.
+            if (Rewrite && O == Op::Cast && V.Tag == Kind::Byte && Required.Tag == Kind::Number) {
+                Rewrite->Code = Op::ByteToNum;
+                Rewrite->BC = {I.A, 0};
+            }
             // Preserve the class fact produced by a checked null for a subsequent receiver check.
             if (V.Tag != Kind::Null && Required.Tag != Kind::Dynamic && Implies(M, V, Required)) {
                 if (Rewrite) Redundant[Pc] = true;
