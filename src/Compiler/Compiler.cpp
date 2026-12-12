@@ -1969,7 +1969,7 @@ private:
             return;
         }
         bool Virtual = N.Kind == NodeKind::VirtualCall;
-        bool Method = Virtual || (Target.Kind == NodeKind::Member && Target.At.Kind == TokenKind::Dot && !Target.FactoryType);
+        bool Method = Virtual || (Target.Kind == NodeKind::Member && Target.At.Kind == TokenKind::Dot && !Target.FactoryType && !Target.ImportRef);
         auto Count = static_cast<unsigned>(N.Children.size() - 1);
         auto Mark = FreeReg;
         bool Reuse = !Discard && Dst >= LocalCount && Dst + 1 == FreeReg;
@@ -1991,16 +1991,6 @@ private:
             for (unsigned I = 0; I < Count; ++I) EmitArgument(*N.Children[I + 1], Reserve());
             CheckCallArguments(N, Base + 1 + unsigned(Virtual));
             ABC(Op::Call, Discard ? 0 : Dst, Base, Count + unsigned(Virtual), Flags);
-            Release(Mark);
-            return;
-        }
-        if (N.ImportRef) {
-            Reserve(2 - unsigned(Reuse));
-            EmitExpr(*Target.Children[0], Base + 1);
-            ABC(Op::ResolveImport, Base, Base + 1, *N.ImportRef);
-            for (unsigned I = 0; I < Count; ++I) EmitArgument(*N.Children[I + 1], Reserve());
-            ABC(Op::CallDirect, Base, *N.ImportRef, Count, Flags | Instruction::ImportTarget);
-            if (!Discard && Base != Dst) ABC(Op::Move, Dst, Base);
             Release(Mark);
             return;
         }
@@ -2092,6 +2082,7 @@ private:
         for (unsigned I = 0; I < Count; ++I) {
             EmitArgument(*N.Children[I + 1], Reserve());
         }
+        if (Target.ImportRef) CheckCallArguments(N, Base + 1);
         if (N.ScalarAbi) {
             ABC(Op::CallScalar, Base, N.ScalarAbi, Count, Flags);
             if (!Discard && Base != Dst) ABC(Op::Move, Dst, Base);
@@ -2139,6 +2130,7 @@ private:
     }
     void FieldOp(const Node& Target, bool Store, bool Named, unsigned Value, unsigned Receiver, unsigned Key, unsigned Flags = 0) {
         if (Target.Builtin) {
+            if (*Target.Builtin == Op::StringLength) ABC(Op::CheckStringReceiver, Receiver);
             ABC(*Target.Builtin, Value, Receiver, *Target.Builtin == Op::ByteBufferLength ? Key : 0);
         } else if (Target.ArrayReceiver) {
             ABx(Op::CheckType, Receiver, *Target.ArrayReceiver);
@@ -2459,6 +2451,7 @@ private:
             return;
         }
         case NodeKind::Assign: case NodeKind::Member: {
+            if (N.ImportRef) { ABx(Op::LoadImport, Dst, *N.ImportRef); break; }
             bool Set = N.Kind == NodeKind::Assign;
             if (Set && N.Operator != TokenKind::Assign) { EmitCompound(N, Dst); break; }
             const auto& T = Set ? *N.Children[0] : N;

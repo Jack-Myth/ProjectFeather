@@ -1,4 +1,5 @@
 #include "JitEngine.h"
+#include "../Codegen/Ir.h"
 #include "../TypeParameters.hpp"
 namespace Feather::Jit {
 const NativeFunction* Engine::Warm(const FunctionRuntime& Runtime, const bool* CollectionPending) {

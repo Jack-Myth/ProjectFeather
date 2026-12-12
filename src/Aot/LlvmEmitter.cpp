@@ -499,7 +499,8 @@ struct FunctionEmitter {
             auto Env = F.Owner->IsClosedType(I.Bx) ? nullptr : HiddenEnvironment(N);
             return WorkerOperation(N, N.Inputs, Env);
         }
-        if (Opcode == Op::MakeClosure || Opcode == Op::NewObject)
+        if (Opcode == Op::MakeClosure || Opcode == Op::NewObject || Opcode == Op::LocalRef ||
+            Opcode == Op::ReadRef || Opcode == Op::WriteRef)
             return WorkerOperation(N, N.Inputs);
         if (Opcode == Op::SetField) {
             std::array<ValueId, 2> Args{N.Inputs[0], N.Inputs[1]};
@@ -670,11 +671,26 @@ struct FunctionEmitter {
         Continue(B.CreateIsNotNull(Binding), Native);
         auto EntryPoint = At(Binding, offsetof(SiteView, CallableEntry), P);
         auto Count = unsigned(N.Inputs.size()) - First;
-        auto Local = B.CreateICmpEQ(At(Binding, offsetof(SiteView, Functions), P),
-                                    At(Arg(1), offsetof(SiteView, Functions), P));
+        auto Functions = At(Binding, offsetof(SiteView, Functions), P);
         auto Arity = B.CreateICmpEQ(At(Binding, offsetof(SiteView, ParameterCount), B.getInt32Ty()), B.getInt32(Count));
-        Continue(B.CreateAnd(Local, B.CreateAnd(Arity, B.CreateIsNotNull(EntryPoint))), ExitBlock(N.State));
-        std::vector<V*> Args{DirectContext, WorkerBudget(N), Object(Callable), B.getInt32(ProvenCallSignature(F, N))};
+        const bool Import = IsBoundImport(F, N);
+        auto Valid = B.CreateAnd(Arity, B.CreateIsNotNull(EntryPoint));
+        if (!Import) Valid = B.CreateAnd(Valid, B.CreateICmpEQ(Functions, At(Arg(1), offsetof(SiteView, Functions), P)));
+        Continue(Valid, ExitBlock(N.State));
+        auto Context = DirectContext;
+        auto Budget = WorkerBudget(N);
+        if (Import) {
+            auto Constants = At(Binding, offsetof(SiteView, Constants), P);
+            Context = Stack(U64, sizeof(FeatherDirectContext) / 8);
+            Store(Arg(0), Addr(Context, offsetof(FeatherDirectContext, Abi)), RuntimeTag);
+            Store(Functions, Addr(Context, offsetof(FeatherDirectContext, Functions)), RuntimeTag);
+            Store(Constants, Addr(Context, offsetof(FeatherDirectContext, Constants)), RuntimeTag);
+            Store(Arg(3), Addr(Context, offsetof(FeatherDirectContext, CollectFlag)), RuntimeTag);
+            Store(Arg(4), Addr(Context, offsetof(FeatherDirectContext, Activation)), RuntimeTag);
+            Store(Constants, Addr(Arg(4), offsetof(FeatherNativeActivation, Constants)), RuntimeTag);
+        }
+        auto Proof = ProvenCallSignature(F, N);
+        std::vector<V*> Args{Context, Budget, Object(Callable), B.getInt32(Proof)};
         for (unsigned J = First; J < N.Inputs.size(); ++J) Args.push_back(Box(N.Inputs[J]));
         std::vector<llvm::Type*> Types;
         for (auto Arg : Args) Types.push_back(Arg->getType());
@@ -704,6 +720,7 @@ struct FunctionEmitter {
             Phi->addIncoming(RootedResult, Rooted);
             Bits = Phi;
         }
+        if (Import) Store(Arg(5), Addr(Arg(4), offsetof(FeatherNativeActivation, Constants)), RuntimeTag);
         Continue(B.CreateICmpNE(Bits, B.getInt64(ArgumentMiss)), ExitBlock(N.State));
         return FinishDirect(N, Bits);
     }
@@ -1577,12 +1594,18 @@ struct FunctionEmitter {
             CheckCallArguments(N, N.Target);
             return nullptr;
         }
-        case K::LoadNativeExport: {
-            auto SitesBase = At(Sites(N.Function), offsetof(SiteView, NativeExports), P);
-            auto Site = Addr(SitesBase, sizeof(NativeExportSite) * N.Pc);
+        case K::LoadImport: {
+            auto Imports = At(Sites(N.Function), offsetof(SiteView, Imports), P);
+            auto Target = At(Imports, N.Key * sizeof(VmValue), U64);
+            Guard(B.CreateICmpNE(Target, B.getInt64(VmValue::NullTag)));
+            return Target;
+        }
+        case K::LoadExport: {
+            auto SitesBase = At(Sites(N.Function), offsetof(SiteView, ExportSites), P);
+            auto Site = Addr(SitesBase, sizeof(ExportSite) * N.Pc);
             Guard(B.CreateAnd(Tagged(L, VmValue::NativeTag),
-                              B.CreateICmpEQ(L, At(Site, offsetof(NativeExportSite, Namespace), U64))));
-            return At(Site, offsetof(NativeExportSite, Callable), U64);
+                              B.CreateICmpEQ(L, At(Site, offsetof(ExportSite, Namespace), U64))));
+            return At(Site, offsetof(ExportSite, Callable), U64);
         }
         case K::GuardBool:
             Guard(Tagged(L, VmValue::BoolTag));
@@ -1720,7 +1743,7 @@ struct FunctionEmitter {
             return Bits;
         }
         case K::CallDynamic:
-            return DynamicCall(N, I.Code == Op::CallMethod || I.Code == Op::CallDirect);
+            return DynamicCall(N, I.Code == Op::CallMethod);
         default:
             throw std::logic_error("unexpected SSA node");
         }
@@ -1970,11 +1993,12 @@ llvm::Function* BoxedAdapter(llvm::Function& Worker, IR& B, const Module& Owner,
     if (Callable && Body.NeedsParameterCheck()) {
         auto Miss = Block::Create(B.getContext(), "contract.miss", Adapter);
         auto Ready = Block::Create(B.getContext(), "ready", Adapter);
-        if (auto Signature = EntrySignature(Owner, Body)) {
-            auto Check = Block::Create(B.getContext(), "check", Adapter);
-            B.CreateCondBr(B.CreateICmpEQ(Adapter->getArg(3), B.getInt32(*Signature)), Ready, Check);
-            B.SetInsertPoint(Check);
-        }
+        auto Signature = EntrySignature(Owner, Body);
+        auto Check = Block::Create(B.getContext(), "check", Adapter);
+        V* Proven = B.CreateICmpEQ(Adapter->getArg(3), B.getInt32(BoundArguments));
+        if (Signature) Proven = B.CreateOr(Proven, B.CreateICmpEQ(Adapter->getArg(3), B.getInt32(*Signature)));
+        B.CreateCondBr(Proven, Ready, Check);
+        B.SetInsertPoint(Check);
         for (unsigned J = 0; J < Body.ParameterCount; ++J) {
             auto Next = Block::Create(B.getContext(), "checked", Adapter);
             B.CreateCondBr(ParameterFits(B, Args[0], Owner, Function, J, Adapter->getArg(First + J),

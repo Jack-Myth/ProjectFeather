@@ -111,6 +111,9 @@ public:
             A.mov(rax, qword_ptr(rcx, offsetof(FeatherDirectContext, CollectFlag)));
             A.cmp(byte_ptr(rax), 0);
             A.jne(Slow);
+            // A replayable JIT worker has no physical activation. LLVM
+            // adapters take the full module context already loaded in rcx.
+            if (Direct.Mode) A.xor_(ecx, ecx);
             A.mov(rax, reinterpret_cast<uintptr_t>(Direct.Budget));
             A.mov(edx, dword_ptr(rax));
             A.test(edx, edx);

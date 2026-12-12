@@ -92,15 +92,21 @@ def Forward(fn) {
 
 ### 模块身份与装载
 
-主模块由 `Vm(primaryProgram)` 建立，调用 `Run(index)`、`GetGlobal` 和 `SetGlobal` 的既有入口，诊断中的模块 ID 为空。新增模块由宿主选择非空 UTF-8 逻辑 ID，调用 `CompiledProgram::LoadInto(vm, id)`。一个 ID 在一台 VM 中只有一个实例；标准 v6 程序编码相同（忽略源码大小字段）的编译模块再次装载复用该实例，即使宿主重新反序列化得到新的 C++ 对象也一样。手工调用 `Vm::LoadModule` 而未提供字节身份时，按源程序对象身份复用。尝试用不同内容占用同一 ID 则拒绝。同一源码在不同 ID 下可建立两个独立实例。
+主模块由 `Vm(primaryProgram)` 建立，调用 `Run(index)`、`GetGlobal` 和 `SetGlobal` 的既有入口，诊断中的模块 ID 为空。新增模块由宿主选择非空 UTF-8 逻辑 ID，调用 `CompiledProgram::LoadInto(vm, id)`。一个 ID 在一台 VM 中只有一个实例；程序编码相同（忽略源码大小字段）的编译模块再次装载复用该实例，即使宿主重新反序列化得到新的 C++ 对象也一样。手工调用 `Vm::LoadModule` 而未提供字节身份时，按源程序对象身份复用。尝试用不同内容占用同一 ID 则拒绝。同一源码在不同 ID 下可建立两个独立实例。
 
 每个实例保存自己的只读代码副本、函数对象、全局表、导出名集合及初始化状态。`LoadConst`、`GetGlobal` 和 `SetGlobal` 从当前函数所属实例读取；模块间脚本函数调用沿用同一 VM 的寄存器窗口、GC 与指令预算。`RunModule(id, index, args)` 是宿主调用新模块函数的入口。宿主可以用 `SetModuleGlobal` 注入该模块需要的 native 值；主模块与其他模块的全局名不会自动互通。
 
 ### `export` 与导入
 
-源码 `export var name ...;` 和 `export def name(...) { ... }` 只允许在顶层使用。编译产物的导出名称表只列这些名字，按字节序保存于 v6 `.fbc`；无 `export` 的模块有空导出表。宿主可通过 `GetModuleNamespace(id)` 取得稳定的模块对象。读取 `namespace.name` 时，它只允许导出名，并从该实例的当前全局表取值；因此模块内或宿主改变已导出的 `var` 后，再次读取可见新值。模块对象只读，写入成员返回 Error；读取未导出名或未初始化模块也返回 Error。
+源码 `export var name ...;` 和 `export def name(...) { ... }` 只允许在顶层使用。编译产物的导出名称表只列这些名字，按字节序保存于 `.fbc`；无 `export` 的模块有空导出表。宿主可通过 `GetModuleNamespace(id)` 取得稳定的模块对象。读取 `namespace.name` 时，它只允许导出名，并从该实例的当前全局表取值；因此模块内或宿主改变已导出的 `var` 后，再次读取可见新值。模块对象只读，写入成员返回 Error；读取未导出名或未初始化模块也返回 Error。
 
 宿主应在装载后调用 `InitializeModule(vm, id)`，成功后再把模块对象交给导入方。
+
+静态导入的脚本函数在导入方初始化时绑定。编译器为用到的每个 `export def` 保存签名、必需参数数量、变长参数类型及返回类型证明。VM 校验依赖的身份、导出目标和签名。绑定成功后，函数调用和读取函数值使用同一固定目标。导入名和顶层 `def` 不能通过脚本赋值、`SetGlobal` 或 `SetModuleGlobal` 改写。需要更换回调时，应使用函数类型的 `var`。
+
+宿主也可以从 `RegisterModuleImport` 的回调返回当前 VM 的普通 `ScriptObject`。回调返回前，宿主须填好导入方使用的函数成员。成员可以是签名匹配、无捕获的脚本函数，或者经 `RegisterNativeFunction` 注册且签名匹配的定参宿主函数。缺少成员、签名不符或无法满足返回类型证明时，导入失败。绑定成功后，脚本及宿主均不能覆盖这些函数成员，包括通过 `SetRaw` 写入。其他数据成员仍可修改。C++ 回调的实际返回值在宿主边界检查。
+
+字节码格式为 v32，运行时 ABI 为 38。升级后需重新生成 `.fbc` 和 `.fnc`。
 
 ### 初始化与循环
 

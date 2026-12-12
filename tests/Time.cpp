@@ -108,7 +108,9 @@ int RunTimeTests(int, char**) {
             Vm V(P.Program);
             NativeModuleBuilder B(V, Schema);
             auto& C = RegisterCounter(B);
-            V.SetGlobal("p", B.Build());
+            auto Module = B.Build();
+            RegisterModuleImport(V, [&](auto, auto) { return Module; });
+            Check(!P.Initialize(V).IsError(), "native module initialization failed");
             auto Result = V.Run(P.Functions.at("Sum"), {C.New()});
             Check(!Result.IsError() && Result.AsNumber() == 15, "native default/rest/method reference mismatch");
             Check(V.Run(P.Functions.at("Sum"), {Value::Number(1)}).IsError(), "wrong native class accepted");

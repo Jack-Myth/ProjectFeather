@@ -129,6 +129,28 @@ int RunImportTests(int, char**) {
         try { Compile("import M from \"host/math\"; def use() { return M.twice(false); }", Resolve); }
         catch (const std::runtime_error&) { WrongArgument = true; }
         Check(WrongArgument, "imported function signature was ignored");
+        // A plain object may provide a statically imported def through a typed
+        // host binding. Only the host boundary validates its actual result.
+        auto Adapter = Compile(R"(
+            import M from "host/math";
+            def use():number { return M.twice(3) + 1; }
+            def overwrite(o:object):dynamic { o["twice"] = scale; return null; }
+        )", Resolve, Globals);
+        for (auto Mode : {JitMode::Off, JitMode::Eager}) {
+            for (auto Good : {false,true}) {
+                Vm V(Adapter.Program);
+                if (Mode == JitMode::Eager && V.GetJitMode() == JitMode::Off) continue;
+                V.SetJitMode(Mode);
+                V.RegisterNativeFunction("scale", std::make_shared<ReturnValue>(V, Good ? Value::Number(6) : Value::Bool(true)));
+                auto O = V.AddToRoot(Value::FromScript(V.CreateScriptObject()));
+                O.Get().AsScriptObject()->SetRaw(Value::String("twice"), V.GetGlobal("scale"));
+                RegisterModuleImport(V, [&](auto, auto){ return O.Get(); });
+                Check(!Adapter.Initialize(V).IsError(), "typed host module rejected");
+                Check(V.Run(Adapter.Functions.at("overwrite"),{O.Get()}).IsError(), "script overwrote a fixed function");
+                auto Result = V.Run(Adapter.Functions.at("use"));
+                Check(Good ? Result.AsNumber() == 7 : Result.IsError(), "typed host import result");
+            }
+        }
         auto Bytecode = DeserializeProgram(SerializeProgram(Consumer));
         Vm Unbound(Bytecode.Program);
         Check(Bytecode.Initialize(Unbound).IsError(), "import succeeded without a host implementation");

@@ -81,7 +81,7 @@ enum class IrOp {
     LookupStringSlot,
     LoadDictionaryValue,
     StoreDictionaryValue,
-    GuardBuffer, GuardString, BufferLength, StringLength, LoadStringByte, LoadBufferByte, StoreBufferByte, IsType, CallForeign, ResolveForeign, LoadNativeExport, CallScalar, GuardBool, GuardClosure, LoadCapture, StringDefault
+    GuardBuffer, GuardString, BufferLength, StringLength, LoadStringByte, LoadBufferByte, StoreBufferByte, IsType, CallForeign, ResolveForeign, LoadImport, LoadExport, CallScalar, GuardBool, GuardClosure, LoadCapture, StringDefault
 };
 enum Effect : unsigned { MayThrow = 1, MayGC = 2, MayCall = 4, MayResize = 8, MayWrite = 16, MayDeopt = 32 };
 enum class Address { None, ClassSlot, DynField, ArrayElem, ArrayMeta, Global, FrameHome, Dictionary, BufferBytes };
@@ -202,6 +202,14 @@ FEATHER_API unsigned CallDepth(const FunctionIR&, StateId);
 FEATHER_API bool HasDirectEntry(const Module&, unsigned Function);
 FEATHER_API std::span<const ValueId> CallArguments(const FunctionIR&, const IrNode&);
 FEATHER_API bool CallArgumentProven(const FunctionIR&, const IrNode&, unsigned Target, unsigned Index);
+// TypeIds are 16-bit and module-local. This proof belongs to an immutable
+// import slot whose complete executable signature was checked at binding.
+inline constexpr unsigned BoundArguments = NoId - 1;
+inline bool IsBoundImport(const FunctionIR& F, const IrNode& N) {
+    return N.Op == IrOp::CallDynamic && !N.Inputs.empty() &&
+           F.Nodes[N.Inputs.front()].Fact.Tag == Bytecode::Kind::Import &&
+           F.Owner->Constants[N.Function].Function->Code[N.Pc].Code == Op::Call;
+}
 FEATHER_API unsigned ProvenCallSignature(const FunctionIR&, const IrNode&);
 FEATHER_API bool CanCallDirect(const FunctionIR&, const IrNode&);
 struct IrOptimizationStats {

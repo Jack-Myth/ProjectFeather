@@ -131,6 +131,8 @@ void InvalidPrograms() {
         def concat(n: number, s: string): string { return s + s + s; }
         def pair(s: string): string { return s + s; }
         def octet(s: string): byte { return s.ByteAt(0); }
+        def size(n:number, s:string):number { return s.Length; }
+        def search(n:number, s:string):bool { return s.StartsWith("x"); }
         def square(n: number): number { return n*n; }
         def append() { var flags:Array<bool>=[]; flags.Add(true); }
         def replace(flags:Array<bool>) { flags[0] = false; }
@@ -155,6 +157,13 @@ void InvalidPrograms() {
     Change("concat", [](auto& F) { auto& I = Site(F, Op::ConcatStrings); Check(I.BC.C == 3, "concat arity"); I.BC.C = 1; });
     Change("concat", [](auto& F) { Site(F, Op::ConcatStrings).BC.B = 0; });
     Change("concat", [](auto& F) { Site(F, Op::ConcatStrings).BC.B = F.MaxRegisters - 1; });
+    Change("size", [](auto& F) { Site(F, Op::StringLength).BC.B = 0; });
+    Change("search", [](auto& F) {
+        auto Receiver = Site(F, Op::CallStringMethod).BC.B;
+        auto It = std::ranges::find_if(F.Code, [&](auto I) { return I.Code == Op::Move && I.A == Receiver; });
+        Check(It != F.Code.end(), "missing string receiver");
+        It->BC.B = 0;
+    });
     Change("octet", [](auto& F) { auto& I = Site(F, Op::StringByteAt); I.BC.C = I.BC.B; });
     Change("octet", [](auto& F) { auto& I = Site(F, Op::StringByteAt); I.BC.B = I.BC.C; });
     Change("append", [](auto& F) {
@@ -228,7 +237,9 @@ void Imports() {
         class Derived : lib.Base { var a:number; override def A():number { return this.z + 2; } }
         def work():number { var d=Derived(); d.a=99; return lib.update(d); }
         def proxy():number { return lib.update(null); }
-        def replacement(b:lib.Base):number { return 41; }
+        def replacement(b:lib.Base,n:number=3):number { return 38+n; }
+        def wrong(b:lib.Base,n:number=3):bool { return true; }
+        def required(b:lib.Base,n:number):number { return n; }
     )",[&](std::string_view){ return Library; });
     auto Loaded = DeserializeProgram(SerializeProgram(Root));
     Vm M(Loaded.Program);
@@ -237,14 +248,71 @@ void Imports() {
     Check(!Library.InitializeModule(M,"lib").IsError() && !Loaded.Initialize(M).IsError(),"import binding failed");
     Check(M.Run(Loaded.Functions.at("work")).AsNumber()==5,"cross-module field and method prefixes");
     const auto& Code = Function(Loaded,"work").Code;
-    Check(std::ranges::any_of(Code,[](auto& I){ return I.Code==Op::CallDirect && (I.Flags & Instruction::ImportTarget); }),
-          "missing imported direct call");
+    Check(std::ranges::any_of(Code,[](auto& I){ return I.Code == Op::LoadImport; }),
+          "missing bound import load");
     Vm Proxy(Loaded.Program);
     auto Object = Proxy.AddToRoot(Value::FromScript(Proxy.CreateScriptObject()));
-    RegisterModuleImport(Proxy,[&](auto,auto){return Object.Get();});
-    Loaded.Initialize(Proxy);
-    Object.Get().AsScriptObject()->SetRaw(Value::String("update"),Proxy.GetGlobal("replacement"));
-    Check(Proxy.Run(Loaded.Functions.at("proxy")).AsNumber()==41,"dynamic import proxy call");
+    const auto Key = Value::String("update");
+    RegisterModuleImport(Proxy,[&](auto,auto){
+        Object.Get().AsScriptObject()->SetRaw(Key,Proxy.GetGlobal("replacement"));
+        return Object.Get();
+    });
+    Check(!Loaded.Initialize(Proxy).IsError(),"declared proxy rejected");
+    Check(Object.Get().AsScriptObject()->SetRaw(Key,Proxy.GetGlobal("wrong")).IsError(),"host replaced fixed export");
+    Check(!Object.Get().AsScriptObject()->SetRaw(Value::String("data"),Value::Number(2)).IsError(),"data frozen");
+    Reject([&] { Proxy.SetGlobal("lib", Value{}); });
+    Proxy.CollectGarbage();
+    Check(Proxy.Run(Loaded.Functions.at("proxy")).AsNumber()==41,"bound import proxy call");
+    for (auto Bad : {"", "wrong", "required"}) {
+        Vm Other(Loaded.Program);
+        RegisterModuleImport(Other,[&](auto,auto){
+            auto* O = Other.CreateScriptObject();
+            if (*Bad) O->SetRaw(Key,Other.GetGlobal(Bad));
+            return Value::FromScript(O);
+        });
+        bool Failed = false;
+        try { Failed = Loaded.Initialize(Other).IsError(); }
+        catch (const std::runtime_error& E) { Failed = std::string_view(E.what()).find("lib.update") != std::string_view::npos; }
+        Check(Failed,"invalid module passed initialization");
+    }
+
+    auto Math = Compile("export def step(x:number):number { return x+1; }");
+    auto User = Compile(R"(
+        import math;
+        def plus(x:number):number { return math.step(x)+2; }
+        def run():number { var f=math.step; return f(10); }
+        def choose(local:bool):number {
+            var f=math.step;
+            if (local) { f=plus; }
+            return f(10);
+        }
+    )", [&](auto){return Math;});
+    auto& Body = Function(User,"plus");
+    auto& Alias = Function(User,"run");
+    Check(Alias.ProvenResult && std::ranges::any_of(Alias.Code, [](auto I) {
+        return I.Code == Op::Call && (I.Flags & Instruction::ArgumentsProven);
+    }), "first-class import lost its call proof");
+    auto Forged = *User.Program;
+    auto& Load = Site(Forged.Constants[User.Functions.at("plus")].EditFunction(), Op::LoadImport);
+    Load = {Op::LoadNull, 0, Load.A, {}};
+    Reject([&] { Forged.Validate(); });
+    auto Mixed = *User.Program;
+    auto& Call = Site(Mixed.Constants[User.Functions.at("choose")].EditFunction(), Op::Call);
+    Check(!(Call.Flags & Instruction::ArgumentsProven), "branch retained a stale import identity");
+    Call.Flags |= Instruction::ArgumentsProven;
+    Reject([&] { Mixed.Validate(); });
+    Check(Body.ProvenResult && std::ranges::none_of(Body.Code, [](auto I){return I.Code == Op::CheckType;}) &&
+          std::ranges::any_of(Body.Code, [](auto I){return I.Code == Op::Call && (I.Flags & Instruction::ArgumentsProven);}),
+          "import lost verified parameters or result");
+    Vm Consumer(User.Program);
+    Math.LoadInto(Consumer,"math");
+    RegisterModuleImport(Consumer,[&](auto,auto){return Consumer.GetModuleNamespace("math");});
+    Check(!Math.InitializeModule(Consumer,"math").IsError() && !User.Initialize(Consumer).IsError() &&
+          Consumer.Run(User.Functions.at("run")).AsNumber()==11,"first-class imported function");
+    for (bool Local : {false, true}) {
+        Check(Consumer.Run(User.Functions.at("choose"), {Value::Bool(Local)}).AsNumber() == (Local ? 13 : 11),
+              "local callback reassignment ignored");
+    }
 }
 void DiamondImports() {
     auto D = Compile(R"(

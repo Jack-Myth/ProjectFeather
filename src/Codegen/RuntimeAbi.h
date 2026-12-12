@@ -17,7 +17,7 @@ typedef struct FeatherNativeContext FeatherNativeContext;
 typedef struct FeatherFrame FeatherFrame;
 #endif
 
-enum { FeatherRuntimeAbiVersion = 36 };
+enum { FeatherRuntimeAbiVersion = 38 };
 #define FEATHER_NATIVE_TRANSFER UINT32_MAX
 // Nested native calls consume DepthBudget. On transfer, the host resumes the active VM frame.
 typedef struct FeatherRootSpan {
@@ -31,6 +31,8 @@ typedef struct FeatherNativeActivation {
     uint32_t TailReusable;
     const FeatherRootSpan* Roots;
     const void* TypeEnvironment;
+    // Constant indices used by workers are relative to the active module.
+    const void* Constants;
 } FeatherNativeActivation;
 enum FeatherStepStatus { FeatherContinue, FeatherReturned, FeatherFault };
 typedef struct FeatherStepResult {
@@ -40,7 +42,7 @@ typedef struct FeatherStepResult {
 } FeatherStepResult;
 
 // Passed through native direct calls. Bindings and constants belong to the
-// physical caller's frozen module. Workers receive the remaining depth and verified
+// current worker's frozen module. Workers receive the remaining depth and verified
 // parameters. A capturing LLVM worker also receives its current closure box.
 typedef struct FeatherDirectContext {
     struct FeatherRuntimeAbi const* Abi;

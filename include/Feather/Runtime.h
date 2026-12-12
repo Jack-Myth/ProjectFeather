@@ -508,7 +508,7 @@ enum class Op : std::uint8_t {
     CallMethod, MethodRef, ClassValue, Return, LocalRef, ReadRef, WriteRef, CheckType,
     MakeCallback, ForeignFunction, CallForeign, Throw, MakeError, IncrementBranchLessConst, GetIndexOffset, MinAssign, ReturnNull, IsType, EnumValue, LessEqual, CallGlobal,
     Mod, BitAnd, BitOr, BitXor, ShiftLeft, ShiftRight, MakeClosure, PublishDef, NewTypedInstance, BindFactory, NewArray,
-    NumBin, NumCmp, NumNeg, ByteToNum, CheckNonNull, LoadSlot, StoreSlot, CallDirect, CallVirtual, ArrayGet, ArraySet, ArrayLength, ArrayAppend, BindImport, ResolveImport,
+    NumBin, NumCmp, NumNeg, ByteToNum, CheckNonNull, LoadSlot, StoreSlot, CallDirect, CallVirtual, ArrayGet, ArraySet, ArrayLength, ArrayAppend, BindImport, LoadImport,
     StringLength, ByteBufferLength, CheckStringReceiver, IsBuiltinBuffer, ByteBufferGet, ByteBufferSet,
     CallStringMethod, CallBufferMethod, StringByteAt, ConcatStrings, Cast, ResolveNative, CallScalar
 };
@@ -519,7 +519,7 @@ struct Instruction {
     std::uint16_t A;
     struct Pair { std::uint16_t B, C; };
     union { Pair BC; std::uint32_t Bx; std::int32_t sBx; };
-    enum Flag : std::uint8_t { ArgumentsProven = 16, ImportTarget = 8, Proven = 1, Invert = 1, Discard = 1, Tail = 2, VirtualOnly = 1 };
+    enum Flag : std::uint8_t { ArgumentsProven = 16, Proven = 1, Invert = 1, Discard = 1, Tail = 2, VirtualOnly = 1 };
 };
 static_assert(sizeof(Op) == 1 && sizeof(Instruction) == 8);
 static_assert(offsetof(Instruction, A) == 2 && offsetof(Instruction, BC) == 4);
@@ -657,6 +657,10 @@ struct ImportedFunctionRef {
     std::string Alias;
     std::uint16_t Name, Target;
     std::uint64_t Fingerprint;
+    TypeId Signature;
+    std::optional<TypeId> Rest;
+    std::uint16_t Required;
+    bool ProvenResult;
 };
 struct FieldStorageLayout {
     std::vector<FieldLocation> Locations;
@@ -719,7 +723,7 @@ private:
     friend class Vm;
     friend class NativeModuleBuilder;
     std::map<const FunctionPrototype*, std::shared_ptr<const Bytecode::VerifiedFunction>> Verified;
-    mutable std::vector<std::weak_ptr<ModuleInstance>> FunctionImports;
+    mutable std::vector<VmValue> FunctionImports;
     std::vector<BoundClassLayout> BoundClasses;
     std::vector<FieldLocation> FieldLocations;
     std::vector<std::uint32_t> FieldSlots, MethodSlots;

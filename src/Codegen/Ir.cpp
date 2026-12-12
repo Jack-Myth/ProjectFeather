@@ -37,7 +37,7 @@ const char* IrName(K O) {
         "CallVirtual",   "CallDynamic",   "GuardAppendCapacity", "ArrayAppend", "NewArray",       "NewInstance", "GuardAllocation", "SafepointPoll",
         "LoadGlobal",    "RuntimeOp",     "InlineEnter",   "CheckReturn",   "InlineLeave",    "InlineArgument",  "CheckStore", "EntryAt", "EntrySlot", "F64MinAssign", "CounterStart",
         "TryConcat", "ConcatStrings", "StringSubstring", "StringQuery", "LookupStringSlot", "LoadDictionaryValue", "StoreDictionaryValue",
-        "GuardBuffer", "GuardString", "BufferLength", "StringLength", "LoadStringByte", "LoadBufferByte", "StoreBufferByte", "IsType", "CallForeign", "ResolveForeign", "LoadNativeExport", "CallScalar", "GuardBool", "GuardClosure", "LoadCapture", "StringDefault"};
+        "GuardBuffer", "GuardString", "BufferLength", "StringLength", "LoadStringByte", "LoadBufferByte", "StoreBufferByte", "IsType", "CallForeign", "ResolveForeign", "LoadImport", "LoadExport", "CallScalar", "GuardBool", "GuardClosure", "LoadCapture", "StringDefault"};
     return Names[static_cast<unsigned>(O)];
 }
 Address AddressOf(K Op) {
@@ -79,6 +79,7 @@ Address AddressOf(K Op) {
 unsigned RequiredEffects(const IrNode& N, const Instruction& I) {
     constexpr unsigned Unknown = MayThrow | MayGC | MayCall | MayResize | MayWrite;
     switch (N.Op) {
+    case K::LoadImport:
     case K::LoadGlobal: return MayThrow | MayDeopt;
     case K::RuntimeOp:
         if (I.Code == Op::MethodRef || I.Code == Op::NewObject) return MayGC;
@@ -138,7 +139,7 @@ unsigned RequiredEffects(const IrNode& N, const Instruction& I) {
     case K::CallScalar: return MayCall | MayDeopt;
     case K::GuardAllocation:
     case K::GuardBool:
-    case K::LoadNativeExport:
+    case K::LoadExport:
     case K::IsType: return MayDeopt;
     case K::StoreBufferByte:
         return MayWrite | MayDeopt;
@@ -177,9 +178,14 @@ bool Invalidates(const FunctionIR& IR, const IrNode& Write, const IrNode& Read) 
     if (Read.Op == K::LookupStringSlot) return Write.Effects & (MayCall | MayResize | MayGC);
     if (Write.Op == K::CallDirect) {
         auto& I = BodyOf(IR, Write.Function).Code.at(Write.Pc);
-        if (I.Code == Op::CallDirect && !(I.Flags & Instruction::ImportTarget) &&
-            (I.Flags & Instruction::ArgumentsProven) && I.BC.B == Write.Target) {
-            const auto& W = IR.Owner->Verification(BodyOf(IR, Write.Target)).Writes;
+        bool Bound = Write.Guarded || (I.Code == Op::CallDirect && I.BC.B == Write.Target);
+        const auto& Target = BodyOf(IR, Write.Target);
+        if (Bound && Target.ParameterCount == CallArguments(IR, Write).size()) {
+            if (!(I.Flags & Instruction::ArgumentsProven) && Target.NeedsParameterCheck()) {
+                for (unsigned J = 0; J < Target.ParameterCount; ++J)
+                    if (!CallArgumentProven(IR, Write, Write.Target, J)) return true;
+            }
+            const auto& W = IR.Owner->Verification(Target).Writes;
             if (W.Unknown) return true;
             // Keep the call ordered, throwing and collecting. Only reuse reads
             // whose owners remain rooted and whose storage the call cannot change.
@@ -363,6 +369,10 @@ void Signature(const FunctionIR& IR, const IrNode& N) {
             Require(IR.Nodes.at(N.Inputs[J++]).Type == T, "operand representation");
     };
     switch (N.Op) {
+    case K::LoadImport:
+        Match(R::Boxed, {});
+        Require(N.Key < IR.Owner->ImportedFunctions.size(), "import slot");
+        break;
     case K::LoadGlobal:
         Match(R::Boxed, {});
         Require(IR.Owner->Constants.at(N.Key).Type == Constant::Kind::String, "global name");
@@ -481,7 +491,7 @@ void Signature(const FunctionIR& IR, const IrNode& N) {
         break;
     }
     case K::InlineArgument:
-    case K::LoadNativeExport:
+    case K::LoadExport:
     case K::GuardBool:
     case K::GuardBuffer: case K::GuardString:
     case K::GuardNonNull:

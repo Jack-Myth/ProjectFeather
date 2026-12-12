@@ -15,7 +15,35 @@ def ReplaceReceiver(items: Array<combat.Enemy>, other: combat.Enemy) {
     items[0] = other;
     return items[0].Hit(1);
 }
+def ThroughImport(byref x: number, fail: bool): number {
+    return combat.Change(byref x, byref x, fail) + 1;
+}
+
+def CheckImports() {
+    var count = 0;
+    var value = 0;
+    for (var i = 0; i < 128; i += 1) {
+        count = combat.Accumulate(count, i >= 0 && i < 128);
+        value = i;
+        if (ThroughImport(byref value, false) != 4 * (i + 2) + 1 || value != 2 * (i + 2)) {
+            throw Error("forwarded alias");
+        }
+        if (combat.MakeLabel(i) != "field from base") { throw Error("imported constants"); }
+    }
+    if (count != 128) { throw Error("imported scalar result"); }
+    value = 0;
+    if (combat.DeepUpdate(byref value, 95) != 4656 || value != 96) {
+        throw Error("borrow across stack growth and collection");
+    }
+    value = 3;
+    var caught = false;
+    try { ThroughImport(byref value, true); }
+    catch (err) { caught = err.message == "after write"; }
+    if (!caught || value != 10) { throw Error("lost or repeated imported write"); }
+}
+
 def main(): dynamic {
+    CheckImports();
     var local = combat.PublicChild();
     for (var i = 0; i < 12; i += 1) {
         if (combat.ThroughPrivateBase(local) != 12) { throw Error("inherited method"); }

@@ -178,7 +178,7 @@ void CheckLeafCalls(const CompiledProgram& Program) {
     Require(Worker && Worker->DirectEntry, "generic override did not compile");
     auto* Original = Worker;
     Jit::NativeFunction Override = *Original;
-    Override.DirectEntry = reinterpret_cast<const void*>(+[](FeatherDirectContext*, uint32_t, uint64_t, uint64_t) {
+    Override.DirectEntry = reinterpret_cast<const void*>(+[](FeatherNativeActivation*, uint32_t, uint64_t, uint64_t) {
         return VmValue::FromNumber(30).Bits;
     });
     Worker = &Override;
@@ -197,7 +197,7 @@ void CheckLeafCalls(const CompiledProgram& Program) {
     // Distinguish direct dispatch from an equivalent result through the VM.
     auto* Saved = Target.Sites.Native;
     Jit::NativeFunction Probe = *Saved;
-    Probe.DirectEntry = reinterpret_cast<const void*>(+[](FeatherDirectContext*, uint32_t,
+    Probe.DirectEntry = reinterpret_cast<const void*>(+[](FeatherNativeActivation*, uint32_t,
             uint64_t, uint64_t, uint64_t, uint64_t Callable) {
         return VmValue::FromNumber(VmValue{Callable}.IsNativeObject() ? 123 : 0).Bits;
     });

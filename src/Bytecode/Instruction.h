@@ -3,7 +3,7 @@
 
 namespace Feather::Bytecode {
 enum class Form { ABC, ABx, AsBx };
-enum class Role { Zero, Destination, Register, Constant, Boolean, Temporary, String, Numeric, Jump, ShortJump, ConcreteClass, PairDestination, Window, Immediate, Function, Class, Local, ImportedClass, Enum, Type, FieldRef, MethodRef, DirectRef, ImportRef };
+enum class Role { Zero, Destination, Register, Constant, Boolean, Temporary, String, Numeric, Jump, ShortJump, ConcreteClass, PairDestination, Window, Immediate, Function, Class, Local, ImportedClass, Enum, Type, FieldRef, MethodRef, ImportRef };
 enum class Flow { Next, Jump, Branch, Exit };
 struct Descriptor {
     Form Layout;
@@ -45,7 +45,7 @@ inline constexpr Descriptor Instructions[] = {
     {Form::ABC, Role::Destination, Role::Register, Role::Register, 0, Flow::Next}, // GetIndex
     {Form::ABC, Role::Destination, Role::Register, Role::Register, Instruction::Discard, Flow::Next}, // SetIndex
     {Form::ABC, Role::PairDestination, Role::Register, Role::String, Instruction::VirtualOnly, Flow::Next}, // ResolveMethod
-    {Form::ABC, Role::Destination, Role::Window, Role::Immediate, Instruction::Discard | Instruction::Tail, Flow::Next}, // Call
+    {Form::ABC, Role::Destination, Role::Window, Role::Immediate, Instruction::Discard | Instruction::Tail | Instruction::ArgumentsProven, Flow::Next}, // Call
     {Form::ABC, Role::Destination, Role::Window, Role::Immediate, Instruction::Discard, Flow::Next}, // CallMethod
     {Form::ABx, Role::Destination, Role::Function, Role::Zero, 0, Flow::Next}, // MethodRef
     {Form::ABx, Role::Destination, Role::Class, Role::Zero, 0, Flow::Next}, // ClassValue
@@ -85,14 +85,14 @@ inline constexpr Descriptor Instructions[] = {
     {Form::ABC, Role::Register, Role::Zero, Role::Zero, 0, Flow::Next}, // CheckNonNull
     {Form::ABC, Role::Destination, Role::Register, Role::FieldRef, 0, Flow::Next}, // LoadSlot
     {Form::ABC, Role::Register, Role::Register, Role::FieldRef, 1, Flow::Next}, // StoreSlot (value, receiver, reference)
-    {Form::ABC, Role::Window, Role::DirectRef, Role::Immediate, Instruction::Discard | Instruction::Tail | Instruction::ArgumentsProven | Instruction::ImportTarget, Flow::Next}, // CallDirect
+    {Form::ABC, Role::Window, Role::Function, Role::Immediate, Instruction::Discard | Instruction::Tail | Instruction::ArgumentsProven, Flow::Next}, // CallDirect
     {Form::ABC, Role::Window, Role::MethodRef, Role::Immediate, Instruction::Discard | Instruction::Tail | Instruction::ArgumentsProven, Flow::Next}, // CallVirtual
     {Form::ABC, Role::Destination, Role::Register, Role::Register, 0, Flow::Next}, // ArrayGet
     {Form::ABC, Role::Register, Role::Register, Role::Register, Instruction::Proven, Flow::Next}, // ArraySet (value, receiver, index)
     {Form::ABC, Role::Destination, Role::Register, Role::Zero, 0, Flow::Next}, // ArrayLength
     {Form::ABC, Role::Register, Role::Register, Role::Zero, Instruction::Proven, Flow::Next}, // ArrayAppend (receiver, value)
     {Form::ABx, Role::Register, Role::String, Role::Zero, 0, Flow::Next}, // BindImport
-    {Form::ABC, Role::PairDestination, Role::Register, Role::ImportRef, 0, Flow::Next}, // ResolveImport
+    {Form::ABx, Role::Destination, Role::ImportRef, Role::Zero, 0, Flow::Next}, // LoadImport
     {Form::ABC, Role::Destination, Role::Register, Role::Zero, 0, Flow::Next}, // StringLength
     {Form::ABC, Role::Destination, Role::Register, Role::String, 0, Flow::Next}, // ByteBufferLength
     {Form::ABC, Role::Register, Role::Zero, Role::Zero, 0, Flow::Next}, // CheckStringReceiver

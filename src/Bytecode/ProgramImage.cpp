@@ -13,7 +13,7 @@ namespace Feather {
 namespace {
 
 constexpr std::uint8_t Magic[8] = {'F', 'T', 'H', 'R', 'R', 'G', 0, 0};
-constexpr std::uint16_t FormatVersion = 31;
+constexpr std::uint16_t FormatVersion = 32;
 constexpr std::size_t HeaderSize = 16;
 constexpr std::uint32_t MaxEntries = 65'536;
 
@@ -318,6 +318,8 @@ std::vector<std::uint8_t> SerializeProgram(const CompiledProgram& Input, std::si
     Output.U32(static_cast<std::uint32_t>(Input.Program->ImportedFunctions.size()));
     for (auto& R : Input.Program->ImportedFunctions) {
         Output.String(R.Alias); Output.U16(R.Name); Output.U16(R.Target); Output.U64(R.Fingerprint);
+        Output.U16(R.Signature); Output.U32(R.Rest ? *R.Rest : UINT32_MAX);
+        Output.U16(R.Required); Output.U8(R.ProvenResult);
     }
     auto PayloadSize = Output.Size() - HeaderSize;
     if (PayloadSize > std::numeric_limits<std::uint32_t>::max()) Invalid("bytecode artifact too large");
@@ -533,8 +535,13 @@ CompiledProgram DeserializeProgram(std::span<const std::uint8_t> Bytes, std::siz
             auto& Ref = Refs->emplace_back(MemberReference{Input.U16(), Input.String()});
             if (Refs == &Result.Program->FieldRefs) Ref.Application = OptionalType();
         }
-    for (auto N = CountEntries(); N; --N)
-        Result.Program->ImportedFunctions.push_back({Input.String(), Input.U16(), Input.U16(), Input.U64()});
+    for (auto N = CountEntries(); N; --N) {
+        ImportedFunctionRef Ref{Input.String(), Input.U16(), Input.U16(), Input.U64(), Input.U16(), OptionalType(), Input.U16()};
+        auto Proof = Input.U8();
+        if (Proof > 1) Invalid("invalid imported result proof");
+        Ref.ProvenResult = Proof != 0;
+        Result.Program->ImportedFunctions.push_back(std::move(Ref));
+    }
     if (!Input.Done()) {
         Invalid("trailing bytecode data");
     }

@@ -369,6 +369,8 @@ void Module::RequireWritable(std::string_view Name) const {
     auto It = Bindings.find(Name);
     if (It != Bindings.end() && It->second.Kind == BindingKind::Def)
         throw std::invalid_argument("cannot assign to top-level def " + std::string(Name));
+    if (It != Bindings.end() && It->second.Kind == BindingKind::Import)
+        throw std::invalid_argument("cannot assign to import " + std::string(Name));
 }
 
 void Module::Validate() const { Validate(nullptr); }
@@ -509,7 +511,9 @@ void Module::Validate(Module* Snapshot) const {
     for (auto& R : ImportedFunctions) {
         auto B = Bindings.find(R.Alias);
         if (B == Bindings.end() || B->second.Kind != BindingKind::Import || R.Name >= Constants.size() ||
-            Constants[R.Name].Type != Constant::Kind::String) Invalid("invalid imported function reference");
+            Constants[R.Name].Type != Constant::Kind::String || R.Signature >= Types.size() ||
+            Types[R.Signature].Kind != TypeKind::FunctionSignature || R.Required >= Types[R.Signature].Children.size() ||
+            (R.Rest && *R.Rest >= Types.size())) Invalid("invalid imported function reference");
     }
     auto Layouts = Bytecode::BindLayouts(*this);
     if (Snapshot) {

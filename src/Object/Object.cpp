@@ -321,6 +321,8 @@ VmValue ScriptObject::SetFieldValue(const LookupKey& InputKey, VmValue Input) {
     }
     if (InputKey.Type != ValueType::String && std::isnan(InputKey.Number))
         return Owner->ImportValue(Value::Error("invalid ScriptObject key"));
+    if (InputKey.Type == ValueType::String && Members()->Fixed(InputKey.Text))
+        return Owner->ImportValue(Value::Error("module function is read-only"));
     SetDictionaryField(InputKey, Input);
     return Input;
 }

@@ -1,3 +1,38 @@
+import vm;
+
+export def DeepUpdate(byref n: number, depth: number): number {
+    n += 1;
+    if (depth == 0) {
+        vm.GC.Collect();
+        return n;
+    }
+    var saved = n;
+    return saved + DeepUpdate(byref n, depth - 1);
+}
+
+export def Accumulate(x: number, active: bool): number {
+    if (active) { return x + 1; }
+    return x;
+}
+
+def Forward(byref first: number, byref second: number) {
+    first += 2;
+    second += first;
+}
+
+export def Change(byref a: number, byref b: number, fail: bool): number {
+    Forward(byref a, byref b);
+    if (fail) { throw Error("after write"); }
+    return a + b;
+}
+
+export def MakeLabel(n: number): string {
+    var item = Lookup();
+    item.stored = n;
+    if (item.stored != n) { throw Error("imported allocation"); }
+    return item.label + " from base";
+}
+
 export interface Damageable { def Hit(n: number): number; }
 export class Enemy implement Damageable {
     var hp: number = 20;

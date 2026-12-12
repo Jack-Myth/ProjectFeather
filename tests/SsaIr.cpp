@@ -446,7 +446,19 @@ void TypedContainers() {
 }
 void Adversarial() {
     auto P = Compile(R"(
-        class Cell { var x:number; var y:number; }
+        class Cell {
+            var x:number;
+            var y:number;
+            def Inspect():number { return this.y; }
+        }
+        class ChangedCell : Cell {
+            override def Inspect():number { this.x=3; return this.x; }
+        }
+        def observed(c:Cell):number {
+            var x=c.x;
+            var y=c.Inspect();
+            return x+c.x+y;
+        }
         def addOne(n:number):number { return n+1; }
         def invokeValue(fn:(number)->number, n:number):number { return fn(n)+1; }
         def knownArgument(n:number):number { return invokeValue(addOne,n)+1; }
@@ -592,9 +604,17 @@ void Adversarial() {
     auto NonNull = Count(IR, K::GuardNonNull);
     OptimizeIr(IR);
     Check(Count(IR, K::GuardNonNull) < NonNull, "redundant non-null checks survived");
+    auto Observed = Build("observed");
+    OptimizeIr(Observed);
+    auto Method = std::ranges::find(Observed.Nodes, K::CallDirect, &IrNode::Op);
+    Check(Method != Observed.Nodes.end() && Method->Guarded &&
+              Method->Fact.Tag == Bytecode::Kind::Number && Count(Observed, K::LoadSlot) == 1,
+          "guarded method lost its result or write summary");
     auto Homes = Build("homes");
     OptimizeIr(Homes);
-    Check(Count(Homes, K::HomeLoad) > 0 &&
+    Check(std::ranges::any_of(Homes.Nodes, [](auto& N) {
+              return N.Op == K::HomeLoad && N.Fact.Tag == Bytecode::Kind::Number;
+          }) &&
               std::ranges::any_of(Homes.States,
                                   [](auto& S) {
                                       return !S.Byrefs.empty() &&

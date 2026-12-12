@@ -244,7 +244,7 @@ void CheckReflectedModules() {
     });
     Root = DeserializeProgram(SerializeProgram(Root));
     const auto Image = SerializeProgram(Model);
-    Check(Image.at(8) == 31 && Image.at(9) == 0, "enum image version");
+    Check(Image.at(8) == 32 && Image.at(9) == 0, "enum image version");
     Model = DeserializeProgram(Image);
     Check(SerializeProgram(Model) == Image, "enum image round-trip");
     Vm Machine(Root.Program);
@@ -313,7 +313,10 @@ int RunGetTypeTests(int, char**) {
         auto Alias = Machine.GetGlobal("alias");
         Check(Machine.Call(Alias, {}).IsError() && Machine.Call(Alias, {Value{}, Value{}}).IsError(),
               "host reflection arity check");
-        Machine.SetGlobal("type", Value::Number(7));
+        try {
+            Machine.SetGlobal("type", Value::Number(7));
+            throw std::runtime_error("host replaced an import");
+        } catch (const std::invalid_argument&) {}
         Check(Machine.Run(Program.Functions.at("inspect"), {Value::Byte(0)}).AsString() == "byte",
               "first-class builtin alias");
         auto Child = Compile("import type; export def inspect() { return type.Of(byte(1)).Name; }");
@@ -330,7 +333,7 @@ int RunGetTypeTests(int, char**) {
         *ScriptFn = *Builtin;
         Check(ScriptFn->HasFlag(FunctionBit) && !Builtin->HasFlag(FunctionBit),
               "base assignment preserves the concrete object's flags");
-        Check(Machine.Call(Fn, {}).AsString() == "byte", "module builtin isolated from root shadow");
+        Check(Machine.Call(Fn, {}).AsString() == "byte", "module builtin binding");
         auto Loaded = DeserializeProgram(SerializeProgram(Program));
         Vm BytecodeMachine(Loaded.Program);
         RegisterModuleImport(BytecodeMachine, [&](auto, auto) { return BytecodeMachine.GetTypeModule(); });

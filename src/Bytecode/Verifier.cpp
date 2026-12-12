@@ -79,12 +79,6 @@ static void VerifyStructure(const Module& Program, const FunctionPrototype& Func
                 if (Index >= Program.Enums.size() || !Program.Enums[Index].ImportAlias.empty()) Invalid("invalid enum operand");
                 break;
             case Role::Type: if (Index >= Program.Types.size()) Invalid("invalid type index"); break;
-            case Role::DirectRef:
-                if (!(I.Flags & Instruction::ImportTarget)) {
-                    if (!Is(Constant::Kind::Function)) Invalid("invalid direct function reference");
-                    break;
-                }
-                [[fallthrough]];
             case Role::ImportRef: if (Index >= Program.ImportedFunctions.size()) Invalid("invalid imported function reference"); break;
             case Role::FieldRef: if (Index >= Program.FieldRefs.size()) Invalid("invalid field reference"); break;
             case Role::MethodRef: if (Index >= Program.MethodRefs.size()) Invalid("invalid method reference"); break;
@@ -111,11 +105,13 @@ static void VerifyStructure(const Module& Program, const FunctionPrototype& Func
         }
         if ((I.Code == Op::NumBin && !IsNumericBinary(static_cast<Op>(I.Flags))) ||
             (I.Code == Op::NumCmp && !IsNumericCompare(static_cast<Op>(I.Flags)))) Invalid("invalid numeric operation");
-        if (I.Code == Op::CallDirect && !(I.Flags & Instruction::ImportTarget) && (!Program.Constants[I.BC.B].Function ||
+        if (I.Code == Op::CallDirect && (!Program.Constants[I.BC.B].Function ||
             Program.Constants[I.BC.B].Function->CaptureCount)) Invalid("invalid direct target");
         if (I.Code == Op::BindImport) {
             auto It = Program.Bindings.find(Program.Constants[I.Bx].Text);
-            if (It == Program.Bindings.end() || It->second.Kind != BindingKind::Import) Invalid("invalid import binding");
+            if (!Program.DeclarationInitializer || *Program.DeclarationInitializer >= Program.Constants.size() ||
+                Program.Constants[*Program.DeclarationInitializer].Function.get() != &Function ||
+                It == Program.Bindings.end() || It->second.Kind != BindingKind::Import) Invalid("invalid import binding");
         }
         if (I.Code == Op::SetGlobal) {
             const auto& Name = Program.Constants[I.Bx].Text;
@@ -157,7 +153,7 @@ static void VerifyStructure(const Module& Program, const FunctionPrototype& Func
         if (D.B == Role::Window &&
             (I.BC.B + 1u + (I.Code == Op::CallMethod) + I.BC.C > Function.MaxRegisters ||
              I.A > I.BC.B || ((I.Flags & Instruction::Discard) && I.A))) Invalid("invalid call window");
-        if ((I.Code == Op::CallGlobal || IsFixedCall(I.Code)) && I.A + unsigned(I.BC.C) + (I.Code == Op::CallVirtual) + 2u * (I.Code == Op::CallDirect && (I.Flags & Instruction::ImportTarget)) > Function.MaxRegisters)
+        if ((I.Code == Op::CallGlobal || IsFixedCall(I.Code)) && I.A + unsigned(I.BC.C) + (I.Code == Op::CallVirtual) > Function.MaxRegisters)
             Invalid("invalid global call window");
         if ((I.Code == Op::Call || I.Code == Op::CallGlobal || IsFixedCall(I.Code)) && (I.Flags & Instruction::Tail) &&
             ((I.Flags & Instruction::Discard) || Pc + 1 == Code.size() ||
@@ -222,6 +218,10 @@ bool Implies(const Module& M, Fact A, Fact Expected) {
         const auto& Bases = M.Classes.at(A.Id).Supertypes;
         return (Expected.Application == UINT32_MAX || Expected.Application == A.Application) &&
                (A.Id == Expected.Id || std::ranges::find(Bases, M.Classes.at(Expected.Id).Name) != Bases.end());
+    }
+    if (Expected.Tag == Kind::Contract && A.Tag == Kind::Import) {
+        const auto& Ref = M.ImportedFunctions.at(A.Id);
+        return !Ref.Rest && Ref.Signature == Expected.Id;
     }
     if (Expected.Tag == Kind::Contract && A.Tag == Kind::Contract) {
         const auto& Actual = M.Types.at(A.Id);
@@ -334,8 +334,7 @@ unsigned WindowBase(const Instruction& I) {
 CallWindow WindowAt(const Instruction& I, unsigned Pc) {
     auto Base = WindowBase(I);
     auto Head = (I.Code == Op::CallVirtual || I.Code == Op::Call) ? 1u :
-        (I.Code == Op::CallScalar || I.Code == Op::CallMethod ||
-         (I.Code == Op::CallDirect && (I.Flags & Instruction::ImportTarget))) ? 2u : 0u;
+                (I.Code == Op::CallScalar || I.Code == Op::CallMethod) ? 2u : 0u;
     return {Pc, Base, Base + Head + I.BC.C};
 }
 
@@ -444,7 +443,8 @@ struct Copies {
             if (At > Start && Slots[Source].Written < At) R = static_cast<uint16_t>(Source);
         };
         auto Define = [&](unsigned R) { Slots[R] = {Pc + 1, R}; };
-        if (I.Code == Op::CheckType || I.Code == Op::CheckNonNull || I.Code == Op::BindFactory) {
+        if (I.Code == Op::CheckType || I.Code == Op::CheckNonNull || I.Code == Op::CheckStringReceiver ||
+            I.Code == Op::BindFactory) {
             Define(I.A); // The verifier refines this register's type in place.
             return;
         }
@@ -494,8 +494,13 @@ struct Analysis {
             const auto& D = Describe(I.Code);
             if (D.Control != Flow::Next) Start[P+1] = true;
             if (D.Control == Flow::Branch || D.Control == Flow::Jump) Start[Target(P)] = true;
-            if (I.Code == Op::LocalRef) Result.AddressTaken.insert(I.BC.B);
-            Result.HasTypedInstructions |= (I.Code >= Op::NumBin && I.Code <= Op::ArrayAppend) ||
+            if (I.Code == Op::LocalRef) {
+                auto K = M.Types[I.BC.C].Kind == TypeKind::Primitive ? Contract(M, I.BC.C).Tag : Kind::Dynamic;
+                if (K != Kind::Number && K != Kind::Bool && K != Kind::String && K != Kind::Byte) K = Kind::Dynamic;
+                auto [It, New] = Result.AddressTaken.emplace(I.BC.B, K);
+                if (!New && It->second != K) It->second = Kind::Dynamic;
+            }
+            Result.HasTypedInstructions |= I.Code == Op::LoadImport || (I.Code >= Op::NumBin && I.Code <= Op::ArrayAppend) ||
                                            I.Code >= Op::StringLength;
             if (D.A == Role::Window || D.B == Role::Window) {
                 Result.Calls.push_back(WindowAt(I, P));
@@ -631,9 +636,12 @@ struct Analysis {
         case Op::StringByteAt:
             Require(L.Tag == Kind::String && (R.Tag == Kind::Number || R.Tag == Kind::Byte));
             Out = {Kind::Byte}; break;
-        case Op::StringLength: Out = {Kind::Number}; break;
+        case Op::StringLength: Require(L.Tag == Kind::String); Out = {Kind::Number}; break;
         case Op::ByteBufferGet: Out = {Kind::Byte}; break;
-        case Op::CallStringMethod: Out = Named(M, StringMembers::Methods[C].Result); break;
+        case Op::CallStringMethod:
+            Require(L.Tag == Kind::String);
+            Out = Named(M, StringMembers::Methods[C].Result);
+            break;
         case Op::CallBufferMethod: Out = Named(M, BufferMembers::Methods[C].Result); break;
         case Op::NumNeg: case Op::ByteToNum:
             Require(L.Tag == (O == Op::NumNeg ? Kind::Number : Kind::Byte)); Out = {Kind::Number}; break;
@@ -668,13 +676,6 @@ struct Analysis {
             break;
         }
         case Op::CallVirtual: case Op::CallDirect: {
-            if (O == Op::CallDirect && (I.Flags & Instruction::ImportTarget)) {
-                Require(!(I.Flags & Instruction::ArgumentsProven));
-                Require(V == Fact{Kind::ImportHead,B} && Read(S,A+1) == Fact{Kind::ImportSelf,B});
-                Assign(S,A,F.MaxRegisters,{});
-                if (!(I.Flags & Instruction::Discard)) Put(S,A,Out);
-                return;
-            }
             const FunctionPrototype* Target;
             FunctionPrototype Declaration;
             bool StableParameters = true;
@@ -745,6 +746,24 @@ struct Analysis {
             [[fallthrough]];
         }
         case Op::CallScalar: case Op::CallGlobal: case Op::Call: case Op::CallMethod:
+            // A direct import and a local holding the same function have the
+            // same call window. Only a proven identity can grant entry trust.
+            if (O == Op::Call) {
+                bool Proven = false;
+                if (L.Tag == Kind::Import) {
+                    const auto& Ref = M.ImportedFunctions[L.Id];
+                    const auto& Sig = M.Types[Ref.Signature].Children;
+                    Proven = C + 1u == Sig.size() && !Ref.Rest;
+                    for (unsigned J = 0; Proven && J < C; ++J) {
+                        auto Expected = Contract(M, Sig[J]);
+                        Proven = M.Types[Sig[J]].Kind == TypeKind::Primitive && PlainValue(Expected.Tag) &&
+                                 Read(S,B+1+J) == Expected;
+                    }
+                    if (Ref.ProvenResult) Out = Contract(M, Sig.back());
+                }
+                Require(!(I.Flags & Instruction::ArgumentsProven) || Proven);
+                if (Rewrite && Proven) Rewrite->Flags |= Instruction::ArgumentsProven;
+            }
             Assign(S,WindowBase(I),F.MaxRegisters,{});
             if (!(I.Flags & Instruction::Discard)) Put(S,A,Out);
             return;
@@ -761,6 +780,12 @@ struct Analysis {
                 (O == Op::AddConst || R.Tag == Kind::Byte || R.Tag == Kind::Number)) Out = {Kind::Number};
             else if (O == Op::Add && (L.Tag == Kind::String || R.Tag == Kind::String)) Out = {Kind::String};
             break;
+        case Op::GetGlobal: {
+            auto Binding = M.Bindings.find(M.Constants[I.Bx].Text);
+            if (Binding != M.Bindings.end() && Binding->second.Kind == BindingKind::Def)
+                Out = Callable(*M.Constants[Binding->second.Target].Function);
+            break;
+        }
         case Op::LoadConst:
             switch (M.Constants[I.Bx].Type) {
             case Constant::Kind::Number: Out = {Kind::Number}; break;
@@ -823,8 +848,10 @@ struct Analysis {
                 Require(V.Tag == Expected.Tag);
             return;
         }
-        case Op::ResolveImport:
-            Put(S,A,{Kind::ImportHead,C}); Put(S,A+1,{Kind::ImportSelf,C}); return;
+        case Op::LoadImport:
+            Require(Types.Closed[M.ImportedFunctions[I.Bx].Signature]);
+            Out = {Kind::Import, I.Bx};
+            break;
         case Op::CallForeign:
             if (I.Flags) {
                 const auto Types = Foreign::ParseSignature(M.Constants[B].Text);
@@ -837,6 +864,13 @@ struct Analysis {
         default: break;
         }
         if (Describe(O).A == Role::Destination) Put(S,A,Out);
+    }
+
+    // Aliases can mutate the value at any instruction. Retain only scalar facts
+    // already established and enforced by every reference to the same home.
+    static void InvalidateHomes(const VerifiedFunction& Verified, RegisterState& S) {
+        for (auto [Slot, Type] : Verified.AddressTaken)
+            if (Read(S, Slot).Tag != Type) Put(S, Slot, {Kind::Dynamic});
     }
 
     void Run(FunctionPrototype* Rewrite) {
@@ -878,7 +912,7 @@ struct Analysis {
                 Charge(1 + Result.AddressTaken.size());
                 const auto& I = F.Code[P];
                 // An escaped local may have been changed by a host callback.
-                for (auto N : Result.AddressTaken) Put(S,N,{Kind::Dynamic});
+                InvalidateHomes(Result, S);
                 if (Block.Handler && MayThrow(I.Code)) {
                     Charge(S.size());
                     auto Catch = S;
@@ -904,10 +938,11 @@ struct Analysis {
             auto S = *Block.Entry;
             Copy.Start = Block.Begin;
             for (auto P = Block.Begin; P < Block.End; ++P) {
-                for (auto N : Result.AddressTaken) Put(S,N,{Kind::Dynamic});
+                InvalidateHomes(Result, S);
                 auto& I = Rewrite->Code[P];
                 // A dynamic Move checks raised errors at the original PC.
-                bool Plain = I.Code == Op::Move && I.A >= F.LocalCount && PlainValue(Read(S, I.BC.B).Tag);
+                bool Plain = I.Code == Op::Move && I.A >= F.LocalCount &&
+                             !Result.AddressTaken.contains(I.BC.B) && PlainValue(Read(S, I.BC.B).Tag);
                 Transfer(S, P, &I);
                 if (!Redundant[P]) Copy.Forward(I, P, Plain);
                 if (Plain) Moves.push_back(P);
@@ -946,7 +981,7 @@ void SummarizeWrites(const Module& M, std::span<const std::shared_ptr<VerifiedFu
         auto& W = Functions[F]->Writes;
         for (auto& I : M.Constants[F].Function->Code) {
             switch (I.Code) {
-            case Op::Move: case Op::LoadConst: case Op::LoadBool: case Op::LoadNull: case Op::GetGlobal:
+            case Op::Move: case Op::LoadConst: case Op::LoadBool: case Op::LoadNull: case Op::LoadImport: case Op::GetGlobal:
             case Op::Add: case Op::Sub: case Op::Mul: case Op::Div: case Op::Mod:
             case Op::AddConst: case Op::SubConst: case Op::MulConst: case Op::Negate:
             case Op::NumBin: case Op::NumNeg: case Op::NumCmp: case Op::ToByte: case Op::ByteToNum:
@@ -956,7 +991,10 @@ void SummarizeWrites(const Module& M, std::span<const std::shared_ptr<VerifiedFu
             case Op::BranchEqual: case Op::BranchNotEqual: case Op::BranchLess: case Op::BranchLessConst:
             case Op::Return: case Op::ReturnNull: case Op::CheckNonNull:
             case Op::LoadSlot: case Op::ArrayGet: case Op::ArrayLength: case Op::NewArray:
-            case Op::StringLength: case Op::StringByteAt: case Op::ConcatStrings:
+            case Op::StringLength: case Op::StringByteAt: case Op::ConcatStrings: case Op::CheckStringReceiver:
+                break;
+            case Op::CallStringMethod:
+                if (!StringMembers::Methods[I.BC.C].IsQuery()) W.Unknown = true;
                 break;
             case Op::CheckType:
                 if (!IsLocalContract(M, static_cast<TypeId>(I.Bx))) W.Unknown = true;
@@ -973,7 +1011,7 @@ void SummarizeWrites(const Module& M, std::span<const std::shared_ptr<VerifiedFu
                 W.Elements = true; // May also widen storage.
                 break;
             case Op::CallDirect:
-                if ((I.Flags & Instruction::ImportTarget) || !(I.Flags & Instruction::ArgumentsProven))
+                if (!(I.Flags & Instruction::ArgumentsProven))
                     W.Unknown = true;
                 else Callers[I.BC.B].push_back(F);
                 break;
@@ -1028,10 +1066,10 @@ RegisterState StateAt(const Module& M, const FunctionPrototype& F, unsigned Pc) 
     auto State = *Block->Entry;
     Analysis A{M,F,*M.Verification(F).Types};
     for (auto I = Block->Begin; I < Pc; ++I) {
-        for (auto N : Verified.AddressTaken) Put(State,N,{Kind::Dynamic});
+        Analysis::InvalidateHomes(Verified, State);
         A.Transfer(State, I, nullptr);
     }
-    for (auto N : Verified.AddressTaken) Put(State, N, {Kind::Dynamic});
+    Analysis::InvalidateHomes(Verified, State);
     return State;
 }
 Fact RegisterAt(const Module& M, const FunctionPrototype& F, unsigned Pc, unsigned Reg) {
@@ -1042,7 +1080,7 @@ std::vector<RegisterState> BlockStates(const Module& M, const FunctionPrototype&
     auto S = Block.Entry.value();
     std::vector<RegisterState> States;
     for (auto Pc = Block.Begin; Pc < Block.End; ++Pc) {
-        for (auto Reg : M.Verification(F).AddressTaken) Put(S, Reg, {Kind::Dynamic});
+        Analysis::InvalidateHomes(M.Verification(F), S);
         States.push_back(S);
         A.Transfer(S, Pc, nullptr);
     }
@@ -1092,7 +1130,7 @@ void Specialize(Module& M) {
         VerifyStructure(M, Body);
         Body.ProvenResult = Analysis{M, Body, Types}.ClosedResult(Body).has_value();
         for (const auto& I : Body.Code)
-            if (I.Code == Op::CallDirect && !(I.Flags & Instruction::ImportTarget))
+            if (I.Code == Op::CallDirect)
                 Callers[I.BC.B].push_back(Id);
         if (Body.ProvenResult) {
             Work.push_back(Id);

@@ -88,6 +88,7 @@ class ClassAnalysis {
         std::string Alias, Name;
         std::uint16_t Target;
         std::uint64_t Fingerprint;
+        bool ProvenResult;
         std::optional<std::uint16_t> Slot;
     };
     std::map<std::string, FunctionImport> ImportRefs;
@@ -843,6 +844,9 @@ class ClassAnalysis {
         if (N.Kind == NodeKind::Literal) return N.Type.empty() ? LiteralType(N.Literal) : N.Type;
         if (N.Kind == NodeKind::Name) {
             ResolveLexicalName(N);
+            if ((Writing || N.ByRef) && Globals.contains(N.Name) && Globals.at(N.Name).starts_with("module:") &&
+                !std::ranges::any_of(Scopes, [&](const auto& S) { return S.contains(N.Name); }))
+                Fail(N.At, "cannot assign to import " + N.Name);
             if ((Writing || N.ByRef) && Functions.contains(N.Name) &&
                 !std::ranges::any_of(Scopes, [&](const auto& S) { return S.contains(N.Name); }))
                 Fail(N.At, "cannot assign to top-level def " + N.Name);
@@ -1088,16 +1092,22 @@ class ClassAnalysis {
                     }
                     if (!Member->TypeArguments.empty() && !PublicTypes.contains(Qualified))
                         Fail(Key.At, "type arguments require a class name");
-                    if (auto It = ImportRefs.find(Qualified); Call && It != ImportRefs.end()) {
+                    if (auto It = ImportRefs.find(Qualified); It != ImportRefs.end()) {
                         auto& Ref = It->second;
                         if (!Ref.Slot) {
                             auto K = Program.AddString(Ref.Name);
                             if (K > UINT16_MAX || Program.ImportedFunctions.size() > UINT16_MAX)
                                 Fail(Key.At, "too many import references");
                             Ref.Slot = static_cast<std::uint16_t>(Program.ImportedFunctions.size());
-                            Program.ImportedFunctions.push_back({Ref.Alias, static_cast<std::uint16_t>(K), Ref.Target, Ref.Fingerprint});
+                            const auto& F = ImportedFunctions.at(Qualified);
+                            auto Required = F.Parameters.size();
+                            while (Required && F.Defaults[Required - 1]) --Required;
+                            Program.ImportedFunctions.push_back({Ref.Alias, static_cast<std::uint16_t>(K), Ref.Target,
+                                Ref.Fingerprint, DeclarationType(Program, F, {}),
+                                F.RestType.empty() ? std::nullopt : std::optional(Program.AddType(F.RestType)),
+                                static_cast<std::uint16_t>(Required), Ref.ProvenResult});
                         }
-                        N.ImportRef = Ref.Slot;
+                        Member->ImportRef = Ref.Slot;
                     }
                     if (auto Fn = ImportedFunctions.find(Qualified); Fn != ImportedFunctions.end()) {
                         RetainSignature(Fn->second);
@@ -1115,7 +1125,8 @@ class ClassAnalysis {
                                 Mask |= unsigned(Decl.ParameterTypes[J] == "bool") << (J + 1);
                             N.ScalarAbi = NativeScalarAbi::Encode(Count, Mask);
                         }
-                        return Decl.ReturnType;
+                        return Read(N, Decl.ReturnType, Member->ImportRef && !Program.ImportedFunctions[*Member->ImportRef].ProvenResult &&
+                                    (Scalar(Decl.ReturnType) || Decl.ReturnType == "byte" || Decl.ReturnType == "string"));
                     }
                     if (auto V = ImportedVariables.find(Qualified); V != ImportedVariables.end()) {
                         if (Writing || GetterType) Fail(Key.At, "cannot assign to a module export");
@@ -1707,7 +1718,7 @@ public:
                 auto& F = ImportedFunctions[S->Name + "." + Name];
                 if (!Dependency->NativeDeclaration && Module.Bindings.contains(Name) &&
                     Module.Bindings.at(Name).Kind == BindingKind::Def) {
-                    ImportRefs.emplace(S->Name + "." + Name, FunctionImport{S->Name, Name, Module.Bindings.at(Name).Target, Fingerprint});
+                    ImportRefs.emplace(S->Name + "." + Name, FunctionImport{S->Name, Name, Module.Bindings.at(Name).Target, Fingerprint, Proto.ProvenResult});
                 }
                 F.NativeParameters = Dependency->NativeDeclaration;
                 F.RestType = Qualify(Proto.RestType); F.ReturnType = Qualify(Proto.ReturnType); F.Defaults = Proto.Defaults;

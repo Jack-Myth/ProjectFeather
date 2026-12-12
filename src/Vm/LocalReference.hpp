@@ -27,6 +27,15 @@ public:
         if (Host) Host[Slot] = V;
         else (*Registers)[Slot] = Owner->ImportValue(V);
     }
+    bool In(const Vm& Machine) const { return Owner == &Machine; }
+    bool TryStoreScalar(VmValue V) const {
+        if (!Contract || Contract->Kind != TypeKind::Primitive) return false;
+        auto& Type = Contract->Name;
+        if (!(V.IsNumber() && Type == "number") && !(V.IsBool() && Type == "bool") &&
+            !(V.IsByte() && Type == "byte") && !(V.IsString() && Type == "string")) return false;
+        (*Registers)[Slot] = V;
+        return true;
+    }
     VmValue Load(Vm& Machine) const {
         CheckOwner(Machine);
         return Host ? Machine.ImportValue(Host[Slot]) : (*Registers)[Slot];

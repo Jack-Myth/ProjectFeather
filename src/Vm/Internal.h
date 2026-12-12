@@ -102,7 +102,7 @@ struct ScriptCallWindow {
     unsigned Base, First, Count;
 
     static ScriptCallWindow Decode(const Instruction& I, const VmValue* Registers) {
-        if (I.Code == Op::CallScalar || (I.Code == Op::CallDirect && (I.Flags & Instruction::ImportTarget))) {
+        if (I.Code == Op::CallScalar) {
             bool Field = Registers[I.A].IsNull();
             return {I.A, I.A + 1u + Field, I.BC.C + unsigned(!Field)};
         }
@@ -141,6 +141,7 @@ struct FunctionRuntime {
     const FunctionPrototype* const Body;
     const Instruction* const Code;
     VmValue* Constants = nullptr;
+    const VmValue* Imports = nullptr;
     std::unordered_map<std::string, VmValue>* Globals = nullptr;
     ModuleInstance* Instance = nullptr;
     std::uint32_t RegisterCount;
@@ -154,7 +155,7 @@ struct FunctionRuntime {
     std::vector<VmValue> StringDefaults;
     // Typed callable witnesses used only by native signature guards.
     std::map<const TypeDescriptor*, VmValue> ClosurePrototypes;
-    mutable std::vector<Codegen::NativeExportSite> NativeExports;
+    mutable std::vector<Codegen::ExportSite> ExportSites;
     Codegen::ForeignSite* ForeignSites = nullptr;
     mutable std::vector<Codegen::ShapeSite> ShapeCache;
     Codegen::TypeGuard* TypeGuards = nullptr;
@@ -308,6 +309,9 @@ struct Frame {
     struct Extras {
         const TypeDescriptor* Environment = nullptr;
         std::vector<VmValue> Arguments;
+        // A local keeps its identity across repeated borrows and register relocation.
+        struct Borrow { unsigned Slot; const TypeDescriptor* Contract; VmValue Reference; };
+        std::vector<Borrow> Borrows;
         std::shared_ptr<bool> ReferenceLifetime;
         std::shared_ptr<NativeObject> OwnedFunction;
         VmValue SetterInput;
@@ -389,7 +393,8 @@ struct ExecutionState {
     const FeatherRootSpan* NativeRoots = nullptr;
     std::exception_ptr AllocationException;
     struct DirectFrame {
-        uint32_t Function, Pc, Arguments;
+        const FunctionRuntime* Target;
+        uint32_t Pc, Arguments;
         const ClosureObject* Closure;
         std::size_t Offset;
     };

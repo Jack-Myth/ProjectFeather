@@ -91,7 +91,7 @@ struct Builder {
         IR.Blocks[Block].Exceptions.push_back({SiteId, Landings[H], Id});
     }
     ValueId Read(unsigned R) {
-        return Verified.AddressTaken.contains(R) ? Emit(K::HomeLoad, Repr::Boxed, {}, R) : Regs.at(R);
+        return Verified.AddressTaken.contains(R) ? Emit(K::HomeLoad, Repr::Boxed, {}, R, At(*Facts, R)) : Regs.at(R);
     }
     void Write(unsigned R, ValueId V) {
         Regs[R] = V;
@@ -149,7 +149,7 @@ struct Builder {
         if (O == Op::CallGlobal) Args.push_back(Emit(K::LoadGlobal, Repr::Boxed, {}, Inst.BC.B));
         for (unsigned R = W->Base; R < W->End; ++R)
             Args.push_back(Read(R));
-        bool Direct = O == Op::CallDirect && !(Inst.Flags & Instruction::ImportTarget);
+        bool Direct = O == Op::CallDirect;
         bool Guarded = Site && Site->Tag == IrSite::Kind::Callable &&
                        (O == Op::CallVirtual || O == Op::CallMethod || O == Op::Call);
         if (Guarded) {
@@ -161,6 +161,15 @@ struct Builder {
                                               : K::CallDynamic,
                        Repr::Boxed, std::move(Args), Inst.BC.B, At(*After, Inst.A), Guarded);
         IR.Nodes[Id].Target = Direct ? Inst.BC.B : Guarded ? Site->Target : NoId;
+        // A target guard dominates every normal return, including the slow
+        // entry. Never infer a result merely from the declared base method.
+        if (Guarded && !(Inst.Flags & Instruction::Discard)) {
+            const auto& Target = BodyOf(IR, Site->Target);
+            if (Target.ProvenResult) {
+                auto Type = IR.Owner->Types[*Target.DeclaredType].Children.back();
+                if (IsLocalContract(*IR.Owner, Type)) IR.Nodes[Id].Fact = Contract(*IR.Owner, Type);
+            }
+        }
         auto& S = IR.States[IR.Nodes[Id].State];
         S.ReturnDest = Inst.A;
         S.Discard = Inst.Flags & Instruction::Discard;
@@ -321,8 +330,11 @@ struct Builder {
         case Op::CheckStringReceiver:
             Write(A, Emit(K::GuardString, Repr::Boxed, {Read(A)}, 0, {Kind::String}));
             break;
+        case Op::LoadImport:
+            Write(A, Emit(K::LoadImport, Repr::Boxed, {}, Inst.Bx, Out));
+            break;
         case Op::ResolveNative: {
-            auto Target = Emit(K::LoadNativeExport, Repr::Boxed, {Read(B)});
+            auto Target = Emit(K::LoadExport, Repr::Boxed, {Read(B)});
             Write(A, Null);
             Write(A + 1, Target);
             break;
@@ -382,8 +394,7 @@ struct Builder {
         case Op::StringByteAt: case Op::ByteBufferGet: case Op::ByteBufferSet:
         case Op::StringLength: case Op::ByteBufferLength: {
             bool String = O == Op::StringLength || O == Op::StringByteAt;
-            auto Self = String ? Emit(K::GuardString, Repr::Boxed, {Read(B)}, 0, {Kind::String})
-                               : Emit(K::GuardBuffer, Repr::Boxed, {Read(B)});
+            auto Self = String ? Read(B) : Emit(K::GuardBuffer, Repr::Boxed, {Read(B)});
             auto Len = Emit(String ? K::StringLength : K::BufferLength, Repr::I64, {Self});
             if (O == Op::StringLength || O == Op::ByteBufferLength) {
                 Write(A, Box(Emit(K::I64ToF64, Repr::F64, {Len}, 0, {Kind::Number})));
@@ -735,12 +746,13 @@ bool HasDirectEntry(const Module& Owner, unsigned Id) {
     const auto& Body = *Owner.Constants[Id].Function;
     return Body.Handlers.empty() && Body.RestType.empty() &&
            std::ranges::none_of(Body.ParameterTypes, [](const auto& T) {
-               return T.starts_with("byref ") || T.starts_with("ffi byref ");
+               return T.starts_with("ffi byref ");
            }) &&
            Owner.Verification(Body).AddressTaken.empty();
 }
 std::span<const ValueId> CallArguments(const FunctionIR& F, const IrNode& N) {
-    const auto O = F.Owner->Constants[N.Function].Function->Code[N.Pc].Code;
+    const auto& I = BodyOf(F, N.Function).Code[N.Pc];
+    const auto O = I.Code;
     // The callable identity guard excludes the [null, field] method convention.
     return std::span(N.Inputs).subspan(O == Op::Call || O == Op::CallMethod || O == Op::CallGlobal);
 }
@@ -772,10 +784,12 @@ bool CallArgumentProven(const FunctionIR& F, const IrNode& N, unsigned Target, u
     auto Id = ParameterContract(M, BodyOf(F, Target), Index);
     return Id && IsLocalContract(M, *Id) && ArgumentFits(M, F.Nodes[CallArguments(F, N)[Index]], *Id);
 }
-// This proves the arguments, not the callable identity. The resolved target
-// must independently match the same module, arity and executable signature.
 unsigned ProvenCallSignature(const FunctionIR& F, const IrNode& N) {
-    if (N.Op != IrOp::CallDynamic || BodyOf(F, N.Function).Code[N.Pc].Code != Op::Call) return NoId;
+    if (N.Op != IrOp::CallDynamic) return NoId;
+    auto& I = BodyOf(F, N.Function).Code[N.Pc];
+    if (IsBoundImport(F, N))
+        return I.Flags & Instruction::ArgumentsProven ? BoundArguments : NoId;
+    if (I.Code != Op::Call) return NoId;
     const auto& M = *F.Owner;
     auto Callable = F.Nodes[N.Inputs.front()].Fact;
     if (Callable.Tag != Bytecode::Kind::Contract) return NoId;
@@ -794,7 +808,7 @@ bool CanCallDirect(const FunctionIR& F, const IrNode& N) {
     const bool FunctionCall = I.Code == Op::CallDirect || I.Code == Op::Call || I.Code == Op::CallGlobal;
     if (Target.CaptureCount && (N.Guarded || I.Code != Op::Call)) return false;
     if ((I.Flags & Instruction::Tail) && (!FunctionCall || N.Target == N.Function)) return false;
-    return (FunctionCall || N.Guarded) && !(I.Flags & Instruction::ImportTarget) &&
+    return (FunctionCall || N.Guarded) &&
            Target.ParameterCount == CallArguments(F, N).size();
 }
 IrProfile PredictIrSites(const Module& Owner) {

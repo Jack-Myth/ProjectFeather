@@ -132,6 +132,7 @@ std::size_t Vm::CollectGarbageImpl(Collection Kind) {
     for (auto Builtin : {BuiltinImport, BuiltinTypeModule, BuiltinArray, BuiltinByteBuffer, BuiltinVmModule})
         MarkValue(Builtin);
     for (const auto& Entry : ConstantValues) MarkValue(Entry);
+    for (auto Entry : Program->FunctionImports) MarkValue(Entry);
     for (const auto& [_, Layout] : ClassLayouts) {
         if (!Layout.Shape) continue;
         for (auto Offset : Layout.Shape->Layout->TracedOffsets) MarkValue(Layout.Defaults[Offset / sizeof(VmValue)]);
@@ -139,6 +140,7 @@ std::size_t Vm::CollectGarbageImpl(Collection Kind) {
     for (const auto& [_, Entry] : Globals) MarkValue(Entry);
     for (const auto& [_, Instance] : LoadedModules) {
         for (const auto& Entry : Instance->ConstantValues) MarkValue(Entry);
+        for (auto Entry : Instance->Program->FunctionImports) MarkValue(Entry);
         for (const auto& [__, Entry] : Instance->Globals) MarkValue(Entry);
         MarkValue(Instance->InitializationError);
         MarkValue(Instance->Namespace);
@@ -166,6 +168,8 @@ std::size_t Vm::CollectGarbageImpl(Collection Kind) {
             if (I + 1 < Frames.size()) {
                 FrameStack::Clear(State->Values, End, Frames[I + 1].LocalsBase);
             }
+            if (Current.Flags & Frame::HasLifetime)
+                for (auto& Borrow : Current.Cold->Borrows) MarkValue(Borrow.Reference);
             if (Current.Flags & Frame::HasSetterInput) {
                 MarkValue(Current.Cold->SetterInput);
             }
@@ -209,7 +213,7 @@ std::size_t Vm::CollectGarbageImpl(Collection Kind) {
     if (!Major) {
         // An old script can be the sole owner of a native box. Its mutable public members still root young scripts.
         for (const auto& [_, Box] : NativeHeap)
-            if ((Box.Object->HasFlag(Object::Flag::Closure) || Box.Object->GcVisibleMembers || (Box.Script && (!Box.Script->MethodCache.empty() || !Box.Script->NativeExports.empty()))) &&
+            if ((Box.Object->HasFlag(Object::Flag::Closure) || Box.Object->GcVisibleMembers || (Box.Script && (!Box.Script->MethodCache.empty() || !Box.Script->ExportSites.empty()))) &&
                 SeenNative.insert(Box.Object.get()).second)
                 NativeWork.push_back(Box.Object);
         for (auto* Object = RememberedHead; Object; Object = Object->RememberedNext) TraceChildren(Object);
@@ -226,7 +230,7 @@ std::size_t Vm::CollectGarbageImpl(Collection Kind) {
                     throw std::invalid_argument("foreign function in GC graph");
                 for (auto D : F->Runtime.StringDefaults) MarkValue(D);
                 for (auto& Entry : F->Runtime.ClosurePrototypes) MarkValue(Entry.second);
-                for (const auto& Site : F->Runtime.NativeExports) {
+                for (const auto& Site : F->Runtime.ExportSites) {
                     MarkValue(Site.Namespace);
                     MarkValue(Site.Callable);
                 }

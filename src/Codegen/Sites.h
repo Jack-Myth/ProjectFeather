@@ -51,11 +51,13 @@ struct ForeignSite {
     void* Binding = nullptr;
     uint32_t* Depth = nullptr;
 };
-struct NativeExportSite {
+struct ExportSite {
     VmValue Namespace, Callable;
 };
 struct SiteView {
-    const NativeExportSite* NativeExports = nullptr;
+    const VmValue* Constants = nullptr;
+    const VmValue* Imports = nullptr;
+    const ExportSite* ExportSites = nullptr;
     uint32_t* NativeDepth = nullptr;
     const ForeignSite* Foreign = nullptr;
     const SiteView* const* Functions = nullptr; // VM-local AOT function bindings for this module.

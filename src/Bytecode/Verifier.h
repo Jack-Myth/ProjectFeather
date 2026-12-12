@@ -3,7 +3,7 @@
 
 namespace Feather::Bytecode {
 inline constexpr unsigned MaxConcatParts = 32;
-enum class Kind { Uninit, Null, Bool, Byte, Number, String, Class, NonNullClass, Contract, Ref, ImportHead, ImportSelf, Dynamic };
+enum class Kind { Uninit, Null, Bool, Byte, Number, String, Class, NonNullClass, Contract, Ref, Import, Dynamic };
 struct Fact {
     Kind Tag = Kind::Uninit;
     unsigned Id = 0;
@@ -58,7 +58,7 @@ struct VerifiedFunction {
     std::vector<VerifiedBlock> Blocks;
     std::vector<EntryKind> NativeEntries; // Indexed by bytecode PC.
     std::vector<CallWindow> Calls;
-    std::set<unsigned> AddressTaken;
+    std::map<unsigned, Kind> AddressTaken;
     // Live-in bits by PC. Locals always have homes for debugging and recovery.
     unsigned FirstTemp = 0, Words = 0;
     std::vector<uint64_t> LiveTemps;
