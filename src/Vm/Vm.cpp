@@ -1420,6 +1420,11 @@ void VmDebugContext::SetLocal(std::size_t FrameId, std::size_t Slot, Value Input
         using Bytecode::Kind;
         bool Accept = true;
         auto* Env = FrameTypeEnvironment(Frame, Execution->Values.data() + Frame.LocalsBase);
+        // Previously checked locals may still depend on this receiver's type arguments.
+        if (!Slot && Body.ParameterCount && !(Frame.Flags & Frame::HasTypeEnvironment) &&
+            Owner.Verification(Body).UsesOpenTypes &&
+            Env != (Input.IsScriptObject() ? Input.AsScriptObject()->GetTypeDescriptor() : nullptr))
+            throw std::invalid_argument("debug assignment changes the frame type environment");
         switch (Fact.Tag) {
         case Kind::Import: Accept = false; break; // Fixed callable identity, not just a function type.
         case Kind::Null: Accept = Input.GetType() == ValueType::Null; break;

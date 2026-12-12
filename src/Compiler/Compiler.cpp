@@ -1985,8 +1985,7 @@ private:
             ABx(Op::LoadConst, Base, *Direct);
             if (Virtual) {
                 auto Self = Reserve();
-                EmitExpr(Target, Self);
-                GuardReceiver(Self, *N.FixedOwner);
+                EmitReceiver(Target, Self, *N.FixedOwner);
             }
             for (unsigned I = 0; I < Count; ++I) EmitArgument(*N.Children[I + 1], Reserve());
             CheckCallArguments(N, Base + 1 + unsigned(Virtual));
@@ -2037,8 +2036,7 @@ private:
             // Capture the receiver before evaluating arguments which may replace its source.
             if (!Reuse) Reserve();
             if (Virtual) {
-                EmitExpr(Target, Base);
-                GuardReceiver(Base, *N.FixedOwner);
+                EmitReceiver(Target, Base, *N.FixedOwner);
             } else if (N.DirectTarget) {
                 // Publication is observable before argument evaluation, including during initialization.
                 ABx(Op::GetGlobal, Base, StringConstant(Target.Name));
@@ -2123,6 +2121,16 @@ private:
         ABx(Op::CheckType, Temp, Program.AddType("byte"));
         ABC(Op::ByteToNum, Temp, Temp);
         return Temp;
+    }
+    void EmitReceiver(const Node& Target, unsigned Dst, unsigned Owner) {
+        // Check the original home so the proof survives consumption of the call window.
+        if (auto Local = PlainLocal(Target); Local && !AddressTaken.contains(Target.Name)) {
+            GuardReceiver(*Local, Owner);
+            ABC(Op::Move, Dst, *Local);
+        } else {
+            EmitExpr(Target, Dst);
+            GuardReceiver(Dst, Owner);
+        }
     }
     void GuardReceiver(unsigned Reg, unsigned Owner) {
         ABx(Op::CheckType, Reg, Program.AddType(Program.Classes[Owner].Name));

@@ -483,7 +483,10 @@ struct Analysis {
         const auto Count = static_cast<unsigned>(F.Code.size());
         std::vector<bool> Start(Count + 1);
         Start[0] = Start[Count] = true;
-        for (auto& H : F.Handlers) Start[H.Start] = Start[H.End] = Start[H.CatchPc] = true;
+        for (auto& H : F.Handlers) {
+            Start[H.Start] = Start[H.End] = Start[H.CatchPc] = true;
+            if (!H.CatchLocal) Result.StableEnvironment = false;
+        }
         auto Target = [&](unsigned Pc) {
             const auto& I = F.Code[Pc];
             auto Delta = Describe(I.Code).Layout == Form::AsBx ? I.sBx : std::bit_cast<std::int16_t>(I.BC.C);
@@ -492,6 +495,12 @@ struct Analysis {
         for (unsigned P = 0; P < Count; ++P) {
             const auto& I = F.Code[P];
             const auto& D = Describe(I.Code);
+            // Open type IDs are relative to the frame environment, which may
+            // come from the first register. Do not reuse them if it can change.
+            if (D.B == Role::Type && !Types.Closed.at(I.Bx)) Result.UsesOpenTypes = true;
+            if ((!I.A && (D.A == Role::Destination || D.A == Role::PairDestination ||
+                          D.A == Role::Window || I.Code == Op::BindFactory || I.Code == Op::CallForeign)) ||
+                (I.Code == Op::LocalRef && !I.BC.B)) Result.StableEnvironment = false;
             if (D.Control != Flow::Next) Start[P+1] = true;
             if (D.Control == Flow::Branch || D.Control == Flow::Jump) Start[Target(P)] = true;
             if (I.Code == Op::LocalRef) {
@@ -567,6 +576,13 @@ struct Analysis {
             if (T.Name == M.Types[Env.Children.front()].Name)
                 It->second = Env.Children.at(1u + T.Parameter);
         } else {
+            if (T.Kind == TypeKind::Apply && T.Children.size() == 2) {
+                auto Arg = BindMemberType(T.Children[1], Application);
+                if (!Arg) return {};
+                auto Found = Types.UnaryApplications.find({T.Children.front(), *Arg});
+                if (Found != Types.UnaryApplications.end()) It->second = Found->second;
+                return It->second;
+            }
             Charge(T.Children.size() + M.Types.size());
             auto Bound = T;
             for (auto& Child : Bound.Children) {
@@ -582,7 +598,7 @@ struct Analysis {
 
     bool ReturnsProven = true;
     bool ProvesStore(TypeId Id, Fact Value) const {
-        if (!Types.Closed[Id]) return false;
+        if (!Types.Closed[Id] && !Result.StableEnvironment) return false;
         auto Expected = Contract(M, Id);
         return Expected.Tag != Kind::Dynamic && Implies(M, Value, Expected);
     }
@@ -666,7 +682,10 @@ struct Analysis {
                     FieldType = L.Application == UINT32_MAX ? std::nullopt :
                         BindMemberType(*FieldType, static_cast<TypeId>(L.Application));
             }
-            if (FieldType && Types.Closed[*FieldType]) Out = Contract(M, *FieldType);
+            // For Node<V>.next the substitution is still Node<V>. It is
+            // exact within this frame even though V is unknown at compile time.
+            if (FieldType && (Types.Closed[*FieldType] || Result.StableEnvironment))
+                Out = Contract(M, *FieldType);
             if (O == Op::StoreSlot) {
                 bool Proven = FieldType && ProvesStore(*FieldType, V);
                 Require(!I.Flags || Proven);
@@ -927,6 +946,20 @@ struct Analysis {
                 }
                 Transfer(S, P, nullptr);
             }
+            const auto& Last = F.Code[Block.End - 1];
+            if (Last.Code == Op::BranchEqual || Last.Code == Op::BranchNotEqual) {
+                auto A = Read(S, Last.A), B = Read(S, Last.BC.B);
+                if (auto Test = TestNull(Last, A.Tag, B.Tag)) {
+                    auto Value = Test->Operand ? B : A;
+                    if (Value.Tag == Kind::Class) {
+                        Merge(Block.Successors[1 - Test->Edge], S);
+                        Value.Tag = Kind::NonNullClass;
+                        Put(S, Test->Operand ? Last.BC.B : Last.A, Value);
+                        Merge(Block.Successors[Test->Edge], S);
+                        continue;
+                    }
+                }
+            }
             for (auto Next : Block.Successors) Merge(Next, S);
         }
         if (!Rewrite) return;
@@ -1065,6 +1098,7 @@ RegisterState StateAt(const Module& M, const FunctionPrototype& F, unsigned Pc) 
     if (!Block->Entry || Pc >= Block->End) Invalid("debug write to unreachable frame");
     auto State = *Block->Entry;
     Analysis A{M,F,*M.Verification(F).Types};
+    A.Result.StableEnvironment = M.Verification(F).StableEnvironment;
     for (auto I = Block->Begin; I < Pc; ++I) {
         Analysis::InvalidateHomes(Verified, State);
         A.Transfer(State, I, nullptr);
@@ -1075,16 +1109,19 @@ RegisterState StateAt(const Module& M, const FunctionPrototype& F, unsigned Pc) 
 Fact RegisterAt(const Module& M, const FunctionPrototype& F, unsigned Pc, unsigned Reg) {
     return Read(StateAt(M, F, Pc), Reg);
 }
-std::vector<RegisterState> BlockStates(const Module& M, const FunctionPrototype& F, const VerifiedBlock& Block) {
+std::vector<RegisterSnapshot> BlockStates(const Module& M, const FunctionPrototype& F, const VerifiedBlock& Block) {
     Analysis A{M,F,*M.Verification(F).Types};
+    A.Result.StableEnvironment = M.Verification(F).StableEnvironment;
     auto S = Block.Entry.value();
-    std::vector<RegisterState> States;
+    // Mutate one sparse state. Read-only snapshots need no tree nodes.
+    std::vector<RegisterSnapshot> States;
+    States.reserve(Block.End - Block.Begin + 1);
     for (auto Pc = Block.Begin; Pc < Block.End; ++Pc) {
         Analysis::InvalidateHomes(M.Verification(F), S);
-        States.push_back(S);
+        States.emplace_back(S.begin(), S.end());
         A.Transfer(S, Pc, nullptr);
     }
-    States.push_back(std::move(S));
+    States.emplace_back(S.begin(), S.end());
     return States;
 }
 void RemoveInstructions(FunctionPrototype& F, const std::vector<bool>& Removed) {

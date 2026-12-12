@@ -94,9 +94,11 @@ void SimplifyPhis(FunctionIR& IR) {
                 auto X = R.Get(A);
                 if (std::ranges::find(Group, X) == Group.end()) External.insert(X);
             }
+        // A null test can refine a phi even when it has only one input.
         if (External.size() == 1)
             for (auto P : Group)
-                R.Map[P] = *External.begin();
+                if (Implies(*IR.Owner, IR.Nodes[*External.begin()], IR.Nodes[P].Fact))
+                    R.Map[P] = *External.begin();
     };
     for (auto& B : IR.Blocks)
         for (auto V : B.Params)

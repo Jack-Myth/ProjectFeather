@@ -15,6 +15,16 @@ inline bool PlainValue(Kind Tag) {
            Tag == Kind::String || Tag == Kind::Class || Tag == Kind::NonNullClass;
 }
 
+// Which operand is non-null, and on which edge (fallthrough or jump).
+struct NullTest { unsigned Operand, Edge; };
+inline std::optional<NullTest> TestNull(const Instruction& I, Kind Left, Kind Right) {
+    if (I.Code != Op::BranchEqual && I.Code != Op::BranchNotEqual) return {};
+    unsigned Taken = (I.Code == Op::BranchNotEqual) != bool(I.Flags & Instruction::Invert);
+    if (Left == Kind::Null) return NullTest{1, Taken};
+    if (Right == Kind::Null) return NullTest{0, Taken};
+    return {};
+}
+
 // Whether every value described by Actual satisfies Expected.
 bool Implies(const Module&, Fact Actual, Fact Expected);
 Fact Contract(const Module&, TypeId);
@@ -72,6 +82,7 @@ struct VerifiedFunction {
     unsigned EntryClearEnd = 0;
     bool ClearAfterCall = false;
     bool HasTypedInstructions = false;
+    bool StableEnvironment = true, UsesOpenTypes = false;
 };
 FEATHER_API VerifiedFunction VerifyFunction(const Module& Owner, const FunctionPrototype& Body,
                                             std::shared_ptr<const VerificationTypes> Types = {}, bool Prepare = true);
@@ -80,7 +91,8 @@ void SummarizeWrites(const Module& Owner, std::span<const std::shared_ptr<Verifi
 FEATHER_API RegisterState StateAt(const Module& Owner, const FunctionPrototype& Body, unsigned Pc);
 Fact RegisterAt(const Module& Owner, const FunctionPrototype& Body, unsigned Pc, unsigned Reg);
 // Replay one converged block once, including the facts on its outgoing edge.
-std::vector<RegisterState> BlockStates(const Module&, const FunctionPrototype&, const VerifiedBlock&);
+using RegisterSnapshot = std::vector<std::pair<unsigned, Fact>>;
+std::vector<RegisterSnapshot> BlockStates(const Module&, const FunctionPrototype&, const VerifiedBlock&);
 void RemoveInstructions(FunctionPrototype& Body, const std::vector<bool>& Removed);
 void Specialize(Module& Owner);
 

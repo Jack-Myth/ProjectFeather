@@ -123,6 +123,79 @@ void CallProofs() {
     Forward.ParameterTypes[0] = "dynamic";
     Reject([&] { Wrong.Validate(); });
 }
+void FlowProofs() {
+    auto P = Compile(R"(
+        class Link<T> {
+            var next:Link<T>;
+            var data:T;
+            def copy(dst:Link<T>,src:Link<T>):void {
+                dst.next = src.next;
+                dst.data = src.data;
+            }
+        }
+        class Counter {
+            var value:number;
+            def read():number { return this.value; }
+        }
+        def read(c:Counter):number {
+            if (c == null) { return -1; }
+            return c.read() + c.value;
+        }
+        def reverse(c:Counter):number {
+            if (null != c) { return c.value; }
+            return 0;
+        }
+        def twice(c:Counter):number { return c.read() + c.read(); }
+        def changed(c:Counter):number {
+            if (c == null) { return 0; }
+            c = null;
+            try { return c.value; } catch(e) { return 7; }
+        }
+        def run():number {
+            var a=Link<number>(); var b=Link<number>();
+            a.data=12; a.next=a; b.copy(b,a);
+            var c=Counter(); c.value=3;
+            return b.data + b.next.data + read(c) + read(null) + reverse(c) + twice(c) + changed(c);
+        }
+    )");
+    auto& M = *P.Program;
+    auto Link = std::ranges::find(M.Classes, "Link", &ClassLayout::Name);
+    Check(Link != M.Classes.end(), "missing generic class");
+    auto Copy = Link->Methods.at("copy");
+    const auto& Code = M.Constants[Copy].Function->Code;
+    Check(std::ranges::count(Code, Op::CheckType, &Instruction::Code) == 2,
+          "generic field rechecked after projection");
+    Check(std::ranges::count_if(Code, [](auto I) {
+        return I.Code == Op::StoreSlot && (I.Flags & Instruction::Proven);
+    }) == 2, "generic field lost its argument identity");
+    auto Guards = [&](const char* Name) {
+        return std::ranges::count(Function(P, Name).Code, Op::CheckNonNull, &Instruction::Code);
+    };
+    Check(!Guards("read") && !Guards("reverse") && Guards("twice") == 1, "lost non-null proof");
+    auto Wrong = M;
+    auto& Body = Wrong.Constants[P.Functions.at("reverse")].EditFunction();
+    auto Test = std::ranges::find_if(Body.Code, [](auto I) {
+        return I.Code == Op::BranchEqual || I.Code == Op::BranchNotEqual;
+    });
+    Check(Test != Body.Code.end(), "missing null test");
+    Test->Flags ^= Instruction::Invert;
+    Reject([&] { Wrong.Validate(); });
+    auto Unsafe = M;
+    auto& Store = Site(Unsafe.Constants[Copy].EditFunction(), Op::StoreSlot);
+    Store.A = 0; // Erased receiver has no proof of the required application.
+    Reject([&] { Unsafe.Validate(); });
+    auto Loaded = DeserializeProgram(SerializeProgram(P));
+    Vm Machine(Loaded.Program);
+    Check(!Loaded.Initialize(Machine).IsError(), "generic test initialization");
+    bool Jit = Machine.GetJitMode() != JitMode::Off;
+    for (auto Mode : {JitMode::Off, JitMode::Eager}) {
+        if (Mode == JitMode::Eager && !Jit) continue;
+        Machine.SetJitMode(Mode);
+        auto V = Machine.Run(Loaded.Functions.at("run"));
+        Check(!V.IsError() && V.AsNumber() == 45, "incorrect branch or generic copy");
+    }
+}
+
 void InvalidPrograms() {
     auto Source = Compile(R"(
         export class Box { var x: number; def Hit(y: number): number { return this.x; } }
@@ -534,7 +607,7 @@ void CastConversions() {
 }
 }
 int RunTypedBytecodeTests(int, char**) {
-    try { LiveTemporaries(); ReusedWindows(); CopyPropagation(); CallProofs(); InvalidPrograms(); Execution(); Imports(); DiamondImports(); CastConversions(); }
+    try { LiveTemporaries(); ReusedWindows(); CopyPropagation(); CallProofs(); FlowProofs(); InvalidPrograms(); Execution(); Imports(); DiamondImports(); CastConversions(); }
     catch (const std::exception& E) { std::cerr << E.what() << '\n'; return 1; }
     return 0;
 }

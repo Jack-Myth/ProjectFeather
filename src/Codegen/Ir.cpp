@@ -1034,7 +1034,24 @@ void VerifyIr(const FunctionIR& IR) {
                     const auto& A = IR.Nodes[E.Args[J]];
                     Require((A.Op == K::ResolveForeign || A.Op == K::Phi) && A.Key == Phi.Key, "foreign entry phi");
                 }
-                Require(Implies(*IR.Owner, IR.Nodes[E.Args[J]], Phi.Fact), "phi semantic type");
+                const auto& Input = IR.Nodes[E.Args[J]];
+                if (Implies(*IR.Owner, Input, Phi.Fact)) continue;
+                // Only the edge where the tested value differs from null may
+                // strengthen its class fact. Check the actual SSA operand.
+                auto Nullable = Phi.Fact;
+                Nullable.Tag = Bytecode::Kind::Class;
+                Require(T.Kind == Exit::CondBranch && Phi.Fact.Tag == Bytecode::Kind::NonNullClass &&
+                        Implies(*IR.Owner, Input, Nullable), "phi semantic type");
+                const auto& Test = IR.Nodes[T.Input];
+                Require(Test.Op == K::RuntimeOp && Test.Inputs.size() == 2, "missing null test");
+                auto Proof = Bytecode::TestNull(BodyOf(IR, Test.Function).Code[Test.Pc],
+                    IR.Nodes[Test.Inputs[0]].Fact.Tag, IR.Nodes[Test.Inputs[1]].Fact.Tag);
+                // Inlining can also make both operands null, leaving the
+                // unequal edge unreachable even before dead code removal.
+                Require(Proof && &E == &T.Edges[Proof->Edge] &&
+                        (Test.Inputs[Proof->Operand] == E.Args[J] ||
+                         IR.Nodes[Test.Inputs[Proof->Operand]].Fact.Tag == Bytecode::Kind::Null),
+                        "invalid non-null edge");
             }
         for (auto& E : Block.Exceptions) {
             if (E.Site != NoId) Require(Def.at(E.Site) == B && IR.Nodes[E.Site].Effects & MayThrow, "throw site");

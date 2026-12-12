@@ -17,6 +17,11 @@ Fact At(const RegisterState& S, unsigned R) {
     return I == S.begin() ? Fact{} : std::prev(I)->second;
 }
 
+Fact At(const RegisterSnapshot& S, unsigned R) {
+    auto I = std::ranges::upper_bound(S, R, {}, &RegisterSnapshot::value_type::first);
+    return I == S.begin() ? Fact{} : std::prev(I)->second;
+}
+
 struct Builder {
     FunctionIR IR;
     const FunctionPrototype& F;
@@ -27,8 +32,8 @@ struct Builder {
     BlockId Block = 0;
     unsigned Pc = 0;
     StateId Before = NoId;
-    const RegisterState* Facts = nullptr;
-    const RegisterState* After = nullptr;
+    const RegisterSnapshot* Facts = nullptr;
+    const RegisterSnapshot* After = nullptr;
     ValueId Null, Absent;
     const IrSite* Site = nullptr;
     std::optional<unsigned> Handler;
@@ -51,13 +56,16 @@ struct Builder {
         return Id;
     }
 
-    StateId Save(Phase Stage, unsigned Resume, const RegisterState& Types) {
+    StateId Save(Phase Stage, unsigned Resume, const auto& Types) {
         FrameState S{IR.Function, Resume, Stage};
+        auto Next = Types.begin();
+        Kind Tag = Kind::Uninit;
         for (unsigned R = 0; R < Regs.size(); ++R) {
             bool Home = Verified.AddressTaken.contains(R);
             if (!Home && (Regs[R] == Absent || !Verified.Live(Resume, R))) continue;
             S.Slots.push_back({R, Home ? NoId : Regs[R], Home});
-            if (At(Types, R).Tag == Kind::Ref) S.Byrefs.push_back(R);
+            while (Next != Types.end() && Next->first <= R) Tag = (Next++)->second.Tag;
+            if (Tag == Kind::Ref) S.Byrefs.push_back(R);
         }
         auto Id = static_cast<StateId>(IR.States.size());
         IR.States.push_back(std::move(S));
