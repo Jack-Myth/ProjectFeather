@@ -1599,7 +1599,7 @@ ScriptObject* Vm::CreateInstance(const std::shared_ptr<const Module>& Owner, std
         }
         New.Shape->Locations = New.Shape->Layout->Locations.data();
         New.Defaults.resize((New.Shape->Layout->StorageBytes + sizeof(VmValue) - 1) / sizeof(VmValue));
-        New.Shape->AllocationBytes = sizeof(ScriptObject) + ScriptObject::FieldPrefix + New.Defaults.size() * sizeof(VmValue);
+        New.Shape->AllocationBytes = sizeof(ScriptObject) + New.Defaults.size() * sizeof(VmValue);
         for (std::uint32_t I = 0; I < Fields.size(); ++I) {
             auto* Type = New.Fields[I];
             Value Default = Fields[I].Default;

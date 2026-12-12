@@ -77,8 +77,7 @@ struct ObjectShape {
     static constexpr std::size_t MaxTransitions = 32;
     static constexpr std::size_t MaxVmShapes = 65536;
 
-    std::size_t AllocationBytes = sizeof(ScriptObject) + ScriptObject::FieldPrefix +
-                                  ScriptObject::InlineSlotCount * sizeof(VmValue);
+    std::size_t AllocationBytes = sizeof(ScriptObject) + ScriptObject::InlineSlotCount * sizeof(VmValue);
     const FieldStorageLayout* Layout = nullptr;
     const FieldLocation* Locations = nullptr;
     // Points into the VM's stable ClassLayouts map for the lifetime of every instance.

@@ -254,7 +254,12 @@ struct FunctionEmitter {
         B.SetInsertPoint(Done);
         return Phi;
     }
-    V* CachedField(const IrNode& N, V* Base, V* Site, llvm::MDNode* Tag, V* Input = nullptr) {
+    V* CachedField(const IrNode& N, V* Receiver, V* Site, llvm::MDNode* Tag, V* Input = nullptr) {
+        auto Payload = ObjectField(Receiver, Layout::InlineFields);
+        auto External = Field(Receiver, Layout::ExternalCapacity, B.getInt32Ty());
+        // A named field hit guarantees a word of payload. Its first word can
+        // alias the actual field, so this speculative load has no runtime TBAA.
+        auto Base = B.CreateSelect(B.CreateIsNull(External), Payload, Load(Payload, B.getPtrTy()));
         auto Offset = At(Site, offsetof(ShapeSite, Index), B.getInt32Ty());
         auto Address = B.CreateGEP(B.getInt8Ty(), Base, B.CreateZExt(Offset, B.getInt64Ty()));
         // After CheckStore a number can only target a boxed or binary64 cell.
@@ -1440,8 +1445,7 @@ struct FunctionEmitter {
                 auto Site = Cache(N);
                 auto Shape = Field(L, Layout::Shape, P);
                 Guard(B.CreateAnd(B.CreateIsNotNull(Shape), B.CreateICmpEQ(Shape, At(Site, offsetof(ShapeSite, Shape), P))));
-                auto Base = Field(L, Layout::Fields, P);
-                auto Bits = CachedField(N, Base, Site, FieldTag(F.Owner->Constants[Key].Text));
+                auto Bits = CachedField(N, L, Site, FieldTag(F.Owner->Constants[Key].Text));
                 Guard(B.CreateICmpULT(Bits, B.getInt64(VmValue::RaisedTag)));
                 Result->addIncoming(Bits, B.GetInsertBlock());
                 B.CreateBr(Done);
@@ -1456,9 +1460,8 @@ struct FunctionEmitter {
             if (Dynamic && !N.Guarded) return Step(N);
             auto Tag = FieldTag(Dynamic ? F.Owner->Constants[Key].Text : F.Owner->FieldRefs[I.BC.C].Name);
             if (Dynamic) {
-                auto Base = Field(L, Layout::Fields, P);
                 auto Stored = N.Op == K::StoreDynField ? R : nullptr;
-                auto Bits = CachedField(N, Base, Cache(F.Nodes[N.Inputs[0]]), Tag, Stored);
+                auto Bits = CachedField(N, L, Cache(F.Nodes[N.Inputs[0]]), Tag, Stored);
                 if (Stored) return Stored;
                 if (N.Type == Repr::F64) return Bits;
                 if (N.Effects & MayThrow) Guard(B.CreateICmpULT(Bits, B.getInt64(VmValue::RaisedTag)));

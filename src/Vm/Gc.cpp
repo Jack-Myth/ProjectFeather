@@ -315,8 +315,8 @@ GcStatistics Vm::GetGcStatistics() const {
             Result.EstimatedScriptBytes += StoragePool::AllocationSize(Script->Elements().Capacity * Script->Elements().Stride());
         } else if (Script->Shape) {
             Result.ScriptMemberCount += Script->Shape->Layout ? Script->Shape->Layout->Locations.size() : Script->Shape->FieldSlots.size();
-            if (Script->Slots() != Script->InlineFields())
-                Result.EstimatedScriptBytes += StoragePool::AllocationSize(Script->SlotCapacity * sizeof(VmValue));
+            if (Script->ExternalCapacity)
+                Result.EstimatedScriptBytes += StoragePool::AllocationSize(Script->ExternalCapacity * sizeof(VmValue));
         } else {
             Result.ScriptMemberCount += Script->Members()->Count;
             Result.EstimatedScriptBytes += sizeof(*Script->Members()) +

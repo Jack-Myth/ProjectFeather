@@ -192,6 +192,21 @@ void TestLayoutGuards(Vm& Machine, Enter RunNative) {
             Binding.AcceptedTypes = Mask;
         }
     }
+    // Exercise the same named read and write before and after the first word
+    // of the payload changes from a value to an external field pointer.
+    auto Growing = Machine.AddToRoot(Value::FromScript(Machine.CreateScriptObject()));
+    auto* Record = Growing.Get().AsScriptObject();
+    Record->SetRaw(X, Value::Number(1));
+    unsigned Count = 1;
+    for (unsigned Size : {4u, 5u, 9u}) {
+        while (Count < Size) Record->SetRaw(Value::Number(Count++), Value::Bool(true));
+        Require(Call("WriteCell", {Growing.Get(), Value::Number(3)}).AsNumber() == 3, "named write after growth");
+        Native("WriteCell", {Growing.Get(), Value::Number(4)}, Op::Return, Value::Number(4));
+        Machine.CollectGarbage();
+        Require(Call("ReadCell", {Growing.Get()}).AsNumber() == 8, "named read after growth");
+        Native("ReadCell", {Growing.Get()}, Op::Return, Value::Number(8));
+        Require(Record->GetRaw(Value::Number(1))->AsBool(), "named store overwrote a neighboring slot");
+    }
     const auto& Owner = Typed.Get().AsScriptObject()->GetClassOwner();
     const auto& FunctionOwner = FunctionObject::FromObject(Machine.GetGlobal("ReadCell").AsObject())->GetOwner();
     static_assert(std::is_const_v<std::remove_reference_t<decltype(*FunctionOwner)>>);
@@ -361,7 +376,7 @@ inline void TestNumericAndBufferOperations(Vm& Machine, Vm& Interpreter) {
         };
         auto* Shape = NativeObjectLayout::ShapeOf(*Object);
         auto Number = Shape->FieldSlots.find(std::string_view("n"))->second;
-        std::memcpy(BaseAt(Object, NativeObjectLayout::Fields) + Shape->Locations[Number].Offset,
+        std::memcpy(reinterpret_cast<std::byte*>(Object) + NativeObjectLayout::InlineFields + Shape->Locations[Number].Offset,
                     &PointerNaN, sizeof(PointerNaN));
         std::memcpy(BaseAt(Array.Get().AsScriptObject(), NativeObjectLayout::Data), &PointerNaN, sizeof(PointerNaN));
         Engine->CollectGarbage();

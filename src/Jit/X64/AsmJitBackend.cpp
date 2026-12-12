@@ -1951,7 +1951,10 @@ void Emitter::Emit(ValueId V) {
         auto Kind = StorageKind::Runtime;
         if (Dynamic) {
             ObjectPointer(N.Inputs[0]);
-            A.mov(Base, qword_ptr(r11, Layout::Fields));
+            // A named field hit guarantees at least one word of payload.
+            A.lea(Base, ptr(r11, Layout::InlineFields));
+            A.cmp(dword_ptr(r11, Layout::ExternalCapacity), 0);
+            A.cmovne(Base, qword_ptr(r11, Layout::InlineFields));
             ShapeCache(F.Nodes[N.Inputs[0]]);
             if (N.Type == Repr::F64) {
                 A.test(byte_ptr(r11, offsetof(ShapeSite, AcceptedTypes)), TypeBit(ValueType::Number));

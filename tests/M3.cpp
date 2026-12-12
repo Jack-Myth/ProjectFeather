@@ -622,6 +622,7 @@ void InstanceStorage() {
     for (int Round = 0; Round < 3; ++Round) {
         auto Empty = Make("empty");
         auto Header = Bytes() - Baseline;
+        Check(Header == sizeof(ScriptObject), "empty class allocated a field prefix");
         auto Narrow = Make("narrow");
         auto Compact = Bytes() - Baseline - Header;
         auto Wide = Make("wide");

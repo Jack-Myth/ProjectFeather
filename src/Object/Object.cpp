@@ -47,6 +47,15 @@ NativeObject& NativeObject::operator=(const NativeObject& Other) {
     }
     return *this;
 }
+NativeObject::NativeObject(NativeObject&& Other) noexcept
+    : Type(Other.Type), GcVisibleMembers(std::move(Other.GcVisibleMembers)) {}
+NativeObject& NativeObject::operator=(NativeObject&& Other) noexcept {
+    if (this != &Other) {
+        Type = Other.Type;
+        GcVisibleMembers = std::move(Other.GcVisibleMembers);
+    }
+    return *this;
+}
 void NativeObject::SetGcVisibleMember(std::string Name, Value Input) {
     if (!GcVisibleMembers) GcVisibleMembers = std::make_unique<GcMembers>();
     GcVisibleMembers->insert_or_assign(std::move(Name), std::move(Input));
@@ -70,7 +79,6 @@ ScriptObject::ScriptObject(Vm* InputOwner, const TypeDescriptor* Type, ObjectSha
             const auto& Defaults = Shape->Class->Defaults;
             if (!Defaults.empty()) std::memcpy(Data, Defaults.data(), Defaults.size() * sizeof(VmValue));
         } else ::new (Data) VmValue[InlineSlotCount];
-        ::new (this + 1) VmValue*(Data);
     }
 }
 
@@ -149,19 +157,19 @@ void ScriptObject::ArrayStorage::Erase(std::size_t Index) {
 }
 
 void ScriptObject::ReserveSlots(std::size_t Count) {
-    if (Count <= SlotCapacity) return;
+    if (Count <= (ExternalCapacity ? ExternalCapacity : InlineSlotCount)) return;
     const auto OldCount = Shape->FieldSlots.size();
     const auto Capacity = std::max(Count, OldCount * 2);
     if (Capacity > UINT32_MAX) throw std::length_error("object field capacity overflow");
     auto* Storage = ::new (Owner->Pool.Allocate(Capacity * sizeof(VmValue))) VmValue[Capacity];
     std::copy_n(Slots(), OldCount, Storage);
     ReleaseSlots();
-    Slots() = Storage;
-    SlotCapacity = static_cast<std::uint32_t>(Capacity);
+    ::new (this + 1) VmValue*(Storage);
+    ExternalCapacity = static_cast<std::uint32_t>(Capacity);
 }
 
 void ScriptObject::ReleaseSlots() noexcept {
-    if (Slots() != InlineFields()) Owner->Pool.Release(Slots(), SlotCapacity * sizeof(VmValue));
+    if (ExternalCapacity) Owner->Pool.Release(Slots(), ExternalCapacity * sizeof(VmValue));
 }
 
 void ScriptObject::TransitionToDictionary() {
@@ -172,6 +180,7 @@ void ScriptObject::TransitionToDictionary() {
     }
     ReleaseSlots();
     ::new (this + 1) ScriptObject::Dictionary(std::move(Dictionary));
+    ExternalCapacity = 0;
     Shape = nullptr;
 }
 

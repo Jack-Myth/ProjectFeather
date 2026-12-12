@@ -2,15 +2,15 @@
 #include "../Vm/Internal.h"
 #include <Feather/ByteBuffer.h>
 namespace Feather {
-static_assert(sizeof(void*) != 8 || sizeof(ScriptObject) <= 64);
+static_assert(sizeof(void*) != 8 || sizeof(ScriptObject) <= 56);
 static_assert(sizeof(void*) != 8 || sizeof(VmNativeBox) <= 80);
 // Offsets are local to this runtime build. No STL layout is exposed to code.
 struct NativeObjectLayout {
     static const ObjectShape* ShapeOf(const ScriptObject& Object) { return Object.Shape; }
     static constexpr int Shape = offsetof(ScriptObject, Shape);
     static constexpr int Locations = offsetof(ObjectShape, Locations);
-    static constexpr int Fields = sizeof(ScriptObject);
-    static constexpr int InlineFields = Fields + ScriptObject::FieldPrefix;
+    static constexpr int InlineFields = sizeof(ScriptObject);
+    static constexpr int ExternalCapacity = offsetof(ScriptObject, ExternalCapacity);
     static constexpr int OwnerVm = offsetof(ScriptObject, Owner);
     static constexpr int Age = offsetof(ScriptObject, Age);
     static constexpr int State = offsetof(ScriptObject, State);
@@ -44,7 +44,7 @@ struct NativeObjectLayout {
     static constexpr uint64_t Fingerprint() {
         using Guard = Codegen::TypeGuard;
         uint64_t Hash = 14695981039346656037ull;
-        for (int Offset : {Shape, Locations, Fields, InlineFields, OwnerVm, Age, State, InstanceType, ElementMask, StoreMask,
+        for (int Offset : {Shape, Locations, ExternalCapacity, InlineFields, OwnerVm, Age, State, InstanceType, ElementMask, StoreMask,
                            Data, Count, Capacity, Kind, RememberedNext, RememberedHead, StringLength, StringNul,
                            StringData, BufferData, BufferSize, NativeMemory, NativeMemoryKind, CallableSites,
                            Captures, FastNative, VerifiedSignature, ClosureEnvironment, ScalarFirst, ScalarLimit, int(sizeof(Guard)),

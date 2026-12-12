@@ -133,20 +133,9 @@ class FEATHER_API Object {
 public:
     enum class Flag : std::uint8_t { ScriptFunction = 1u << 0, Closure = 1u << 1, ReplayableCall = 1u << 2 };
 
-    Object() = default;
-    // Flags describe the concrete object and must not transfer through base copies.
-    Object(const Object&) noexcept {}
-    Object& operator=(const Object&) noexcept { return *this; }
     virtual ~Object() = default;
     virtual ObjectType GetObjectType() const = 0;
-    bool HasFlag(Flag Bit) const noexcept {
-        return (Flags & static_cast<std::uint8_t>(Bit)) != 0;
-    }
-private:
-    friend class FunctionObject;
-    friend class ClosureObject;
-    friend class NativeObject;
-    std::uint8_t Flags = 0;
+    virtual bool HasFlag(Flag) const noexcept { return false; }
 };
 
 // Replayable calls can run with unpublished script frames. They must not enter
@@ -157,8 +146,11 @@ class FEATHER_API NativeObject : public Object {
 public:
     NativeObject(const NativeObject&);
     NativeObject& operator=(const NativeObject&);
-    NativeObject(NativeObject&&) noexcept = default;
-    NativeObject& operator=(NativeObject&&) noexcept = default;
+    NativeObject(NativeObject&&) noexcept;
+    NativeObject& operator=(NativeObject&&) noexcept;
+    bool HasFlag(Flag Bit) const noexcept final {
+        return (Flags & static_cast<std::uint8_t>(Bit)) != 0;
+    }
     NativeObjectType* GetNativeObjectType() const noexcept { return Type; }
     virtual NativeClassBase* GetRepresentedClass() const { return nullptr; }
     NativeClassBase* GetInstanceClass() const noexcept;
@@ -186,6 +178,10 @@ private:
     friend class Vm;
     friend class VmDebugContext;
     friend class MessageValueArchive;
+    friend class FunctionObject;
+    friend class ClosureObject;
+    // Flags belong to the concrete callable and never transfer through base copies or moves.
+    std::uint8_t Flags = 0;
     NativeObjectType* Type = nullptr;
     using GcMembers = std::unordered_map<std::string, Value>;
     std::unique_ptr<GcMembers> GcVisibleMembers;
@@ -325,8 +321,9 @@ private:
     const TypeDescriptor* InstanceType = nullptr;
     ObjectShape* Shape = nullptr;
     ScriptObject* RememberedNext = nullptr;
-    static constexpr std::uint32_t InlineSlotCount = 3;
-    std::uint32_t SlotCapacity = InlineSlotCount; // Only open objects can grow.
+    // Four words keep open objects and array headers in the same pool bin.
+    static constexpr std::uint32_t InlineSlotCount = 4;
+    std::uint32_t ExternalCapacity = 0; // Only open objects can grow beyond their inline payload.
     std::uint8_t State = 0;
     bool ClearMark() noexcept {
         const bool WasMarked = (State & ScriptMarked) != 0;
@@ -361,19 +358,16 @@ private:
     struct MemberTable;
     using Dictionary = std::unique_ptr<MemberTable>;
     // The allocation continues after the header. Arrays carry ArrayStorage,
-    // dictionaries own a table, and shaped objects start with a field pointer.
-    // Fixed instances never relocate their fields. Open objects may grow.
+    // dictionaries own a table, and shaped objects store their fields here.
+    // Only an open object that outgrows this space replaces it with a pointer.
     template<class T> T& Payload() noexcept { return *std::launder(reinterpret_cast<T*>(this + 1)); }
     template<class T> const T& Payload() const noexcept { return *std::launder(reinterpret_cast<const T*>(this + 1)); }
     MemberTable* Members() const noexcept { return Payload<Dictionary>().get(); }
     ArrayStorage& Elements() noexcept { return Payload<ArrayStorage>(); }
     const ArrayStorage& Elements() const noexcept { return Payload<ArrayStorage>(); }
-    VmValue*& Slots() noexcept { return Payload<VmValue*>(); }
-    const VmValue* Slots() const noexcept { return Payload<VmValue*>(); }
-    static constexpr std::size_t FieldPrefix = sizeof(VmValue);
-    VmValue* InlineFields() noexcept {
-        return reinterpret_cast<VmValue*>(reinterpret_cast<std::byte*>(this + 1) + FieldPrefix);
-    }
+    VmValue* Slots() noexcept { return ExternalCapacity ? Payload<VmValue*>() : InlineFields(); }
+    const VmValue* Slots() const noexcept { return ExternalCapacity ? Payload<VmValue*>() : InlineFields(); }
+    VmValue* InlineFields() noexcept { return reinterpret_cast<VmValue*>(this + 1); }
     const VmValue* InlineFields() const noexcept { return const_cast<ScriptObject*>(this)->InlineFields(); }
     std::size_t AllocationSize() const noexcept;
     bool IsDictionary() const noexcept { return !Shape && !IsArray(); }
