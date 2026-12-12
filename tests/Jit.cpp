@@ -170,24 +170,28 @@ void CheckLeafCalls(const CompiledProgram& Program) {
     }
     auto First = Machine.AddToRoot(Run("NewPicker", {}));
     auto Second = Machine.AddToRoot(Run("NewOtherPicker", {}));
-    auto Choose = [&](const Value& Receiver) { return Run("ChooseValue", {Receiver, Value::Number(5)}).AsNumber(); };
-    Require(Choose(First.Get()) == 11 && Choose(Second.Get()) == 21, "generic virtual call warmup");
-    auto& Caller = FunctionObject::FromObject(Machine.GetGlobal("ChooseValue").AsObject())->Runtime;
-    auto Site = std::ranges::find(Caller.Body->Code, Op::CallVirtual, &Instruction::Code);
-    Require(Site != Caller.Body->Code.end() && !(Site->Flags & Instruction::ArgumentsProven),
-            "generic virtual fixture must require target-specific parameter checks");
-    auto& Cache = Caller.MethodCache.at(Site - Caller.Body->Code.begin());
-    auto& Worker = Cache.Entries[0].Target.NativeBox()->Script->Sites.Native;
-    Require(Worker && Worker->DirectEntry, "generic override did not compile");
-    auto* Original = Worker;
-    Jit::NativeFunction Override = *Original;
-    Override.DirectEntry = reinterpret_cast<const void*>(+[](FeatherNativeActivation*, uint32_t, uint64_t, uint64_t) {
-        return VmValue::FromNumber(30).Bits;
-    });
-    Worker = &Override;
-    auto Chosen = Choose(Second.Get());
-    Worker = Original;
-    Require(Chosen == 31 && Choose(First.Get()) == 11, "virtual call missed the checked direct entry");
+    auto CheckVirtual = [&](const char* Name, bool Proven) {
+        auto Choose = [&](const Value& Receiver) { return Run(Name, {Receiver, Value::Number(5)}).AsNumber(); };
+        Require(Choose(First.Get()) == 11 && Choose(Second.Get()) == 21, "virtual call warmup");
+        auto& Caller = FunctionObject::FromObject(Machine.GetGlobal(Name).AsObject())->Runtime;
+        auto Site = std::ranges::find(Caller.Body->Code, Op::CallVirtual, &Instruction::Code);
+        Require(Site != Caller.Body->Code.end() && bool(Site->Flags & Instruction::ArgumentsProven) == Proven,
+                "unexpected virtual call argument proof");
+        auto& Cache = Caller.MethodCache.at(Site - Caller.Body->Code.begin());
+        auto& Worker = Cache.Entries[0].Target.NativeBox()->Script->Sites.Native;
+        Require(Worker && Worker->DirectEntry, "override did not compile");
+        auto* Original = Worker;
+        Jit::NativeFunction Override = *Original;
+        Override.DirectEntry = reinterpret_cast<const void*>(+[](FeatherNativeActivation*, uint32_t, uint64_t, uint64_t) {
+            return VmValue::FromNumber(30).Bits;
+        });
+        Worker = &Override;
+        auto Chosen = Choose(Second.Get());
+        Worker = Original;
+        Require(Chosen == 31 && Choose(First.Get()) == 11, "virtual call missed the cached direct entry");
+    };
+    CheckVirtual("ChooseValue", false);
+    CheckVirtual("ScoreValue", true);
     auto Closure = Machine.AddToRoot(Run("Capture", {Value::Number(7), Value::Number(11)}));
     auto Zero = Machine.AddToRoot(Run("CaptureZero", {Value::Number(42)}));
     Machine.CollectGarbage();
@@ -467,11 +471,22 @@ int RunJitTests(int Count, char** Args) {
                 return Walk(c,n-1) + c.n;
             }
             def ApplyMethod() { var target = Offset(); return target.Pair(2,7); }
-            class Picker<T> { def Choose(x:T):number { return 10; } }
-            class OtherPicker<T> extend Picker<T> { override def Choose(x:T):number { return 20; } }
+            class Picker<T> {
+                def Choose(x:T):number { return 10; }
+                def Score(x:number):number { return 10; }
+            }
+            class OtherPicker<T> extend Picker<T> {
+                override def Choose(x:T):number { return 20; }
+                override def Score(x:number):number { return 20; }
+            }
+            // More same-name targets in the module than entries in a call site's cache.
+            class A1 { def Choose(x:number):number { return 1; } def Score(x:number):number { return 1; } }
+            class A2 { def Choose(x:number):number { return 2; } def Score(x:number):number { return 2; } }
+            class A3 { def Choose(x:number):number { return 3; } def Score(x:number):number { return 3; } }
             def NewPicker():Picker<number> { return Picker<number>(); }
             def NewOtherPicker():Picker<number> { return OtherPicker<number>(); }
             def ChooseValue(p:Picker<number>, x:number):number { return p.Choose(x) + 1; }
+            def ScoreValue(p:Picker<number>, x:number):number { return p.Score(x) + 1; }
             def Recover(divisor: number) {
                 var n = 0;
                 var sum = 0;

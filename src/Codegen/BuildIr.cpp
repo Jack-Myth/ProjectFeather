@@ -798,9 +798,9 @@ bool CallArgumentProven(const FunctionIR& F, const IrNode& N, unsigned Target, u
     return Id && IsLocalContract(M, *Id) && ArgumentFits(M, F.Nodes[CallArguments(F, N)[Index]], *Id);
 }
 unsigned ProvenCallSignature(const FunctionIR& F, const IrNode& N) {
-    if (N.Op != IrOp::CallDynamic) return NoId;
+    if (N.Op != IrOp::CallDynamic && N.Op != IrOp::CallVirtual) return NoId;
     auto& I = BodyOf(F, N.Function).Code[N.Pc];
-    if (IsBoundImport(F, N))
+    if (N.Op == IrOp::CallVirtual || IsBoundImport(F, N))
         return I.Flags & Instruction::ArgumentsProven ? BoundArguments : NoId;
     if (I.Code != Op::Call) return NoId;
     const auto& M = *F.Owner;

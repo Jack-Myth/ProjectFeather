@@ -89,7 +89,7 @@ void PrepareRegisters(Vm& Machine, Frame& Next, std::vector<VmValue>& Values, st
         if (Closure) std::ranges::copy(Closure->Captures(), First);
     }
     FrameStack::Clear(Values, Parameters + Supplied,
-        Next.LocalsBase + Next.Runtime->Verified.EntryClearEnd);
+        Next.LocalsBase + Next.Runtime->EntryClearEnd);
     for (auto I = Supplied; I < Body.ParameterCount; ++I)
         if (Body.Defaults[I]) Values[Parameters + I] = Machine.ImportValue(*Body.Defaults[I]);
 }
@@ -2270,9 +2270,8 @@ void FunctionRuntime::BindSsaSites() const {
     for (unsigned Pc = 0; Pc < Count; ++Pc) {
         const auto& I = Body->Code[Pc];
         switch (I.Code) {
-        case Op::GetGlobal: case Op::SetGlobal: case Op::CallGlobal: case Op::CallDirect:
+        case Op::GetGlobal: case Op::SetGlobal: case Op::CallGlobal:
             if (GlobalCache.empty()) GlobalCache.resize(Count);
-            if (I.Code == Op::CallDirect) GlobalCache[Pc] = Constants + Body->Code[Pc].BC.B;
             break;
         case Op::StoreSlot:
             if (!(I.Flags & Instruction::Proven) && ShapeCache.empty()) ShapeCache.resize(Count);
@@ -2484,7 +2483,7 @@ struct Vm::Dispatch : NativeContext {
 #if FEATHER_ENABLE_CODEGEN
     bool HasNative(const FunctionRuntime& Function) const;
     FEATHER_FORCEINLINE uint32_t RunNative(FeatherNativeActivation&, uint32_t Pc);
-    FEATHER_FORCEINLINE VmValue* FrameCall(uint32_t Budget);
+    FEATHER_FORCEINLINE VmValue* FrameCall(const FunctionRuntime& Callee, ScriptCallWindow Window, uint32_t Budget);
 #endif
     void MemberCall(VmValue Target, std::initializer_list<VmValue> Args,
                     Continuation Action, unsigned Dst, VmValue Setter = {});
@@ -2584,7 +2583,7 @@ void Vm::Dispatch::Enter(const FunctionRuntime& Callee, std::size_t Base, std::s
     Next.ResultRegister = static_cast<std::uint16_t>(Dst);
     const auto End = Next.Extent();
     if (Count == Callee.SimpleArity && !SetterInput && End <= Values.size()) {
-        FrameStack::Clear(Values, First + Count, First + Callee.Verified.EntryClearEnd);
+        FrameStack::Clear(Values, First + Count, First + Callee.EntryClearEnd);
     } else {
         PrepareCallSlow(Next, Count, SetterInput, Closure, Restoring);
     }
@@ -3242,7 +3241,7 @@ bool Vm::Dispatch::EnterScript(const Instruction& I, const FunctionRuntime& Call
         const auto End = std::size_t{Locals} + Callee.RegisterCount;
         if (End > Values.size()) Values.resize(End);
         for (unsigned N = 0; N < Window.Count; ++N) Values[Locals + N] = Values[First + N];
-        FrameStack::Clear(Values, Locals + Window.Count, Locals + Callee.Verified.EntryClearEnd);
+        FrameStack::Clear(Values, Locals + Window.Count, Locals + Callee.EntryClearEnd);
         Current->Runtime = Context = &Callee;
         Current->SavedIp = Callee.Code + 1;
         ResumeIp = Callee.Code;
@@ -3276,7 +3275,7 @@ Frame& Vm::Dispatch::Leave(VmValue Result) {
     Frames.Pop();
     if (!Frames.empty()) {
         SyncFrame();
-        if (Context->Verified.ClearAfterCall) FrameStack::Clear(Values, Finished.ReturnBase(), Current->Extent());
+        if (Context->ClearAfterCall) FrameStack::Clear(Values, Finished.ReturnBase(), Current->Extent());
         if (Finished.Flags & Frame::SlowReturnMask) ReturnSlow(Finished, Result);
         else if (!(Finished.Flags & Frame::DiscardResult)) R[Finished.ResultRegister] = Result;
     }
@@ -3322,13 +3321,10 @@ uint32_t Vm::Dispatch::RunNative(FeatherNativeActivation& Activation, uint32_t P
 }
 
 // FeatherCall enters an exact-arity callee on the VM stack. Leave restores the caller and its current window.
-VmValue* Vm::Dispatch::FrameCall(uint32_t Budget) {
+VmValue* Vm::Dispatch::FrameCall(const FunctionRuntime& Callee, ScriptCallWindow Window, uint32_t Budget) {
     const auto& I = *Fetched;
-    const auto Window = ScriptCallWindow::Decode(I, R);
-    const auto Callable = CallTarget(I, Window);
-    auto* Callee = Callable.IsNativeObject() ? Callable.NativeBox()->Script : nullptr;
-    if (!Budget || !Callee || !HasNative(*Callee)) return nullptr;
-    if (EnterScript(I, *Callee, Window, false)) {
+    if (!Budget || !HasNative(Callee)) return nullptr;
+    if (EnterScript(I, Callee, Window, false)) {
         NativeTail = true;
         return nullptr;
     }
@@ -4249,11 +4245,8 @@ void* RuntimeBridge::StepState(FeatherNativeActivation* A, uint32_t Pc, const ui
         if (Bytecode::IsFixedCall(I.Code) || I.Code == Op::CallScalar || I.Code == Op::Call || I.Code == Op::CallMethod || I.Code == Op::CallGlobal) {
             const auto W = ScriptCallWindow::Decode(I, D.R);
             auto Target = D.CallTarget(I, W);
-            if (Target.IsNativeObject() && Target.NativeBox()->Script) {
-                if (D.HasNative(*Target.NativeBox()->Script) && A->DepthBudget)
-                    return D.FrameCall(A->DepthBudget);
-                return nullptr;
-            }
+            if (Target.IsNativeObject() && Target.NativeBox()->Script)
+                return D.FrameCall(*Target.NativeBox()->Script, W, A->DepthBudget);
         }
         auto Depth = D.Frames.size();
         auto Runtime = D.Context;

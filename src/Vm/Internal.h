@@ -121,6 +121,27 @@ using NativeEntry = uint32_t (*)(VmValue* Registers, FeatherNativeActivation* St
 }
 class FunctionObject;
 struct FunctionRuntime {
+    FunctionRuntime(const FunctionObject* Function, const Module& Owner, const FunctionPrototype& Body, bool Writes, bool Rooted)
+        : Code(Body.Code.data()), SimpleArity(Rooted && !Writes && !Body.CaptureCount ? Body.ParameterCount : SIZE_MAX),
+          RegisterCount(Body.MaxRegisters), Verified(Owner.Verification(Body)), WritesParameters(Writes),
+          CheckParameters(Body.NeedsParameterCheck()), Rooted(Rooted), Function(Function), Body(&Body) {}
+
+    // Keep the data for entering and leaving a frame together, independent of the native backends.
+    const Instruction* const Code;
+    VmValue* Constants = nullptr;
+    const std::size_t SimpleArity; // Exact arity when the callee can borrow its arguments.
+    const std::uint32_t RegisterCount;
+    const Bytecode::VerifiedFunction& Verified;
+    const unsigned EntryClearEnd = Verified.EntryClearEnd;
+    const bool ClearAfterCall = Verified.ClearAfterCall;
+    bool WritesParameters;
+    const bool CheckParameters;
+    bool Rooted;
+    const FunctionObject* const Function;
+    const FunctionPrototype* const Body;
+    const VmValue* Imports = nullptr;
+    std::unordered_map<std::string, VmValue>* Globals = nullptr;
+    ModuleInstance* Instance = nullptr;
 #if FEATHER_ENABLE_CODEGEN
     mutable const void* CallbackEntry = nullptr;
     mutable FeatherDirectContext CallbackContext{};
@@ -133,25 +154,6 @@ struct FunctionRuntime {
     mutable unsigned Heat = 0;
     mutable bool CompileAttempted = false;
 #endif
-    FunctionRuntime(const FunctionObject* Function, const Module& Owner, const FunctionPrototype& Body, bool Writes, bool Rooted)
-        : Function(Function), Body(&Body), Code(Body.Code.data()), RegisterCount(Body.MaxRegisters),
-          SimpleArity(Rooted && !Writes && !Body.CaptureCount ? Body.ParameterCount : SIZE_MAX),
-          WritesParameters(Writes), CheckParameters(Body.NeedsParameterCheck()), Rooted(Rooted), Verified(Owner.Verification(Body)) {}
-    const FunctionObject* const Function;
-    const FunctionPrototype* const Body;
-    const Instruction* const Code;
-    VmValue* Constants = nullptr;
-    const VmValue* Imports = nullptr;
-    std::unordered_map<std::string, VmValue>* Globals = nullptr;
-    ModuleInstance* Instance = nullptr;
-    std::uint32_t RegisterCount;
-    // Exact arity for calls that can borrow their arguments without further setup.
-    std::size_t SimpleArity;
-    bool WritesParameters;
-    const bool CheckParameters;
-    bool Rooted;
-    const Bytecode::VerifiedFunction& Verified;
-
     std::vector<VmValue> StringDefaults;
     // Typed callable witnesses used only by native signature guards.
     std::map<const TypeDescriptor*, VmValue> ClosurePrototypes;

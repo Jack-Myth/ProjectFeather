@@ -675,13 +675,17 @@ def NumberCallbacks(): dynamic { return BoundCallbacks<number>(); }
 def StringCallbacks(): dynamic { return BoundCallbacks<string>(); }
 def BoundMatch(owner: CallbackDispatch, x: dynamic): bool { return owner.Same(x); }
 
-export class ScalarBase { def Read():number { return 99; } }
+export class ScalarBase {
+    def Read():number { return 99; }
+    def Inspect(p:ScalarBase):number { return 0; }
+}
 class ScalarPoint : ScalarBase {
     var x:number;
     var bias:number = 3;
     var zero:number;
     def ScalarPoint(x:number) { this.x = x; }
     override def Read():number { return this.x + this.bias + this.zero; }
+    override def Inspect(p:ScalarBase):number { if (p==null) { return 41; } return 0; }
 }
 def ScalarLoop(n:number):number {
     var sum = 0;
@@ -693,6 +697,7 @@ def MismatchedEntry(arg:ScalarBase):number { return 12; }
 def UncheckedArgument(fn:(ScalarBase)->number, arg:dynamic):dynamic { return null; }
 def MakeScalarBase():ScalarBase { return ScalarBase(); }
 def InspectScalarBase(p:ScalarBase):number { if (p==null) { return 0; } return 41; }
+def VirtualArgument(receiver:ScalarBase, p:ScalarBase):number { return 1 + receiver.Inspect(p); }
 def ReadScalarBase(p:ScalarBase):number { return 1 + p.Read(); }
 def FreshScalarCall(n:number):number { return 1 + ReadScalarBase(ScalarPoint(n)); }
 

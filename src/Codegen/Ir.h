@@ -202,8 +202,8 @@ FEATHER_API unsigned CallDepth(const FunctionIR&, StateId);
 FEATHER_API bool HasDirectEntry(const Module&, unsigned Function);
 FEATHER_API std::span<const ValueId> CallArguments(const FunctionIR&, const IrNode&);
 FEATHER_API bool CallArgumentProven(const FunctionIR&, const IrNode&, unsigned Target, unsigned Index);
-// TypeIds are 16-bit and module-local. This proof belongs to an immutable
-// import slot whose complete executable signature was checked at binding.
+// Outside the 16-bit type id range. Valid for a verified argument window
+// whose contract is stable across every legal import binding or override.
 inline constexpr unsigned BoundArguments = NoId - 1;
 inline bool IsBoundImport(const FunctionIR& F, const IrNode& N) {
     return N.Op == IrOp::CallDynamic && !N.Inputs.empty() &&

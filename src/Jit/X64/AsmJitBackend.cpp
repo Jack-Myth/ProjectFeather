@@ -63,6 +63,7 @@ struct Emitter {
     unsigned CallXmm(unsigned I) { return CallGp(16) + Before(Places.XmmMask & ~PreservedXmm, I) * 8; }
     bool Capturing() const { return F.Owner->Constants[F.Function].Function->CaptureCount != 0; }
     bool Indirect(const IrNode& N) const {
+        if (N.Op == K::CallVirtual) return true;
         if (N.Op != K::CallDynamic) return false;
         auto OpCode = F.Owner->Constants[N.Function].Function->Code[N.Pc].Code;
         return OpCode == Op::Call || OpCode == Op::CallGlobal;
@@ -127,11 +128,11 @@ struct Emitter {
                 ForeignCount = std::max(ForeignCount, Arity + 1);
                 Outgoing = std::max(Outgoing, Arity);
             }
-            if (Indirect(N)) Capacity = std::max(Capacity, unsigned(N.Inputs.size()));
+            if (Indirect(N)) Capacity = std::max(Capacity, unsigned(N.Inputs.size()) + (N.Op == K::CallVirtual));
             // Worker operands and published roots must coexist during a collecting call.
             if (N.Op == K::RuntimeOp) Capacity = std::max(Capacity, unsigned(N.Roots.size() + N.Inputs.size()));
             if (N.Op == K::CallScalar) Outgoing = std::max(Outgoing, unsigned(N.Inputs.size() - 2));
-            if (N.Op == K::CallVirtual || Indirect(N) || CanCallDirect(F, N))
+            if (Indirect(N) || CanCallDirect(F, N))
                 Outgoing = std::max(Outgoing, 2 + unsigned(N.Inputs.size()));
             if (N.Op == K::ConcatStrings) Outgoing = std::max(Outgoing, 4 + unsigned(N.Inputs.size()));
             if (N.Op == K::Projection) Outputs.try_emplace({N.Inputs[0], unsigned(N.Key)}, unsigned(Outputs.size()));
@@ -757,19 +758,39 @@ struct Emitter {
             }
         }
     }
+    // r11 holds the receiver key. Only the shapes seen at this site matter,
+    // regardless of how many classes in the module declare the same method.
+    void CachedMethod(const IrNode& N, Label Slow) {
+        A.mov(r10, reinterpret_cast<uintptr_t>(&Fn(N.Function).MethodCache.at(N.Pc)));
+        auto Hit = A.new_label();
+        for (unsigned J = 0; J < PicEntries; ++J) {
+            A.mov(rax, qword_ptr(r10, J * sizeof(MethodEntry) + offsetof(MethodEntry, Target)));
+            A.cmp(r11, qword_ptr(r10, J * sizeof(MethodEntry) + offsetof(MethodEntry, Receiver)));
+            A.je(Hit);
+        }
+        A.jmp(Slow);
+        A.bind(Hit);
+    }
     void ResolveIndirect(const IrNode& N, Label Slow) {
         const bool Import = IsBoundImport(F, N);
+        const bool Virtual = N.Op == K::CallVirtual;
         const auto Constants = reinterpret_cast<uintptr_t>(Fn(F.Function).Constants);
         const unsigned Count = unsigned(CallArguments(F, N).size());
         auto Check = A.new_label(), Ready = A.new_label();
-        if (auto Signature = ProvenCallSignature(F, N); Signature != NoId) {
-            auto Callable = N.Inputs.front();
-            if (!Import) {
-                Read(rax, Loc(Callable));
-                GuardRange(VmValue::NativeTag, VmValue::RaisedTag, Slow);
-            }
-            ObjectPointer(Callable);
-            if (!Import) {
+        const auto Signature = ProvenCallSignature(F, N);
+        if (Virtual) {
+            ObjectPointer(N.Inputs.front());
+            A.mov(r11, qword_ptr(r11, Layout::Shape));
+            A.test(r11, r11);
+            A.jz(Slow);
+            CachedMethod(N, Slow);
+        }
+        if (Signature != NoId) {
+            if (!Virtual) Read(rax, Loc(N.Inputs.front()));
+            if (Signature != BoundArguments) GuardRange(VmValue::NativeTag, VmValue::RaisedTag, Slow);
+            A.mov(r11, rax);
+            A.and_(r11, LiteralWord(VmValue::Payload));
+            if (Signature != BoundArguments) {
                 A.cmp(qword_ptr(r11, Layout::ClosureEnvironment), 0);
                 A.jne(Check);
             }
@@ -783,27 +804,32 @@ struct Emitter {
             A.mov(r11, qword_ptr(r11, offsetof(SiteView, Native)));
             A.test(r11, r11);
             A.jz(Slow);
-            // Type ids are local to the module instance. A different signature
-            // can still accept these arguments after individual checks.
             if (!Import) {
                 A.mov(rax, Constants);
                 A.cmp(qword_ptr(r11, offsetof(NativeFunction, Constants)), rax);
                 A.jne(Slow);
+            }
+            if (Signature != BoundArguments) {
                 A.cmp(dword_ptr(r11, offsetof(NativeFunction, EntrySignature)), Signature);
                 A.je(Ready);
-            } else A.jmp(Ready);
+            }
         }
-        A.bind(Check);
-        Pack(N.Inputs);
-        ActivationArg();
-        ImmArg(1, Import ? 0 : Constants);
-        AddrArg(2, Scratch);
-        ImmArg(3, Count);
-        Call(ResolveCall, 4);
-        A.test(rax, rax);
-        A.jz(Slow);
-        A.mov(r11, rax);
-        A.bind(Ready);
+        if (Signature != BoundArguments) {
+            A.bind(Check);
+            // ResolveCall expects [callable, arguments...]. For virtual calls
+            // the input window already starts at self.
+            if (Virtual) A.mov(Word(Scratch), rax);
+            Pack(N.Inputs, false, Virtual ? 8 : 0);
+            ActivationArg();
+            ImmArg(1, Import ? 0 : Constants);
+            AddrArg(2, Scratch);
+            ImmArg(3, Count);
+            Call(ResolveCall, 4);
+            A.test(rax, rax);
+            A.jz(Slow);
+            A.mov(r11, rax);
+            A.bind(Ready);
+        }
         if (Import) {
             A.cmp(qword_ptr(r11, offsetof(NativeFunction, DirectEntry)), 0);
             A.je(Slow);
@@ -841,56 +867,17 @@ struct Emitter {
             return;
         }
 #endif
-        bool Virtual = N.Op == K::CallVirtual;
-        bool Dynamic = Indirect(N);
-        if (!Virtual && !Dynamic && !CanCallDirect(F, N)) {
+        const bool Virtual = N.Op == K::CallVirtual;
+        const bool Dynamic = Indirect(N);
+        if ((Virtual && (Inst(N).Flags & Instruction::Tail)) || (!Dynamic && !CanCallDirect(F, N))) {
             Step(V);
             return;
         }
         auto Slow = A.new_label(), End = A.new_label();
-        bool Self = !Virtual && !Dynamic && N.Target == F.Function;
+        bool Self = !Dynamic && N.Target == F.Function;
         const bool Import = IsBoundImport(F, N);
         if (Dynamic) ResolveIndirect(N, Slow);
-        else if (!Virtual) CheckCallArguments(N, N.Target);
-        if (Virtual) {
-            const auto& I = Inst(N);
-            const auto& Name = F.Owner->MethodRefs[N.Key].Name;
-            std::set<unsigned> Candidates;
-            for (auto& Type : F.Owner->Classes) {
-                auto It = Type.Methods.find(Name);
-                if (It == Type.Methods.end() || !HasDirectEntry(*F.Owner, It->second)) continue;
-                const auto& Body = *F.Owner->Constants[It->second].Function;
-                if (!Body.CaptureCount && Body.ParameterCount == N.Inputs.size())
-                    Candidates.insert(It->second);
-            }
-            if (Candidates.empty() || Candidates.size() > PicEntries || I.Flags & Instruction::Tail) {
-                Step(V);
-                return;
-            }
-            ObjectPointer(N.Inputs.front());
-            A.mov(r10, qword_ptr(r11, Layout::Shape));
-            A.mov(r11, reinterpret_cast<uintptr_t>(&Fn(N.Function).MethodCache.at(N.Pc)));
-            auto Matched = A.new_label(), Ready = A.new_label();
-            for (unsigned J = 0; J < PicEntries; ++J) {
-                A.mov(rax, qword_ptr(r11, J * sizeof(MethodEntry) + offsetof(MethodEntry, Target)));
-                A.cmp(r10, qword_ptr(r11, J * sizeof(MethodEntry) + offsetof(MethodEntry, Receiver)));
-                A.je(Matched);
-            }
-            A.jmp(Slow);
-            A.bind(Matched);
-            for (auto Id : Candidates) {
-                auto Other = A.new_label();
-                A.mov(r10, Fn(N.Function).Constants[Id].Bits);
-                A.cmp(rax, r10);
-                A.jne(Other);
-                CheckCallArguments(N, Id);
-                A.mov(r11, reinterpret_cast<uintptr_t>(&Fn(Id).Sites.Native));
-                A.jmp(Ready);
-                A.bind(Other);
-            }
-            A.jmp(Slow);
-            A.bind(Ready);
-        }
+        else CheckCallArguments(N, N.Target);
         CheckFlag(ExitAt(N.State));
         if (Fast)
             A.mov(eax, dword_ptr(rsp, Depth));
@@ -902,7 +889,7 @@ struct Emitter {
         A.sub(eax, Cost);
         A.mov(r10d, eax);
         if (!Self && !Dynamic) {
-            if (!Virtual) A.mov(r11, reinterpret_cast<uintptr_t>(&Fn(N.Target).Sites.Native));
+            A.mov(r11, reinterpret_cast<uintptr_t>(&Fn(N.Target).Sites.Native));
             A.mov(r11, qword_ptr(r11));
             A.test(r11, r11);
             A.jz(Slow);
@@ -927,7 +914,7 @@ struct Emitter {
         SaveVolatile(true);
         std::vector<Copy> Args;
         auto Actual = CallArguments(F, N);
-        bool PassCallable = Dynamic ? !Import : !Virtual && Fn(N.Target).Body->CaptureCount;
+        bool PassCallable = Dynamic ? !Import && !Virtual : Fn(N.Target).Body->CaptureCount;
         for (unsigned J = 0; J < Actual.size() + PassCallable; ++J) {
             auto Source = Loc(J < Actual.size() ? Actual[J] : N.Inputs.front());
             unsigned Index = J + 2;
@@ -2254,22 +2241,14 @@ void Emitter::Emit(ValueId V) {
             Left();
             ScriptObject(Miss());
             A.mov(r11, qword_ptr(r10, Layout::Shape));
-            auto KeyReady = A.new_label(), Hit = A.new_label();
+            auto KeyReady = A.new_label();
             A.test(r11, r11);
             A.jnz(KeyReady);
             A.test(byte_ptr(r10, Layout::State), ScriptIndexed);
             A.je(Miss());
             A.mov(r11, reinterpret_cast<uintptr_t>(Fn(N.Function).Sites.ArrayReceiver));
             A.bind(KeyReady);
-            A.mov(r10, reinterpret_cast<uintptr_t>(&Fn(N.Function).MethodCache.at(N.Pc)));
-            for (unsigned J = 0; J < PicEntries; ++J) {
-                A.mov(rax, qword_ptr(r10, offsetof(MethodEntry, Target)));
-                A.cmp(r11, qword_ptr(r10, offsetof(MethodEntry, Receiver)));
-                A.je(Hit);
-                A.add(r10, sizeof(MethodEntry));
-            }
-            A.jmp(Miss());
-            A.bind(Hit);
+            CachedMethod(N, Miss());
             auto Out = Outputs.find({V, I.A + 1u});
             if (Out != Outputs.end()) {
                 Read(r10, Input(0));
