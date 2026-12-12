@@ -744,7 +744,7 @@ public:
     static Value Invoke(ScriptObject& Receiver, const ArrayMembers::Method& Method, std::span<const VmValue> Args) {
         const auto Action = Method.Action;
         if (Args.size() < Method.Required || Args.size() > Method.Count) return ArityError(Method);
-        const auto& Elements = Receiver.Elements;
+        const auto& Elements = Receiver.Elements();
         if (Action == Operation::Pop) {
             if (!Elements.Size) return Value::Error("cannot pop an empty array");
             auto Result = Vm::ExportValue(Elements.Get(Elements.Size - 1));
@@ -1178,35 +1178,17 @@ Value Vm::ExportValue(VmValue Input) {
     return Result;
 }
 
-// Only one union member is live at a time. The owning heap destroys live
-// objects before Pool releases its slabs, including during exception unwinding.
-union Vm::ObjectPool::Slot {
-    Slot* Next;
-    ScriptObject Object;
-    Slot() noexcept : Next(nullptr) {}
-    ~Slot() {}
-};
-
-// Construct in a free slot, allocating 256 slots together only when the freelist runs dry.
-ScriptObject* Vm::ObjectPool::Create(Vm& Machine, const TypeDescriptor* ArrayType) {
-    if (!Free) {
-        constexpr size_t Capacity = 256;
-        auto& Slab = Slabs.emplace_back(std::make_unique<Slot[]>(Capacity));
-        for (size_t I = Capacity; I-- > 0;) {
-            Slab[I].Next = Free;
-            Free = &Slab[I];
-        }
-    }
-    auto* Storage = Free;
-    Free = Storage->Next;
-    return ::new (&Storage->Object) ScriptObject(&Machine, ArrayType);
+std::size_t ScriptObject::AllocationSize() const noexcept {
+    if (IsArray()) return sizeof(ScriptObject) + sizeof(ArrayStorage);
+    // A dictionary still occupies the original open object's block.
+    return (Shape ? Shape : Owner->RootShape)->AllocationBytes;
 }
 
-void Vm::ObjectPool::Release(ScriptObject* Object) noexcept {
-    auto* Storage = reinterpret_cast<Slot*>(Object);
+void Vm::RecycleObject::operator()(ScriptObject* Object) const noexcept {
+    auto& Pool = Object->Owner->Pool;
+    auto Bytes = Object->AllocationSize();
     std::destroy_at(Object);
-    Storage->Next = Free;
-    Free = Storage;
+    Pool.Release(Object, Bytes);
 }
 
 Vm::~Vm() = default;
@@ -1318,8 +1300,8 @@ std::vector<DebugProperty> VmDebugContext::GetProperties(const Value& Input) con
                 Result.push_back({std::move(PublicKey), Vm::ExportValue(Script->ReadSlot(Slot))});
             }
         } else {
-            Result.reserve(Script->Members->Count);
-            Script->Members->ForEach([&](VmValue Key, VmValue Data) {
+            Result.reserve(Script->Members()->Count);
+            Script->Members()->ForEach([&](VmValue Key, VmValue Data) {
                 Result.push_back({Vm::ExportValue(Key), Vm::ExportValue(Data)});
             });
         }
@@ -1563,12 +1545,13 @@ std::string Vm::GetActiveModuleId() const {
     return Instance ? Instance->Id : std::string{};
 }
 
-ScriptObject* Vm::AllocateScriptObject(const TypeDescriptor* ArrayType) {
+ScriptObject* Vm::AllocateScriptObject(const TypeDescriptor* Type, ObjectShape* Shape) {
     if (CollectionPending) {
         CollectGarbageIfSafe();
         if (GetScriptObjectCount() >= ScriptObjectLimit) throw std::bad_alloc();
     }
-    auto NewObject = std::unique_ptr<ScriptObject, RecycleObject>(Pool.Create(*this, ArrayType));
+    auto* Block = Pool.Allocate(Shape ? Shape->AllocationBytes : sizeof(ScriptObject) + sizeof(ScriptObject::ArrayStorage));
+    std::unique_ptr<ScriptObject, RecycleObject> NewObject(::new (Block) ScriptObject(this, Type, Shape));
     auto* Result = NewObject.get();
     YoungScriptHeap.push_back(std::move(NewObject));
     ++TotalAllocatedScriptObjects;
@@ -1577,7 +1560,7 @@ ScriptObject* Vm::AllocateScriptObject(const TypeDescriptor* ArrayType) {
         CollectionPending = true;
     return Result;
 }
-ScriptObject* Vm::CreateScriptObject() { return AllocateScriptObject(); }
+ScriptObject* Vm::CreateScriptObject() { return AllocateScriptObject(nullptr, RootShape); }
 ScriptObject* Vm::CreateInstance(const std::shared_ptr<const Module>& Owner, std::uint32_t Index,
                                  const TypeDescriptor* InstanceType) {
     if ((Owner != Program && !ModuleByProgram.contains(Owner.get())) || Index >= Owner->Classes.size() ||
@@ -1596,15 +1579,14 @@ ScriptObject* Vm::CreateInstance(const std::shared_ptr<const Module>& Owner, std
     }
     auto Interned = Descriptors.find(*InstanceType);
     if (Interned == Descriptors.end() || &*Interned != InstanceType || &InstanceType->Base() != Base) throw std::invalid_argument("invalid instance type environment");
-    auto& Binding = *ClassLayouts.try_emplace({Owner, Index, InstanceType}).first;
-    auto& Layout = Binding.second;
+    auto& Layout = ClassLayouts[InstanceType];
     if (!Layout.Shape) {
         for (const auto* C = &Owner->Classes[Index]; !C->DirectParent.empty();) {
             C = &*std::ranges::find(Owner->Classes, C->DirectParent, &Feather::ClassLayout::Name);
             if (!C->ImportAlias.empty() && !Owner->LinkedTypes.contains(C->Name))
                 throw std::invalid_argument("unresolved imported parent " + C->Name);
         }
-        ClassLayout New{std::make_unique<ObjectShape>()};
+        ClassLayout New{Owner, Index, InstanceType, std::make_unique<ObjectShape>()};
         const auto& Fixed = Owner->BoundClasses[Index];
         New.Shape->Layout = &Fixed;
         if (Fixed.DependsOnType) {
@@ -1619,6 +1601,7 @@ ScriptObject* Vm::CreateInstance(const std::shared_ptr<const Module>& Owner, std
         }
         New.Shape->Locations = New.Shape->Layout->Locations.data();
         New.Defaults.resize((New.Shape->Layout->StorageBytes + sizeof(VmValue) - 1) / sizeof(VmValue));
+        New.Shape->AllocationBytes = sizeof(ScriptObject) + ScriptObject::FieldPrefix + New.Defaults.size() * sizeof(VmValue);
         for (std::uint32_t I = 0; I < Fields.size(); ++I) {
             auto* Type = New.Fields[I];
             Value Default = Fields[I].Default;
@@ -1641,10 +1624,10 @@ ScriptObject* Vm::CreateInstance(const std::shared_ptr<const Module>& Owner, std
         }
         for (const auto& [I, Slots] : Owner->BoundClasses[Index].Interfaces)
             New.Interfaces.emplace(DeclarationType(*Owner, Owner->Classes[I].Name), Slots);
-        New.Shape->Class = &Binding;
+        New.Shape->Class = &Layout;
         Layout = std::move(New);
     }
-    return AllocateInstance(Binding);
+    return AllocateInstance(Layout);
 }
 ScriptObject* Vm::AllocateTyped(Op Opcode, Codegen::TypeGuard& Guard, bool WarmOnly) {
     auto* Type = Guard.Expected;
@@ -1655,31 +1638,27 @@ ScriptObject* Vm::AllocateTyped(Op Opcode, Codegen::TypeGuard& Guard, bool WarmO
         Guard.ArrayApplication = Array->GetTypeDescriptor();
         return Array;
     }
-    auto Found = TypedLayouts.find(Type);
-    if (Found != TypedLayouts.end()) return AllocateInstance(*Found->second, WarmOnly);
+    if (Guard.InstanceShape) return AllocateInstance(*Guard.InstanceShape->Class, WarmOnly);
+    auto Found = ClassLayouts.find(Type);
+    if (Found != ClassLayouts.end() && Found->second.Shape) {
+        Guard.InstanceShape = Found->second.Shape.get();
+        return AllocateInstance(Found->second, WarmOnly);
+    }
     if (WarmOnly) return nullptr;
     const auto& Base = Type->Base();
     if (!Base.Owner) throw std::invalid_argument("expected script class");
     const auto& Owner = Base.Owner == Program.get() ? Program : ModuleByProgram.at(Base.Owner)->Program;
     const auto Class = std::ranges::find(Owner->Classes, Base.Name, &Feather::ClassLayout::Name);
     auto Index = static_cast<std::uint32_t>(Class - Owner->Classes.begin());
-    auto* Object = CreateInstance(Owner, Index, Type);
-    TypedLayouts.emplace(Type, &*ClassLayouts.find({Owner, Index, Type}));
-    return Object;
+    return CreateInstance(Owner, Index, Type);
 }
-ScriptObject* Vm::AllocateInstance(const InstanceBinding& Binding, bool WarmOnly) {
-    auto* InstanceType = std::get<2>(Binding.first);
-    const auto& Layout = Binding.second;
+ScriptObject* Vm::AllocateInstance(const ClassLayout& Layout, bool WarmOnly) {
     // Native workers have unpublished frame homes. Defer a compound allocation
     // if a collection could occur before its last array is attached.
     auto Arrays = Layout.ArrayDefaults.size();
     bool MayCollect = Arrays && (CollectionPending || YoungScriptHeap.size() + Arrays >= NextMinorCollectionCount);
     if (WarmOnly && MayCollect) return nullptr;
-    auto* Instance = AllocateScriptObject();
-    Instance->ReserveSlots(Layout.Defaults.size());
-    std::copy(Layout.Defaults.begin(), Layout.Defaults.end(), Instance->Slots.Data);
-    Instance->Shape = Layout.Shape.get();
-    Instance->InstanceType = InstanceType;
+    auto* Instance = AllocateScriptObject(Layout.Type, Layout.Shape.get());
     if (!Layout.ArrayDefaults.empty()) {
         auto Root = MayCollect ? AddToRoot(Value::FromScript(Instance)) : RootHandle{};
         for (auto Slot : Layout.ArrayDefaults) {
@@ -1716,7 +1695,7 @@ ScriptObject* Vm::CreateArray(const TypeDescriptor* Element) {
     return AllocateArray(*Application);
 }
 ScriptObject* Vm::AllocateArray(const TypeDescriptor& Application) {
-    return AllocateScriptObject(&Application);
+    return AllocateScriptObject(&Application, nullptr);
 }
 bool Vm::OwnsScript(const Value& Input) const {
     // Stable compaction keeps the heap in allocation order. Validate borrowed host
@@ -2298,7 +2277,7 @@ struct Vm::Dispatch : NativeContext {
                     Object.WriteBarrier(Value);
                     Object.SetDictionaryField(ScriptObject::LookupKey(Key), Value);
                 } else {
-                    auto* Slot = Object.Members->FindString(*Key.StringBox());
+                    auto* Slot = Object.Members()->FindString(*Key.StringBox());
                     if (!Slot) Raise(Value::Error("member does not exist"));
                     Registers[I.A] = Checked(*Slot);
                 }
@@ -2312,7 +2291,7 @@ struct Vm::Dispatch : NativeContext {
         if (!Index) return false;
         if constexpr (Operation == Op::SetIndex) {
             Checked(Object.SetArrayValue(*Index, Registers[I.A]));
-        } else Registers[I.A] = Checked(Object.Elements.Get(*Index));
+        } else Registers[I.A] = Checked(Object.Elements().Get(*Index));
         return true;
     }
     bool TryArrayAdd(const Instruction& I) {
@@ -2782,7 +2761,7 @@ FEATHER_NOINLINE void Vm::Dispatch::CallSlow(const Instruction& I, std::size_t B
             if (CallArguments.size() != 2 || !CallArguments[1].IsScriptObject() || !CallArguments[1].AsScriptObject()->IsArray())
                 Raise(Value::Error("Invoke expects a callable and an array"), DebugErrorOrigin::FunctionReturn);
             Target = CallArguments[0];
-            const auto& Elements = CallArguments[1].AsScriptObject()->Elements;
+            const auto& Elements = CallArguments[1].AsScriptObject()->Elements();
             CallArguments.resize(Elements.Size);
             for (size_t J = 0; J < Elements.Size; ++J) CallArguments[J] = Elements.Get(J);
             continue;
@@ -2961,7 +2940,7 @@ FEATHER_NOINLINE void Vm::Dispatch::MemberSlow(const Instruction& I) {
         if (Fields.empty()) Fields.resize(Context->Body->Code.size());
         Cache = &Fields[SitePc()];
         if (Method && !Virtual && Cache->Shape == Object.Shape) {
-            FieldResult(ReadStorage(reinterpret_cast<const std::byte*>(Object.Slots.Data) + Cache->Index, Cache->FieldKind));
+            FieldResult(ReadStorage(reinterpret_cast<const std::byte*>(Object.Slots()) + Cache->Index, Cache->FieldKind));
             return;
         }
     }
@@ -2990,7 +2969,7 @@ FEATHER_NOINLINE void Vm::Dispatch::MemberSlow(const Instruction& I) {
                 *Cache = {Object.Shape, Field.Offset, UINT8_MAX};
                 Cache->FieldKind = Field.Kind;
                 if (Owner) {
-                    const auto* Contract = Object.Shape->Class->second.Fields[Slot];
+                    const auto* Contract = Object.Shape->Class->Fields[Slot];
                     const auto Type = Contract->Text();
                     Cache->AcceptedTypes = PrimitiveTypeMask(Type);
                     if (Set && !Cache->AcceptedTypes) {
@@ -3098,7 +3077,7 @@ VmValue Vm::Dispatch::CallTarget(const Instruction& I, ScriptCallWindow Window) 
             if (Local != Layout.Interfaces.end()) Slot = Local->second.at(Slot);
             else {
                 auto* Interface = Machine.DeclarationType(Caller, Caller.Classes[Ref.Owner].Name);
-                Slot = Object.Shape->Class->second.Interfaces.at(Interface).at(Slot);
+                Slot = Object.Shape->Class->Interfaces.at(Interface).at(Slot);
             }
         }
         auto Fn = Layout.Targets.at(Slot);
@@ -3352,7 +3331,7 @@ uint64_t* RuntimeBridge::LookupStringSlot(FeatherNativeActivation* Activation, u
     if (!Obj.IsScriptObject() || !K.IsString() || Activation->Context->Machine.CollectionPending) return nullptr;
     auto* Object = Obj.AsScriptObject();
     if (!Object->IsDictionary()) return nullptr;
-    auto* Slot = Object->Members->FindString(*K.StringBox());
+    auto* Slot = Object->Members()->FindString(*K.StringBox());
     return Slot ? &Slot->Bits : nullptr;
 }
 #endif
@@ -3531,7 +3510,7 @@ InterpretSite:
             auto Key = Checked(Registers[I.BC.C]);
             auto Index = Key.IsNumeric() ? Array.GetArrayIndex(Key.NumericValue()) : std::nullopt;
             if (!Index) Raise(Value::Error("invalid array index"));
-            if (Instruction == Op::ArrayGet) Registers[I.A] = Checked(Array.Elements.Get(*Index));
+            if (Instruction == Op::ArrayGet) Registers[I.A] = Checked(Array.Elements().Get(*Index));
             else if (I.Flags & Instruction::Proven) Array.CommitArrayWrite(*Index, Checked(Registers[I.A]));
             else Checked(Array.SetArrayValue(*Index, Registers[I.A]));
             break;
@@ -3673,7 +3652,7 @@ InterpretSite:
                 const auto& Cache = Fields[SitePc()];
                 auto& Object = *Receiver.AsScriptObject();
                 if (Cache.Shape && Object.Shape == Cache.Shape) {
-                    auto* Slot = reinterpret_cast<std::byte*>(Object.Slots.Data) + Cache.Index;
+                    auto* Slot = reinterpret_cast<std::byte*>(Object.Slots()) + Cache.Index;
                     if (Instruction == Op::GetField) { Registers[I.A] = Checked(ReadStorage(Slot, Cache.FieldKind)); break; }
                     const auto Input = Registers[I.A];
                     const auto Type = Input.ValueTypeTag();
@@ -3756,7 +3735,7 @@ void RuntimeBridge::CacheSlot(const FunctionRuntime& Runtime, unsigned Pc, Scrip
                               unsigned Slot, VmValue Value) {
     // Class shapes are unique to an immutable, reified instance layout.
     if (!Runtime.ShapeCache.empty() && Object.Shape) {
-        auto* Contract = Object.Shape->Class->second.Fields[Slot];
+        auto* Contract = Object.Shape->Class->Fields[Slot];
         auto& Site = Runtime.ShapeCache[Pc];
         if (Site.Shape != Object.Shape) {
             auto Mask = Contract->Kind == TypeKind::Primitive || Contract->Kind == TypeKind::Dynamic
@@ -3778,8 +3757,8 @@ void RuntimeBridge::CacheSlot(const FunctionRuntime& Runtime, unsigned Pc, Scrip
 void RuntimeBridge::SetStorageHint(ScriptObject& Object, uint32_t Hint) {
     auto Kind = static_cast<StorageKind>(Hint);
     if (Kind != StorageKind::Runtime && Object.ElementMask == UINT8_MAX) {
-        Object.Elements.Kind = Kind;
-        Object.Elements.StoreMask = TypeBit(Kind == StorageKind::Bool8 ? ValueType::Bool :
+        Object.Elements().Kind = Kind;
+        Object.Elements().StoreMask = TypeBit(Kind == StorageKind::Bool8 ? ValueType::Bool :
                                     Kind == StorageKind::Float64 ? ValueType::Number : ValueType::Byte);
     }
 }
@@ -3840,7 +3819,7 @@ uint64_t RuntimeBridge::WorkerOp(FeatherNativeActivation* A, uint32_t Function, 
             auto& Object = *Self.AsScriptObject();
             if (I.Code == Op::StoreSlot) {
                 auto Slot = Fn.Function->GetOwner()->FieldSlot(I.BC.C);
-                if (!Machine.Accepts(*Object.Shape->Class->second.Fields.at(Slot), Machine.ExportValue(Value))) return UINT64_MAX;
+                if (!Machine.Accepts(*Object.Shape->Class->Fields.at(Slot), Machine.ExportValue(Value))) return UINT64_MAX;
                 CacheSlot(Fn, Pc, Object, Slot, Value);
                 return Value.Bits; // The native barrier and store follow this check.
             }

@@ -277,7 +277,6 @@ struct Builder {
             if (Fast) Self = Emit(K::GuardShape, Repr::Boxed, {Self}, Site->Identity);
             auto Key = Fixed ? IR.Owner->FieldSlot(C) : Names.at(IR.Owner->Constants[C].Text);
             std::vector<ValueId> Access{Self};
-            if (Fixed) Access.push_back(Emit(K::LoadFieldBase, Repr::Ptr, {Self}));
             auto Layout = Fixed ? IR.Owner->FieldStorage(C).Kind : StorageKind::Boxed;
             if (Load) {
                 Write(A, Box(Emit(Fixed ? K::LoadSlot : K::LoadDynField, StorageRepr(Layout), std::move(Access), Key, Out, Fast)));

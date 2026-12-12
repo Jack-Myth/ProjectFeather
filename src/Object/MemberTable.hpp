@@ -91,14 +91,14 @@ struct ScriptObject::MemberTable {
 template<class Visit> void ScriptObject::VisitReferences(Visit Visitor) const {
     if (Shape) {
         if (Shape->Layout) {
-            for (auto Offset : Shape->Layout->TracedOffsets) Visitor(Slots.Data[Offset / sizeof(VmValue)]);
+            for (auto Offset : Shape->Layout->TracedOffsets) Visitor(InlineFields()[Offset / sizeof(VmValue)]);
         } else {
-            for (auto Entry : std::span(Slots.Data, Shape->FieldSlots.size())) Visitor(Entry);
+            for (auto Entry : std::span(Slots(), Shape->FieldSlots.size())) Visitor(Entry);
         }
     } else if (IsArray()) {
-        for (auto Entry : Elements.BoxedValues()) Visitor(Entry);
+        for (auto Entry : Elements().BoxedValues()) Visitor(Entry);
     } else {
-        Members->ForEach([&](VmValue Key, VmValue Entry) { Visitor(Key); Visitor(Entry); });
+        Members()->ForEach([&](VmValue Key, VmValue Entry) { Visitor(Key); Visitor(Entry); });
     }
 }
 } // namespace Feather

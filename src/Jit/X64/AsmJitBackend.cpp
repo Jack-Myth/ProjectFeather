@@ -1920,10 +1920,6 @@ void Emitter::Emit(ValueId V) {
         A.bind(Accepted);
         return;
     }
-    case K::LoadFieldBase:
-        ObjectPointer(N.Inputs[0]);
-        A.mov(rax, qword_ptr(r11, Layout::Fields));
-        break;
     case K::LoadSlot:
     case K::LoadDynField:
     case K::StoreSlot:
@@ -1952,9 +1948,9 @@ void Emitter::Emit(ValueId V) {
         } else {
             auto Field = F.Owner->FieldStorage(I.BC.C);
             Kind = Field.Kind;
-            Read(Base, Input(1));
+            ObjectPointer(N.Inputs[0]);
+            A.lea(Base, ptr(r11, Layout::InlineFields + (Field.Offset == UINT32_MAX ? 0 : Field.Offset)));
             if (Kind == StorageKind::Runtime || Field.Offset == UINT32_MAX) {
-                ObjectPointer(N.Inputs[0]);
                 A.mov(r11, qword_ptr(r11, Layout::Shape));
                 A.mov(r11, qword_ptr(r11, Layout::Locations));
                 if (Kind == StorageKind::Runtime)
@@ -1964,7 +1960,6 @@ void Emitter::Emit(ValueId V) {
                     A.add(Base, r11);
                 }
             }
-            if (Field.Offset != UINT32_MAX && Field.Offset) A.add(Base, Field.Offset);
         }
         bool Load = N.Op == K::LoadSlot || N.Op == K::LoadDynField;
         DispatchStorage(Kind, [&](StorageKind Knd) {

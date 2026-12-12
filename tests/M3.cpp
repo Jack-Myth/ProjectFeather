@@ -592,6 +592,65 @@ void CompactArrayAccounting() {
     Machine.CollectGarbage();
     Check(Compact.Get().AsScriptObject()->GetArrayElement(50000).AsBool(), "compact payload after major collection");
 }
+void InstanceStorage() {
+    std::string Source = R"(
+        class Empty {}
+        class Base { var flag:bool = true; var code:byte = byte(9); }
+        class Row<T> extend Base {
+            var item:T;
+            var score:number = 41;
+            var peer:Empty;
+            var label:string = "row";
+        }
+        def empty():Empty { return Empty(); }
+        def wide():Row<number> { return Row<number>(); }
+        def narrow():Row<byte> { return Row<byte>(); }
+        class Large {
+    )";
+    for (int I = 0; I < 64; ++I)
+        Source += "var n" + std::to_string(I) + ":number = " + std::to_string(I) + ";";
+    auto P = Compile(Source + "} def large():Large { return Large(); }");
+    Vm Machine(P.Program);
+    Check(!P.Initialize(Machine).IsError(), "instance storage initialization");
+    auto Make = [&](const char* Name) {
+        auto V = Machine.Run(P.Functions.at(Name));
+        Check(V.IsScriptObject(), "instance storage allocation");
+        return Machine.AddToRoot(V);
+    };
+    auto Bytes = [&] { return Machine.GetGcStatistics().EstimatedScriptBytes; };
+    const auto Baseline = Bytes();
+    for (int Round = 0; Round < 3; ++Round) {
+        auto Empty = Make("empty");
+        auto Header = Bytes() - Baseline;
+        auto Narrow = Make("narrow");
+        auto Compact = Bytes() - Baseline - Header;
+        auto Wide = Make("wide");
+        auto Full = Bytes() - Baseline - Header - Compact;
+        Check(Compact == Header + 4 * sizeof(VmValue) && Full == Compact + sizeof(VmValue),
+              "closed generic field sizes");
+        auto Large = Make("large");
+        Check(Bytes() == Baseline + Header * 2 + Compact + Full + 64 * sizeof(VmValue), "large instance accounting");
+        auto* Row = Narrow.Get().AsScriptObject();
+        Check(Row->GetRaw(Value::String("flag"))->AsBool() && Row->GetRaw(Value::String("code"))->AsByte() == 9 &&
+              Row->GetRaw(Value::String("item"))->AsByte() == 0 &&
+              Wide.Get().AsScriptObject()->GetRaw(Value::String("item"))->AsNumber() == 0 &&
+              Large.Get().AsScriptObject()->GetRaw(Value::String("n63"))->AsNumber() == 63, "instance defaults");
+        Check(!Row->SetRawString("peer", Empty.Get()).IsError(), "reference store");
+        Empty.Reset();
+        auto* Open = Machine.CreateScriptObject();
+        for (int I = 0; I < 80; ++I) Open->SetRaw(Value::Number(I), Value::Number(I));
+        Machine.CollectGarbage();
+        Check(Row->GetRaw(Value::String("peer"))->IsScriptObject() &&
+              Row->GetRaw(Value::String("score"))->AsNumber() == 41 &&
+              Row->GetRaw(Value::String("label"))->AsString() == "row", "traced fields after sweep");
+        Machine.ValidateOwnedValue(*Row->GetRaw(Value::String("peer")));
+        Large.Reset();
+        Wide.Reset();
+        Narrow.Reset();
+        Machine.CollectGarbage();
+        Check(Bytes() == Baseline, "instance storage after sweep");
+    }
+}
 void RecycledBuffers() {
     Vm Machine(Program());
     const auto* Bool = Machine.PrimitiveDescriptor(ValueType::Bool);
@@ -643,7 +702,7 @@ int RunM3Tests(int, char**) {
     try {
         CyclesAndRoots(); NativeVisibilityAndBoundaries(); GlobalRoots();
         GenerationalCollection(); MajorCollectionAfterBatch(); SparseOwnershipAfterCollection();
-        AdaptiveNursery(); LargeOldGeneration(); CompactArrayAccounting(); RecycledBuffers();
+        AdaptiveNursery(); LargeOldGeneration(); CompactArrayAccounting(); InstanceStorage(); RecycledBuffers();
         AutomaticCollection(); CollectionPendingAtThreshold(); NativeCollectionDeferral();
         CollectionAfterWindowReuse(JitMode::Off);
         for (bool Both : {false, true}) SparseRegisterRoots(JitMode::Off, Both);

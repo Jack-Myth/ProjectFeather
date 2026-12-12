@@ -32,9 +32,9 @@ inline bool ScriptObject::AcceptsElement(VmValue Input) const {
 }
 
 inline void ScriptObject::PrepareArrayWrite(VmValue Input) {
-    if (Elements.StoreMask != ElementMask && !(Elements.StoreMask & TypeBit(Input.ValueTypeTag()))) {
+    if (Elements().StoreMask != ElementMask && !(Elements().StoreMask & TypeBit(Input.ValueTypeTag()))) {
         WidenArray();
-        Elements.StoreMask = ElementMask;
+        Elements().StoreMask = ElementMask;
     }
 }
 
@@ -52,21 +52,21 @@ inline bool ScriptObject::AppendArrayValue(VmValue Input) {
 
 inline void ScriptObject::CommitArrayWrite(std::size_t Index, VmValue Input) {
     PrepareArrayWrite(Input);
-    Elements.Set(Index, Input);
-    if (Elements.Kind == StorageKind::Boxed) WriteBarrier(Input);
+    Elements().Set(Index, Input);
+    if (Elements().Kind == StorageKind::Boxed) WriteBarrier(Input);
 }
 
 inline void ScriptObject::CommitArrayAppend(VmValue Input) {
     PrepareArrayWrite(Input);
-    if (Elements.Size == Elements.Capacity) GrowArray();
-    Elements.Set(Elements.Size, Input);
-    ++Elements.Size;
-    if (Elements.Kind == StorageKind::Boxed) WriteBarrier(Input);
+    if (Elements().Size == Elements().Capacity) GrowArray();
+    Elements().Set(Elements().Size, Input);
+    ++Elements().Size;
+    if (Elements().Kind == StorageKind::Boxed) WriteBarrier(Input);
 }
 
 inline std::optional<std::size_t> ScriptObject::GetArrayIndex(double Key) const {
     // Ordered range checks reject NaN and infinity before the integer conversion.
-    if (!(Key >= 0 && Key < static_cast<double>(static_cast<std::ptrdiff_t>(Elements.Size)))) return {};
+    if (!(Key >= 0 && Key < static_cast<double>(static_cast<std::ptrdiff_t>(Elements().Size)))) return {};
     const auto Index = static_cast<std::ptrdiff_t>(Key);
     if (static_cast<double>(Index) != Key) return {};
     return Index;
@@ -77,22 +77,24 @@ struct ObjectShape {
     static constexpr std::size_t MaxTransitions = 32;
     static constexpr std::size_t MaxVmShapes = 65536;
 
+    std::size_t AllocationBytes = sizeof(ScriptObject) + ScriptObject::FieldPrefix +
+                                  ScriptObject::InlineSlotCount * sizeof(VmValue);
     const FieldStorageLayout* Layout = nullptr;
     const FieldLocation* Locations = nullptr;
     // Points into the VM's stable ClassLayouts map for the lifetime of every instance.
-    const Vm::InstanceBinding* Class = nullptr;
+    const Vm::ClassLayout* Class = nullptr;
     std::unordered_map<ScriptObject::Key, std::uint32_t, ScriptObject::KeyHash, std::equal_to<>> FieldSlots;
     std::unordered_map<ScriptObject::Key, ObjectShape*, ScriptObject::KeyHash, std::equal_to<>> Transitions;
 };
 
 inline VmValue ScriptObject::ReadSlot(unsigned Slot) const {
-    if (!Shape->Layout) return Slots.Data[Slot];
+    if (!Shape->Layout) return Slots()[Slot];
     auto Field = Shape->Layout->Locations[Slot];
-    return ReadStorage(reinterpret_cast<const std::byte*>(Slots.Data) + Field.Offset, Field.Kind);
+    return ReadStorage(reinterpret_cast<const std::byte*>(InlineFields()) + Field.Offset, Field.Kind);
 }
 inline void ScriptObject::WriteSlot(unsigned Slot, VmValue Input) {
     auto Field = Shape->Layout->Locations[Slot];
-    WriteStorage(reinterpret_cast<std::byte*>(Slots.Data) + Field.Offset, Field.Kind, Input);
+    WriteStorage(reinterpret_cast<std::byte*>(InlineFields()) + Field.Offset, Field.Kind, Input);
     if (Field.Kind == StorageKind::Boxed) WriteBarrier(Input);
 }
 
@@ -163,7 +165,7 @@ struct FunctionRuntime {
     void BindParameterGuards();
     mutable std::vector<Codegen::MethodSite> MethodCache;
     mutable std::vector<VmValue*> GlobalCache;
-    mutable std::vector<const Vm::InstanceBinding*> Allocations;
+    mutable std::vector<const Vm::ClassLayout*> Allocations;
 #if FEATHER_ENABLE_CODEGEN
     mutable const Bytecode::VerifiedFunction::EntryKind* NativeEntries = nullptr;
     mutable Codegen::SiteView Sites;

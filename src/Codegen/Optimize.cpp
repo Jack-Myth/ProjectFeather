@@ -726,7 +726,7 @@ void NumberValues(FunctionIR& IR, bool Guards) {
                 }
             }
             bool IsStore = Store(N.Op);
-            bool Memory = N.Op == K::LookupStringSlot || Field(N.Op) || N.Op == K::LoadFieldBase ||
+            bool Memory = N.Op == K::LookupStringSlot || Field(N.Op) ||
                           N.Op == K::LoadArrayData || N.Op == K::LoadArrayLen ||
                           N.Op == K::LoadArrayElem || N.Op == K::LoadBufferByte;
             if (Guards != Guard(N.Op)) continue;
@@ -753,7 +753,7 @@ void NumberValues(FunctionIR& IR, bool Guards) {
             if (N.Effects & MayCall) continue;
             if (N.Op == K::StoreArrayElem || N.Op == K::GuardCallable) continue;
             auto Inputs = N.Inputs;
-            if (Field(N.Op) || N.Op == K::LoadFieldBase || N.Op == K::LookupStringSlot || Guards)
+            if (Field(N.Op) || N.Op == K::LookupStringSlot || Guards)
                 for (auto& A : Inputs)
                     A = Identity(IR, A);
             if (IsStore) Inputs.pop_back();

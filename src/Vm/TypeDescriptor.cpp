@@ -59,6 +59,7 @@ void TypeBindings::Reset() {
         G.AcceptedInstance = nullptr;
         if (!IsLocalContract(*G.Owner, G.Id)) {
             G.Environment = G.Expected = G.ArrayApplication = nullptr;
+            G.InstanceShape = nullptr;
             G.AcceptedTypes = 0;
         }
     }
@@ -109,6 +110,7 @@ const TypeDescriptor* Vm::BindType(const Module& Owner, TypeId Id, const TypeDes
     G.Environment = Environment;
     G.Expected = Bound;
     G.ArrayApplication = nullptr;
+    G.InstanceShape = nullptr;
     G.AcceptedInstance = nullptr;
     G.AcceptedTypes = Bound->Kind == TypeKind::Primitive || Bound->Kind == TypeKind::Dynamic
         ? PrimitiveTypeMask(Bound->Name) : 0;

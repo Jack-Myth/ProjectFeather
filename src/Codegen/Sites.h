@@ -41,6 +41,7 @@ struct TypeGuard {
     const TypeDescriptor* Expected = nullptr;
     const TypeDescriptor* AcceptedInstance = nullptr;
     uint8_t AcceptedTypes = 0;
+    const ObjectShape* InstanceShape = nullptr;
     const TypeDescriptor* ArrayApplication = nullptr; // Array<Expected>, populated on first allocation.
 };
 

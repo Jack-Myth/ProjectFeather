@@ -13,6 +13,7 @@
 #include <functional>
 #include <iterator>
 #include <memory>
+#include <new>
 #include <limits>
 #include <optional>
 #include <span>
@@ -264,7 +265,7 @@ private:
     friend struct ObjectShape;
     friend struct NativeObjectLayout;
     friend class Value;
-    ScriptObject(Vm* Owner, const TypeDescriptor* ArrayType) noexcept;
+    ScriptObject(Vm* Owner, const TypeDescriptor* Type, ObjectShape* Shape) noexcept;
     ScriptObject(const ScriptObject&) = delete;
     ScriptObject& operator=(const ScriptObject&) = delete;
     void ReserveSlots(std::size_t Count);
@@ -325,7 +326,7 @@ private:
     ObjectShape* Shape = nullptr;
     ScriptObject* RememberedNext = nullptr;
     static constexpr std::uint32_t InlineSlotCount = 3;
-    std::uint32_t SlotCapacity = InlineSlotCount;
+    std::uint32_t SlotCapacity = InlineSlotCount; // Only open objects can grow.
     std::uint8_t State = 0;
     bool ClearMark() noexcept {
         const bool WasMarked = (State & ScriptMarked) != 0;
@@ -357,20 +358,24 @@ private:
         }
         void Erase(std::size_t Index);
     };
-    struct FieldStorage {
-        FieldStorage() = default;
-        FieldStorage(const FieldStorage&) = delete;
-        FieldStorage& operator=(const FieldStorage&) = delete;
-        VmValue* Data = Inline;
-        VmValue Inline[InlineSlotCount];
-    };
     struct MemberTable;
-    // Shape selects fields. With a null shape, Indexed selects the array or dictionary.
-    union {
-        FieldStorage Slots;
-        ArrayStorage Elements;
-        std::unique_ptr<MemberTable> Members;
-    };
+    using Dictionary = std::unique_ptr<MemberTable>;
+    // The allocation continues after the header. Arrays carry ArrayStorage,
+    // dictionaries own a table, and shaped objects start with a field pointer.
+    // Fixed instances never relocate their fields. Open objects may grow.
+    template<class T> T& Payload() noexcept { return *std::launder(reinterpret_cast<T*>(this + 1)); }
+    template<class T> const T& Payload() const noexcept { return *std::launder(reinterpret_cast<const T*>(this + 1)); }
+    MemberTable* Members() const noexcept { return Payload<Dictionary>().get(); }
+    ArrayStorage& Elements() noexcept { return Payload<ArrayStorage>(); }
+    const ArrayStorage& Elements() const noexcept { return Payload<ArrayStorage>(); }
+    VmValue*& Slots() noexcept { return Payload<VmValue*>(); }
+    const VmValue* Slots() const noexcept { return Payload<VmValue*>(); }
+    static constexpr std::size_t FieldPrefix = sizeof(VmValue);
+    VmValue* InlineFields() noexcept {
+        return reinterpret_cast<VmValue*>(reinterpret_cast<std::byte*>(this + 1) + FieldPrefix);
+    }
+    const VmValue* InlineFields() const noexcept { return const_cast<ScriptObject*>(this)->InlineFields(); }
+    std::size_t AllocationSize() const noexcept;
     bool IsDictionary() const noexcept { return !Shape && !IsArray(); }
     const TypeDescriptor* ArrayElementType() const noexcept;
 };
@@ -870,7 +875,7 @@ private:
     friend class VmDebugContext;
     friend class MessageValueArchive;
     VmValue MakeClosure(std::shared_ptr<FunctionObject>, std::span<const VmValue>, const TypeDescriptor* = nullptr);
-    ScriptObject* AllocateScriptObject(const TypeDescriptor* ArrayType = nullptr);
+    ScriptObject* AllocateScriptObject(const TypeDescriptor* Type, ObjectShape* Shape);
     static constexpr std::size_t ShortStringLength = 32;
     static constexpr std::size_t ShortStringCapacity = 4096;
     VmValue BoxString(std::string_view Text, const std::shared_ptr<const std::string>& Storage = {});
@@ -929,6 +934,9 @@ private:
     std::vector<VmValue> ConstantValues;
     std::vector<std::unique_ptr<ObjectShape>> Shapes;
     struct ClassLayout {
+        std::shared_ptr<const Module> Owner;
+        std::uint32_t Index;
+        const TypeDescriptor* Type;
         std::unique_ptr<ObjectShape> Shape;
         std::unique_ptr<FieldStorageLayout> ResolvedStorage;
         std::vector<VmValue> Defaults;
@@ -936,12 +944,9 @@ private:
         std::vector<const TypeDescriptor*> Fields;
         std::map<const TypeDescriptor*, std::vector<unsigned>> Interfaces;
     };
-    using LayoutKey = std::tuple<std::shared_ptr<const Module>, std::uint32_t, const TypeDescriptor*>;
-    using InstanceBinding = std::pair<const LayoutKey, ClassLayout>;
     ScriptObject* AllocateArray(const TypeDescriptor& Application);
-    ScriptObject* AllocateInstance(const InstanceBinding& Binding, bool WarmOnly = false);
-    std::map<LayoutKey, ClassLayout> ClassLayouts;
-    std::unordered_map<const TypeDescriptor*, const InstanceBinding*> TypedLayouts;
+    ScriptObject* AllocateInstance(const ClassLayout& Layout, bool WarmOnly = false);
+    std::unordered_map<const TypeDescriptor*, ClassLayout> ClassLayouts;
     ScriptObject* AllocateTyped(Op Opcode, Codegen::TypeGuard& Guard, bool WarmOnly);
     TypeBindings* BindingsFor(const Module& Owner);
     void PrebindTypes(const Module& Owner);
@@ -958,27 +963,20 @@ private:
     const TypeDescriptor* NativeEnvironment = nullptr;
     const TypeDescriptor* ProjectType(const TypeDescriptor& Actual, const TypeDescriptor& Base);
     ObjectShape* RootShape = nullptr;
-    struct ObjectPool {
-        union Slot;
-        std::vector<std::unique_ptr<Slot[]>> Slabs;
-        Slot* Free = nullptr;
-        ScriptObject* Create(Vm&, const TypeDescriptor* ArrayType);
-        void Release(ScriptObject*) noexcept;
-    } Pool;
-    // Both pools outlive the generation heaps whose destructors return their storage.
-    struct BufferPool {
+    // Exact word-sized bins serve objects and growable payloads. The pool
+    // outlives both heaps, including during exception unwinding.
+    struct StoragePool {
         struct Link { Link* Next; };
+        static constexpr std::size_t Unit = sizeof(VmValue);
         static constexpr std::size_t MaxBytes = 512;
-        static std::size_t SizeClass(std::size_t Bytes) noexcept;
         static std::size_t AllocationSize(std::size_t Bytes) noexcept;
         void* Allocate(std::size_t Bytes);
         void Release(void* Data, std::size_t Bytes) noexcept;
-        std::array<Link*, std::bit_width(MaxBytes / sizeof(Link))> Free{};
+        std::array<Link*, MaxBytes / Unit> Free{};
         std::vector<std::unique_ptr<std::byte[]>> Slabs;
-    } Buffers;
-    // Sweeping a generation heap entry destroys the object and returns its slot to the VM freelist.
+    } Pool;
     struct RecycleObject {
-        void operator()(ScriptObject* Object) const noexcept { Object->Owner->Pool.Release(Object); }
+        void operator()(ScriptObject* Object) const noexcept;
     };
     using GenerationHeap = std::vector<std::unique_ptr<ScriptObject, RecycleObject>>;
     GenerationHeap YoungScriptHeap, OldScriptHeap;

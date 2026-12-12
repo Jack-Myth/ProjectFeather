@@ -309,18 +309,18 @@ GcStatistics Vm::GetGcStatistics() const {
     Result.ScriptObjectCount = GetScriptObjectCount();
     Result.OldScriptObjectCount = OldScriptHeap.size();
     for (auto* Object = RememberedHead; Object; Object = Object->RememberedNext) ++Result.RememberedObjectCount;
-    Result.EstimatedScriptBytes = Result.ScriptObjectCount * sizeof(ScriptObject);
     auto CountObject = [&](const auto& Script) {
+        Result.EstimatedScriptBytes += Script->AllocationSize();
         if (Script->IsArray()) {
-            Result.EstimatedScriptBytes += BufferPool::AllocationSize(Script->Elements.Capacity * Script->Elements.Stride());
+            Result.EstimatedScriptBytes += StoragePool::AllocationSize(Script->Elements().Capacity * Script->Elements().Stride());
         } else if (Script->Shape) {
             Result.ScriptMemberCount += Script->Shape->Layout ? Script->Shape->Layout->Locations.size() : Script->Shape->FieldSlots.size();
-            if (Script->Slots.Data != Script->Slots.Inline)
-                Result.EstimatedScriptBytes += BufferPool::AllocationSize(Script->SlotCapacity * sizeof(VmValue));
+            if (Script->Slots() != Script->InlineFields())
+                Result.EstimatedScriptBytes += StoragePool::AllocationSize(Script->SlotCapacity * sizeof(VmValue));
         } else {
-            Result.ScriptMemberCount += Script->Members->Count;
-            Result.EstimatedScriptBytes += sizeof(*Script->Members) +
-                Script->Members->Buckets.capacity() * sizeof(ScriptObject::MemberTable::Bucket);
+            Result.ScriptMemberCount += Script->Members()->Count;
+            Result.EstimatedScriptBytes += sizeof(*Script->Members()) +
+                Script->Members()->Buckets.capacity() * sizeof(ScriptObject::MemberTable::Bucket);
         }
     };
     std::ranges::for_each(YoungScriptHeap, CountObject);

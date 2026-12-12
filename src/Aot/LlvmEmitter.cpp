@@ -1391,8 +1391,6 @@ struct FunctionEmitter {
             B.SetInsertPoint(Done);
             return nullptr;
         }
-        case K::LoadFieldBase:
-            return Field(L, Layout::Fields, P);
         case K::LoadSlot:
         case K::StoreSlot:
         case K::LoadDynField:
@@ -1431,7 +1429,7 @@ struct FunctionEmitter {
                 return Bits;
             }
             auto Field = F.Owner->FieldStorage(I.BC.C);
-            V* A = R;
+            V* A = Addr(Object(L), Layout::InlineFields);
             V* Locations = nullptr;
             if (Field.Kind == StorageKind::Runtime || Field.Offset == UINT32_MAX) {
                 auto Shape = this->Field(L, Layout::Shape, P);
@@ -1440,8 +1438,8 @@ struct FunctionEmitter {
             if (Field.Offset == UINT32_MAX) {
                 auto Offset = Load(Addr(Locations, Key * sizeof(FieldLocation) + offsetof(FieldLocation, Offset)),
                                    B.getInt32Ty(), ImmutableTag);
-                A = B.CreateGEP(B.getInt8Ty(), R, B.CreateZExt(Offset, B.getInt64Ty()));
-            } else A = Addr(R, Field.Offset);
+                A = B.CreateGEP(B.getInt8Ty(), A, B.CreateZExt(Offset, B.getInt64Ty()));
+            } else A = Addr(A, Field.Offset);
             if (Field.Kind == StorageKind::Runtime) {
                 auto Kind = Load(Addr(Locations, Key * sizeof(FieldLocation) + offsetof(FieldLocation, Kind)),
                                  B.getInt8Ty(), ImmutableTag);

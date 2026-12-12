@@ -35,13 +35,12 @@ const char* IrName(K O) {
         "LoadArrayData", "LoadArrayLen",  "LoadArrayElem", "StoreArrayElem", "WriteBarrier",    "CallDirect",
         "CallVirtual",   "CallDynamic",   "GuardAppendCapacity", "ArrayAppend", "NewArray",       "NewInstance", "GuardAllocation", "SafepointPoll",
         "LoadGlobal",    "RuntimeOp",     "InlineEnter",   "CheckReturn",   "InlineLeave",    "InlineArgument",  "CheckStore", "EntryAt", "EntrySlot", "F64MinAssign", "CounterStart",
-        "TryConcat", "ConcatStrings", "StringSubstring", "LookupStringSlot", "LoadDictionaryValue", "StoreDictionaryValue", "LoadFieldBase",
+        "TryConcat", "ConcatStrings", "StringSubstring", "LookupStringSlot", "LoadDictionaryValue", "StoreDictionaryValue",
         "GuardBuffer", "GuardString", "BufferLength", "StringLength", "LoadStringByte", "LoadBufferByte", "StoreBufferByte", "IsType", "CallForeign", "ResolveForeign", "LoadNativeExport", "CallScalar", "GuardBool", "GuardClosure", "LoadCapture", "StringDefault"};
     return Names[static_cast<unsigned>(O)];
 }
 Address AddressOf(K Op) {
     switch (Op) {
-    case K::LoadFieldBase: return Address::FieldBase;
     case K::LoadSlot:
     case K::StoreSlot:
         return Address::ClassSlot;
@@ -183,7 +182,6 @@ bool Invalidates(const FunctionIR& IR, const IrNode& Write, const IrNode& Read) 
             // Keep the call ordered, throwing and collecting. Only reuse reads
             // whose owners remain rooted and whose storage the call cannot change.
             switch (Read.Op) {
-            case K::LoadFieldBase: return false;
             case K::LoadSlot: return (W.Fields & Bytecode::HeapWrites::Field(unsigned(Read.Key))) != 0;
             case K::LoadArrayLen: return W.Length;
             case K::LoadArrayData: case K::LoadArrayElem: return W.Elements;
@@ -193,10 +191,9 @@ bool Invalidates(const FunctionIR& IR, const IrNode& Write, const IrNode& Read) 
     }
     if (Write.Effects & MayCall) return true;
     // Fixed object slots never share storage with container payloads.
-    if ((Read.Memory == Address::ClassSlot || Read.Memory == Address::FieldBase) &&
+    if (Read.Memory == Address::ClassSlot &&
         (Write.Memory == Address::ArrayElem || Write.Memory == Address::ArrayMeta ||
          Write.Memory == Address::BufferBytes || Write.Memory == Address::Dictionary)) return false;
-    if (Read.Op == K::LoadFieldBase) return Write.Effects & MayResize;
     if (Read.Op == K::GuardShape)
         return (Write.Effects & (MayWrite | MayResize)) && Write.Op != K::WriteBarrier && Write.Op != K::StoreSlot &&
                !(Write.Op == K::StoreDynField && Write.Guarded);
@@ -502,12 +499,8 @@ void Signature(const FunctionIR& IR, const IrNode& N) {
     case K::HomeStore:
         Match(R::Void, {R::Boxed});
         break;
-    case K::LoadFieldBase:
-        Match(R::Ptr, {R::Boxed});
-        Require(IR.Nodes[N.Inputs[0]].Fact.Tag == Bytecode::Kind::NonNullClass, "unproven field base");
-        break;
     case K::LoadSlot:
-        Match(StorageRepr(IR.Owner->FieldStorage(BodyOf(IR, N.Function).Code[N.Pc].BC.C).Kind), {R::Boxed, R::Ptr});
+        Match(StorageRepr(IR.Owner->FieldStorage(BodyOf(IR, N.Function).Code[N.Pc].BC.C).Kind), {R::Boxed});
         break;
     case K::LoadDynField:
         Require(N.Type == R::Boxed || (N.Guarded && N.Type == R::F64), "named field load representation");
@@ -516,7 +509,7 @@ void Signature(const FunctionIR& IR, const IrNode& N) {
     case K::StoreSlot: {
         auto Input = IR.Nodes.at(N.Inputs.back()).Type;
         Require(Input == R::Boxed || Input == StorageRepr(IR.Owner->FieldStorage(BodyOf(IR, N.Function).Code[N.Pc].BC.C).Kind), "primitive store representation");
-        Match(R::Void, {R::Boxed, R::Ptr, Input});
+        Match(R::Void, {R::Boxed, Input});
         break;
     }
     case K::StoreDynField:
@@ -919,10 +912,6 @@ void VerifyIr(const FunctionIR& IR) {
                 Require(I.Code == (N.Op == K::LoadSlot ? Op::LoadSlot : Op::StoreSlot) &&
                             N.Key == IR.Owner->FieldSlot(I.BC.C),
                         "unbound slot");
-                auto Base = N.Inputs[1];
-                auto& Load = IR.Nodes[Base];
-                Require(Load.Op == K::LoadFieldBase && Identity(IR, Load.Inputs[0]) == Identity(IR, N.Inputs[0]) &&
-                        MemoryAvailable(IR, Def[Base], Pos[Base], B, P - 1, Load), "invalidated field base");
                 auto Receiver = IR.Nodes[N.Inputs[0]].Fact;
                 Require(Receiver.Tag == Bytecode::Kind::NonNullClass, "unproven slot receiver");
                 const auto& Ref = IR.Owner->FieldRefs[I.BC.C];

@@ -41,8 +41,8 @@ public:
             if (!Item.IsScriptObject()) continue;
             const auto* Object = Item.AsScriptObject();
             if (Object->IsArray()) {
-                WriteCount(Object->Elements.Size);
-                for (size_t I = 0; I < Object->Elements.Size; ++I) WriteValue(Source, Vm::ExportValue(Object->Elements.Get(I)));
+                WriteCount(Object->Elements().Size);
+                for (size_t I = 0; I < Object->Elements().Size; ++I) WriteValue(Source, Vm::ExportValue(Object->Elements().Get(I)));
             } else if (Object->Shape) {
                 WriteCount(Object->Shape->FieldSlots.size());
                 for (const auto& [Key, Slot] : Object->Shape->FieldSlots) {
@@ -51,8 +51,8 @@ public:
                     WriteValue(Source, Vm::ExportValue(Object->ReadSlot(Slot)));
                 }
             } else {
-                WriteCount(Object->Members->Count);
-                Object->Members->ForEach([&](VmValue Key, VmValue Data) {
+                WriteCount(Object->Members()->Count);
+                Object->Members()->ForEach([&](VmValue Key, VmValue Data) {
                     WriteValue(Source, Vm::ExportValue(Key));
                     WriteValue(Source, Vm::ExportValue(Data));
                 });

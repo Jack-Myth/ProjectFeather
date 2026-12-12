@@ -34,7 +34,7 @@ struct ObjectUses {
                 Known[A] = true;
                 const auto& N = IR.Nodes[A];
                 if (N.Op == K::NewInstance) Origin[A] = A;
-                if (N.Op != K::LoadFieldBase && N.Op != K::GuardNonNull && N.Op != K::InlineArgument &&
+                if (N.Op != K::GuardNonNull && N.Op != K::InlineArgument &&
                     N.Op != K::CheckValue && N.Op != K::CheckReturn) break;
                 Path.push_back(A);
                 A = N.Inputs.front();
@@ -278,8 +278,8 @@ bool Replace(FunctionIR& IR, const ObjectUses& Uses, ValueId Object) {
         if (std::ranges::any_of(IR.Blocks[B].Exceptions, [&](auto& E) { return E.Site == V; })) return false;
         if (N.Committed != NoId && N.Op != K::InlineLeave) return false;
         if (Receiver && (N.Op == K::GuardNonNull || N.Op == K::CheckValue ||
-                         N.Op == K::InlineArgument || N.Op == K::LoadFieldBase)) {
-            // All downstream users of these identities/interior pointers are indexed.
+                         N.Op == K::InlineArgument)) {
+            // All downstream users of these identities are indexed.
         } else if (Receiver && (N.Op == K::LoadSlot || N.Op == K::StoreSlot)) {
             const auto Storage = IR.Owner->FieldStorage(I.BC.C).Kind;
             if (Storage == StorageKind::Runtime) return false;

@@ -81,11 +81,10 @@ enum class IrOp {
     LookupStringSlot,
     LoadDictionaryValue,
     StoreDictionaryValue,
-    LoadFieldBase,
     GuardBuffer, GuardString, BufferLength, StringLength, LoadStringByte, LoadBufferByte, StoreBufferByte, IsType, CallForeign, ResolveForeign, LoadNativeExport, CallScalar, GuardBool, GuardClosure, LoadCapture, StringDefault
 };
 enum Effect : unsigned { MayThrow = 1, MayGC = 2, MayCall = 4, MayResize = 8, MayWrite = 16, MayDeopt = 32 };
-enum class Address { None, ClassSlot, DynField, ArrayElem, ArrayMeta, Global, FrameHome, Dictionary, FieldBase, BufferBytes };
+enum class Address { None, ClassSlot, DynField, ArrayElem, ArrayMeta, Global, FrameHome, Dictionary, BufferBytes };
 enum class Phase { BeforeOp, AfterCommit, Unwind };
 enum class Exit { Jump, CondBranch, Return, Throw, Deopt };
 

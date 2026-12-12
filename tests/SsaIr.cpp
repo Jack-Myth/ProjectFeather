@@ -656,17 +656,16 @@ void Adversarial() {
     Check(Count(Repeated, K::LoadArrayElem) == 1 && Count(Aliased, K::LoadArrayElem) == 2, "array read aliasing");
     auto Independent = Build("fieldsAfterAppend");
     OptimizeIr(Independent);
-    Check(Count(Independent, K::LoadFieldBase) == 1 && Count(Independent, K::LoadSlot) == 1 &&
+    Check(Count(Independent, K::LoadSlot) == 1 &&
           Count(Independent, K::ArrayAppend) == 1, "append does not change class fields");
     {
         auto Fields = Build("fields");
         OptimizeIr(Fields);
-        Check(Count(Fields, K::LoadFieldBase) == 2 && Count(Fields, K::LoadSlot) == 2,
-              "field base survived an unknown call");
+        Check(Count(Fields, K::LoadSlot) == 2,
+              "field value survived an unknown call");
         Reject(Fields, [](auto& F) {
             auto A = std::ranges::find(F.Nodes, K::LoadSlot, &IrNode::Op);
-            auto B = std::find_if(std::next(A), F.Nodes.end(), [](auto& N) { return N.Op == K::LoadSlot; });
-            B->Inputs[1] = A->Inputs[1];
+            A->Inputs.push_back(A->Inputs.front()); // Fixed slots have no independently supplied base.
         });
     }
     auto Stride = Build("stride");
