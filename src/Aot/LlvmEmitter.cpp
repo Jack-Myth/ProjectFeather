@@ -457,8 +457,6 @@ struct FunctionEmitter {
                     if (S.Params[J].ByRef) Capture(I.A + 1 + J);
             }
             if (Bytecode::Describe(I.Code).A == Bytecode::Role::PairDestination) Capture(I.A + 1u);
-            if (N.Type == Repr::Bool && I.Flags & Instruction::ReleaseA) Capture(I.A);
-            if (N.Type == Repr::Bool && I.Flags & Instruction::ReleaseB) Capture(I.BC.B);
         }
         if (Frames)
             W = Helper(offsetof(FeatherRuntimeAbi, ReleaseInline), B.getPtrTy(), {Arg(4), B.getInt32(Frames)});
@@ -941,24 +939,7 @@ struct FunctionEmitter {
         switch (N.Op) {
         case K::EntryAt:
             return B.CreateICmpEQ(IncomingPc, B.getInt32(Key));
-        case K::EntrySlot: {
-            auto Raw = Load(Cell(Registers(), Key), U64);
-            if (N.Fact.Tag != Bytecode::Kind::Uninit || Key >= 64) return Raw;
-            auto Masks = At(Arg(1), offsetof(SiteView, Initialized), P);
-            auto Mapped = NewBlock(), Done = NewBlock();
-            auto Source = B.GetInsertBlock();
-            B.CreateCondBr(B.CreateIsNull(Masks), Done, Mapped);
-            B.SetInsertPoint(Mapped);
-            auto Mask = Load(Cell(Masks, N.Pc), U64, RuntimeTag);
-            auto Bits = B.CreateSelect(B.CreateIsNotNull(B.CreateAnd(Mask, B.getInt64(uint64_t{1} << Key))), Raw,
-                                       B.getInt64(VmValue::NullTag));
-            B.CreateBr(Done);
-            B.SetInsertPoint(Done);
-            auto Phi = B.CreatePHI(U64, 2);
-            Phi->addIncoming(Raw, Source);
-            Phi->addIncoming(Bits, Mapped);
-            return Phi;
-        }
+        case K::EntrySlot: return Load(Cell(Registers(), Key), U64);
         case K::Parameter:
             if (Fast) {
                 auto Captures = F.Owner->Constants[F.Function].Function->CaptureCount;
@@ -1586,13 +1567,6 @@ struct FunctionEmitter {
                 V* Eq = BoxedEqual(N, L, R);
                 if (I.Code == Op::BranchNotEqual || I.Code == Op::NotEqual) Eq = B.CreateNot(Eq);
                 if (N.Type != Repr::Bool) return B.CreateOr(B.CreateZExt(Eq, U64), B.getInt64(VmValue::BoolTag));
-                auto V = static_cast<ValueId>(&N - F.Nodes.data());
-                auto Released = [&](llvm::Value* Bits) {
-                    return B.CreateSelect(B.CreateICmpUGE(Bits, B.getInt64(VmValue::ScriptTag)),
-                                          B.getInt64(VmValue::NullTag), Bits);
-                };
-                if (I.Flags & Instruction::ReleaseA) Projections[{V, I.A}] = Released(L);
-                if (I.Flags & Instruction::ReleaseB) Projections[{V, I.BC.B}] = Released(R);
                 return I.Flags & Instruction::Invert ? B.CreateNot(Eq) : Eq;
             }
             if (I.Code == Op::ResolveMethod) {

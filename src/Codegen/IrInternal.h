@@ -17,7 +17,7 @@ bool Ordered(const IrNode&);
 unsigned RequiredEffects(const IrNode&, const Instruction&);
 Address AddressOf(IrOp);
 ValueId Identity(const FunctionIR&, ValueId);
-bool Invalidates(const IrNode& Write, const IrNode& Read);
+bool Invalidates(const FunctionIR&, const IrNode& Write, const IrNode& Read);
 bool MemoryAvailable(const FunctionIR&, BlockId Def, unsigned After, BlockId Use, unsigned Before, const IrNode& Read);
 const char* IrName(IrOp);
 inline ArrayLayout ArrayStorageFor(const Module& Owner, Bytecode::Fact Receiver) {

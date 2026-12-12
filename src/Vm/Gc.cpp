@@ -154,31 +154,12 @@ std::size_t Vm::CollectGarbageImpl(Collection Kind) {
         for (std::size_t I = 0; I < Frames.size(); ++I) {
             auto& Current = State->Frames[I];
             const auto End = I + 1 < Frames.size() ? Frames[I + 1].ReturnBase() : Current.Extent();
-            const auto& Initialized = Current.Runtime->Initialized;
-            if (Initialized) {
-                // A clear bit may still contain an old pointer. Erase it before sweeping its target.
-                auto Pc = Current.SitePc();
-                auto Mask = Initialized[Pc];
-                // A native exit publishes only live temporaries. A slot initialized
-                // by bytecode can still hold stale storage in this physical frame.
-                const auto& Fn = *Current.Runtime;
-                const auto& Verified = Fn.Function->GetOwner()->Verification(*Fn.Body);
-                if (!Verified.LiveTemps.empty()) {
-                    // AnalyzeRegisters only enables lazy clearing for frames of at most 64 slots.
-                    Mask &= ((uint64_t{1} << Verified.FirstTemp) - 1) | (Verified.LiveTemps[Pc] << Verified.FirstTemp);
-                }
-                for (auto Slot = Current.LocalsBase; Slot < End; ++Slot, Mask >>= 1) {
-                    auto& Value = State->Values[Slot];
-                    if (Mask & 1) {
-                        MarkValue(Value);
-                    } else {
-                        Value = VmValue::Null();
-                    }
-                }
-            } else {
-                for (auto Slot = Current.LocalsBase; Slot < End; ++Slot) {
-                    MarkValue(State->Values[Slot]);
-                }
+            const auto& Verified = Current.Runtime->Verified;
+            const auto Pc = Current.SitePc();
+            for (auto Slot = Current.LocalsBase; Slot < End; ++Slot) {
+                auto& Value = State->Values[Slot];
+                if (Verified.Live(Pc, Slot - Current.LocalsBase)) MarkValue(Value);
+                else Value = VmValue::Null();
             }
             if (I + 1 < Frames.size()) {
                 FrameStack::Clear(State->Values, End, Frames[I + 1].LocalsBase);

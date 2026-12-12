@@ -1389,9 +1389,9 @@ public:
             EmitCall(*Expression, Result, false, true);
             ABC(Op::Return, Result);
         } else {
-            ABC(Op::Return, Operand(*Expression, true, false));
+            ABC(Op::Return, Operand(*Expression));
         }
-        Release(Mark, false);
+        Release(Mark);
     }
     void EmitInitializer(const ProgramAst& Ast) {
         for (const auto& S : Ast.Statements) PlanLocals(*S, true);
@@ -1403,7 +1403,6 @@ public:
             Program.DeclareBinding(Name, BindingKind::Type, Program.AddType(Name));
             ABx(Load, Temp, Id);
             ABx(Op::SetGlobal, Temp, StringConstant(Name));
-            Owning[Temp] = Load == Op::ClassValue || Load == Op::EnumValue;
             Release(Temp);
         };
         for (const auto& F : Ast.Functions) {
@@ -1442,24 +1441,13 @@ public:
             return A.Start < B.Start || (A.Start == B.Start && A.End > B.End);
         });
         F.Handlers = std::move(Handlers);
-        if (HasClears || !ConditionalJumps.empty()) CompactCode(F);
+        if (!CountedLoops.empty() || !ConditionalJumps.empty()) CompactCode(F);
     }
 private:
     void CompactCode(FunctionPrototype& F) {
         // Each comparison initially skips a full-width jump. Collapse short edges
         // after all labels are bound and remap every consumer of instruction PCs.
         std::vector<bool> Removed(F.Code.size());
-        for (std::size_t Pc = 0; Pc + 1 < F.Code.size(); ++Pc) {
-            const auto& Clear = F.Code[Pc];
-            if (Clear.Code != Op::Clear) continue;
-            const auto& Next = F.Code[Pc + 1];
-            if (Next.Code == Op::ReturnNull || (Next.Code == Op::Return && (Next.A < Clear.A || Next.A > Clear.BC.B)))
-                Removed[Pc] = true;
-            else if (Clear.A == Clear.BC.B && Next.A == Clear.A &&
-                     (Next.Code == Op::LoadNull || Next.Code == Op::LoadBool || Next.Code == Op::LoadConst ||
-                      (Next.Code == Op::Move && Next.BC.B != Next.A)))
-                Removed[Pc] = true;
-        }
         for (const auto& Latch : CountedLoops) {
             auto& Add = F.Code[Latch.Backedge - 1];
             const auto Delta = int(Latch.Body) - int(Latch.Backedge);
@@ -1481,7 +1469,6 @@ private:
     }
     struct LoopContext {
         size_t CleanupDepth;
-        unsigned TempBase;
         std::vector<std::size_t> ContinueJumps;
         std::vector<std::size_t> BreakJumps;
     };
@@ -1549,20 +1536,9 @@ private:
         auto Start = FreeReg;
         FreeReg += static_cast<unsigned>(Count);
         MaxRegisters = std::max(MaxRegisters, FreeReg);
-        Owning.resize(FreeReg);
         return Start;
     }
-    void Release(unsigned Mark, bool Clear = true) {
-        // Unknown results can own native handles. Release them before subsequent user code runs.
-        if (Clear) for (auto I = Mark; I < FreeReg;) {
-            if (!Owning[I]) { ++I; continue; }
-            const auto Start = I++;
-            while (I < FreeReg && Owning[I]) ++I;
-            ABC(Op::Clear, Start, I - 1);
-        }
-        FreeReg = Mark;
-        Owning.resize(Mark);
-    }
+    void Release(unsigned Mark) { FreeReg = Mark; }
     TypeId Bind(TypeId Id) {
         if (!Instance || Program.IsClosedType(Id)) return Id;
         if (auto It = BoundTypes.find(Id); It != BoundTypes.end()) return It->second;
@@ -1604,7 +1580,6 @@ private:
     void ABC(Op O, unsigned A, unsigned B = 0, unsigned C = 0, unsigned Flags = 0) {
         RecordLocation();
         Code.ABC(O, A, B, O == Op::LocalRef ? Bind(static_cast<TypeId>(C)) : C, Flags);
-        HasClears |= O == Op::Clear;
     }
     void ABx(Op O, unsigned A, unsigned B) {
         if (Instance && Bytecode::Describe(O).B == Bytecode::Role::Type) B = Bind(static_cast<TypeId>(B));
@@ -1617,13 +1592,13 @@ private:
         auto Slot = FindLocal(N.Name);
         return Slot && !RefSlots.contains(*Slot) ? Slot : std::nullopt;
     }
-    unsigned Operand(const Node& N, bool Borrow = true, bool ClearTemps = true,
+    unsigned Operand(const Node& N, bool Borrow = true,
                      std::optional<unsigned> Destination = {}) {
         if (Borrow && N.At.Line == CurrentAt->Line)
             if (auto L = PlainLocal(N); L && !AddressTaken.contains(N.Name)) return *L;
         // Only a private temporary can hold a partial result across a mutation or throw.
         auto Temp = Destination && *Destination >= LocalCount ? *Destination : Reserve();
-        EmitExpr(N, Temp, ClearTemps);
+        EmitExpr(N, Temp);
         return Temp;
     }
     void EmitBlock(const Node& Block, bool NewScope) {
@@ -1675,7 +1650,6 @@ private:
             Select.Exits.push_back(Jump());
         } else {
             auto& Loop = Loops.at(S.Target);
-            if (FreeReg > Loop.TempBase) ABC(Op::Clear, Loop.TempBase, FreeReg - 1);
             auto& Jumps = S.Kind == NodeKind::Break ? Loop.BreakJumps : Loop.ContinueJumps;
             Jumps.push_back(Jump());
         }
@@ -1730,7 +1704,7 @@ private:
             ABx(Op::LoadConst, Test, ConstantFor(Value::Number(static_cast<double>(I + 1)), S.At));
             ABC(Op::Equal, Test, Test, Cleanup.Reason);
             auto Next = Jump(Op::JumpIfFalse, Test);
-            Release(Test, false);
+            Release(Test);
             Transfer(*Cleanup.Transfers[I], Cleanup.Value);
             Code.PatchJump(Next, Code.Offset());
         }
@@ -1758,8 +1732,8 @@ private:
             break;
         }
         case NodeKind::Throw:
-            ABC(Op::Throw, Operand(*S.Children[0], true, false));
-            Release(Mark, false);
+            ABC(Op::Throw, Operand(*S.Children[0]));
+            Release(Mark);
             return;
         case NodeKind::Return: case NodeKind::Out: case NodeKind::Break: case NodeKind::Continue:
             Transfer(S);
@@ -1782,7 +1756,6 @@ private:
             const auto Body = Code.Offset();
             auto& Loop = Loops[&S];
             Loop.CleanupDepth = Cleanups.size();
-            Loop.TempBase = FreeReg;
             EmitBlock(Block, true);
             const auto Update = Code.Offset();
             if (IsFor) EmitBlock(Tail, true);
@@ -1917,23 +1890,12 @@ private:
             auto A = Operand(Left, CanDefer(Left, Right));
             auto B = Constant ? ConstantFor(Right.Literal, Right.At) : Operand(Right);
             unsigned Flags = JumpOnTrue ? Instruction::Invert : 0;
-            // Successful ordered comparisons prove both operands are scalars.
-            if (!Less && A >= Mark && Owning[A]) Flags |= Instruction::ReleaseA;
-            if (!Less && B >= Mark && Owning[B]) Flags |= Instruction::ReleaseB;
             ABC(Branch, A, B, 1, Flags);
-            Release(Mark, false);
+            Release(Mark);
             ConditionalJumps.push_back(Jump());
             return ConditionalJumps.back();
         }
         auto Test = Operand(Condition);
-        if (Test >= LocalCount && Owning[Test]) {
-            auto Skip = Jump(JumpOnTrue ? Op::JumpIfFalse : Op::JumpIfTrue, Test);
-            Release(Mark);
-            auto Target = Jump();
-            Code.PatchJump(Skip, Code.Offset());
-            ABC(Op::Clear, Test, Test);
-            return Target;
-        }
         auto Target = Jump(JumpOnTrue ? Op::JumpIfTrue : Op::JumpIfFalse, Test);
         Release(Mark);
         return Target;
@@ -1978,7 +1940,6 @@ private:
                 auto Ready = Jump(Op::JumpIfTrue, Standard);
                 ABC(Op::ResolveMethod, Base, Self, Name);
                 Code.PatchJump(Ready, Code.Offset());
-                Owning[Base] = true;
             } else ABC(Op::CheckStringReceiver, Self);
             for (unsigned I = 1; I <= Count; ++I) EmitArgument(*N.Children[I], Reserve());
 
@@ -2030,7 +1991,7 @@ private:
             for (unsigned I = 0; I < Count; ++I) EmitArgument(*N.Children[I + 1], Reserve());
             CheckCallArguments(N, Base + 1 + unsigned(Virtual));
             ABC(Op::Call, Discard ? 0 : Dst, Base, Count + unsigned(Virtual), Flags);
-            Release(Mark, false);
+            Release(Mark);
             return;
         }
         if (N.ImportRef) {
@@ -2040,7 +2001,7 @@ private:
             for (unsigned I = 0; I < Count; ++I) EmitArgument(*N.Children[I + 1], Reserve());
             ABC(Op::CallDirect, Base, *N.ImportRef, Count, Flags | Instruction::ImportTarget);
             if (!Discard && Base != Dst) ABC(Op::Move, Dst, Base);
-            Release(Mark, false);
+            Release(Mark);
             return;
         }
 #ifdef FEATHER_ENABLE_FFI
@@ -2100,7 +2061,7 @@ private:
             if (Direct) ABC(Op::CallDirect, Base, *Direct, Count + unsigned(Virtual), Flags);
             else ABC(Op::CallVirtual, Base, MemberRef(Program.MethodRefs, *N.FixedOwner, N.Name), Count, Flags);
             if (!Discard && Base != Dst) ABC(Op::Move, Dst, Base);
-            Release(Mark, false);
+            Release(Mark);
             return;
         }
         // A debugger can rebind the global even at a literal argument's
@@ -2111,7 +2072,7 @@ private:
                 Reserve();
             }
             ABC(Op::CallGlobal, Base, StringConstant(Target.Name), 0, Flags);
-            Release(Mark, false);
+            Release(Mark);
             return;
         }
         Reserve((Method ? 2 : 1) - Reuse);
@@ -2135,29 +2096,26 @@ private:
             ABC(Op::CallScalar, Base, N.ScalarAbi, Count, Flags);
             if (!Discard && Base != Dst) ABC(Op::Move, Dst, Base);
         } else ABC(Method ? Op::CallMethod : Op::Call, Dst, Base, Count, Flags);
-        Release(Mark, false);
+        Release(Mark);
     }
-    void EmitExpr(const Node& N, unsigned Dst, bool ClearTemps = true) {
+    void EmitExpr(const Node& N, unsigned Dst) {
         DepthGuard Guard(Depth, N.At);
         SourceGuard Source(CurrentAt, N.At);
         auto Mark = FreeReg;
-        bool Owns = true;
         if (!N.CallbackType.empty()) {
             auto Temp = Reserve();
             EmitValue(N, Temp);
             ABx(Op::MakeCallback, Temp, StringConstant(N.CallbackType));
             ABC(Op::Move, Dst, Temp);
-            Owning[Temp] = true;
         } else if (N.ReadContract) {
             // A failed read must leave an assignment destination untouched.
             auto Temp = Dst >= LocalCount ? Dst : Reserve();
-            Owns = EmitValue(N, Temp);
+            EmitValue(N, Temp);
             ABx(Op::CheckType, Temp, *N.ReadContract);
             if (Temp != Dst) ABC(Op::Move, Dst, Temp);
-        } else Owns = EmitValue(N, Dst);
+        } else EmitValue(N, Dst);
         if (N.FactoryType && !(Instance && N.Kind == NodeKind::AnonymousFunction)) ABx(Op::BindFactory, Dst, *N.FactoryType);
-        Release(Mark, ClearTemps);
-        if (Dst >= LocalCount) Owning[Dst] = Owns;
+        Release(Mark);
     }
     unsigned MemberRef(std::vector<MemberReference>& Refs, unsigned Owner, const std::string& Name,
                        std::optional<TypeId> Application = {}) {
@@ -2217,7 +2175,6 @@ private:
         EmitExpr(Input, V);
         FieldOp(Target, true, Named, V, B, C);
         if (V != *Dst) ABC(Op::Move, *Dst, V);
-        Owning[V] = true;
     }
     static Op ArithmeticOp(TokenKind Kind) {
         switch (Kind) {
@@ -2248,7 +2205,6 @@ private:
             }
             if (Count == Bytecode::MaxConcatParts) {
                 ABC(Op::ConcatStrings, Base, Base, Count);
-                Owning[Base] = true;
                 Release(Base + 1);
                 Count = 1;
             }
@@ -2279,7 +2235,6 @@ private:
             FieldOp(Target, false, Named, Value, Receiver, Key);
             if (Target.ReadContract) ABx(Op::CheckType, Value, *Target.ReadContract);
         } else EmitExpr(Target, Value);
-        Owning[Value] = true;
         ABC(ArithmeticOp(N.Operator), Value, Value, Operand(*N.Children[1]));
         if (Target.Kind == NodeKind::Member) FieldOp(Target, true, Named, Value, Receiver, Key);
         else if (auto Local = FindLocal(Target.Name)) {
@@ -2312,7 +2267,6 @@ private:
         Entries[Default].push_back(Jump());
         for (std::size_t I = 1; I < N.Children.size(); ++I) {
             for (auto Pc : Entries[I]) Code.PatchJump(Pc, Code.Offset());
-            if (Owning[Subject]) ABC(Op::Clear, Subject, Subject);
             EmitBlock(*N.Children[I]->Children.back(), true);
             Context.Exits.push_back(Jump());
         }
@@ -2320,7 +2274,7 @@ private:
         for (auto Pc : Context.Exits) Code.PatchJump(Pc, Code.Offset());
         Selects.erase(&N);
     }
-    bool EmitValue(const Node& N, unsigned Dst) {
+    void EmitValue(const Node& N, unsigned Dst) {
         switch (N.Kind) {
         case NodeKind::SelectValue: EmitSelect(N, Dst); break;
         case NodeKind::Import: {
@@ -2328,7 +2282,7 @@ private:
             ABx(Op::GetGlobal, Base, StringConstant("#"));
             ABx(Op::LoadConst, Base + 1, StringConstant(N.Name));
             ABC(Op::Call, Dst, Base, 1);
-            Release(Base, false);
+            Release(Base);
             break;
         }
         case NodeKind::AnonymousFunction: {
@@ -2340,14 +2294,14 @@ private:
             auto Index = Program.AddFunction(std::move(F));
             if (N.Children.empty()) {
                 ABx(Op::LoadConst, Dst, Index);
-                return false;
+                return;
             }
             auto Base = FreeReg;
             for (const auto& Capture : N.Children) EmitExpr(*Capture, Reserve());
             ABC(Op::MakeClosure, Dst, Index, Base);
             break;
         }
-        case NodeKind::FunctionRef: ABx(Op::LoadConst, Dst, N.Index); return false;
+        case NodeKind::FunctionRef: ABx(Op::LoadConst, Dst, N.Index); return;
         case NodeKind::Construct: {
             if (N.Children.empty()) {
                 ABx(N.AppliedType ? Op::NewTypedInstance : Op::NewInstance, Dst, N.AppliedType ? *N.AppliedType : N.Index);
@@ -2355,7 +2309,6 @@ private:
             }
             auto Instance = Reserve();
             ABx(N.AppliedType ? Op::NewTypedInstance : Op::NewInstance, Instance, N.AppliedType ? *N.AppliedType : N.Index);
-            Owning[Instance] = true;
             auto Base = Reserve();
             auto Id = N.Children.front()->Index;
             bool Imported = Program.Constants[Id].Type == Constant::Kind::ImportedMethod;
@@ -2391,14 +2344,13 @@ private:
                 Release(Base);
             }
             ABC(Op::Move, Dst, Container);
-            Owning[Container] = true;
             break;
         }
         case NodeKind::Literal:
             if (N.Literal.GetType() == ValueType::Null) ABC(Op::LoadNull, Dst);
             else if (N.Literal.GetType() == ValueType::Bool) ABC(Op::LoadBool, Dst, N.Literal.AsBool());
             else ABx(Op::LoadConst, Dst, ConstantFor(N.Literal, N.At));
-            return false;
+            return;
         case NodeKind::Name: {
             auto L = FindLocal(N.Name);
             if (L) ABC(RefSlots.contains(*L) ? Op::ReadRef : Op::Move, Dst, *L);
@@ -2423,14 +2375,14 @@ private:
                 auto Arg = Operand(*N.Children[0]);
                 ABC(Op::Negate, Dst, N.PromoteLeft ? PromoteByte(Arg) : Arg);
             }
-            return false;
+            return;
         case NodeKind::Byte: {
             const auto& V = *N.Children[0];
             if (V.Kind == NodeKind::Literal && V.Literal.IsNumeric()) {
-                try { ABx(Op::LoadConst, Dst, ConstantFor(Value::Byte(V.Literal.AsNumber()), V.At)); return false; }
+                try { ABx(Op::LoadConst, Dst, ConstantFor(Value::Byte(V.Literal.AsNumber()), V.At)); return; }
                 catch (const std::invalid_argument&) {}
             }
-            ABC(Op::ToByte, Dst, Operand(V)); return false;
+            ABC(Op::ToByte, Dst, Operand(V)); return;
         }
         case NodeKind::Cast: {
             auto Temp = Dst >= LocalCount ? Dst : Reserve();
@@ -2438,17 +2390,14 @@ private:
             if (N.At.Kind != TokenKind::Is && N.Type.starts_with("callback("))
                 ABx(Op::MakeCallback, Temp, StringConstant(N.Type));
             else ABx(N.At.Kind == TokenKind::Is ? Op::IsType : Op::Cast, Temp, *N.AppliedType);
-            const bool Owns =
-                N.At.Kind != TokenKind::Is && N.Type != "number" && N.Type != "bool" && N.Type != "byte";
-            Owning[Temp] = Owns;
             if (Dst != Temp) ABC(Op::Move, Dst, Temp);
-            return Owns;
+            return;
         }
         case NodeKind::Call: case NodeKind::VirtualCall: EmitCall(N, Dst); break;
         case NodeKind::Binary: {
             if (N.StringAddition && (StringSum(*N.Children[0]) || StringSum(*N.Children[1]))) {
                 EmitConcat(N, Dst);
-                return true;
+                return;
             }
             if (N.Operator == TokenKind::And || N.Operator == TokenKind::Or) {
                 auto Temp = Reserve();
@@ -2457,7 +2406,7 @@ private:
                 EmitExpr(*N.Children[1], Temp);
                 Code.PatchJump(End, Code.Offset());
                 ABC(Op::Move, Dst, Temp);
-                return false;
+                return;
             }
             auto NumberLiteral = [](const Node& E) {
                 return E.Kind == NodeKind::Literal && E.CallbackType.empty() && E.Literal.GetType() == ValueType::Number;
@@ -2465,7 +2414,7 @@ private:
             const bool Commute = N.Operator == TokenKind::Star && NumberLiteral(*N.Children[0]);
             const auto& Left = *N.Children[Commute ? 1 : 0];
             const auto& Right = *N.Children[Commute ? 0 : 1];
-            auto B = Operand(Left, CanDefer(Left, Right), true, Dst);
+            auto B = Operand(Left, CanDefer(Left, Right), Dst);
             if (Commute ? N.PromoteRight : N.PromoteLeft) B = PromoteByte(B);
             bool K = NumberLiteral(Right) &&
                      (N.Operator == TokenKind::Plus || N.Operator == TokenKind::Minus || N.Operator == TokenKind::Star);
@@ -2507,11 +2456,7 @@ private:
                 O = ArithmeticOp(N.Operator);
             }
             ABC(O, Dst, B, C);
-            if (O != Op::Add && O != Op::Equal && O != Op::NotEqual) {
-                if (B >= LocalCount) Owning[B] = false;
-                if (!K && C >= LocalCount) Owning[C] = false;
-            }
-            return O == Op::Add;
+            return;
         }
         case NodeKind::Assign: case NodeKind::Member: {
             bool Set = N.Kind == NodeKind::Assign;
@@ -2542,7 +2487,6 @@ private:
                     auto B = Operand(Receiver, CanDefer(Receiver, Key));
                     auto C = Operand(*Key.Children[0]);
                     ABC(Op::GetIndexOffset, Dst, B, C, static_cast<std::uint8_t>(static_cast<std::int8_t>(Offset)));
-                    if (C >= LocalCount) Owning[C] = false;
                     break;
                 }
             }
@@ -2553,7 +2497,6 @@ private:
         }
         default: Fail(N.At, "invalid expression");
         }
-        return true;
     }
     struct CountedLoop {
         std::size_t Body, Backedge;
@@ -2561,11 +2504,9 @@ private:
         std::uint16_t Limit;
     };
     unsigned TryDepth = 0;
-    bool HasClears = false;
     std::vector<CountedLoop> CountedLoops;
     std::vector<std::size_t> ConditionalJumps;
     unsigned FreeReg = 0, MaxRegisters = 0;
-    std::vector<bool> Owning;
     std::unordered_map<const Node*, unsigned> Slots;
     std::vector<HandlerRegion> Handlers;
     Module& Program;

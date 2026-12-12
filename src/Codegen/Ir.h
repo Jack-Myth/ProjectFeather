@@ -91,7 +91,7 @@ enum class Exit { Jump, CondBranch, Return, Throw, Deopt };
 
 // An absent slot is an uninitialized temporary. A Phi may select Absent on
 // one edge only. In a boxed VM window that edge publishes the null word,
-// which also contributes no GC root. External entries consult the VM initialization map.
+// which also contributes no GC root. External entries import only verified live slots.
 // Home slots always refer to the materialized, address-taken VM local.
 struct FrameSlot {
     unsigned Register;

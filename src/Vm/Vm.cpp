@@ -54,128 +54,6 @@ struct VmLifetime {
     Jit::Engine Jit;
 #endif
 };
-// Analyze verified code. Parameters are also the only locals the debugger can
-// inspect in a qualifying frame. A set bit means the physical slot holds the
-// bytecode value. A clear bit represents null regardless of the reused storage.
-std::unique_ptr<std::uint64_t[]> FunctionRuntime::AnalyzeRegisters(const FunctionPrototype& Body) {
-    using namespace Bytecode;
-    if (Body.MaxRegisters > 64 || Body.ParameterCount != Body.LocalCount || !Body.Handlers.empty() ||
-        Body.Code.empty()) {
-        return {};
-    }
-    auto Prefix = [](unsigned Count) {
-        return Count == 64 ? UINT64_MAX : (UINT64_C(1) << Count) - 1;
-    };
-
-    auto Before = std::make_unique_for_overwrite<std::uint64_t[]>(Body.Code.size());
-    std::vector<bool> Seen(Body.Code.size());
-    std::vector<std::size_t> Work{0};
-    Before[0] = Prefix(Body.ParameterCount);
-    Seen[0] = true;
-
-    while (!Work.empty()) {
-        auto Pc = Work.back();
-        Work.pop_back();
-        auto Mask = Before[Pc];
-        const auto& I = Body.Code[Pc];
-        const auto& D = Describe(I.Code);
-        switch (I.Code) {
-        case Op::Clear:
-            Mask |= Prefix(I.BC.B + 1u) & ~Prefix(I.A);
-            break;
-        case Op::Call:
-        case Op::CallGlobal: {
-            const unsigned Base = I.Code == Op::Call ? I.BC.B : I.A;
-            const auto Window = Prefix(Base + I.BC.C + (I.Code == Op::Call)) & ~Prefix(Base);
-            if ((Window & Mask) != Window) {
-                return {};
-            }
-            // The callee consumes the temporary suffix. Only a returned result can reinitialize it.
-            Mask &= Prefix(Base);
-            if (!(I.Flags & Instruction::Discard)) {
-                Mask |= UINT64_C(1) << I.A;
-            }
-            break;
-        }
-        case Op::SetField:
-        case Op::SetIndex:
-        case Op::MinAssign:
-        case Op::IsType:
-        case Op::Cast:
-        case Op::IncrementBranchLessConst:
-            if (!(Mask & (UINT64_C(1) << I.A))) {
-                return {};
-            }
-            [[fallthrough]];
-        case Op::GetField:
-        case Op::GetIndex:
-        case Op::GetIndexOffset:
-        case Op::NewInstance:
-        case Op::Negate:
-        case Op::ToByte:
-        case Op::BranchEqual:
-        case Op::BranchNotEqual:
-        case Op::Equal:
-        case Op::NotEqual:
-        case Op::Less:
-        case Op::LessEqual:
-        case Op::CheckType:
-        case Op::Move:
-        case Op::LoadConst:
-        case Op::GetGlobal:
-        case Op::LoadNull:
-        case Op::LoadBool:
-        case Op::Add:
-        case Op::Sub:
-        case Op::Mul:
-        case Op::Mod: case Op::BitAnd: case Op::BitOr: case Op::BitXor: case Op::ShiftLeft: case Op::ShiftRight:
-        case Op::Div:
-        case Op::AddConst:
-        case Op::SubConst:
-        case Op::MulConst:
-        case Op::BranchLess:
-        case Op::BranchLessConst:
-        case Op::Return:
-        case Op::ReturnNull:
-        case Op::Jump:
-        case Op::JumpIfFalse:
-        case Op::JumpIfTrue:
-            if ((D.A == Role::Register && !(Mask & (UINT64_C(1) << I.A))) ||
-                (D.B == Role::Register && !(Mask & (UINT64_C(1) << I.BC.B))) ||
-                (D.C == Role::Register && !(Mask & (UINT64_C(1) << I.BC.C)))) {
-                return {};
-            }
-            if (D.A == Role::Destination) {
-                Mask |= UINT64_C(1) << I.A;
-            }
-            break;
-        default:
-            return {};
-        }
-
-        // Intersecting paths would hide roots initialized on only one path. Require exact agreement.
-        auto Merge = [&](std::size_t Next) {
-            if (Seen[Next]) {
-                return Before[Next] == Mask;
-            }
-            Seen[Next] = true;
-            Before[Next] = Mask;
-            Work.push_back(Next);
-            return true;
-        };
-        if ((D.Control == Flow::Next || D.Control == Flow::Branch) && !Merge(Pc + 1)) {
-            return {};
-        }
-        if (D.Control == Flow::Jump || D.Control == Flow::Branch) {
-            auto Offset = D.C == Role::ShortJump ? std::bit_cast<std::int16_t>(I.BC.C) : I.sBx;
-            if (!Merge(Pc + 1 + Offset)) {
-                return {};
-            }
-        }
-    }
-    return Before;
-}
-
 ClosureObject::ClosureObject(std::shared_ptr<FunctionObject> Target, std::span<const VmValue> Values, const TypeDescriptor* Type)
     : Function(std::move(Target)), Environment(Type) {
     if (Values.size() != Function->GetBody().CaptureCount)
@@ -211,7 +89,7 @@ void PrepareRegisters(Vm& Machine, Frame& Next, std::vector<VmValue>& Values, st
         if (Closure) std::ranges::copy(Closure->Captures(), First);
     }
     FrameStack::Clear(Values, Parameters + Supplied,
-        Next.Runtime->Initialized ? Parameters + Body.ParameterCount : Extent);
+        Next.LocalsBase + Next.Runtime->Verified.EntryClearEnd);
     for (auto I = Supplied; I < Body.ParameterCount; ++I)
         if (Body.Defaults[I]) Values[Parameters + I] = Machine.ImportValue(*Body.Defaults[I]);
 }
@@ -2278,7 +2156,7 @@ static constexpr char ArrayMethodReceiver = 0;
 
 #if FEATHER_ENABLE_CODEGEN
 void FunctionRuntime::BindSsaSites() const {
-    NativeEntries = Function->GetOwner()->Verification(*Body).NativeEntries.data();
+    NativeEntries = Verified.NativeEntries.data();
     const auto Count = Body->Code.size();
     for (unsigned Pc = 0; Pc < Count; ++Pc) {
         const auto& I = Body->Code[Pc];
@@ -2303,7 +2181,6 @@ void FunctionRuntime::BindSsaSites() const {
         }
     }
     Sites.Foreign = ForeignSites;
-    Sites.Initialized = Initialized.get();
 #ifdef FEATHER_TYPE_CONTRACTS
     Sites.CheckReturn = Body->ReturnType != "dynamic";
 #else
@@ -2596,9 +2473,7 @@ void Vm::Dispatch::Enter(const FunctionRuntime& Callee, std::size_t Base, std::s
     Next.ResultRegister = static_cast<std::uint16_t>(Dst);
     const auto End = Next.Extent();
     if (Count == Callee.SimpleArity && !SetterInput && End <= Values.size()) {
-        if (!Callee.Initialized) {
-            FrameStack::Clear(Values, First + Count, End);
-        }
+        FrameStack::Clear(Values, First + Count, First + Callee.Verified.EntryClearEnd);
     } else {
         PrepareCallSlow(Next, Count, SetterInput, Closure, Restoring);
     }
@@ -2645,6 +2520,7 @@ FEATHER_NOINLINE VmValue* Vm::Dispatch::ResolveGlobal(unsigned Name) {
 }
 
 FEATHER_NOINLINE void Vm::Dispatch::Rare(const Instruction& I) {
+    Current->SavedIp = Fetched + 1;
     auto Environment = [&] { return FrameTypeEnvironment(*Current, R); };
     const auto Instruction = I.Code;
     switch (Instruction) {
@@ -2957,6 +2833,7 @@ FEATHER_NOINLINE void Vm::Dispatch::ReadStringByte(const Instruction& I) {
 }
 
 FEATHER_NOINLINE void Vm::Dispatch::CallBuiltin(const Instruction& I) {
+    Current->SavedIp = Fetched + 1;
     auto Self = Checked(R[I.BC.B]);
     bool String = I.Code == Op::CallStringMethod;
     if (String ? !Self.IsString() : !(Self.IsNativeObject() && Self.NativeBox()->Memory == VmNativeBox::MemoryKind::Buffer))
@@ -3252,7 +3129,7 @@ bool Vm::Dispatch::EnterScript(const Instruction& I, const FunctionRuntime& Call
         const auto End = std::size_t{Locals} + Callee.RegisterCount;
         if (End > Values.size()) Values.resize(End);
         for (unsigned N = 0; N < Window.Count; ++N) Values[Locals + N] = Values[First + N];
-        if (!Callee.Initialized) FrameStack::Clear(Values, Locals + Window.Count, End);
+        FrameStack::Clear(Values, Locals + Window.Count, Locals + Callee.Verified.EntryClearEnd);
         Current->Runtime = Context = &Callee;
         Current->SavedIp = Callee.Code + 1;
         ResumeIp = Callee.Code;
@@ -3286,7 +3163,7 @@ Frame& Vm::Dispatch::Leave(VmValue Result) {
     Frames.Pop();
     if (!Frames.empty()) {
         SyncFrame();
-        if (!Context->Initialized) FrameStack::Clear(Values, Finished.ReturnBase(), Current->Extent());
+        if (Context->Verified.ClearAfterCall) FrameStack::Clear(Values, Finished.ReturnBase(), Current->Extent());
         if (Finished.Flags & Frame::SlowReturnMask) ReturnSlow(Finished, Result);
         else if (!(Finished.Flags & Frame::DiscardResult)) R[Finished.ResultRegister] = Result;
     }
@@ -3555,9 +3432,6 @@ InterpretSite:
         case Op::LoadConst: Registers[I.A] = Constants[I.Bx]; break;
         case Op::LoadNull: Registers[I.A] = VmValue::Null(); break;
         case Op::LoadBool: Registers[I.A] = VmValue::FromBool(I.BC.B != 0); break;
-        case Op::Clear:
-            for (unsigned N = I.A; N <= I.BC.B; ++N) Registers[N] = VmValue::Null();
-            break;
         case Op::CheckType:
         case Op::Cast: {
             auto Input = Checked(Registers[I.A]);
@@ -3716,10 +3590,6 @@ InterpretSite:
             else {
                 Checked(Left);
                 Equal = Left.Equals(Checked(Right));
-                if ((I.Flags & Instruction::ReleaseA) && (Left.IsString() || Left.ValueTypeTag() == ValueType::Object))
-                    Registers[I.A] = VmValue::Null();
-                if ((I.Flags & Instruction::ReleaseB) && (Right.IsString() || Right.ValueTypeTag() == ValueType::Object))
-                    Registers[I.BC.B] = VmValue::Null();
             }
             if (Equal != ((Instruction == Op::BranchNotEqual) != bool(I.Flags & Instruction::Invert)))
                 Ip += std::bit_cast<std::int16_t>(I.BC.C);

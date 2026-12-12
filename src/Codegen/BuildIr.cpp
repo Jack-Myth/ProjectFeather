@@ -237,10 +237,6 @@ struct Builder {
         case Op::LoadNull:
             Write(A, Null);
             break;
-        case Op::Clear:
-            for (auto R = A; R <= B; ++R)
-                Write(R, Null);
-            break;
         case Op::NumNeg:
         case Op::Negate:
             Write(A, Box(Emit(K::F64Neg, Repr::F64, {Num(B)}, 0, {Kind::Number})));
@@ -528,9 +524,6 @@ struct Builder {
                     // Numeric comparison yields the native predicate; edge order handles invert.
                 } else {
                     Test = Generic(std::move(Args), Repr::Bool); // helper yields taken, including flags
-                    if (Inst.Flags & Instruction::ReleaseA) Write(A, Emit(K::Projection, Repr::Boxed, {Test}, A, Out));
-                    if (Inst.Flags & Instruction::ReleaseB)
-                        Write(B, Emit(K::Projection, Repr::Boxed, {Test}, B, At(*After, B)));
                 }
                 IR.Blocks[Block].End.Input = Test;
             } else {
@@ -543,6 +536,14 @@ struct Builder {
             }
         }
         }
+    }
+
+    // Block parameters are the live-in slots, ordered by register number.
+    // Normal edges, OSR entries and exception landings use the same order.
+    Edge Incoming(unsigned B, StateId State = NoId) const {
+        Edge E{Blocks[B], {}, State};
+        for (auto Id : IR.Blocks[E.To].Params) E.Args.push_back(Regs[IR.Nodes[Id].Key]);
+        return E;
     }
 
     FunctionIR Run(bool ResumeBlocks) {
@@ -565,7 +566,18 @@ struct Builder {
             Regs[R] = R < F.ParameterCount + F.CaptureCount
                           ? Emit(K::Parameter, Repr::Boxed, {}, R, At(*Verified.Blocks[0].Entry, R))
                           : Null;
-        IR.Blocks[0].End = {Exit::Jump, NoId, NoId, {{Blocks[0], Regs}}};
+        for (unsigned B = 0; B < Blocks.size(); ++B) {
+            if (Blocks[B] == NoId) continue;
+            const auto& V = Verified.Blocks[B];
+            auto& Params = IR.Blocks[Blocks[B]].Params;
+            for (unsigned R = 0; R < Regs.size(); ++R) {
+                if (!Verified.Live(V.Begin, R)) continue;
+                Params.push_back(static_cast<ValueId>(IR.Nodes.size()));
+                IR.Nodes.push_back({K::Phi, Repr::Boxed, IR.Function, V.Begin, {}, R, At(*V.Entry, R)});
+            }
+        }
+        for (unsigned R = F.LocalCount; R < Verified.EntryClearEnd; ++R) Regs[R] = Null;
+        IR.Blocks[0].End = {Exit::Jump, NoId, NoId, {Incoming(0)}};
         // A VM resume can enter a verified loop or handler without executing its
         // preheader. Model that predecessor before value numbering and LICM.
         if (ResumeBlocks) {
@@ -579,17 +591,16 @@ struct Builder {
                 IR.Blocks.emplace_back();
                 IR.Blocks[Block].End = {Exit::CondBranch, Test, NoId, {{Next,{}},{Next+1,{}}}};
                 Block = Next+1;
-                std::vector<ValueId> Args;
-                for (unsigned R = 0; R < Regs.size(); ++R) {
-                    auto Fact = At(*V.Entry,R);
-                    Args.push_back(Emit(K::EntrySlot,Repr::Boxed,{},R,Fact));
+                auto Initial = Regs;
+                for (auto Id : IR.Blocks[Blocks[B]].Params) {
+                    auto R = unsigned(IR.Nodes[Id].Key);
+                    Regs[R] = Emit(K::EntrySlot, Repr::Boxed, {}, R, IR.Nodes[Id].Fact);
                 }
-                Regs.swap(Args);
                 auto Resume = Save(Phase::AfterCommit,Pc,*V.Entry);
-                Regs.swap(Args);
-                IR.Blocks[Block].End = {Exit::Jump,NoId,NoId,{{Blocks[B],std::move(Args),Resume}}};
+                IR.Blocks[Block].End = {Exit::Jump,NoId,NoId,{Incoming(B,Resume)}};
+                Regs.swap(Initial);
                 Block = Next;
-                IR.Blocks[Next].End = {Exit::Jump,NoId,NoId,{{Blocks[0],Regs}}};
+                IR.Blocks[Next].End = {Exit::Jump,NoId,NoId,{Incoming(0)}};
             }
         }
         for (unsigned B = 0; B < Blocks.size(); ++B) {
@@ -598,12 +609,8 @@ struct Builder {
             Block = Blocks[B];
             Pc = V.Begin;
             auto States = BlockStates(*IR.Owner, F, V);
-            for (unsigned R = 0; R < Regs.size(); ++R) {
-                auto Id = Emit(K::Phi, Repr::Boxed, {}, R, At(States.front(), R));
-                IR.Blocks[Block].Code.pop_back();
-                IR.Blocks[Block].Params.push_back(Id);
-                Regs[R] = Id;
-            }
+            std::ranges::fill(Regs, Absent);
+            for (auto Id : IR.Blocks[Block].Params) Regs[IR.Nodes[Id].Key] = Id;
             for (Pc = V.Begin; Pc < V.End; ++Pc) {
                 Before = NoId;
                 Facts = &States[Pc - V.Begin];
@@ -620,7 +627,7 @@ struct Builder {
                 End.Kind = V.Successors.size() == 2 ? Exit::CondBranch : Exit::Jump;
                 for (auto Next : V.Successors) {
                     auto Resume = Verified.Blocks[Next].Begin;
-                    End.Edges.push_back({Blocks.at(Next), Regs, Save(Phase::AfterCommit, Resume, States.back())});
+                    End.Edges.push_back(Incoming(Next, Save(Phase::AfterCommit, Resume, States.back())));
                 }
                 const auto& Last = F.Code[V.End - 1];
                 if (End.Kind == Exit::CondBranch && IR.Nodes[End.Input].Op != K::RuntimeOp &&
@@ -636,9 +643,11 @@ struct Builder {
                 IR.Blocks[Block].CatchPc = Pc;
                 auto B =
                     std::ranges::lower_bound(Verified.Blocks, Pc, {}, &VerifiedBlock::Begin) - Verified.Blocks.begin();
-                for (unsigned R = 0; R < Regs.size(); ++R)
-                    Regs[R] = Emit(K::CatchSlot, Repr::Boxed, {}, R, At(*Verified.Blocks[B].Entry, R));
-                IR.Blocks[Block].End = {Exit::Jump, NoId, NoId, {{Blocks[B], Regs}}};
+                for (auto Id : IR.Blocks[Blocks[B]].Params) {
+                    auto R = unsigned(IR.Nodes[Id].Key);
+                    Regs[R] = Emit(K::CatchSlot, Repr::Boxed, {}, R, IR.Nodes[Id].Fact);
+                }
+                IR.Blocks[Block].End = {Exit::Jump, NoId, NoId, {Incoming(unsigned(B))}};
             }
         auto Count = IR.Blocks.size();
         PruneBlocks(IR);

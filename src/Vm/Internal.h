@@ -132,11 +132,10 @@ struct FunctionRuntime {
     mutable bool CompileAttempted = false;
     mutable const Jit::NativeFunction* Native = nullptr;
 #endif
-    static FEATHER_API std::unique_ptr<std::uint64_t[]> AnalyzeRegisters(const FunctionPrototype& Body);
-    FunctionRuntime(const FunctionObject* Function, const FunctionPrototype& Body, bool Writes, bool Rooted)
+    FunctionRuntime(const FunctionObject* Function, const Module& Owner, const FunctionPrototype& Body, bool Writes, bool Rooted)
         : Function(Function), Body(&Body), Code(Body.Code.data()), RegisterCount(Body.MaxRegisters),
           SimpleArity(Rooted && !Writes && !Body.CaptureCount ? Body.ParameterCount : SIZE_MAX),
-          WritesParameters(Writes), CheckParameters(Body.NeedsParameterCheck()), Rooted(Rooted), Initialized(AnalyzeRegisters(Body)) {}
+          WritesParameters(Writes), CheckParameters(Body.NeedsParameterCheck()), Rooted(Rooted), Verified(Owner.Verification(Body)) {}
     const FunctionObject* const Function;
     const FunctionPrototype* const Body;
     const Instruction* const Code;
@@ -149,9 +148,7 @@ struct FunctionRuntime {
     bool WritesParameters;
     const bool CheckParameters;
     bool Rooted;
-    // Indexed by reachable instruction PC. All paths to that PC agree on the materialized slots.
-    // A null table selects eager clearing, including for hand-written code that reads an unwritten slot.
-    std::unique_ptr<std::uint64_t[]> Initialized;
+    const Bytecode::VerifiedFunction& Verified;
 
     std::vector<VmValue> StringDefaults;
     // Typed callable witnesses used only by native signature guards.
@@ -176,7 +173,7 @@ struct FunctionRuntime {
 class FunctionObject : public NativeObject {
 public:
     FunctionObject(std::shared_ptr<const Module> Owner, std::uint32_t Constant, bool WritesParameters, bool Rooted = false)
-        : Runtime(this, *Owner->Constants.at(Constant).Function, WritesParameters, Rooted), Owner(std::move(Owner)) {
+        : Runtime(this, *Owner, *Owner->Constants.at(Constant).Function, WritesParameters, Rooted), Owner(std::move(Owner)) {
         Flags |= static_cast<std::uint8_t>(Flag::ScriptFunction);
     }
     FunctionRuntime Runtime;

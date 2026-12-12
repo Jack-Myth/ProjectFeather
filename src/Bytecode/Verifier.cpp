@@ -96,10 +96,6 @@ static void VerifyStructure(const Module& Program, const FunctionPrototype& Func
             Operand(D.B, I.BC.B);
             Operand(D.C, I.BC.C);
         } else Operand(D.B, D.Layout == Form::ABx ? I.Bx : 0);
-        if ((I.Code == Op::BranchEqual || I.Code == Op::BranchNotEqual) &&
-            (((I.Flags & Instruction::ReleaseA) && I.A < Function.LocalCount) ||
-             ((I.Flags & Instruction::ReleaseB) && I.BC.B < Function.LocalCount)))
-            Invalid("cannot release a local comparison operand");
         if ((I.Code == Op::LoadConst || I.Code == Op::MethodRef) &&
             Program.Constants[I.Bx].Type == Constant::Kind::Function &&
             (!Program.Constants[I.Bx].Function || Program.Constants[I.Bx].Function->CaptureCount))
@@ -160,7 +156,6 @@ static void VerifyStructure(const Module& Program, const FunctionPrototype& Func
                 if (!M || I.Flags < M->Required || I.Flags > M->Count) Invalid("invalid buffer method");
             }
         }
-        if (I.Code == Op::Clear && I.A > I.BC.B) Invalid("reversed clear range");
         if (D.B == Role::Window &&
             (I.BC.B + 1u + (I.Code == Op::CallMethod) + I.BC.C > Function.MaxRegisters ||
              I.A > I.BC.B || ((I.Flags & Instruction::Discard) && I.A))) Invalid("invalid call window");
@@ -250,7 +245,7 @@ Fact Read(const RegisterState& State, unsigned N) {
     auto It = State.upper_bound(N);
     return It == State.begin() ? Fact{} : std::prev(It)->second;
 }
-// Runs are half-open. A wide Clear or a consumed call suffix adds at most two boundaries.
+// Runs are half-open. A consumed call suffix adds at most two boundaries.
 void Assign(RegisterState& S, unsigned First, unsigned End, Fact V) {
     if (First == End) return;
     auto After = Read(S, End);
@@ -309,7 +304,7 @@ bool MergeState(const Module& M, RegisterState& Entry, const RegisterState& Inco
 
 bool MayThrow(Op O) {
     switch (O) {
-    case Op::LoadConst: case Op::LoadNull: case Op::LoadBool: case Op::Clear: case Op::Jump:
+    case Op::LoadConst: case Op::LoadNull: case Op::LoadBool: case Op::Jump:
     case Op::NewObject: case Op::MethodRef:
     case Op::NumBin: case Op::NumCmp: case Op::NumNeg: case Op::ByteToNum:
         return false;
@@ -331,13 +326,24 @@ CallWindow WindowAt(const Instruction& I, unsigned Pc) {
 // Compute one word at a time so wide register ranges cost a constant per word.
 // Excessive analysis cost simply leaves all slots live.
 void FindLiveTemps(const Module& M, const FunctionPrototype& F, VerifiedFunction& V) {
+    V.EntryClearEnd = F.MaxRegisters;
+    V.ClearAfterCall = true;
     V.FirstTemp = F.LocalCount;
     V.Words = (F.MaxRegisters - F.LocalCount + 63) / 64;
     if (!V.Words || F.Code.size() * V.Words > (1u << 20)) return;
     V.LiveTemps.resize(F.Code.size() * V.Words);
-    std::vector<std::vector<unsigned>> Pred(V.Blocks.size());
+    // A reverse scan is sufficient for forward edges. Revisit predecessors
+    // only in functions with backedges.
+    std::vector<std::vector<unsigned>> Pred;
     for (unsigned B = 0; B < V.Blocks.size(); ++B)
+        for (auto Next : V.Blocks[B].Successors)
+            if (Next <= B) Pred.resize(V.Blocks.size());
+    for (unsigned B = 0; B < Pred.size(); ++B)
         for (auto Next : V.Blocks[B].Successors) Pred[Next].push_back(B);
+    std::vector<bool> Queued(Pred.size());
+    std::vector<unsigned> Work;
+    bool ClearAfterCall = false;
+    unsigned EntryClearEnd = F.LocalCount;
     size_t Budget = 8u << 20;
     for (unsigned W = 0; W < V.Words; ++W) {
         auto First = V.FirstTemp + 64 * W;
@@ -347,13 +353,15 @@ void FindLiveTemps(const Module& M, const FunctionPrototype& F, VerifiedFunction
         };
         auto Slot = [&](unsigned R) { return Prefix(R+1) ^ Prefix(R); };
         auto At = [&](unsigned Pc) -> uint64_t& { return V.LiveTemps[size_t(Pc) * V.Words + W]; };
-        std::vector<unsigned> Work;
-        std::vector<bool> Queued(V.Blocks.size(), true);
-        for (unsigned B = 0; B < V.Blocks.size(); ++B) Work.push_back(B);
-        while (!Work.empty()) {
-            auto Id = Work.back();
-            Work.pop_back();
-            Queued[Id] = false;
+        auto Remaining = V.Blocks.size();
+        while (Remaining || !Work.empty()) {
+            size_t Id;
+            if (Remaining) Id = --Remaining;
+            else {
+                Id = Work.back();
+                Work.pop_back();
+                Queued[Id] = false;
+            }
             auto& Block = V.Blocks[Id];
             auto Old = At(Block.Begin);
             uint64_t Live = 0;
@@ -362,13 +370,15 @@ void FindLiveTemps(const Module& M, const FunctionPrototype& F, VerifiedFunction
             auto Protected = Block.Handler ? Prefix(F.LocalCount + F.Handlers[*Block.Handler].LiveTemporaries) : 0;
             for (auto P = Block.End; P > Block.Begin;) {
                 if (!Budget--) { V.LiveTemps.clear(); return; }
-                auto& I = F.Code[--P];
+                --P;
+                auto& I = F.Code[P];
                 auto& D = Describe(I.Code);
                 unsigned A = I.A, B = I.BC.B, C = I.BC.C;
                 if (D.A == Role::Window || D.B == Role::Window) {
                     auto Call = WindowAt(I, P);
-                    Live &= Prefix(Call.Base);
                     if (!(I.Flags & Instruction::Discard)) Live &= ~Slot(A);
+                    ClearAfterCall |= (Live & ~Prefix(Call.Base)) != 0;
+                    Live &= Prefix(Call.Base);
                     Live |= Prefix(Call.End) ^ Prefix(Call.Base);
                 } else {
                     if (D.A == Role::Destination) Live &= ~Slot(A);
@@ -377,7 +387,6 @@ void FindLiveTemps(const Module& M, const FunctionPrototype& F, VerifiedFunction
                     if (D.B == Role::Register) Live |= Slot(B);
                     if (D.C == Role::Register) Live |= Slot(C);
                     switch (I.Code) {
-                    case Op::Clear: Live &= ~(Prefix(B+1) ^ Prefix(A)); break;
                     case Op::SetField: case Op::SetIndex: case Op::MinAssign: case Op::IncrementBranchLessConst:
                     case Op::IsType: case Op::Cast: case Op::MakeCallback: Live |= Slot(A); break;
                     case Op::CallForeign: Live |= Prefix(A+1+C) ^ Prefix(A); break;
@@ -389,21 +398,58 @@ void FindLiveTemps(const Module& M, const FunctionPrototype& F, VerifiedFunction
                 }
                 At(P) = Live |= Protected;
             }
-            if (Old != Live) for (auto P : Pred[Id]) if (!Queued[P]) {
+            if (Old == Live || Pred.empty()) continue;
+            for (auto P : Pred[Id]) if (P >= Remaining && !Queued[P]) {
                 Work.push_back(P);
                 Queued[P] = true;
             }
         }
+        if (auto Bits = At(0)) EntryClearEnd = First + std::bit_width(Bits);
     }
+    V.EntryClearEnd = EntryClearEnd;
+    V.ClearAfterCall = ClearAfterCall;
 }
 
-bool Scalar(Kind Tag) {
-    return Tag == Kind::Null || Tag == Kind::Bool || Tag == Kind::Number || Tag == Kind::Byte;
+bool PlainValue(Kind Tag) {
+    return Tag == Kind::Null || Tag == Kind::Bool || Tag == Kind::Number || Tag == Kind::Byte ||
+           Tag == Kind::String || Tag == Kind::Class || Tag == Kind::NonNullClass;
 }
+
+// A timestamp identifies a register definition. Never substitute into a
+// contiguous operand window or through a write to either side of a copy.
+struct Copies {
+    struct Register { unsigned Written = 0, Source = 0; };
+    std::vector<Register> Slots;
+    unsigned Start = 0;
+
+    void Forward(Instruction& I, unsigned Pc, bool PlainMove) {
+        const auto& D = Describe(I.Code);
+        if (D.A == Role::Window || D.B == Role::Window || I.Code == Op::CallForeign) {
+            Start = Pc + 1;
+            return;
+        }
+        auto Use = [&](uint16_t& R) {
+            auto [At, Source] = Slots[R];
+            if (At > Start && Slots[Source].Written < At) R = static_cast<uint16_t>(Source);
+        };
+        auto Define = [&](unsigned R) { Slots[R] = {Pc + 1, R}; };
+        if (I.Code == Op::CheckType || I.Code == Op::CheckNonNull || I.Code == Op::BindFactory) {
+            Define(I.A); // The verifier refines this register's type in place.
+            return;
+        }
+        if (D.A == Role::Register) Use(I.A);
+        if (D.B == Role::Register && I.Code != Op::ConcatStrings) Use(I.BC.B);
+        if (D.C == Role::Register) Use(I.BC.C);
+        if (D.A == Role::Destination || D.A == Role::PairDestination) Define(I.A);
+        if (D.A == Role::PairDestination) Define(I.A + 1);
+        if (PlainMove) Slots[I.A].Source = I.BC.B;
+    }
+};
 
 struct Analysis {
     const Module& M;
     const FunctionPrototype& F;
+    const VerificationTypes& Types;
     VerifiedFunction Result;
     std::vector<unsigned> Leaders;
     std::vector<bool> Redundant;
@@ -413,30 +459,12 @@ struct Analysis {
         if (N > Budget) Invalid("bytecode dataflow limit exceeded");
         Budget -= N;
     }
-    std::vector<bool> Closed;
-    std::optional<TypeId> ObjectType;
-    std::map<Op, TypeId> BuiltinDeclarations;
-    std::map<std::pair<TypeId, TypeId>, TypeId> UnaryApplications;
-    Analysis(const Module& M, const FunctionPrototype& F) : M(M), F(F) {
-        for (unsigned Id = 0; Id < M.Types.size(); ++Id) {
-            const auto& Type = M.Types[Id];
-            Closed.push_back(Type.Kind != TypeKind::TypeParam &&
-                std::ranges::all_of(Type.Children, [&](TypeId Child) { return Closed.at(Child); }));
-            if (Type.Kind == TypeKind::DeclRef) {
-                if (Type.Name == "object") ObjectType = static_cast<TypeId>(Id);
-                if (auto* Decl = FindBuiltinGeneric(Type.Name))
-                    BuiltinDeclarations.emplace(Decl->Allocation, static_cast<TypeId>(Id));
-            } else if (Type.Kind == TypeKind::Apply && Type.Children.size() == 2) {
-                UnaryApplications.emplace(std::pair{Type.Children[0], Type.Children[1]}, static_cast<TypeId>(Id));
-            }
-        }
-    }
     bool HasBuiltinReceiver(Fact Receiver, Op Allocation) const {
         if (Receiver.Tag != Kind::Contract) return false;
         const auto& Type = M.Types[Receiver.Id];
         auto Base = Type.Kind == TypeKind::Apply ? Type.Children.front() : Receiver.Id;
-        auto Decl = BuiltinDeclarations.find(Allocation);
-        return Decl != BuiltinDeclarations.end() && Decl->second == Base;
+        auto Decl = Types.BuiltinDeclarations.find(Allocation);
+        return Decl != Types.BuiltinDeclarations.end() && Decl->second == Base;
     }
     void Build() {
         if (F.ProvenResult && !ClosedResult(F)) Invalid("result proof requires a closed declaration");
@@ -492,12 +520,12 @@ struct Analysis {
         const auto& Sig = M.Types.at(*Body.DeclaredType);
         if (Sig.Kind != TypeKind::FunctionSignature || Sig.Children.empty()) Invalid("invalid result declaration");
         auto Id = Sig.Children.back();
-        if (!Closed.at(Id) || M.Types[Id].Kind == TypeKind::Dynamic) return {};
+        if (!Types.Closed.at(Id) || M.Types[Id].Kind == TypeKind::Dynamic) return {};
         return Id;
     }
 
     Fact Callable(const FunctionPrototype& Body) const {
-        if (!Body.DeclaredType || !Body.RestType.empty() || !Closed.at(*Body.DeclaredType))
+        if (!Body.DeclaredType || !Body.RestType.empty() || !Types.Closed.at(*Body.DeclaredType))
             return {Kind::Dynamic};
         return Contract(M, *Body.DeclaredType);
     }
@@ -506,7 +534,7 @@ struct Analysis {
     // present in the frozen module can be referenced by downstream IR.
     std::map<std::pair<TypeId, TypeId>, std::optional<TypeId>> BoundTypes;
     std::optional<TypeId> BindMemberType(TypeId Id, TypeId Application) {
-        if (Closed[Id]) return Id;
+        if (Types.Closed[Id]) return Id;
         auto [It, Inserted] = BoundTypes.try_emplace({Id, Application});
         if (!Inserted) return It->second;
         const auto& Env = M.Types[Application];
@@ -530,7 +558,7 @@ struct Analysis {
 
     bool ReturnsProven = true;
     bool ProvesStore(TypeId Id, Fact Value) const {
-        if (!Closed[Id]) return false;
+        if (!Types.Closed[Id]) return false;
         auto Expected = Contract(M, Id);
         if (Expected.Tag == Kind::Dynamic) return false;
         if (Value == Expected) return true;
@@ -608,16 +636,16 @@ struct Analysis {
             auto Field = std::ranges::find(Fields, Ref.Name, &ClassField::Name);
             if (Field == Fields.end()) Invalid("unknown field");
             std::optional<TypeId> FieldType = Field->Contract;
-            if (!Closed[*FieldType]) {
+            if (!Types.Closed[*FieldType]) {
                 // Layout verification preserves inherited field positions and
                 // checks their projection in the derived class environment.
                 auto Slot = static_cast<size_t>(Field - Fields.begin());
                 FieldType = M.Classes[L.Id].Fields.at(Slot).Contract;
-                if (!Closed[*FieldType])
+                if (!Types.Closed[*FieldType])
                     FieldType = L.Application == UINT32_MAX ? std::nullopt :
                         BindMemberType(*FieldType, static_cast<TypeId>(L.Application));
             }
-            if (FieldType && Closed[*FieldType]) Out = Contract(M, *FieldType);
+            if (FieldType && Types.Closed[*FieldType]) Out = Contract(M, *FieldType);
             if (O == Op::StoreSlot) {
                 bool Proven = FieldType && ProvesStore(*FieldType, V);
                 Require(!I.Flags || Proven);
@@ -650,7 +678,7 @@ struct Analysis {
                     Require(Target && Params.size() == Target->ParameterCount);
                     for (unsigned N = 1; N < Params.size(); ++N) {
                         auto Id = Params[N - 1];
-                        StableParameters &= Closed[Id] && (M.Types[Id].Kind == TypeKind::Dynamic ||
+                        StableParameters &= Types.Closed[Id] && (M.Types[Id].Kind == TypeKind::Dynamic ||
                             (N < Target->ParameterTypes.size() && Target->ParameterTypes[N] == M.TypeName(Id)));
                     }
                 } else StableParameters = false;
@@ -701,11 +729,7 @@ struct Analysis {
             Assign(S,WindowBase(I),F.MaxRegisters,{});
             if (!(I.Flags & Instruction::Discard)) Put(S,A,Out);
             return;
-        case Op::Move:
-            // Preserve raised-value checks and the lifetime of overwritten references.
-            if (Rewrite && Scalar(L.Tag) && Scalar(V.Tag) && !Result.Live(Pc+1, A)) Redundant[Pc] = true;
-            Out = L;
-            break;
+        case Op::Move: Out = L; break;
         case Op::LoadNull: Out = {Kind::Null}; break;
         case Op::LoadBool: case Op::Equal: case Op::NotEqual: case Op::Less: case Op::LessEqual: case Op::IsType:
             Out = {Kind::Bool}; break;
@@ -728,28 +752,6 @@ struct Analysis {
             }
             break;
         case Op::MakeClosure: Out = Callable(*M.Constants[B].Function); break;
-        case Op::Clear:
-            if (Rewrite && !Result.LiveTemps.empty()) {
-                unsigned Slot = A;
-                while (Slot <= B && Scalar(Read(S, Slot).Tag) && !Result.Live(Pc+1, Slot)) ++Slot;
-                Redundant[Pc] = Slot > B;
-            }
-            Assign(S,A,B+1,{Kind::Null});
-            return;
-        case Op::BranchEqual: case Op::BranchNotEqual: {
-            auto Release = [&](unsigned Reg, Fact Input) {
-                switch (Input.Tag) {
-                case Kind::Number: case Kind::Byte: case Kind::Bool: case Kind::Null: break;
-                case Kind::String: case Kind::NonNullClass: case Kind::Class: case Kind::Ref:
-                    Put(S, Reg, {Kind::Null});
-                    break;
-                default: Put(S, Reg, Join(M, Input, {Kind::Null})); break;
-                }
-            };
-            if (I.Flags & Instruction::ReleaseA) Release(A, V);
-            if (I.Flags & Instruction::ReleaseB) Release(B, L);
-            return;
-        }
         case Op::CheckType:
         case Op::Cast: {
             auto Required = Contract(M, static_cast<TypeId>(I.Bx));
@@ -763,16 +765,16 @@ struct Analysis {
             return;
         }
         case Op::BindFactory: Put(S,A,Out); return;
-        case Op::NewObject: if (ObjectType) Out = Contract(M, *ObjectType); break;
+        case Op::NewObject: if (Types.ObjectType) Out = Contract(M, *Types.ObjectType); break;
         case Op::NewInstance: Out = {Kind::NonNullClass, I.Bx}; break;
         case Op::NewTypedInstance:
             Out = Contract(M, static_cast<TypeId>(I.Bx));
             if (Out.Tag == Kind::Class) Out.Tag = Kind::NonNullClass;
             break;
         case Op::NewArray: {
-            if (auto Decl = BuiltinDeclarations.find(O); Decl != BuiltinDeclarations.end()) {
-                auto It = UnaryApplications.find({Decl->second, static_cast<TypeId>(I.Bx)});
-                Out = Contract(M, It != UnaryApplications.end() ? It->second : Decl->second);
+            if (auto Decl = Types.BuiltinDeclarations.find(O); Decl != Types.BuiltinDeclarations.end()) {
+                auto It = Types.UnaryApplications.find({Decl->second, static_cast<TypeId>(I.Bx)});
+                Out = Contract(M, It != Types.UnaryApplications.end() ? It->second : Decl->second);
             }
             break;
         }
@@ -871,23 +873,116 @@ struct Analysis {
             }
             for (auto Next : Block.Successors) Merge(Next, S);
         }
-        if (Rewrite) {
-            FindLiveTemps(M,F,Result);
-            Redundant.resize(F.Code.size());
-        }
-        if (Rewrite) for (auto& Block : Result.Blocks) if (Block.Entry) {
+        if (!Rewrite) return;
+        Redundant.resize(F.Code.size());
+        Copies Copy;
+        Copy.Slots.resize(F.MaxRegisters);
+        std::vector<unsigned> Moves;
+        for (auto& Block : Result.Blocks) if (Block.Entry) {
             auto S = *Block.Entry;
+            Copy.Start = Block.Begin;
             for (auto P = Block.Begin; P < Block.End; ++P) {
                 for (auto N : Result.AddressTaken) Put(S,N,{Kind::Dynamic});
-                Transfer(S, P, &Rewrite->Code[P]);
+                auto& I = Rewrite->Code[P];
+                // A dynamic Move checks raised errors at the original PC.
+                bool Plain = I.Code == Op::Move && I.A >= F.LocalCount && PlainValue(Read(S, I.BC.B).Tag);
+                Transfer(S, P, &I);
+                if (!Redundant[P]) Copy.Forward(I, P, Plain);
+                if (Plain) Moves.push_back(P);
             }
         }
+        if (!Moves.empty()) FindLiveTemps(M,F,Result);
+        for (auto P : Moves) {
+            auto& I = F.Code[P];
+            if (I.A == I.BC.B || !Result.Live(P+1, I.A)) Redundant[P] = true;
+        }
+        // Keep nested exception ranges nonempty and distinct after PC remapping.
+        for (auto& H : F.Handlers) Redundant[H.Start] = Redundant[H.End-1] = false;
     }
 };
 }
-VerifiedFunction VerifyFunction(const Module& M, const FunctionPrototype& F) {
+VerificationTypes::VerificationTypes(const Module& M) {
+    for (unsigned Id = 0; Id < M.Types.size(); ++Id) {
+        const auto& Type = M.Types[Id];
+        Closed.push_back(Type.Kind != TypeKind::TypeParam &&
+            std::ranges::all_of(Type.Children, [&](TypeId Child) { return Closed.at(Child); }));
+        if (Type.Kind == TypeKind::DeclRef) {
+            if (Type.Name == "object") ObjectType = static_cast<TypeId>(Id);
+            if (auto* Decl = FindBuiltinGeneric(Type.Name))
+                BuiltinDeclarations.emplace(Decl->Allocation, static_cast<TypeId>(Id));
+        } else if (Type.Kind == TypeKind::Apply && Type.Children.size() == 2) {
+            UnaryApplications.emplace(std::pair{Type.Children[0], Type.Children[1]}, static_cast<TypeId>(Id));
+        }
+    }
+}
+void SummarizeWrites(const Module& M, std::span<const std::shared_ptr<VerifiedFunction>> Functions) {
+    std::vector<std::vector<unsigned>> Callers(Functions.size());
+    std::vector<unsigned> Work;
+    std::vector<bool> Queued(Functions.size());
+    for (unsigned F = 0; F < Functions.size(); ++F) {
+        if (!Functions[F]) continue;
+        auto& W = Functions[F]->Writes;
+        for (auto& I : M.Constants[F].Function->Code) {
+            switch (I.Code) {
+            case Op::Move: case Op::LoadConst: case Op::LoadBool: case Op::LoadNull: case Op::GetGlobal:
+            case Op::Add: case Op::Sub: case Op::Mul: case Op::Div: case Op::Mod:
+            case Op::AddConst: case Op::SubConst: case Op::MulConst: case Op::Negate:
+            case Op::NumBin: case Op::NumNeg: case Op::NumCmp: case Op::ToByte: case Op::ByteToNum:
+            case Op::BitAnd: case Op::BitOr: case Op::BitXor: case Op::ShiftLeft: case Op::ShiftRight:
+            case Op::Equal: case Op::NotEqual: case Op::Less: case Op::LessEqual: case Op::MinAssign:
+            case Op::Jump: case Op::JumpIfTrue: case Op::JumpIfFalse: case Op::IncrementBranchLessConst:
+            case Op::BranchEqual: case Op::BranchNotEqual: case Op::BranchLess: case Op::BranchLessConst:
+            case Op::Return: case Op::ReturnNull: case Op::CheckNonNull:
+            case Op::LoadSlot: case Op::ArrayGet: case Op::ArrayLength: case Op::NewArray:
+            case Op::StringLength: case Op::StringByteAt: case Op::ConcatStrings:
+                break;
+            case Op::CheckType:
+                if (!IsLocalContract(M, static_cast<TypeId>(I.Bx))) W.Unknown = true;
+                break;
+            case Op::StoreSlot:
+                if (!(I.Flags & Instruction::Proven)) W.Unknown = true;
+                W.Fields |= HeapWrites::Field(M.FieldSlot(I.BC.C));
+                break;
+            case Op::ArrayAppend:
+                W.Length = true;
+                [[fallthrough]];
+            case Op::ArraySet:
+                if (!(I.Flags & Instruction::Proven)) W.Unknown = true;
+                W.Elements = true; // May also widen storage.
+                break;
+            case Op::CallDirect:
+                if ((I.Flags & Instruction::ImportTarget) || !(I.Flags & Instruction::ArgumentsProven))
+                    W.Unknown = true;
+                else Callers[I.BC.B].push_back(F);
+                break;
+            default: W.Unknown = true; break;
+            }
+            if (W.Unknown) break;
+        }
+        if (W != HeapWrites{}) { Work.push_back(F); Queued[F] = true; }
+    }
+    // Monotone union reaches a fixed point even for mutually recursive functions.
+    while (!Work.empty()) {
+        auto F = Work.back();
+        Work.pop_back();
+        Queued[F] = false;
+        for (auto Caller : Callers[F]) {
+            auto& W = Functions[Caller]->Writes;
+            if (W.Unknown || !W.Merge(Functions[F]->Writes) || Queued[Caller]) continue;
+            Work.push_back(Caller);
+            Queued[Caller] = true;
+        }
+    }
+}
+
+VerifiedFunction VerifyFunction(const Module& M, const FunctionPrototype& F,
+                                std::shared_ptr<const VerificationTypes> Types, bool Prepare) {
     VerifyStructure(M,F);
-    Analysis A{M,F}; A.Run(nullptr);
+    if (!Types) Types = std::make_shared<const VerificationTypes>(M);
+    Analysis A{M,F,*Types};
+    A.Run(nullptr);
+    A.Result.Types = std::move(Types);
+    if (!Prepare) return std::move(A.Result);
     FindLiveTemps(M,F,A.Result);
     auto& Entries = A.Result.NativeEntries;
     Entries.resize(F.Code.size());
@@ -908,7 +1003,7 @@ RegisterState StateAt(const Module& M, const FunctionPrototype& F, unsigned Pc) 
     const auto* Block = &*std::prev(std::ranges::upper_bound(Verified.Blocks, Pc, {}, &VerifiedBlock::Begin));
     if (!Block->Entry || Pc >= Block->End) Invalid("debug write to unreachable frame");
     auto State = *Block->Entry;
-    Analysis A{M,F};
+    Analysis A{M,F,*M.Verification(F).Types};
     for (auto I = Block->Begin; I < Pc; ++I) {
         for (auto N : Verified.AddressTaken) Put(State,N,{Kind::Dynamic});
         A.Transfer(State, I, nullptr);
@@ -920,7 +1015,7 @@ Fact RegisterAt(const Module& M, const FunctionPrototype& F, unsigned Pc, unsign
     return Read(StateAt(M, F, Pc), Reg);
 }
 std::vector<RegisterState> BlockStates(const Module& M, const FunctionPrototype& F, const VerifiedBlock& Block) {
-    Analysis A{M,F};
+    Analysis A{M,F,*M.Verification(F).Types};
     auto S = Block.Entry.value();
     std::vector<RegisterState> States;
     for (auto Pc = Block.Begin; Pc < Block.End; ++Pc) {
@@ -960,6 +1055,7 @@ void RemoveInstructions(FunctionPrototype& F, const std::vector<bool>& Removed) 
     }
 }
 void Specialize(Module& M) {
+    VerificationTypes Types(M);
     // Compute direct-call postconditions independently of declaration order.
     // A proof can only be added. Revisit callers when their callee gains one.
     std::vector<std::vector<unsigned>> Callers(M.Constants.size());
@@ -982,7 +1078,7 @@ void Specialize(Module& M) {
         Work.pop_front();
         Queued[Id] = false;
         auto& Body = M.Constants[Id].EditFunction();
-        Analysis A{M, Body};
+        Analysis A{M, Body, Types};
         if (!A.ClosedResult(Body)) continue;
         A.Run(nullptr);
         if (!A.ReturnsProven) continue;
@@ -996,7 +1092,7 @@ void Specialize(Module& M) {
     for (auto& Item : M.Constants) {
         if (Item.Type != Constant::Kind::Function) continue;
         auto& Body = Item.EditFunction();
-        Analysis A{M, Body};
+        Analysis A{M, Body, Types};
         A.Run(&Body);
         RemoveInstructions(Body, A.Redundant);
     }

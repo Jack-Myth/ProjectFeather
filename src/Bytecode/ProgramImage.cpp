@@ -13,7 +13,7 @@ namespace Feather {
 namespace {
 
 constexpr std::uint8_t Magic[8] = {'F', 'T', 'H', 'R', 'R', 'G', 0, 0};
-constexpr std::uint16_t FormatVersion = 29;
+constexpr std::uint16_t FormatVersion = 30;
 constexpr std::size_t HeaderSize = 16;
 constexpr std::uint32_t MaxEntries = 65'536;
 

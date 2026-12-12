@@ -67,7 +67,7 @@ var first: number = xs[0];
 - 省略类或接口的实参时，各类型参数取 `dynamic`。`Array` 保留既有渐进类型行为。显式的 `Array<T>` 在索引读取时产生 `T`，在索引写入以及 `Add`、`Remove`、`Insert`、`Contains` 和 `IndexOf` 调用时检查元素类型。`array()` 可在期望数组类型的位置创建相应的空数组。
 - 同一泛型声明的各实例共享字段槽序，实例保存类型实参。编译器可为封闭的接收者生成专用方法字节码，按实参确定字段存储类型和字节偏移。动态调用、跨模块调用及超出特化预算的调用可执行共享方法。反射的 `type.Of` 返回类声明描述符，泛型实参由 `is` 和 `as` 检查。隐式字段默认值按实际类型生成，例如 `Box<number>.Value` 为 `0`，`Box<bool>.Value` 为 `false`，`Box<string>.Value` 为空字符串，可空类引用为 `null`。具体类型没有合法默认值时，实例化失败。普通赋值、索引写、反射及原始写入均在修改字段前检查实例契约。
 - `x is Box` 检查声明身份。`x is Box<number>` 检查实参，`x as Box<number>` 在不匹配时当场失败。`IntBox : Box<number>` 保留基类投影，若基类实现 `Reader<T>`，该实例也满足 `Reader<number>`。嵌套应用逐层匹配。静态工厂和构造器使用隐藏的类型环境，脚本实参数量遵循原调用。
-- 编译依赖模块时，编译器可从 `.fe` 或原生模块的 `.fdecl` 读取泛型声明，也可从 `.fbc v29` 的类记录读取泛型类签名。编译后的调用方可直接运行字节码。
+- 编译依赖模块时，编译器可从 `.fe` 或原生模块的 `.fdecl` 读取泛型声明，也可从 `.fbc v30` 的类记录读取泛型类签名。编译后的调用方可直接运行字节码。
 - C++ 注册示例为 `auto map = registry.Class<MapStorage>("Map", {"K", "V"});`。注册方法、静态方法和属性时可以用 `map.Type("K")`、`map.Type("Array<K>")` 或 `map.Type("Map<K, V>")` 构造类型。使用 `map.Method("meta:index", ...)` 和 `map.Method("meta:index_set", ...)` 注册索引操作。`feather export-native` 会将类型参数和签名写入声明文件。
 
 ## 类、接口和类型标注

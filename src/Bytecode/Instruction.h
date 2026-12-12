@@ -17,7 +17,6 @@ inline constexpr Descriptor Instructions[] = {
     {Form::ABx, Role::Destination, Role::Constant, Role::Zero, 0, Flow::Next}, // LoadConst
     {Form::ABC, Role::Destination, Role::Zero, Role::Zero, 0, Flow::Next}, // LoadNull
     {Form::ABC, Role::Destination, Role::Boolean, Role::Zero, 0, Flow::Next}, // LoadBool
-    {Form::ABC, Role::Temporary, Role::Temporary, Role::Zero, 0, Flow::Next}, // Clear
     {Form::ABx, Role::Destination, Role::String, Role::Zero, 0, Flow::Next}, // GetGlobal
     {Form::ABx, Role::Register, Role::String, Role::Zero, 0, Flow::Next}, // SetGlobal
     {Form::ABC, Role::Destination, Role::Register, Role::Register, 0, Flow::Next}, // Add
@@ -37,8 +36,8 @@ inline constexpr Descriptor Instructions[] = {
     {Form::AsBx, Role::Register, Role::Jump, Role::Zero, 0, Flow::Branch}, // JumpIfTrue
     {Form::ABC, Role::Register, Role::Register, Role::ShortJump, Instruction::Invert, Flow::Branch}, // BranchLess
     {Form::ABC, Role::Register, Role::Numeric, Role::ShortJump, Instruction::Invert, Flow::Branch}, // BranchLessConst
-    {Form::ABC, Role::Register, Role::Register, Role::ShortJump, Instruction::Invert | Instruction::ReleaseA | Instruction::ReleaseB, Flow::Branch}, // BranchEqual
-    {Form::ABC, Role::Register, Role::Register, Role::ShortJump, Instruction::Invert | Instruction::ReleaseA | Instruction::ReleaseB, Flow::Branch}, // BranchNotEqual
+    {Form::ABC, Role::Register, Role::Register, Role::ShortJump, Instruction::Invert, Flow::Branch}, // BranchEqual
+    {Form::ABC, Role::Register, Role::Register, Role::ShortJump, Instruction::Invert, Flow::Branch}, // BranchNotEqual
     {Form::ABC, Role::Destination, Role::Zero, Role::Zero, 0, Flow::Next}, // NewObject
     {Form::ABx, Role::Destination, Role::ConcreteClass, Role::Zero, 0, Flow::Next}, // NewInstance
     {Form::ABC, Role::Destination, Role::Register, Role::String, 0, Flow::Next}, // GetField

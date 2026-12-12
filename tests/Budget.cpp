@@ -611,18 +611,18 @@ void CheckLoopInstructions() {
     Builder Branch;
     Branch.ABC(Op::Move, 2, 0);
     Branch.ABC(Op::Move, 3, 1);
-    Branch.ABC(Op::BranchNotEqual, 2, 3, 1, Instruction::ReleaseA | Instruction::ReleaseB);
+    Branch.ABC(Op::BranchNotEqual, 2, 3, 1);
     Branch.ABC(Op::Return, 2);
     Branch.ABC(Op::Return, 3);
     Temps->Code = std::move(Branch).Finish();
     auto Entry = Image.Program->AddFunction(Temps);
-    Vm Released(Image.Program);
+    Vm Compared(Image.Program);
     auto Text = Value::String("held");
     auto Other = Value::FromObject(std::make_shared<ErrorObject>("ordinary object"));
-    Check(Released.Run(Entry, {Text, Text}).GetType() == ValueType::Null &&
-          Released.Run(Entry, {Text, Other}).GetType() == ValueType::Null &&
-          Released.Run(Entry, {Value::Bool(true), Value::Bool(false)}).GetType() == ValueType::Bool,
-          "comparison did not release references on both edges or changed a scalar tag");
+    Check(Compared.Run(Entry, {Text, Text}).AsString() == "held" &&
+          Compared.Run(Entry, {Text, Other}).AsObject() == Other.AsObject() &&
+          Compared.Run(Entry, {Value::Bool(true), Value::Bool(false)}).GetType() == ValueType::Bool,
+          "comparison changed a live operand");
 }
 
 void CheckExactBudget() {

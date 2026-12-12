@@ -501,7 +501,7 @@ private:
 };
 
 enum class Op : std::uint8_t {
-    Move, LoadConst, LoadNull, LoadBool, Clear, GetGlobal, SetGlobal, Add, Sub, Mul, Div,
+    Move, LoadConst, LoadNull, LoadBool, GetGlobal, SetGlobal, Add, Sub, Mul, Div,
     Equal, NotEqual, Less, AddConst, SubConst, MulConst, Negate, ToByte, Jump,
     JumpIfFalse, JumpIfTrue, BranchLess, BranchLessConst, BranchEqual, BranchNotEqual,
     NewObject, NewInstance, GetField, SetField, GetIndex, SetIndex, ResolveMethod, Call,
@@ -519,7 +519,7 @@ struct Instruction {
     std::uint16_t A;
     struct Pair { std::uint16_t B, C; };
     union { Pair BC; std::uint32_t Bx; std::int32_t sBx; };
-    enum Flag : std::uint8_t { ArgumentsProven = 16, ImportTarget = 8, Proven = 1, Invert = 1, Discard = 1, Tail = 2, VirtualOnly = 1, ReleaseA = 2, ReleaseB = 4 };
+    enum Flag : std::uint8_t { ArgumentsProven = 16, ImportTarget = 8, Proven = 1, Invert = 1, Discard = 1, Tail = 2, VirtualOnly = 1 };
 };
 static_assert(sizeof(Op) == 1 && sizeof(Instruction) == 8);
 static_assert(offsetof(Instruction, A) == 2 && offsetof(Instruction, BC) == 4);

@@ -40,9 +40,52 @@ void LiveTemporaries() {
     auto V = Bytecode::VerifyFunction(M,F);
     Check(V.Live(0,0) && !V.Live(0,65) && V.Live(2,65) && !V.Live(3,65), "loop-carried temporary");
     Check(V.Live(1,66) && V.Live(1,69) && !V.Live(3,1) && V.Live(4,1), "call window and destination");
-    F.Code[1] = {Op::Clear, 0, 1, {{65,0}}};
+    Check(V.EntryClearEnd == 70 && !V.ClearAfterCall, "wide frame entry and consumed window");
+    F.Code[4].A = 68;
     V = Bytecode::VerifyFunction(M,F);
-    Check(!V.Live(1,1) && V.Live(2,1) && V.Live(1,66), "wide clear range");
+    Check(V.ClearAfterCall, "read of consumed argument must see null");
+}
+void ReusedWindows() {
+    auto M = std::make_shared<Module>();
+    auto Add = [&](std::vector<Instruction> Code) {
+        auto F = std::make_shared<FunctionPrototype>();
+        F->ReturnType = "dynamic";
+        F->MaxRegisters = 70;
+        F->Code = std::move(Code);
+        return static_cast<uint16_t>(M->AddFunction(F));
+    };
+    auto Read = Add({{Op::Return, 0, 65, {}}});
+    auto Dirty = Add({{Op::LoadBool, 0, 65, {{1,0}}}, {Op::ReturnNull, 0, 0, {}}});
+    auto Entry = Add({{Op::LoadBool, 0, 66, {{1,0}}},
+                      {Op::CallDirect, 0, 1, {{Read,0}}},
+                      {Op::Return, 0, 1, {}}});
+    auto Suffix = Add({{Op::CallDirect, 0, 1, {{Dirty,0}}},
+                       {Op::Return, 0, 66, {}}});
+    Vm Machine(M);
+    Machine.SetJitMode(JitMode::Off);
+    Check(Machine.Run(Entry).GetType() == ValueType::Null, "frame entry exposed a stale temporary");
+    Check(Machine.Run(Suffix).GetType() == ValueType::Null, "return exposed a callee temporary");
+}
+void CopyPropagation() {
+    auto P = Compile(R"(
+        def forward(n:number):number { return (
+            n
+        ); }
+        def change(n:number):number { return n + (n=2); }
+        def join(s:string):string { return s+s+s; }
+        def choose(a:number,b:number):number { return a; }
+        def pass(n:number):number { return choose(n,n+1); }
+    )");
+    auto& Forward = Function(P,"forward");
+    Check(Forward.Code.size() == 1 && Forward.Code.front().Code == Op::Return &&
+          Forward.Code.front().A == 0, "redundant temporary copy");
+    Vm Machine(P.Program);
+    Check(!P.Initialize(Machine).IsError(), "copy test init failed");
+    auto Arg = Value::Number(8);
+    Check(Machine.Run(P.Functions.at("change"), {Arg}).AsNumber() == 10, "source overwritten before use");
+    Check(Machine.Run(P.Functions.at("pass"), {Arg}).AsNumber() == 8, "contiguous call operands");
+    Check(Machine.Run(P.Functions.at("join"), {Value::String("abc")}).AsString() == "abcabcabc",
+          "contiguous concat operands");
 }
 void InvalidPrograms() {
     auto Source = Compile(R"(
@@ -387,7 +430,7 @@ void CastConversions() {
 }
 }
 int RunTypedBytecodeTests(int, char**) {
-    try { LiveTemporaries(); InvalidPrograms(); Execution(); Imports(); DiamondImports(); CastConversions(); }
+    try { LiveTemporaries(); ReusedWindows(); CopyPropagation(); InvalidPrograms(); Execution(); Imports(); DiamondImports(); CastConversions(); }
     catch (const std::exception& E) { std::cerr << E.what() << '\n'; return 1; }
     return 0;
 }

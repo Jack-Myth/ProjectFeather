@@ -169,20 +169,42 @@ ValueId Identity(const FunctionIR& IR, ValueId V) {
         V = N.Inputs[0];
     }
 }
-bool Invalidates(const IrNode& Write, const IrNode& Read) {
+bool Invalidates(const FunctionIR& IR, const IrNode& Write, const IrNode& Read) {
     auto Field = [](K O) {
         return O == K::LoadSlot || O == K::LoadDynField || O == K::StoreSlot || O == K::StoreDynField;
     };
     if (Read.Op == K::LookupStringSlot) return Write.Effects & (MayCall | MayResize | MayGC);
+    if (Write.Op == K::CallDirect) {
+        auto& I = BodyOf(IR, Write.Function).Code.at(Write.Pc);
+        if (I.Code == Op::CallDirect && !(I.Flags & Instruction::ImportTarget) &&
+            (I.Flags & Instruction::ArgumentsProven) && I.BC.B == Write.Target) {
+            const auto& W = IR.Owner->Verification(BodyOf(IR, Write.Target)).Writes;
+            if (W.Unknown) return true;
+            // Keep the call ordered, throwing and collecting. Only reuse reads
+            // whose owners remain rooted and whose storage the call cannot change.
+            switch (Read.Op) {
+            case K::LoadFieldBase: return false;
+            case K::LoadSlot: return (W.Fields & Bytecode::HeapWrites::Field(unsigned(Read.Key))) != 0;
+            case K::LoadArrayLen: return W.Length;
+            case K::LoadArrayData: case K::LoadArrayElem: return W.Elements;
+            default: return true;
+            }
+        }
+    }
     if (Write.Effects & MayCall) return true;
+    // Fixed object slots never share storage with container payloads.
+    if ((Read.Memory == Address::ClassSlot || Read.Memory == Address::FieldBase) &&
+        (Write.Memory == Address::ArrayElem || Write.Memory == Address::ArrayMeta ||
+         Write.Memory == Address::BufferBytes || Write.Memory == Address::Dictionary)) return false;
     if (Read.Op == K::LoadFieldBase) return Write.Effects & MayResize;
     if (Read.Op == K::GuardShape)
         return (Write.Effects & (MayWrite | MayResize)) && Write.Op != K::WriteBarrier && Write.Op != K::StoreSlot &&
                !(Write.Op == K::StoreDynField && Write.Guarded);
     if (Read.Memory == Address::ArrayMeta) return Write.Effects & MayResize;
+    if (Read.Memory == Address::ArrayElem && (Write.Effects & MayResize)) return true;
     if (!(Write.Effects & MayWrite) || Write.Op == K::WriteBarrier || Write.Op == K::HomeStore) return false;
     if (Field(Write.Op) && Field(Read.Op)) return Write.Memory != Read.Memory || Write.Key == Read.Key;
-    if (Read.Memory == Address::ArrayElem) return Write.Op == K::StoreArrayElem || Write.Effects & MayResize;
+    if (Read.Memory == Address::ArrayElem) return Write.Op == K::StoreArrayElem;
     return Read.Memory != Address::None && !Field(Write.Op);
 }
 bool MemoryAvailable(const FunctionIR& IR, BlockId Def, unsigned After, BlockId Use, unsigned Before,
@@ -194,7 +216,7 @@ bool MemoryAvailable(const FunctionIR& IR, BlockId Def, unsigned After, BlockId 
         Work.pop_back();
         auto& Block = IR.Blocks[B];
         for (unsigned I = B == Def ? After : 0; I < End; ++I)
-            if (Invalidates(IR.Nodes[Block.Code[I]], Read)) return false;
+            if (Invalidates(IR, IR.Nodes[Block.Code[I]], Read)) return false;
         if (B == Def) continue;
         if (!Block.Code.empty() && IR.Nodes[Block.Code.front()].Op == K::CatchSlot) return false;
         for (auto Pred : Block.Pred)

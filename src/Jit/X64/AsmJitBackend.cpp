@@ -1277,12 +1277,6 @@ void Emitter::Emit(ValueId V) {
         A.movzx(eax, al);
         break;
     case K::EntrySlot:
-        if (N.Fact.Tag == Bytecode::Kind::Uninit && Key < 64 && Fn(N.Function).Initialized &&
-            !(Fn(N.Function).Initialized[N.Pc] & (uint64_t{1} << Key))) {
-            A.mov(rax, VmValue::NullTag);
-            break;
-        }
-        [[fallthrough]];
     case K::CatchSlot:
     case K::HomeLoad:
     case K::Parameter:

@@ -730,7 +730,8 @@ void NumberValues(FunctionIR& IR, bool Guards) {
             }
             bool IsStore = Store(N.Op);
             bool Memory = N.Op == K::LookupStringSlot || Field(N.Op) || N.Op == K::LoadFieldBase ||
-                          N.Op == K::LoadArrayData || N.Op == K::LoadArrayLen;
+                          N.Op == K::LoadArrayData || N.Op == K::LoadArrayLen ||
+                          N.Op == K::LoadArrayElem || N.Op == K::LoadBufferByte;
             if (Guards != Guard(N.Op)) continue;
             if (Guards && !N.Inputs.empty()) {
                 auto Input = N.Inputs.front();
@@ -937,7 +938,7 @@ void Hoist(FunctionIR& IR, IrOptimizationStats& Stats) {
                 if (N.Memory != Address::None)
                     for (auto L : Loop)
                         for (auto W : IR.Blocks[L].Code)
-                            if (Invalidates(IR.Nodes[W], N)) return false;
+                            if (Invalidates(IR, IR.Nodes[W], N)) return false;
                 Stats.LoadsHoisted += N.Memory != Address::None;
                 Variant.erase(V);
                 IR.Blocks[Pre].Code.push_back(V);
@@ -1574,7 +1575,7 @@ void GuardIndexWindows(FunctionIR& IR, IntegerRanges& Exact, const std::vector<I
                 if (IR.Nodes[Length].Op != K::LoadArrayLen || !Lowered.Dom.Dominates(Lowered.Loc[Length].Block, Pre) ||
                     !IR.Blocks[Lowered.Loc[Length].Block].Exceptions.empty() ||
                     !std::ranges::all_of(Loop.Blocks, [&](auto L) {
-                        return std::ranges::none_of(IR.Blocks[L].Code, [&](auto A) { return Invalidates(IR.Nodes[A], IR.Nodes[Length]); });
+                        return std::ranges::none_of(IR.Blocks[L].Code, [&](auto A) { return Invalidates(IR, IR.Nodes[A], IR.Nodes[Length]); });
                     })) continue;
                 auto State = IR.States[Entry.State];
                 State.Stage = Phase::BeforeOp;

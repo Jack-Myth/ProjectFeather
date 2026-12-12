@@ -434,7 +434,7 @@ void TypedContainers() {
 }
 void Adversarial() {
     auto P = Compile(R"(
-        class Cell { var x:number; }
+        class Cell { var x:number; var y:number; }
         def addOne(n:number):number { return n+1; }
         def invokeValue(fn:(number)->number, n:number):number { return fn(n)+1; }
         def knownArgument(n:number):number { return invokeValue(addOne,n)+1; }
@@ -473,6 +473,17 @@ void Adversarial() {
             return sum;
         }
         def afterCall(p:object, callback:()->void) { var old=p.x as number; callback(); return old+(p.x as number); }
+        def left(c:Cell,n:number):void { if(n>0){ right(c,n-1); } }
+        def right(c:Cell,n:number):void { c.x=7; if(n>0){ left(c,n-1); } }
+        def across(c:Cell,n:number):number {
+            var before=c.x+c.y;
+            try { left(c,n); } catch(err) { return -1; }
+            return before+c.x+c.y;
+        }
+        def grow(a:Array<number>):void { a.Add(1); }
+        def setFirst(a:Array<number>):void { a[0]=3; }
+        def repeatRead(a:Array<number>,i:number):number { return a[i]+a[i]; }
+        def aliasWrite(a:Array<number>,b:Array<number>,i:number):number { var x=a[i]; b[i]=1; return x+a[i]; }
         def fields(c:Cell, callback:()->void):number { var x=c.x; callback(); return x+c.x; }
         def fieldsAfterAppend(c:Cell,a:Array<number>):number { var x=c.x; a.Add(1); return x+c.x; }
         def stride(a:Array<number>, i:number, stop:number):number {
@@ -625,11 +636,30 @@ void Adversarial() {
     OptimizeIr(Unknown);
     Check(Count(Unknown, K::CallDynamic) > 0 && Count(Unknown, K::LoadDynField) == 2,
           "unknown call failed to kill field facts");
-    for (auto Name : {"fields", "fieldsAfterAppend"}) {
-        auto Fields = Build(Name);
+    auto Writes = [&](const char* Name) { return M->Verification(*M->Constants[P.Functions.at(Name)].Function).Writes; };
+    auto W = Writes("left");
+    Check(!W.Unknown && W.Fields == 1 && W == Writes("right"), "recursive field effects");
+    auto Across = Build("across");
+    OptimizeIr(Across);
+    Check(Count(Across, K::CallDirect) == 1 && Count(Across, K::LoadSlot) == 3,
+          "only the unchanged field may cross a recursive call");
+    Check(Writes("fields").Unknown, "dynamic callback effects");
+    Check(!Writes("setFirst").Unknown && Writes("setFirst").Elements && !Writes("setFirst").Length &&
+          !Writes("grow").Unknown && Writes("grow").Length && Writes("grow").Elements, "array effects");
+    auto Repeated = Build("repeatRead");
+    auto Aliased = Build("aliasWrite");
+    OptimizeIr(Repeated);
+    OptimizeIr(Aliased);
+    Check(Count(Repeated, K::LoadArrayElem) == 1 && Count(Aliased, K::LoadArrayElem) == 2, "array read aliasing");
+    auto Independent = Build("fieldsAfterAppend");
+    OptimizeIr(Independent);
+    Check(Count(Independent, K::LoadFieldBase) == 1 && Count(Independent, K::LoadSlot) == 1 &&
+          Count(Independent, K::ArrayAppend) == 1, "append does not change class fields");
+    {
+        auto Fields = Build("fields");
         OptimizeIr(Fields);
         Check(Count(Fields, K::LoadFieldBase) == 2 && Count(Fields, K::LoadSlot) == 2,
-              "field base survived a call or resize");
+              "field base survived an unknown call");
         Reject(Fields, [](auto& F) {
             auto A = std::ranges::find(F.Nodes, K::LoadSlot, &IrNode::Op);
             auto B = std::find_if(std::next(A), F.Nodes.end(), [](auto& N) { return N.Op == K::LoadSlot; });

@@ -20,7 +20,32 @@ struct VerifiedBlock {
     std::optional<RegisterState> Entry; // Absent for unreachable blocks.
 };
 struct CallWindow { unsigned Pc, Base, End; };
+// Effects visible to a caller after a successful local script call. High
+// numbered fields share a bit, which can only lose a reuse opportunity.
+struct HeapWrites {
+    uint64_t Fields = 0;
+    bool Elements = false, Length = false, Unknown = false;
+    static uint64_t Field(unsigned Slot) { return uint64_t{1} << (Slot < 63 ? Slot : 63); }
+    bool operator==(const HeapWrites&) const = default;
+    bool Merge(HeapWrites Other) {
+        auto Old = *this;
+        Fields |= Other.Fields;
+        Elements |= Other.Elements;
+        Length |= Other.Length;
+        Unknown |= Other.Unknown;
+        return *this != Old;
+    }
+};
+struct VerificationTypes {
+    std::vector<bool> Closed;
+    std::optional<TypeId> ObjectType;
+    std::map<Op, TypeId> BuiltinDeclarations;
+    std::map<std::pair<TypeId, TypeId>, TypeId> UnaryApplications;
+    explicit VerificationTypes(const Module&);
+};
 struct VerifiedFunction {
+    std::shared_ptr<const VerificationTypes> Types;
+    HeapWrites Writes;
     enum EntryKind : uint8_t { None, FrameEntry, HandlerEntry, LoopEntry };
     std::vector<VerifiedBlock> Blocks;
     std::vector<EntryKind> NativeEntries; // Indexed by bytecode PC.
@@ -34,10 +59,15 @@ struct VerifiedFunction {
         auto Temp = R - FirstTemp;
         return (LiveTemps[size_t(Pc) * Words + Temp / 64] >> (Temp % 64)) & 1;
     }
+    // Clear any temporary that can be read before it is written, including
+    // hand-written bytecode that expects null after a consumed call window.
+    unsigned EntryClearEnd = 0;
+    bool ClearAfterCall = false;
     bool HasTypedInstructions = false;
 };
-FEATHER_API VerifiedFunction VerifyFunction(const Module& Owner, const FunctionPrototype& Body);
-// Specialization uses the converged entry facts. It does not change instruction addresses.
+FEATHER_API VerifiedFunction VerifyFunction(const Module& Owner, const FunctionPrototype& Body,
+                                            std::shared_ptr<const VerificationTypes> Types = {}, bool Prepare = true);
+void SummarizeWrites(const Module& Owner, std::span<const std::shared_ptr<VerifiedFunction>> Functions);
 // Reconstruct the pre-instruction state from a reachable block on the frozen image.
 FEATHER_API RegisterState StateAt(const Module& Owner, const FunctionPrototype& Body, unsigned Pc);
 Fact RegisterAt(const Module& Owner, const FunctionPrototype& Body, unsigned Pc, unsigned Reg);

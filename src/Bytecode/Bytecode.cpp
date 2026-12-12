@@ -520,7 +520,10 @@ void Module::Validate(Module* Snapshot) const {
         Snapshot->FieldLocations = std::move(Layouts.FieldLocations);
     }
     if (Constants.size() > MaxConstants) Invalid("too many constants");
-    for (const auto& Item : Constants) {
+    auto TypesForAnalysis = std::make_shared<const Bytecode::VerificationTypes>(Program);
+    std::vector<std::shared_ptr<Bytecode::VerifiedFunction>> Functions(Snapshot ? Constants.size() : 0);
+    for (unsigned Id = 0; Id < Constants.size(); ++Id) {
+        const auto& Item = Constants[Id];
         if (static_cast<unsigned>(Item.Type) > static_cast<unsigned>(Constant::Kind::ImportedMethod)) Invalid("invalid constant kind");
         if (Item.Type == Constant::Kind::ImportedMethod && (!Item.Function || !Item.Function->Code.empty() ||
             Item.Function->CaptureCount || Item.Function->Defaults.size() != Item.Function->ParameterCount ||
@@ -530,11 +533,14 @@ void Module::Validate(Module* Snapshot) const {
         if (Item.Type == Constant::Kind::String) ValidateUtf8(Item.Text);
         if (Item.Type == Constant::Kind::Function) {
             if (!Item.Function) Invalid("null function prototype");
-            auto Verified = Bytecode::VerifyFunction(Program, *Item.Function);
-            if (Snapshot) Snapshot->Verified.emplace(Item.Function.get(),
-                std::make_shared<const Bytecode::VerifiedFunction>(std::move(Verified)));
+            auto Verified = Bytecode::VerifyFunction(Program, *Item.Function, TypesForAnalysis, Snapshot != nullptr);
+            if (Snapshot) Functions[Id] = std::make_shared<Bytecode::VerifiedFunction>(std::move(Verified));
         }
     }
+    if (!Snapshot) return;
+    Bytecode::SummarizeWrites(*Snapshot, Functions);
+    for (unsigned Id = 0; Id < Functions.size(); ++Id)
+        if (Functions[Id]) Snapshot->Verified.emplace(Constants[Id].Function.get(), std::move(Functions[Id]));
 }
 std::size_t Builder::ABC(Op CodeOp, std::uint16_t A, std::uint16_t B, std::uint16_t C, std::uint8_t Flags) {
     if (Bytecode::Describe(CodeOp).Layout != Bytecode::Form::ABC) Invalid("expected ABC opcode");

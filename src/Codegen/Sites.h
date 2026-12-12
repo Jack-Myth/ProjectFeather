@@ -61,7 +61,6 @@ struct SiteView {
     bool MayCollect = false;
     bool SimpleArity = false;
     bool CheckReturn = false;
-    const uint64_t* Initialized = nullptr;
     VmValue* const* Globals = nullptr;
     const ShapeSite* Shapes = nullptr;
     const MethodSite* Methods = nullptr;
