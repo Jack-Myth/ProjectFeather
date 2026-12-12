@@ -193,7 +193,7 @@ FEATHER_API FunctionIR BuildIr(std::shared_ptr<const Module> Owner, unsigned Fun
 inline constexpr unsigned OrdinaryInlineDepth = 3;
 // A nested traversal and its literal callback may use two additional logical frames.
 inline constexpr unsigned MaxInlineDepth = OrdinaryInlineDepth + 2;
-FEATHER_API bool ProvenScalarReturn(const FunctionIR&, unsigned Function, ValueId);
+FEATHER_API bool ProvenReturn(const FunctionIR&, unsigned Function, ValueId);
 FEATHER_API bool ReplayableCallback(const FunctionIR&);
 FEATHER_API bool MayCollectOnDirectPath(const FunctionIR&);
 FEATHER_API ValueId LiteralDefinition(const FunctionIR&, ValueId);

@@ -1,4 +1,5 @@
 #include "../ForeignAbi.hpp"
+#include "../TypeParameters.hpp"
 #include "IrInternal.h"
 #include "BoxedType.hpp"
 #include "../Bytecode/Instruction.h"
@@ -658,9 +659,22 @@ struct Builder {
     }
 };
 } // namespace
-bool ProvenScalarReturn(const FunctionIR& F, unsigned Function, ValueId V) {
-    const auto& Type = F.Owner->Constants[Function].Function->ReturnType;
+bool ProvenReturn(const FunctionIR& F, unsigned Function, ValueId V) {
+    const auto& Body = BodyOf(F, Function);
+    const auto& Type = Body.ReturnType;
     const auto& N = F.Nodes[V];
+    // The verifier checks every normal return. Only consume its proof when
+    // the executable contract agrees and the value cannot be a raised error.
+    if (Body.ProvenResult) {
+        auto Id = F.Owner->Types[*Body.DeclaredType].Children.back();
+        const auto& Result = F.Owner->Types[Id];
+        if (Result.Kind == TypeKind::FunctionSignature)
+            return N.Fact == Bytecode::Fact{Bytecode::Kind::Contract, Id} &&
+                   IsLocalContract(*F.Owner, Id) && F.Owner->TypeName(Id) == Type;
+        if (Bytecode::PlainValue(N.Fact.Tag) && Result.Name == Type &&
+            (Result.Kind == TypeKind::Primitive || Result.Kind == TypeKind::DeclRef))
+            return true;
+    }
     // The verifier supplies parameter facts. InlineArgument is dominated by the
     // callee's entry contract, and Box constructs a valid tagged scalar.
     if (N.Op != IrOp::Parameter && N.Op != IrOp::InlineArgument && N.Op != IrOp::Box && N.Op != IrOp::GuardNumber)

@@ -325,6 +325,7 @@ def ForwardCell(p: object, n: number, scale: number) { p.x = n * scale; return (
 def AliasCells(a: object, b: object, n: number) { var old = (b.x as number); a.x = n; return old + (b.x as number); }
 def ReplaceCell(p: object) { p.x = 11; }
 def AcrossIndex(p: object, key: dynamic, n: number) { var old = (p.x as number); p[key] = n; return old + (p.x as number); }
+def AcrossAliasedCall(p: object, q: object) { var old = p.x as number; ReplaceCell(q); return old + (p.x as number); }
 def AcrossCall(p: object) { p.x = 3; var old = (p.x as number); ReplaceCell(p); return old + (p.x as number); }
 def CommitThenDivide(p: object, n: number) { p.x = (p.x as number) + 1; var old = (p.x as number); return (old + (p.x as number)) / n; }
 

@@ -348,22 +348,8 @@ DominatorTree Dominators(const FunctionIR& IR) {
     return T;
 }
 bool Implies(const Module& M, const IrNode& N, Bytecode::Fact Expected) {
-    using T = Bytecode::Kind;
-    const auto A = N.Fact;
-    if (Expected.Tag == T::Dynamic || Expected.Tag == T::Uninit || A == Expected) return true;
-    if (N.Op == K::Absent) return Expected.Tag == T::Null || Expected.Tag == T::Class;
-    if (Expected.Tag == T::Class || Expected.Tag == T::NonNullClass) {
-        if (A.Tag == T::Null) return Expected.Tag == T::Class;
-        if (A.Tag != T::NonNullClass && (Expected.Tag == T::NonNullClass || A.Tag != T::Class)) return false;
-        const auto& Bases = M.Classes.at(A.Id).Supertypes;
-        return (Expected.Application == NoId || Expected.Application == A.Application) &&
-               (A.Id == Expected.Id || std::ranges::find(Bases, M.Classes.at(Expected.Id).Name) != Bases.end());
-    }
-    if (Expected.Tag == T::Contract && A.Tag == T::Contract) {
-        const auto& Actual = M.Types.at(A.Id);
-        return Actual.Kind == TypeKind::Apply && Actual.Children.front() == Expected.Id;
-    }
-    return false;
+    if (N.Op == K::Absent && Expected.Tag == Bytecode::Kind::Class) return true;
+    return Bytecode::Implies(M, N.Op == K::Absent ? Bytecode::Fact{Bytecode::Kind::Null} : N.Fact, Expected);
 }
 namespace {
 void Require(bool Ok, const char* Message) {

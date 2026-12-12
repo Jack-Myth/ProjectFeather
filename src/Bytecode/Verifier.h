@@ -10,6 +10,13 @@ struct Fact {
     unsigned Application = UINT32_MAX;
     bool operator==(const Fact&) const = default;
 };
+inline bool PlainValue(Kind Tag) {
+    return Tag == Kind::Null || Tag == Kind::Bool || Tag == Kind::Number || Tag == Kind::Byte ||
+           Tag == Kind::String || Tag == Kind::Class || Tag == Kind::NonNullClass;
+}
+
+// Whether every value described by Actual satisfies Expected.
+bool Implies(const Module&, Fact Actual, Fact Expected);
 // Keys start runs of equal facts. The implicit initial run is Uninit.
 using RegisterState = std::map<unsigned, Fact>;
 struct VerifiedBlock {

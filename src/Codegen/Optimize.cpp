@@ -716,13 +716,10 @@ void NumberValues(FunctionIR& IR, bool Guards) {
                 A = R.Get(A);
             if (!Guards && (N.Op == K::InlineArgument || N.Op == K::CheckReturn)) {
                 auto Input = N.Inputs[0];
-                const auto Tag = N.Fact.Tag;
-                bool ScalarCopy = (Tag == Bytecode::Kind::Number || Tag == Bytecode::Kind::Byte || Tag == Bytecode::Kind::Bool) &&
-                                  N.Fact == IR.Nodes[Input].Fact;
-                const auto Actual = IR.Nodes[Input].Fact;
-                bool ClassCopy = Tag == Bytecode::Kind::Class && Actual.Tag == Bytecode::Kind::NonNullClass &&
-                                 Actual.Id == N.Fact.Id && (N.Fact.Application == NoId || Actual.Application == N.Fact.Application);
-                if (N.Op == K::InlineArgument ? ScalarCopy || ClassCopy : ProvenScalarReturn(IR, N.Function, Input)) {
+                // Preserve stronger caller facts (including concrete applications)
+                // through inlining, but never replace a narrowing entry assertion.
+                if (N.Op == K::InlineArgument ? Implies(*IR.Owner, IR.Nodes[Input], N.Fact)
+                                              : ProvenReturn(IR, N.Function, Input)) {
                     R.Map[V] = Input;
                     Drop[V] = true;
                     continue;
@@ -736,10 +733,9 @@ void NumberValues(FunctionIR& IR, bool Guards) {
             if (Guards && !N.Inputs.empty()) {
                 auto Input = N.Inputs.front();
                 auto Tag = IR.Nodes[Input].Fact.Tag;
-                const auto& Fact = IR.Nodes[Input].Fact;
-                bool ExactContract = N.Op == K::GuardType && IsLocalContract(*IR.Owner, static_cast<TypeId>(N.Key)) &&
-                    ((Tag == Bytecode::Kind::Contract && Fact.Id == N.Key) ||
-                     ((Tag == Bytecode::Kind::Class || Tag == Bytecode::Kind::NonNullClass) && Fact.Application == N.Key));
+                bool ExactContract = N.Op == K::GuardType && N.Fact.Tag != Bytecode::Kind::Dynamic &&
+                    N.Fact.Tag != Bytecode::Kind::Uninit && IsLocalContract(*IR.Owner, static_cast<TypeId>(N.Key)) &&
+                    Implies(*IR.Owner, IR.Nodes[Input], N.Fact);
                 if (ExactContract || (N.Op == K::GuardNumber && Tag == Bytecode::Kind::Number) ||
                     (N.Op == K::GuardBool && Tag == Bytecode::Kind::Bool) ||
                     (N.Op == K::GuardNonNull && Tag == Bytecode::Kind::NonNullClass) ||

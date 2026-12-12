@@ -309,7 +309,7 @@ bool Replace(FunctionIR& IR, const ObjectUses& Uses, ValueId Object) {
         } else if (N.Op == K::CheckReturn) {
             auto A = N.Inputs.front();
             const auto& F = BodyOf(IR, N.Function);
-            if (!(Receiver && F.ProvenResult) && !ProvenScalarReturn(IR, N.Function, A) &&
+            if (!(Receiver && F.ProvenResult) && !ProvenReturn(IR, N.Function, A) &&
                 !(IR.Nodes[A].Op == K::Null && (F.ReturnType.empty() || F.ReturnType == "dynamic" ||
                                                 F.ReturnType == "void"))) return false;
             Copies.emplace_back(V, A);

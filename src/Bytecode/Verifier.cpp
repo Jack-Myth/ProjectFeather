@@ -216,6 +216,22 @@ static void VerifyStructure(const Module& Program, const FunctionPrototype& Func
     }
 }
 
+bool Implies(const Module& M, Fact A, Fact Expected) {
+    if (Expected.Tag == Kind::Dynamic || Expected.Tag == Kind::Uninit || A == Expected) return true;
+    if (Expected.Tag == Kind::Class || Expected.Tag == Kind::NonNullClass) {
+        if (A.Tag == Kind::Null) return Expected.Tag == Kind::Class;
+        if (A.Tag != Kind::NonNullClass && (Expected.Tag == Kind::NonNullClass || A.Tag != Kind::Class)) return false;
+        const auto& Bases = M.Classes.at(A.Id).Supertypes;
+        return (Expected.Application == UINT32_MAX || Expected.Application == A.Application) &&
+               (A.Id == Expected.Id || std::ranges::find(Bases, M.Classes.at(Expected.Id).Name) != Bases.end());
+    }
+    if (Expected.Tag == Kind::Contract && A.Tag == Kind::Contract) {
+        const auto& Actual = M.Types.at(A.Id);
+        return Actual.Kind == TypeKind::Apply && Actual.Children.front() == Expected.Id;
+    }
+    return false;
+}
+
 namespace {
 Fact Named(const Module& M, std::string_view Name) {
     if (Name == "number") return {Kind::Number};
@@ -410,11 +426,6 @@ void FindLiveTemps(const Module& M, const FunctionPrototype& F, VerifiedFunction
     V.ClearAfterCall = ClearAfterCall;
 }
 
-bool PlainValue(Kind Tag) {
-    return Tag == Kind::Null || Tag == Kind::Bool || Tag == Kind::Number || Tag == Kind::Byte ||
-           Tag == Kind::String || Tag == Kind::Class || Tag == Kind::NonNullClass;
-}
-
 // A timestamp identifies a register definition. Never substitute into a
 // contiguous operand window or through a write to either side of a copy.
 struct Copies {
@@ -524,6 +535,18 @@ struct Analysis {
         return Id;
     }
 
+    // A signature checked at entry is usable inside the callee and by a
+    // caller forwarding that value. Open signatures require the actual frame.
+    std::optional<TypeId> SignatureParameter(const FunctionPrototype& Body, unsigned I) const {
+        if (!Body.DeclaredType || I >= Body.ParameterTypes.size()) return {};
+        auto& Name = Body.ParameterTypes[I];
+        if (Name != "Function" && !Name.starts_with("(")) return {};
+        auto Id = M.Types.at(*Body.DeclaredType).Children.at(I);
+        if (M.Types.at(Id).Kind != TypeKind::FunctionSignature || !Types.Closed[Id] ||
+            !IsLocalContract(M, Id)) return {};
+        return Id;
+    }
+
     Fact Callable(const FunctionPrototype& Body) const {
         if (!Body.DeclaredType || !Body.RestType.empty() || !Types.Closed.at(*Body.DeclaredType))
             return {Kind::Dynamic};
@@ -560,15 +583,7 @@ struct Analysis {
     bool ProvesStore(TypeId Id, Fact Value) const {
         if (!Types.Closed[Id]) return false;
         auto Expected = Contract(M, Id);
-        if (Expected.Tag == Kind::Dynamic) return false;
-        if (Value == Expected) return true;
-        if (Expected.Tag != Kind::Class) return false;
-        if (Value.Tag == Kind::Null) return true;
-        if (Value.Tag != Kind::NonNullClass && Value.Tag != Kind::Class) return false;
-        if (Expected.Application != UINT32_MAX)
-            return Expected.Id == Value.Id && Expected.Application == Value.Application;
-        const auto& Bases = M.Classes[Value.Id].Supertypes;
-        return Expected.Id == Value.Id || std::ranges::find(Bases, M.Classes[Expected.Id].Name) != Bases.end();
+        return Expected.Tag != Kind::Dynamic && Implies(M, Value, Expected);
     }
     void Transfer(RegisterState& S, unsigned Pc, Instruction* Rewrite) {
         const auto& I = F.Code[Pc];
@@ -603,7 +618,6 @@ struct Analysis {
             auto Id = ClosedResult(F);
             auto Value = O == Op::ReturnNull ? Fact{Kind::Null} : V;
             bool Proven = Id && ProvesStore(*Id, Value);
-            if (F.ProvenResult) Require(Proven);
             ReturnsProven &= Proven;
             return;
         }
@@ -712,6 +726,12 @@ struct Analysis {
                     Require(Fits);
                 } else if (Expected.Tag != Kind::Dynamic) Require(Expected == Actual);
                 else if (!Name.empty() && Name != "dynamic") {
+                    if (O == Op::CallDirect) {
+                        if (auto Signature = SignatureParameter(*Target, N)) {
+                            Proven &= Actual == Contract(M, *Signature);
+                            continue;
+                        }
+                    }
                     // The entry contract is erased. The callee checks its applied element type.
                     bool BuiltinArray = Name == "Array" && HasBuiltinReceiver(Actual, Op::NewArray);
                     bool Buffer = Name == "ByteBuffer" && Actual.Tag == Kind::Contract &&
@@ -755,11 +775,8 @@ struct Analysis {
         case Op::CheckType:
         case Op::Cast: {
             auto Required = Contract(M, static_cast<TypeId>(I.Bx));
-            const bool Projection = Required.Tag == Kind::Contract && V.Tag == Kind::Contract &&
-                M.Types[V.Id].Kind == TypeKind::Apply && M.Types[V.Id].Children.front() == Required.Id;
-            const bool Proven = Projection || (Required.Tag == Kind::Contract || M.Types[I.Bx].Kind == TypeKind::Primitive || M.Types[I.Bx].Kind == TypeKind::DeclRef) &&
-                (Required == V || (Required.Tag == Kind::Class && V.Tag == Kind::NonNullClass && V.Id == Required.Id));
-            if ((Proven && Required.Tag != Kind::Dynamic) || (V.Tag != Kind::Null && ProvesStore(static_cast<TypeId>(I.Bx), V))) {
+            // Preserve the class fact produced by a checked null for a subsequent receiver check.
+            if (V.Tag != Kind::Null && Required.Tag != Kind::Dynamic && Implies(M, V, Required)) {
                 if (Rewrite) Redundant[Pc] = true;
             } else Put(S,A,Required);
             return;
@@ -827,6 +844,7 @@ struct Analysis {
             const auto& Name = F.ParameterTypes[I];
             auto Input = Named(M, Name);
             if (Name.starts_with("byref ")) Input = {Kind::Ref, RefParameter + I};
+            else if (auto Signature = SignatureParameter(F, I)) Input = Contract(M, *Signature);
             else if (Input.Tag == Kind::Dynamic) {
                 // Entry argument checks use the erased declaration. An applied contract
                 // becomes available after a successful CheckType in this frame.
@@ -981,6 +999,7 @@ VerifiedFunction VerifyFunction(const Module& M, const FunctionPrototype& F,
     if (!Types) Types = std::make_shared<const VerificationTypes>(M);
     Analysis A{M,F,*Types};
     A.Run(nullptr);
+    if (F.ProvenResult && !A.ReturnsProven) Invalid("unproven function result");
     A.Result.Types = std::move(Types);
     if (!Prepare) return std::move(A.Result);
     FindLiveTemps(M,F,A.Result);
@@ -1056,8 +1075,9 @@ void RemoveInstructions(FunctionPrototype& F, const std::vector<bool>& Removed) 
 }
 void Specialize(Module& M) {
     VerificationTypes Types(M);
-    // Compute direct-call postconditions independently of declaration order.
-    // A proof can only be added. Revisit callers when their callee gains one.
+    // Assume closed postconditions together, then retract any disproved by a
+    // reachable return. This also handles recursive groups: every terminating
+    // call must eventually return through a path justified without recursion.
     std::vector<std::vector<unsigned>> Callers(M.Constants.size());
     std::deque<unsigned> Work;
     std::vector<bool> Queued(M.Constants.size());
@@ -1066,12 +1086,14 @@ void Specialize(Module& M) {
         if (Item.Type != Constant::Kind::Function) continue;
         auto& Body = Item.EditFunction();
         VerifyStructure(M, Body);
-        Body.ProvenResult = false;
+        Body.ProvenResult = Analysis{M, Body, Types}.ClosedResult(Body).has_value();
         for (const auto& I : Body.Code)
             if (I.Code == Op::CallDirect && !(I.Flags & Instruction::ImportTarget))
                 Callers[I.BC.B].push_back(Id);
-        Work.push_back(Id);
-        Queued[Id] = true;
+        if (Body.ProvenResult) {
+            Work.push_back(Id);
+            Queued[Id] = true;
+        }
     }
     while (!Work.empty()) {
         auto Id = Work.front();
@@ -1079,12 +1101,11 @@ void Specialize(Module& M) {
         Queued[Id] = false;
         auto& Body = M.Constants[Id].EditFunction();
         Analysis A{M, Body, Types};
-        if (!A.ClosedResult(Body)) continue;
         A.Run(nullptr);
-        if (!A.ReturnsProven) continue;
-        Body.ProvenResult = true;
+        if (A.ReturnsProven) continue;
+        Body.ProvenResult = false;
         for (auto Caller : Callers[Id]) {
-            if (Queued[Caller] || M.Constants[Caller].Function->ProvenResult) continue;
+            if (Queued[Caller] || !M.Constants[Caller].Function->ProvenResult) continue;
             Queued[Caller] = true;
             Work.push_back(Caller);
         }

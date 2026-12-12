@@ -235,8 +235,11 @@ void TestLayoutGuards(Vm& Machine, Enter RunNative) {
     Open.Get().AsScriptObject()->SetRaw(X, Value::Number(2));
     Require(Call("AcrossIndex", {Open.Get(), X, Value::Number(10)}).AsNumber() == 12, "named and indexed alias");
     Require(Call("AcrossIndex", {Open.Get(), X, Value::Number(7)}).AsNumber() == 17, "warm indexed alias");
-    for (int Pass = 0; Pass < 2; ++Pass)
+    for (int Pass = 0; Pass < 2; ++Pass) {
+        Open.Get().AsScriptObject()->SetRaw(X, Value::Number(5));
+        Require(Call("AcrossAliasedCall", {Open.Get(), Open.Get()}).AsNumber() == 16, "aliased call clobber");
         Require(Call("AcrossCall", {Open.Get()}).AsNumber() == 14, "read after a mutating call");
+    }
     Require(Call("CommitThenDivide", {Open.Get(), Value::Number(2)}).AsNumber() == 12, "warm committed prefix");
     auto Committed = Native("CommitThenDivide", {Open.Get(), Value::Number(0)}, Op::Div);
     auto& Divide = FunctionObject::FromObject(Machine.GetGlobal("CommitThenDivide").AsObject())->Runtime;

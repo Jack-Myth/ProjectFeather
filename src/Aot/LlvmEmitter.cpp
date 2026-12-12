@@ -507,7 +507,7 @@ struct FunctionEmitter {
     }
 
     V* ReturnFits(unsigned Function, ValueId Input, V* Bits, bool TypedWorker = false) {
-        if (ProvenScalarReturn(F, Function, Input)) return B.getTrue();
+        if (ProvenReturn(F, Function, Input)) return B.getTrue();
         V* Ok = B.CreateICmpULT(Bits, B.getInt64(VmValue::RaisedTag));
         const auto& Name = F.Owner->Constants[Function].Function->ReturnType;
         if (Name.empty() || Name == "dynamic") return Ok;

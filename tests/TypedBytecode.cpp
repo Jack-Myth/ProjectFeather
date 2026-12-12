@@ -87,6 +87,38 @@ void CopyPropagation() {
     Check(Machine.Run(P.Functions.at("join"), {Value::String("abc")}).AsString() == "abcabcabc",
           "contiguous concat operands");
 }
+void CallProofs() {
+    auto P = DeserializeProgram(SerializeProgram(Compile(R"(
+        def even(n:number):bool { if (n==0) { return true; } return odd(n-1); }
+        def odd(n:number):bool { if (n==0) { return false; } return even(n-1); }
+        def apply(fn:(number)->bool, n:number):bool { return fn(n); }
+        def relay(fn:(number)->bool, n:number):bool { return apply(fn,n); }
+        def bad(n:number):number { return n; }
+        def start(n:number):bool { return relay(@[](k:number):bool { return even(k); },n); }
+    )")));
+    Check(Function(P,"even").ProvenResult && Function(P,"odd").ProvenResult, "recursive return proof");
+    Check(!Function(P,"apply").ProvenResult && !Function(P,"relay").ProvenResult,
+          "unverified indirect result leaked through a direct call");
+    auto& Relay = Function(P,"relay");
+    Check(std::ranges::none_of(Relay.Code, [](auto I) { return I.Code == Op::CheckType; }) &&
+          std::ranges::any_of(Relay.Code, [](auto I) {
+              return I.Code == Op::CallDirect && (I.Flags & Instruction::ArgumentsProven);
+          }), "lost callback signature while forwarding");
+    Vm M(P.Program);
+    Check(!P.Initialize(M).IsError(), "call proof initialization");
+    Check(M.Run(P.Functions.at("start"), {Value::Number(6)}).AsBool(), "recursive callback result");
+    Check(M.Run(P.Functions.at("relay"), {M.GetGlobal("bad"),Value::Number(1)}).IsError(),
+          "host entry skipped callback check");
+    auto Changed = *P.Program;
+    auto& Base = Changed.Constants[P.Functions.at("odd")].EditFunction();
+    auto& Literal = Site(Base, Op::LoadBool);
+    Literal = {Op::LoadNull, 0, Literal.A, {}};
+    Reject([&] { Changed.Validate(); });
+    auto Wrong = *P.Program;
+    auto& Forward = Wrong.Constants[P.Functions.at("relay")].EditFunction();
+    Forward.ParameterTypes[0] = "dynamic";
+    Reject([&] { Wrong.Validate(); });
+}
 void InvalidPrograms() {
     auto Source = Compile(R"(
         export class Box { var x: number; def Hit(y: number): number { return this.x; } }
@@ -430,7 +462,7 @@ void CastConversions() {
 }
 }
 int RunTypedBytecodeTests(int, char**) {
-    try { LiveTemporaries(); ReusedWindows(); CopyPropagation(); InvalidPrograms(); Execution(); Imports(); DiamondImports(); CastConversions(); }
+    try { LiveTemporaries(); ReusedWindows(); CopyPropagation(); CallProofs(); InvalidPrograms(); Execution(); Imports(); DiamondImports(); CastConversions(); }
     catch (const std::exception& E) { std::cerr << E.what() << '\n'; return 1; }
     return 0;
 }

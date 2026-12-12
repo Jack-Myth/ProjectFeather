@@ -428,6 +428,8 @@ void Test(const std::filesystem::path& File, const char* Symbols) {
         Check(Machine.Call(Machine.GetGlobal("AliasCells"),{Open,Open,Value::Number(7)}).AsNumber()==10,"field alias");
         Check(Machine.Call(Machine.GetGlobal("AcrossIndex"),{Open,Value::String("x"),Value::Number(2)}).AsNumber()==9,"index alias");
         Check(Machine.Call(Machine.GetGlobal("AcrossCall"),{Open}).AsNumber()==14,"call invalidation");
+        SetX(5);
+        Check(Machine.Call(Machine.GetGlobal("AcrossAliasedCall"),{Open,Open}).AsNumber()==16,"aliased call");
     }
     Compare("Loop");
     Check(Entries > 0, "AOT entry never executed");

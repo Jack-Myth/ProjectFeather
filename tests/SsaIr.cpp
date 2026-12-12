@@ -153,7 +153,10 @@ void Structure(const FunctionIR& IR, const Counts& Before, const IrOptimizationS
             Count(IR, K::LoadDynField) == 2 &&
                 std::ranges::any_of(IR.Nodes, [](auto& N) { return N.Op == K::LoadDynField && (N.Effects & MayCall); }),
             "unguarded access lost helper effects");
-    if (Profiled && (Name == "AliasCells" || Name == "AcrossIndex" || Name == "AcrossCall")) {
+    if (Profiled && Name == "AcrossCall")
+        Check(Inlined(IR, "ReplaceCell") && Count(IR, K::StoreDynField) == 2 && !Count(IR, K::LoadDynField),
+              "store forwarding through an inlined call on the same object");
+    if (Profiled && (Name == "AliasCells" || Name == "AcrossIndex" || Name == "AcrossAliasedCall")) {
         const auto Clobber = Name == "AliasCells" ? Op::SetField : Name == "AcrossIndex" ? Op::SetIndex : Op::CallDirect;
         auto Load = std::ranges::find_if(IR.Nodes, [&](auto& N) {
             return N.Op == K::LoadDynField && N.Function == IR.Function && N.Pc > 0 &&

@@ -586,7 +586,7 @@ struct Emitter {
     const FunctionRuntime& Fn(unsigned Id) { return *Functions.at(Id); }
     const Instruction& Inst(const IrNode& N) { return Fn(N.Function).Code[N.Pc]; }
     void ReturnCheck(unsigned Id, ValueId Input, Label Miss) {
-        if (ProvenScalarReturn(F, Id, Input)) return;
+        if (ProvenReturn(F, Id, Input)) return;
         GuardRange(0, VmValue::RaisedTag, Miss);
         if (!Fn(Id).Sites.CheckReturn) return;
         auto Range = PrimitiveRange(Fn(Id).Body->ReturnType);
