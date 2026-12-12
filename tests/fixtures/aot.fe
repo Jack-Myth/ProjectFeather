@@ -448,6 +448,43 @@ def LoopToLimit(a: Array, i: number, limit: number) {
     return i;
 }
 
+def FillBuffers(item:ByteBuffer):number {
+    var values:Array<ByteBuffer> = [];
+    values.SetLength(5, item);
+    values.Insert(2, item);
+    return values.Length + values[5].Get(0);
+}
+def ResizeNumberArray(data:Array<number>, n:number):number {
+    data.SetLength(n);
+    data.Reserve(n+1);
+    return data.Length;
+}
+def ArrayDefaults(n:number):bool {
+    var nums:Array<number> = [42];
+    nums.SetLength(n, 7);
+    if (nums[n-1] != 7) { return false; }
+    nums.SetLength(1);
+    nums.SetLength(n);
+    if (nums[0] != 42 || nums[n-1] != 0) { return false; }
+    nums.Reserve(128);
+    nums.Clear();
+    nums.SetLength(n);
+    if (nums.Contains(42) || nums.Pop() != 0 || nums.Length != n-1) { return false; }
+    var flags:Array<bool> = [true];
+    flags.SetLength(n);
+    var bytes:Array<byte> = [byte(9)];
+    bytes.SetLength(n);
+    var names:Array<string> = ["ok"];
+    names.SetLength(n);
+    var values:Array<dynamic> = [true, false];
+    values.SetLength(n);
+    return flags[0] && !flags[n-1] && bytes[0] == byte(9) && bytes[n-1] == byte(0) && names[0] == "ok" && names[n-1] == "" && (values[0] as bool) && values[n-1] is null;
+}
+def ArrayResizeError(n:number):number {
+    var data:Array<number> = [42];
+    try { data.SetLength(n); } catch (err) { return data.Length + data[0]; }
+    return 0;
+}
 def BoolCells():Array<bool> {
     var flags:Array<bool> = [];
     var i = 0;
@@ -566,6 +603,19 @@ def UpdateNamedNumber(p: PackedBase) {
     return old;
 }
 
+def RecordTest(log:Array<number>, digit:number, result:bool):bool {
+    log[0] = 10 * log[0] + digit;
+    return result;
+}
+def ShortCircuit(left:bool, right:bool):number {
+    var log:Array<number> = [0];
+    if ((RecordTest(log,1,left) && RecordTest(log,2,right)) || !RecordTest(log,3,left)) {
+        log[0] += 100;
+    }
+    var i = 0;
+    while (i < 2 && (left || RecordTest(log,4,right))) { i += 1; }
+    return log[0];
+}
 def WindowProbe(base:number, stop:number, left:bool):number {
     var a:Array<number> = [1, 1, 1, 1, 1, 1];
     var p=base;
@@ -604,6 +654,15 @@ def ChangeReadField(p: PackedGeneric): dynamic {
 
 class PackedGeneric<T> { var data:T; }
 class PackedByte : PackedGeneric<byte> { var flag:bool; }
+class PrefixedCell<T> { var prefix:bool; var item:T; var tail:number; }
+def MakePrefixedCell() {
+    var cell = PrefixedCell<byte>();
+    cell.item = byte(19);
+    cell.tail = 123;
+    return cell;
+}
+def ReadPrefixed(cell:PrefixedCell):dynamic { return cell.item; }
+def WritePrefixed(cell:PrefixedCell, item:dynamic):dynamic { cell.item=item; return item; }
 class CacheCell<T> { var left:T; var right:T; }
 def ByteCell() { return CacheCell<byte>(); }
 def BoolCell() { return CacheCell<bool>(); }
@@ -701,6 +760,11 @@ def VirtualArgument(receiver:ScalarBase, p:ScalarBase):number { return 1 + recei
 def ReadScalarBase(p:ScalarBase):number { return 1 + p.Read(); }
 def FreshScalarCall(n:number):number { return 1 + ReadScalarBase(ScalarPoint(n)); }
 
+def ScalarArray(x:number,y:number):number {
+    var a:Array<number> = [x,y];
+    a[1] = x+y;
+    return a[0]+a[1]+a.Length;
+}
 def ScalarDiamond(flag:bool, n:number):number {
     var p = ScalarPoint(n);
     var bias = 0;

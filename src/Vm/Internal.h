@@ -87,12 +87,15 @@ struct ObjectShape {
 };
 
 inline VmValue ScriptObject::ReadSlot(unsigned Slot) const {
-    if (!Shape->Layout) return Slots()[Slot];
-    auto Field = Shape->Layout->Locations[Slot];
+    return Shape->Locations ? ReadSlot(Shape->Locations[Slot]) : Slots()[Slot];
+}
+inline VmValue ScriptObject::ReadSlot(FieldLocation Field) const {
     return ReadStorage(reinterpret_cast<const std::byte*>(InlineFields()) + Field.Offset, Field.Kind);
 }
 inline void ScriptObject::WriteSlot(unsigned Slot, VmValue Input) {
-    auto Field = Shape->Layout->Locations[Slot];
+    WriteSlot(Shape->Locations[Slot], Input);
+}
+inline void ScriptObject::WriteSlot(FieldLocation Field, VmValue Input) {
     WriteStorage(reinterpret_cast<std::byte*>(InlineFields()) + Field.Offset, Field.Kind, Input);
     if (Field.Kind == StorageKind::Boxed) WriteBarrier(Input);
 }
@@ -121,24 +124,26 @@ using NativeEntry = uint32_t (*)(VmValue* Registers, FeatherNativeActivation* St
 }
 class FunctionObject;
 struct FunctionRuntime {
-    FunctionRuntime(const FunctionObject* Function, const Module& Owner, const FunctionPrototype& Body, bool Writes, bool Rooted)
-        : Code(Body.Code.data()), SimpleArity(Rooted && !Writes && !Body.CaptureCount ? Body.ParameterCount : SIZE_MAX),
-          RegisterCount(Body.MaxRegisters), Verified(Owner.Verification(Body)), WritesParameters(Writes),
+    FunctionRuntime(const FunctionObject* Function, const Module& Owner, const FunctionPrototype& Body, bool Rooted)
+        : Code(Body.Code.data()), Verified(Owner.Verification(Body)),
+          SimpleArity(Rooted && !Verified.WritesParameters && !Body.CaptureCount ? Body.ParameterCount : SIZE_MAX),
+          RegisterCount(Body.MaxRegisters), WritesParameters(Verified.WritesParameters),
           CheckParameters(Body.NeedsParameterCheck()), Rooted(Rooted), Function(Function), Body(&Body) {}
 
     // Keep the data for entering and leaving a frame together, independent of the native backends.
     const Instruction* const Code;
     VmValue* Constants = nullptr;
+    const Bytecode::VerifiedFunction& Verified;
     const std::size_t SimpleArity; // Exact arity when the callee can borrow its arguments.
     const std::uint32_t RegisterCount;
-    const Bytecode::VerifiedFunction& Verified;
     const unsigned EntryClearEnd = Verified.EntryClearEnd;
     const bool ClearAfterCall = Verified.ClearAfterCall;
-    bool WritesParameters;
+    const bool WritesParameters;
     const bool CheckParameters;
     bool Rooted;
     const FunctionObject* const Function;
     const FunctionPrototype* const Body;
+    const FieldLocation* Fields = nullptr;
     const VmValue* Imports = nullptr;
     std::unordered_map<std::string, VmValue>* Globals = nullptr;
     ModuleInstance* Instance = nullptr;
@@ -175,8 +180,8 @@ struct FunctionRuntime {
 
 class FunctionObject : public NativeObject {
 public:
-    FunctionObject(std::shared_ptr<const Module> Owner, std::uint32_t Constant, bool WritesParameters, bool Rooted = false)
-        : Runtime(this, *Owner, *Owner->Constants.at(Constant).Function, WritesParameters, Rooted), Owner(std::move(Owner)) {
+    FunctionObject(std::shared_ptr<const Module> Owner, std::uint32_t Constant, bool Rooted)
+        : Runtime(this, *Owner, *Owner->Constants.at(Constant).Function, Rooted), Owner(std::move(Owner)) {
         Flags |= static_cast<std::uint8_t>(Flag::ScriptFunction);
     }
     FunctionRuntime Runtime;

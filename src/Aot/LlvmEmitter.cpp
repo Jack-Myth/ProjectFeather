@@ -227,6 +227,7 @@ struct FunctionEmitter {
         case offsetof(FeatherRuntimeAbi, Substring):
         case offsetof(FeatherRuntimeAbi, TryNativeMember):
         case offsetof(FeatherRuntimeAbi, TryCallNative):
+        case offsetof(FeatherRuntimeAbi, ArrayOp):
         case offsetof(FeatherRuntimeAbi, TryGrowArray):
         case offsetof(FeatherRuntimeAbi, TryNewTyped):
         case offsetof(FeatherRuntimeAbi, TryNewInstance):
@@ -1654,6 +1655,13 @@ struct FunctionEmitter {
             return Bits;
         }
         case K::RuntimeOp: {
+            if (N.IsLeafArrayCall()) {
+                auto Input = [&](unsigned J) -> V* { return J < N.Inputs.size() ? Box(N.Inputs[J]) : B.getInt64(UINT64_MAX); };
+                auto Bits = Helper(offsetof(FeatherRuntimeAbi, ArrayOp), U64,
+                                   {B.getInt32(I.BC.C), Input(0), Input(1), Input(2)});
+                Guard(B.CreateICmpNE(Bits, B.getInt64(UINT64_MAX)));
+                return Bits;
+            }
             if (N.VirtualClosure != NoId) {
                 auto Slot = Stack(U64);
                 ClosureCells.emplace(N.VirtualClosure, Slot);

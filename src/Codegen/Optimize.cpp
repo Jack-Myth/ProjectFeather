@@ -1498,12 +1498,11 @@ std::vector<IndexLoop> FindIndexLoops(const FunctionIR& IR, const Scope& S, cons
         const auto& Header = IR.Blocks[H];
         if (Header.End.Kind != Exit::CondBranch) continue;
         const auto& Test = IR.Nodes[Header.End.Input];
-        if (Test.Op != K::F64Cmp || (Test.Key != unsigned(Op::Less) && Test.Key != unsigned(Op::LessEqual))) continue;
+        if ((Test.Op != K::F64Cmp && Test.Op != K::I64Cmp) ||
+            (Test.Key != unsigned(Op::Less) && Test.Key != unsigned(Op::LessEqual))) continue;
         auto P = Test.Inputs[0];
-        if (!Needed[P] || IR.Nodes[P].Op != K::Phi || S.Loc[P].Block != H) continue;
-        auto C = FloatLiteral(IR, Test.Inputs[1]);
-        if (!C || !(std::abs(*C) < MaxExact)) continue;
-        auto Max = int64_t(Test.Key == unsigned(Op::Less) ? std::ceil(*C) - 1 : std::floor(*C));
+        if (IR.Nodes[P].Op != K::Phi || S.Loc[P].Block != H) continue;
+        if (Test.Op == K::F64Cmp && !Needed[P]) continue;
         IndexLoop Loop{H, NoId, {H}};
         Values Back;
         for (auto Pred : Header.Pred) {
@@ -1521,10 +1520,17 @@ std::vector<IndexLoop> FindIndexLoops(const FunctionIR& IR, const Scope& S, cons
         if (std::ranges::any_of(Loop.Blocks, [&](auto B) { return !IR.Blocks[B].Exceptions.empty(); })) continue;
         auto& Pre = IR.Blocks[Loop.Pre];
         if (Pre.End.Edges.size() != 1 || Pre.End.Edges[0].To != H || Pre.End.Edges[0].State == NoId) continue;
-        auto Failed = FailedPath(IR, Loop);
-        for (auto B : Loop.Blocks)
-            if (!Failed.contains(B)) Upper[{B, P}] = Max;
-        Thresholds.insert(Max + 1);
+        // Already-lowered counters have exact ranges, but their loops still
+        // provide an entry point for guarding invariant index expressions.
+        if (Test.Op == K::F64Cmp) {
+            auto C = FloatLiteral(IR, Test.Inputs[1]);
+            if (!C || !(std::abs(*C) < MaxExact)) continue;
+            auto Max = int64_t(Test.Key == unsigned(Op::Less) ? std::ceil(*C) - 1 : std::floor(*C));
+            auto Failed = FailedPath(IR, Loop);
+            for (auto B : Loop.Blocks)
+                if (!Failed.contains(B)) Upper[{B, P}] = Max;
+            Thresholds.insert(Max + 1);
+        }
         Loops.push_back(std::move(Loop));
     }
     return Loops;

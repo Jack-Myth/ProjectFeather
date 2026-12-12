@@ -22,6 +22,7 @@ struct RuntimeBridge {
     static uint64_t TryNativeMember(FeatherNativeActivation*, uint32_t, uint32_t, uint64_t, uint64_t*) noexcept;
     static uint64_t TryCallNative(FeatherNativeActivation*, const uint64_t*, uint32_t, uint32_t) noexcept;
     static uint64_t TryNewInstance(FeatherNativeActivation*, uint32_t, uint32_t) noexcept;
+    static uint64_t ArrayOp(uint32_t, uint64_t, uint64_t, uint64_t) noexcept;
     static uint32_t TryGrowArray(FeatherNativeActivation*, uint64_t) noexcept;
     static uint64_t TryNewTyped(FeatherNativeActivation*, uint32_t, uint32_t, const void*, uint64_t, uint32_t) noexcept;
     static uint32_t AcceptsParameter(FeatherNativeActivation*, uint32_t, uint32_t, uint64_t, uint64_t, const void*) noexcept;

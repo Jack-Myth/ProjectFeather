@@ -137,6 +137,11 @@ struct IrNode {
     std::vector<ValueId> Roots;
     // Set after SSA packing. Aliases share one creation-site capture snapshot.
     ValueId VirtualClosure = NoId;
+
+    bool IsLeafArrayCall() const {
+        return Op == IrOp::RuntimeOp && Key == static_cast<unsigned>(Feather::Op::CallArrayMethod) &&
+               !(Effects & MayGC);
+    }
 };
 struct Edge {
     BlockId To;

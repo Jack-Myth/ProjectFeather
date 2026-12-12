@@ -1753,7 +1753,7 @@ private:
             const bool Counted = Counter && Condition.Children[1]->Kind == NodeKind::Literal &&
                 Condition.Children[1]->Literal.GetType() == ValueType::Number && IsUnitIncrement(Tail, *Counter);
             const auto Head = Code.Offset();
-            const auto Entry = Counted ? EmitCondition(Condition, false) : Jump();
+            const auto Entry = Counted ? EmitCondition(Condition, false) : Jumps{Jump()};
             const auto Body = Code.Offset();
             auto& Loop = Loops[&S];
             Loop.CleanupDepth = Cleanups.size();
@@ -1766,10 +1766,10 @@ private:
                 Code.PatchJump(Back, Head);
                 CountedLoops.push_back({Body, Back, *Counter,
                     static_cast<std::uint16_t>(ConstantFor(Condition.Children[1]->Literal, Condition.At))});
-                Code.PatchJump(Entry, Code.Offset());
+                Patch(Entry, Code.Offset());
             } else {
-                Code.PatchJump(Entry, Test);
-                Code.PatchJump(EmitCondition(Condition, true), Body);
+                Patch(Entry, Test);
+                Patch(EmitCondition(Condition, true), Body);
             }
             for (auto Pc : Loop.ContinueJumps) Code.PatchJump(Pc, IsFor ? Update : Test);
             for (auto Pc : Loop.BreakJumps) Code.PatchJump(Pc, Code.Offset());
@@ -1797,10 +1797,10 @@ private:
             EmitBlock(*S.Children[1], true);
             if (S.Children.size() == 3) {
                 auto End = Jump();
-                Code.PatchJump(Exit, Code.Offset());
+                Patch(Exit, Code.Offset());
                 EmitStatement(*S.Children[2], false);
                 Code.PatchJump(End, Code.Offset());
-            } else Code.PatchJump(Exit, Code.Offset());
+            } else Patch(Exit, Code.Offset());
             break;
         }
         case NodeKind::QuickLine: case NodeKind::Expression: {
@@ -1866,7 +1866,34 @@ private:
         }
         return false;
     }
-    std::size_t EmitCondition(const Node& Condition, bool JumpOnTrue) {
+    using Jumps = std::vector<std::size_t>;
+    void Patch(const Jumps& Edges, std::size_t Target) {
+        for (auto Pc : Edges) Code.PatchJump(Pc, Target);
+    }
+    Jumps EmitCondition(const Node& Condition, bool JumpOnTrue) {
+        Jumps Exits;
+        EmitBranches(Condition, JumpOnTrue, Exits);
+        return Exits;
+    }
+    void EmitBranches(const Node& Condition, bool JumpOnTrue, Jumps& Exits) {
+        // In control flow the selected operand is never materialized. A short
+        // circuit either takes the enclosing branch or skips the right operand.
+        if (!Condition.ReadContract && Condition.CallbackType.empty() && !Condition.FactoryType) {
+            if (Condition.Kind == NodeKind::Unary && Condition.Operator == TokenKind::Not) {
+                DepthGuard Guard(Depth, Condition.At);
+                EmitBranches(*Condition.Children[0], !JumpOnTrue, Exits);
+                return;
+            }
+            if (Condition.Kind == NodeKind::Binary && (Condition.Operator == TokenKind::And || Condition.Operator == TokenKind::Or)) {
+                DepthGuard Guard(Depth, Condition.At);
+                Jumps Skip;
+                const bool ShortCircuit = Condition.Operator == TokenKind::Or;
+                EmitBranches(*Condition.Children[0], ShortCircuit, ShortCircuit == JumpOnTrue ? Exits : Skip);
+                EmitBranches(*Condition.Children[1], JumpOnTrue, Exits);
+                Patch(Skip, Code.Offset());
+                return;
+            }
+        }
         SourceGuard Source(CurrentAt, Condition.At);
         auto Mark = FreeReg;
         const Node* N = &Condition;
@@ -1898,12 +1925,12 @@ private:
             ABC(Branch, A, B, 1, Flags);
             Release(Mark);
             ConditionalJumps.push_back(Jump());
-            return ConditionalJumps.back();
+            Exits.push_back(ConditionalJumps.back());
+            return;
         }
         auto Test = Operand(Condition);
-        auto Target = Jump(JumpOnTrue ? Op::JumpIfTrue : Op::JumpIfFalse, Test);
+        Exits.push_back(Jump(JumpOnTrue ? Op::JumpIfTrue : Op::JumpIfFalse, Test));
         Release(Mark);
-        return Target;
     }
     void WriteRef(unsigned Input, unsigned Ref) {
         if (RefContracts.contains(Ref)) ABx(Op::CheckType, Input, RefContracts.at(Ref));
@@ -2377,7 +2404,7 @@ private:
                 auto Falsy = EmitCondition(*N.Children[0], false);
                 ABC(Op::LoadBool, Dst, 0);
                 auto End = Jump();
-                Code.PatchJump(Falsy, Code.Offset());
+                Patch(Falsy, Code.Offset());
                 ABC(Op::LoadBool, Dst, 1);
                 Code.PatchJump(End, Code.Offset());
             } else if (N.Operator == TokenKind::BitNot) {

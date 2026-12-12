@@ -344,34 +344,49 @@ CallWindow WindowAt(const Instruction& I, unsigned Pc) {
 
 // Compute one word at a time so wide register ranges cost a constant per word.
 // Excessive analysis cost simply leaves all slots live.
-void FindLiveTemps(const Module& M, const FunctionPrototype& F, VerifiedFunction& V) {
+void FindLiveRegisters(const Module& M, const FunctionPrototype& F, VerifiedFunction& V,
+                       const std::vector<bool>& Removed = {}) {
     V.EntryClearEnd = F.MaxRegisters;
     V.ClearAfterCall = true;
-    V.FirstTemp = F.LocalCount;
-    V.Words = (F.MaxRegisters - F.LocalCount + 63) / 64;
+    V.Words = (F.MaxRegisters + 63) / 64;
     if (!V.Words || F.Code.size() * V.Words > (1u << 20)) return;
-    V.LiveTemps.resize(F.Code.size() * V.Words);
-    // A reverse scan is sufficient for forward edges. Revisit predecessors
-    // only in functions with backedges.
+    V.LiveRegisters.resize(F.Code.size() * V.Words);
+    // Straight-line code and forward branches need just one reverse pass.
     std::vector<std::vector<unsigned>> Pred;
-    for (unsigned B = 0; B < V.Blocks.size(); ++B)
-        for (auto Next : V.Blocks[B].Successors)
-            if (Next <= B) Pred.resize(V.Blocks.size());
-    for (unsigned B = 0; B < Pred.size(); ++B)
-        for (auto Next : V.Blocks[B].Successors) Pred[Next].push_back(B);
+    for (unsigned B = 0; B < V.Blocks.size(); ++B) {
+        auto& Block = V.Blocks[B];
+        if (Block.Handler || std::ranges::any_of(Block.Successors, [B](unsigned Next) { return Next <= B; })) {
+            Pred.resize(V.Blocks.size());
+            break;
+        }
+    }
+    for (unsigned B = 0; B < Pred.size(); ++B) {
+        auto& Block = V.Blocks[B];
+        for (auto Next : Block.Successors) Pred[Next].push_back(B);
+        if (Block.Handler) {
+            auto Pc = F.Handlers[*Block.Handler].CatchPc;
+            auto Handler = std::ranges::lower_bound(V.Blocks, Pc, {}, &VerifiedBlock::Begin);
+            Pred[Handler - V.Blocks.begin()].push_back(B);
+        }
+    }
     std::vector<bool> Queued(Pred.size());
     std::vector<unsigned> Work;
     bool ClearAfterCall = false;
     unsigned EntryClearEnd = F.LocalCount;
     size_t Budget = 8u << 20;
     for (unsigned W = 0; W < V.Words; ++W) {
-        auto First = V.FirstTemp + 64 * W;
+        auto First = 64 * W;
         auto Prefix = [First](unsigned End) -> uint64_t {
             if (End <= First) return 0;
             return End >= First + 64 ? UINT64_MAX : (uint64_t{1} << (End - First)) - 1;
         };
         auto Slot = [&](unsigned R) { return Prefix(R+1) ^ Prefix(R); };
-        auto At = [&](unsigned Pc) -> uint64_t& { return V.LiveTemps[size_t(Pc) * V.Words + W]; };
+        auto At = [&](unsigned Pc) -> uint64_t& { return V.LiveRegisters[size_t(Pc) * V.Words + W]; };
+        // OriginalArguments can read parameters implicitly, slot zero supplies
+        // the type environment, and references can access their home at any PC.
+        auto Pinned = Prefix(F.CaptureCount + F.ParameterCount);
+        for (auto It = V.AddressTaken.lower_bound(First); It != V.AddressTaken.end() && It->first < First + 64; ++It)
+            Pinned |= Slot(It->first);
         auto Remaining = V.Blocks.size();
         while (Remaining || !Work.empty()) {
             size_t Id;
@@ -385,11 +400,21 @@ void FindLiveTemps(const Module& M, const FunctionPrototype& F, VerifiedFunction
             auto Old = At(Block.Begin);
             uint64_t Live = 0;
             for (auto Next : Block.Successors) Live |= At(V.Blocks[Next].Begin);
-            // A throw can expose the protected prefix before the instruction commits.
-            auto Protected = Block.Handler ? Prefix(F.LocalCount + F.Handlers[*Block.Handler].LiveTemporaries) : 0;
+            // An exception exposes the pre-commit values read by the handler.
+            // Landing overwrites the catch slot and clears the temporary suffix.
+            auto Protected = Pinned;
+            if (Block.Handler) {
+                auto& H = F.Handlers[*Block.Handler];
+                Protected |= At(H.CatchPc) & Prefix(F.LocalCount + H.LiveTemporaries) & ~Slot(H.CatchLocal);
+            }
             for (auto P = Block.End; P > Block.Begin;) {
-                if (!Budget--) { V.LiveTemps.clear(); return; }
+                if (!Budget--) { V.LiveRegisters.clear(); return; }
                 --P;
+                // A check removed by type propagation no longer consumes its input.
+                if (!Removed.empty() && Removed[P]) {
+                    At(P) = Live |= Protected;
+                    continue;
+                }
                 auto& I = F.Code[P];
                 auto& D = Describe(I.Code);
                 unsigned A = I.A, B = I.BC.B, C = I.BC.C;
@@ -423,7 +448,7 @@ void FindLiveTemps(const Module& M, const FunctionPrototype& F, VerifiedFunction
                 Queued[P] = true;
             }
         }
-        if (auto Bits = At(0)) EntryClearEnd = First + std::bit_width(Bits);
+        if (auto Bits = At(0) & ~Prefix(F.LocalCount)) EntryClearEnd = First + std::bit_width(Bits);
     }
     V.EntryClearEnd = EntryClearEnd;
     V.ClearAfterCall = ClearAfterCall;
@@ -493,6 +518,7 @@ struct Analysis {
         for (auto& H : F.Handlers) {
             Start[H.Start] = Start[H.End] = Start[H.CatchPc] = true;
             if (!H.CatchLocal) Result.StableEnvironment = false;
+            if (H.CatchLocal < F.CaptureCount + F.ParameterCount) Result.WritesParameters = true;
         }
         auto Target = [&](unsigned Pc) {
             const auto& I = F.Code[Pc];
@@ -505,9 +531,14 @@ struct Analysis {
             // Open type IDs are relative to the frame environment, which may
             // come from the first register. Do not reuse them if it can change.
             if (D.B == Role::Type && !Types.Closed.at(I.Bx)) Result.UsesOpenTypes = true;
-            if ((!I.A && (D.A == Role::Destination || D.A == Role::PairDestination ||
-                          D.A == Role::Window || I.Code == Op::BindFactory || I.Code == Op::CallForeign)) ||
-                (I.Code == Op::LocalRef && !I.BC.B)) Result.StableEnvironment = false;
+            const bool Discard = (I.Flags & Instruction::Discard) &&
+                (D.B == Role::Window || I.Code == Op::SetField || I.Code == Op::SetIndex);
+            const bool WritesA = (D.A == Role::Destination && !Discard) || D.A == Role::PairDestination ||
+                                 D.A == Role::Window || I.Code == Op::BindFactory || I.Code == Op::CallForeign;
+            const auto Inputs = F.CaptureCount + F.ParameterCount;
+            if ((WritesA && I.A < Inputs) || (I.Code == Op::LocalRef && I.BC.B < Inputs))
+                Result.WritesParameters = true;
+            if ((WritesA && !I.A) || (I.Code == Op::LocalRef && !I.BC.B)) Result.StableEnvironment = false;
             if (D.Control != Flow::Next) Start[P+1] = true;
             if (D.Control == Flow::Branch || D.Control == Flow::Jump) Start[Target(P)] = true;
             if (I.Code == Op::LocalRef) {
@@ -1004,13 +1035,19 @@ struct Analysis {
                 if (Plain) Moves.push_back(P);
             }
         }
-        if (!Moves.empty()) FindLiveTemps(M,F,Result);
+        // Keep nested exception ranges nonempty and distinct. A retained
+        // boundary check must also keep its input live during copy elimination.
+        auto KeepBoundaries = [&] {
+            for (auto& H : F.Handlers) Redundant[H.Start] = Redundant[H.End-1] = false;
+        };
+        KeepBoundaries();
+        if (Moves.empty()) return;
+        FindLiveRegisters(M, F, Result, Redundant);
         for (auto P : Moves) {
             auto& I = F.Code[P];
             if (I.A == I.BC.B || !Result.Live(P+1, I.A)) Redundant[P] = true;
         }
-        // Keep nested exception ranges nonempty and distinct after PC remapping.
-        for (auto& H : F.Handlers) Redundant[H.Start] = Redundant[H.End-1] = false;
+        KeepBoundaries();
     }
 };
 }
@@ -1038,8 +1075,12 @@ BuiltinEffects DescribeBuiltin(const Instruction& I) {
         case A::Pop: case A::RemoveAt: return {Resize, true, false};
         case A::Reserve: return {{.Elements = true}, true, false};
         case A::Slice: return {{}, true, true};
-        // Checking a supplied element against a runtime contract can enter host code.
-        case A::Add: case A::Insert: case A::SetLength: break;
+        case A::SetLength:
+            // Implicit defaults never invoke host code. Explicit elements may
+            // need a runtime contract check on a native object.
+            if (I.Flags == 1) return {Resize, true, false};
+            break;
+        case A::Add: case A::Insert: break;
         }
     }
     if (I.Code == Op::CallStringMethod) {
@@ -1051,13 +1092,41 @@ BuiltinEffects DescribeBuiltin(const Instruction& I) {
 }
 
 void SummarizeWrites(const Module& M, std::span<const std::shared_ptr<VerifiedFunction>> Functions) {
-    std::vector<std::vector<unsigned>> Callers(Functions.size());
+    // Track copies within a block. A function's own allocations cannot alias
+    // any object that its caller read before entry. Other origins stay unknown.
+    constexpr unsigned Fresh = UINT_MAX;
+    struct CallSite {
+        unsigned Caller;
+        std::vector<std::pair<unsigned, unsigned>> Arguments;
+    };
+    std::vector<std::vector<CallSite>> Callers(Functions.size());
     std::vector<unsigned> Work;
     std::vector<bool> Queued(Functions.size());
     for (unsigned F = 0; F < Functions.size(); ++F) {
         if (!Functions[F]) continue;
-        auto& W = Functions[F]->Writes;
-        for (auto& I : M.Constants[F].Function->Code) {
+        auto& Verified = *Functions[F];
+        const auto& Body = *M.Constants[F].Function;
+        auto& W = Verified.Writes;
+        std::map<unsigned, unsigned> Origins;
+        auto Origin = [&](unsigned R) -> std::optional<unsigned> {
+            if (!Verified.WritesParameters && R >= Body.CaptureCount && R - Body.CaptureCount < Body.ParameterCount)
+                return R - Body.CaptureCount;
+            if (auto It = Origins.find(R); It != Origins.end()) return It->second;
+            return {};
+        };
+        auto Record = [&](HeapWrites Effect, unsigned Receiver) {
+            if (Effect == HeapWrites{}) return;
+            if (Effect.Unknown) { W.Unknown = true; return; }
+            Effect.Parameter = Origin(Receiver);
+            if (Effect.Parameter != Fresh) W.Merge(Effect);
+        };
+        auto Block = Verified.Blocks.begin();
+        for (unsigned Pc = 0; Pc < Body.Code.size(); ++Pc) {
+            if (Pc == Block->End) {
+                ++Block;
+                Origins.clear();
+            }
+            const auto& I = Body.Code[Pc];
             switch (I.Code) {
             case Op::Move: case Op::LoadConst: case Op::LoadBool: case Op::LoadNull: case Op::LoadImport: case Op::GetGlobal:
             case Op::Add: case Op::Sub: case Op::Mul: case Op::Div: case Op::Mod:
@@ -1072,31 +1141,43 @@ void SummarizeWrites(const Module& M, std::span<const std::shared_ptr<VerifiedFu
             case Op::StringLength: case Op::StringByteAt: case Op::ConcatStrings: case Op::CheckStringReceiver:
                 break;
             case Op::CallStringMethod: case Op::CallArrayMethod:
-                W.Merge(DescribeBuiltin(I).Writes);
+                Record(DescribeBuiltin(I).Writes, I.BC.B);
                 break;
             case Op::CheckType:
                 if (!IsLocalContract(M, static_cast<TypeId>(I.Bx))) W.Unknown = true;
                 break;
             case Op::StoreSlot:
                 if (!(I.Flags & Instruction::Proven)) W.Unknown = true;
-                W.Fields |= HeapWrites::Field(M.FieldSlot(I.BC.C));
+                Record({.Fields = HeapWrites::Field(M.FieldSlot(I.BC.C))}, I.BC.B);
                 break;
-            case Op::ArrayAppend:
-                W.Length = true;
-                [[fallthrough]];
-            case Op::ArraySet:
+            case Op::ArrayAppend: case Op::ArraySet: {
                 if (!(I.Flags & Instruction::Proven)) W.Unknown = true;
-                W.Elements = true; // May also widen storage.
+                const bool Append = I.Code == Op::ArrayAppend;
+                Record({.Elements = true, .Length = Append}, Append ? I.A : I.BC.B);
                 break;
-            case Op::CallDirect:
-                if (!(I.Flags & Instruction::ArgumentsProven))
-                    W.Unknown = true;
-                else Callers[I.BC.B].push_back(F);
+            }
+            case Op::CallDirect: {
+                if (!(I.Flags & Instruction::ArgumentsProven)) { W.Unknown = true; break; }
+                auto& Site = Callers[I.BC.B].emplace_back(CallSite{F});
+                // A call consumes the whole suffix. Each tracked argument is
+                // recorded at most once, even for very wide call windows.
+                auto First = Origins.lower_bound(I.A);
+                for (auto It = First; It != Origins.end() && It->first < unsigned(I.A) + I.BC.C; ++It)
+                    Site.Arguments.emplace_back(It->first - I.A, It->second);
+                Origins.erase(First, Origins.end());
                 break;
+            }
             default: W.Unknown = true; break;
             }
             if (W.Unknown) break;
+            if (Describe(I.Code).A == Role::Destination) {
+                if (I.Code == Op::NewArray) Origins[I.A] = Fresh;
+                else if (auto Source = I.Code == Op::Move ? Origin(I.BC.B) : std::nullopt) Origins[I.A] = *Source;
+                else Origins.erase(I.A);
+            }
         }
+        // An unknown write cannot carry a parameter index into another frame.
+        if (W.Unknown) W = {.Unknown = true};
         if (W != HeapWrites{}) { Work.push_back(F); Queued[F] = true; }
     }
     // Monotone union reaches a fixed point even for mutually recursive functions.
@@ -1104,9 +1185,17 @@ void SummarizeWrites(const Module& M, std::span<const std::shared_ptr<VerifiedFu
         auto F = Work.back();
         Work.pop_back();
         Queued[F] = false;
-        for (auto Caller : Callers[F]) {
+        for (const auto& [Caller, Arguments] : Callers[F]) {
             auto& W = Functions[Caller]->Writes;
-            if (W.Unknown || !W.Merge(Functions[F]->Writes) || Queued[Caller]) continue;
+            if (W.Unknown) continue;
+            auto Effect = Functions[F]->Writes;
+            if (Effect.Parameter && !Effect.Unknown) {
+                auto It = std::ranges::lower_bound(Arguments, *Effect.Parameter, {}, &std::pair<unsigned, unsigned>::first);
+                if (It == Arguments.end() || It->first != *Effect.Parameter) Effect.Parameter.reset();
+                else if (It->second == Fresh) continue;
+                else Effect.Parameter = It->second;
+            }
+            if (!W.Merge(Effect) || Queued[Caller]) continue;
             Work.push_back(Caller);
             Queued[Caller] = true;
         }
@@ -1122,7 +1211,7 @@ VerifiedFunction VerifyFunction(const Module& M, const FunctionPrototype& F,
     if (F.ProvenResult && !A.ReturnsProven) Invalid("unproven function result");
     A.Result.Types = std::move(Types);
     if (!Prepare) return std::move(A.Result);
-    FindLiveTemps(M,F,A.Result);
+    FindLiveRegisters(M,F,A.Result);
     auto& Entries = A.Result.NativeEntries;
     Entries.resize(F.Code.size());
     Entries[0] = VerifiedFunction::FrameEntry;

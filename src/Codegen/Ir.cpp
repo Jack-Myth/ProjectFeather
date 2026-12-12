@@ -3,6 +3,7 @@
 #include "../ForeignAbi.hpp"
 #include "../Bytecode/Instruction.h"
 #include "../Value/StringMembers.h"
+#include "../Value/ArrayMembers.h"
 #include <algorithm>
 #include <sstream>
 
@@ -84,6 +85,11 @@ unsigned RequiredEffects(const IrNode& N, const Instruction& I) {
     case K::RuntimeOp:
         if (I.Code == Op::CallArrayMethod) {
             auto E = Bytecode::DescribeBuiltin(I);
+            // A supplied element can require a host contract check. The
+            // native helper exits before invoking it. Keep the full write
+            // summary for callers that may resume after that exit.
+            if (ArrayMembers::Methods[I.BC.C].ChecksElement(I.Flags))
+                return MayCall | MayThrow | MayResize | MayWrite | MayDeopt;
             if (E.Writes.Unknown) return Unknown;
             unsigned Effects = MayCall; // Still crosses the native calling convention.
             if (E.MayThrow) Effects |= MayThrow;
@@ -185,9 +191,21 @@ bool Invalidates(const FunctionIR& IR, const IrNode& Write, const IrNode& Read) 
         return O == K::LoadSlot || O == K::LoadDynField || O == K::StoreSlot || O == K::StoreDynField;
     };
     if (Read.Op == K::LookupStringSlot) return Write.Effects & (MayCall | MayResize | MayGC);
+    // Separate allocations and pre-existing arguments cannot alias. Two
+    // parameters can always denote the same object, even with different names.
+    auto Disjoint = [&](ValueId Owner) {
+        if (Read.Op != K::LoadSlot && Read.Op != K::LoadArrayLen &&
+            Read.Op != K::LoadArrayData && Read.Op != K::LoadArrayElem) return false;
+        auto A = Identity(IR, Owner), B = Identity(IR, Read.Inputs.front());
+        if (A == B) return false;
+        auto Fresh = [](K Op) { return Op == K::NewArray || Op == K::NewInstance; };
+        auto X = IR.Nodes[A].Op, Y = IR.Nodes[B].Op;
+        return (Fresh(X) && (Fresh(Y) || Y == K::Parameter)) || (Fresh(Y) && X == K::Parameter);
+    };
     // Only reuse reads whose owners remain rooted and whose storage is unchanged.
-    auto Clobbers = [&](const Bytecode::HeapWrites& W) {
+    auto Clobbers = [&](const Bytecode::HeapWrites& W, ValueId Receiver) {
         if (W.Unknown) return true;
+        if (Receiver != NoId && Disjoint(Receiver)) return false;
         switch (Read.Op) {
         case K::LoadSlot: return (W.Fields & Bytecode::HeapWrites::Field(unsigned(Read.Key))) != 0;
         case K::LoadArrayLen: return W.Length;
@@ -195,8 +213,10 @@ bool Invalidates(const FunctionIR& IR, const IrNode& Write, const IrNode& Read) 
         default: return true;
         }
     };
-    if (Write.Op == K::StringSubstring || (Write.Op == K::RuntimeOp && Write.Key == unsigned(Op::CallArrayMethod)))
-        return Clobbers(Bytecode::DescribeBuiltin(BodyOf(IR, Write.Function).Code.at(Write.Pc)).Writes);
+    if (Write.Op == K::StringSubstring || (Write.Op == K::RuntimeOp && Write.Key == unsigned(Op::CallArrayMethod))) {
+        auto W = Bytecode::DescribeBuiltin(BodyOf(IR, Write.Function).Code.at(Write.Pc)).Writes;
+        return Clobbers(W, Write.Inputs.front());
+    }
     if (Write.Op == K::CallDirect) {
         auto& I = BodyOf(IR, Write.Function).Code.at(Write.Pc);
         bool Bound = Write.Guarded || (I.Code == Op::CallDirect && I.BC.B == Write.Target);
@@ -206,10 +226,13 @@ bool Invalidates(const FunctionIR& IR, const IrNode& Write, const IrNode& Read) 
                 for (unsigned J = 0; J < Target.ParameterCount; ++J)
                     if (!CallArgumentProven(IR, Write, Write.Target, J)) return true;
             }
-            return Clobbers(IR.Owner->Verification(Target).Writes);
+            const auto& W = IR.Owner->Verification(Target).Writes;
+            return Clobbers(W, W.Parameter ? CallArguments(IR, Write)[*W.Parameter] : NoId);
         }
     }
     if (Write.Effects & MayCall) return true;
+    if ((Write.Op == K::StoreSlot || Write.Op == K::StoreArrayElem || Write.Op == K::ArrayAppend) &&
+        Disjoint(Write.Inputs.front())) return false;
     // Fixed object slots never share storage with container payloads.
     if (Read.Memory == Address::ClassSlot &&
         (Write.Memory == Address::ArrayElem || Write.Memory == Address::ArrayMeta ||
@@ -614,7 +637,8 @@ void Signature(const FunctionIR& IR, const IrNode& N) {
     }
     case K::GuardAllocation:
         Require(N.Key <= MaxInlineDepth && (BodyOf(IR,N.Function).Code[N.Pc].Code == Op::NewInstance ||
-                BodyOf(IR,N.Function).Code[N.Pc].Code == Op::NewTypedInstance), "scalar allocation guard");
+                BodyOf(IR,N.Function).Code[N.Pc].Code == Op::NewTypedInstance ||
+                BodyOf(IR,N.Function).Code[N.Pc].Code == Op::NewArray), "scalar allocation guard");
         Match(R::Void, {});
         break;
     case K::InlineLeave:
@@ -870,9 +894,13 @@ void VerifyIr(const FunctionIR& IR) {
                 }
                 for (auto R : S.Byrefs)
                     Require(std::ranges::find(S.Slots, R, &FrameSlot::Register) != S.Slots.end(), "missing byref");
-                auto Locals =
-                    std::ranges::lower_bound(S.Slots, F.LocalCount, {}, &FrameSlot::Register) - S.Slots.begin();
-                Require(Locals + (S.Stage == Phase::Unwind) == F.LocalCount, "incomplete local snapshot");
+                const auto& Verified = IR.Owner->Verification(F);
+                auto Slot = S.Slots.begin();
+                for (unsigned R = 0; R < F.LocalCount && S.Pc < F.Code.size(); ++R) {
+                    if (S.Stage == Phase::Unwind && R == S.CatchRegister) continue;
+                    if (Slot != S.Slots.end() && Slot->Register == R) ++Slot;
+                    else Require(!Verified.Live(S.Pc, R), "missing live local in snapshot");
+                }
                 for (auto V : S.Arguments) {
                     Use(V, P);
                     Require(IR.Nodes[V].Type != Repr::Ptr && IR.Nodes[V].Type != Repr::Void, "original argument");

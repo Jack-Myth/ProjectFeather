@@ -315,7 +315,9 @@ private:
     std::optional<Value> GetArrayMethod(std::string_view Name) const;
     std::optional<VmValue> GetFieldValue(const LookupKey& Key) const;
     VmValue ReadSlot(unsigned Slot) const;
+    VmValue ReadSlot(FieldLocation Field) const;
     void WriteSlot(unsigned Slot, VmValue Input);
+    void WriteSlot(FieldLocation Field, VmValue Input);
     template<class Visit> void VisitReferences(Visit Visitor) const;
     VmValue StoreClassSlot(unsigned Slot, VmValue Input);
     VmValue SetFieldValue(const LookupKey& Key, VmValue Input);
@@ -324,7 +326,6 @@ private:
     const TypeDescriptor* InstanceType = nullptr;
     ObjectShape* Shape = nullptr;
     ScriptObject* RememberedNext = nullptr;
-    // Four words keep open objects and array headers in the same pool bin.
     static constexpr std::uint32_t InlineSlotCount = 4;
     std::uint32_t ExternalCapacity = 0; // Only open objects can grow beyond their inline payload.
     std::uint8_t State = 0;
@@ -340,12 +341,17 @@ private:
         ArrayStorage(const ArrayStorage&) = delete;
         ArrayStorage& operator=(const ArrayStorage&) = delete;
 
-        void* Data = nullptr;
-        std::size_t Size = 0, Capacity = 0;
+        void* Data = Inline;
+        std::size_t Size = 0, Capacity;
         StorageKind Kind;
         std::uint8_t StoreMask = 0;
 
+        // The payload is uninitialized beyond Size. Keep Data stable for
+        // generated code until a resize or a storage widening.
+        alignas(VmValue) std::byte Inline[InlineSlotCount * sizeof(VmValue)];
+        bool IsInline() const noexcept { return Data == Inline; }
         std::size_t Stride() const { return StorageWidth(Kind); }
+        std::size_t ExternalBytes() const { return IsInline() ? 0 : Capacity * Stride(); }
         std::span<const VmValue> BoxedValues() const {
             if (Kind != StorageKind::Boxed) return {};
             return {static_cast<const VmValue*>(Data), Size};
@@ -550,6 +556,8 @@ struct TypeDescriptor {
     const Module* Owner = nullptr;
     const NativeObjectType* Native = nullptr;
     std::vector<const TypeDescriptor*> Children;
+    // Resolved in the declaring module. Applications refer to their base.
+    std::uint32_t ClassIndex = UINT32_MAX;
     auto operator<=>(const TypeDescriptor&) const = default;
     FEATHER_API std::string Text() const;
     const TypeDescriptor& Base() const { return Kind == TypeKind::Apply ? *Children.front() : *this; }
@@ -673,10 +681,11 @@ struct FieldStorageLayout {
     void Append(StorageKind Kind) {
         auto Width = StorageWidth(Kind);
         auto Offset = (StorageBytes + Width - 1) & ~(Width - 1);
+        // The first open field's own alignment already depends on its type.
+        DependsOnType |= Kind == StorageKind::Runtime;
         Locations.push_back({DependsOnType ? UINT32_MAX : Offset, Kind});
         if (Kind == StorageKind::Boxed) TracedOffsets.push_back(Offset);
         StorageBytes = Offset + Width;
-        DependsOnType |= Kind == StorageKind::Runtime;
     }
 };
 struct BoundClassLayout : FieldStorageLayout {
@@ -1043,7 +1052,7 @@ private:
     std::size_t MinorCollectionCount = 0, MajorCollectionCount = 0;
     std::size_t TotalAllocatedScriptObjects = 0;
     std::size_t TotalCollectedScriptObjects = 0;
-    bool CollectionPending = false;
+    bool CollectionPending = false, MajorOnNurseryFull = false;
     std::size_t InstructionLimit;
     std::size_t InstructionsRemaining = 0;
     std::vector<std::weak_ptr<IdleRegistration>> IdleHooks;

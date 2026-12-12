@@ -43,10 +43,15 @@ struct CallWindow { unsigned Pc, Base, End; };
 struct HeapWrites {
     uint64_t Fields = 0;
     bool Elements = false, Length = false, Unknown = false;
+    // Set only when every visible write targets this argument directly.
+    std::optional<unsigned> Parameter;
     static uint64_t Field(unsigned Slot) { return uint64_t{1} << (Slot < 63 ? Slot : 63); }
     bool operator==(const HeapWrites&) const = default;
     bool Merge(HeapWrites Other) {
+        if (Other == HeapWrites{}) return false;
         auto Old = *this;
+        if (Old == HeapWrites{}) Parameter = Other.Parameter;
+        else if (Parameter != Other.Parameter) Parameter.reset();
         Fields |= Other.Fields;
         Elements |= Other.Elements;
         Length |= Other.Length;
@@ -77,20 +82,18 @@ struct VerifiedFunction {
     std::vector<EntryKind> NativeEntries; // Indexed by bytecode PC.
     std::vector<CallWindow> Calls;
     std::map<unsigned, Kind> AddressTaken;
-    // Live-in bits by PC. Locals always have homes for debugging and recovery.
-    unsigned FirstTemp = 0, Words = 0;
-    std::vector<uint64_t> LiveTemps;
+    // Live-in registers shared by GC, SSA block parameters and recovery.
+    unsigned Words = 0;
+    std::vector<uint64_t> LiveRegisters;
     bool Live(unsigned Pc, unsigned R) const {
-        if (R < FirstTemp || LiveTemps.empty()) return true;
-        auto Temp = R - FirstTemp;
-        return (LiveTemps[size_t(Pc) * Words + Temp / 64] >> (Temp % 64)) & 1;
+        return LiveRegisters.empty() || ((LiveRegisters[size_t(Pc) * Words + R / 64] >> (R % 64)) & 1);
     }
     // Clear any temporary that can be read before it is written, including
     // hand-written bytecode that expects null after a consumed call window.
     unsigned EntryClearEnd = 0;
     bool ClearAfterCall = false;
     bool HasTypedInstructions = false;
-    bool StableEnvironment = true, UsesOpenTypes = false;
+    bool StableEnvironment = true, UsesOpenTypes = false, WritesParameters = false;
 };
 FEATHER_API VerifiedFunction VerifyFunction(const Module& Owner, const FunctionPrototype& Body,
                                             std::shared_ptr<const VerificationTypes> Types = {}, bool Prepare = true);

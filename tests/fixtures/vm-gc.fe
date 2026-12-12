@@ -1,9 +1,11 @@
 import vm;
 var snapshot: dynamic = null;
+// Publish the allocations so scalar replacement cannot remove GC pressure.
+var published: dynamic = null;
 def Install(observer: dynamic) { snapshot = observer; }
 
 def Churn() {
-    for (var i = 0; i < 1300; i += 1) { var garbage = [i]; }
+    for (var i = 0; i < 1300; i += 1) { published = [i]; }
 }
 def Nested() {
     var live = [37];
@@ -39,9 +41,37 @@ def Emergency() {
     vm.GC.RunSuppressed(@{ Churn(); vm.Invoke(snapshot, []); });
     return parent[0];
 }
+def LocalLifetime() {
+    var survivor = [41];
+    var dead = [1];
+    published = dead;
+    published = null;
+    var n = dead.Length;
+    for (var i = 0; i < 2; i += 1) {
+        var temporary = [n];
+        published = temporary;
+        n = temporary[0];
+    }
+    published = null;
+    vm.GC.Collect();
+    return survivor[0] + n;
+}
+def CatchLifetime() {
+    var survivor = [42];
+    var dead = [1];
+    published = dead;
+    published = null;
+    try {
+        if (dead.Length > 0) {
+            vm.GC.Collect();
+            throw Error("transfer");
+        }
+    } catch (err) { return survivor[0]; }
+    return 0;
+}
 def CollectNow() {
     var live = [42];
-    for (var i = 0; i < 16; i += 1) { var garbage = [i]; }
+    for (var i = 0; i < 16; i += 1) { published = [i]; }
     var gc = vm.GC;
     gc.Collect();
     return live[0];

@@ -32,7 +32,7 @@ uint32_t Count(const FeatherRuntimeAbi* Abi, const Codegen::SiteView* Sites, voi
 // Count transitions on the real native ABI, including nested fastcc workers.
 struct WorkerProbe {
     static inline FeatherAotEntry Entry;
-    static inline unsigned Exits, Steps, FrameSteps, Closures, ParameterChecks;
+    static inline unsigned Exits, Steps, FrameSteps, Closures, ParameterChecks, ArrayCalls;
     static inline const VmValue* ModuleConstants;
     static inline bool ForceCollection;
     static uint32_t Run(const FeatherRuntimeAbi* Abi, const Codegen::SiteView* Sites, void* R,
@@ -47,6 +47,10 @@ struct WorkerProbe {
         Hooks.BeginDirectExit = [](FeatherNativeActivation* A, uint32_t F, uint32_t Pc, const void* Box) {
             ++Exits;
             return FeatherGetRuntimeAbi()->BeginDirectExit(A, F, Pc, Box);
+        };
+        Hooks.ArrayOp = [](uint32_t Method, uint64_t Self, uint64_t First, uint64_t Second) {
+            ++ArrayCalls;
+            return FeatherGetRuntimeAbi()->ArrayOp(Method, Self, First, Second);
         };
         Hooks.WorkerOp = [](FeatherNativeActivation* A, uint32_t F, uint32_t Pc, const void* Env,
                             const uint64_t* Inputs, uint32_t Hint) {
@@ -74,7 +78,7 @@ struct WorkerProbe {
         auto Function = Machine.GetGlobal(Name);
         auto& Fn = FunctionObject::FromObject(Function.AsObject())->Runtime;
         Entry = std::exchange(Fn.AotEntry, Run);
-        Exits = Steps = FrameSteps = Closures = ParameterChecks = 0;
+        Exits = Steps = FrameSteps = Closures = ParameterChecks = ArrayCalls = 0;
         auto Result = Machine.Call(Function, Args);
         Fn.AotEntry = Entry;
         return Result;
@@ -82,6 +86,13 @@ struct WorkerProbe {
 };
 
 void TestWorkers(Vm& Machine, Vm& Reference) {
+    {
+        auto A = Machine.AddToRoot(Value::FromScript(Machine.CreateArray(Machine.PrimitiveDescriptor(ValueType::Number))));
+        auto Length = WorkerProbe::Call(Machine, "ResizeNumberArray", {A.Get(), Value::Number(9)});
+        Check(Length.AsNumber() == 9 && WorkerProbe::ArrayCalls == 2 && !WorkerProbe::Steps &&
+              !WorkerProbe::FrameSteps && !WorkerProbe::Exits,
+              "non-collecting array operations used a generic worker or materialized the frame");
+    }
     const auto Hot = Machine.GetGlobal("ScalarLoop");
     const std::vector<Value> Size{Value::Number(1000)};
     const auto Interpreted = Reference.GetGcStatistics().TotalAllocatedScriptObjects;
@@ -105,6 +116,7 @@ void TestWorkers(Vm& Machine, Vm& Reference) {
     ScalarResult("ScalarDiamond", {Value::Bool(false), Value::Number(7)}, 13);
     ScalarResult("ScalarCarriedField", {Value::Number(0)}, 1);
     ScalarResult("ScalarCarriedField", {Value::Number(8)}, 9);
+    ScalarResult("ScalarArray", {Value::Number(5), Value::Number(7)}, 19);
     ScalarResult("ScalarPair", {Value::Number(5)}, 17);
     auto Point = Machine.AddToRoot(Machine.Call(Machine.GetGlobal("ScalarEscapeBranch"), {Value::Bool(true), Value{}}));
     Check(Machine.Call(Machine.GetGlobal("ScalarEscapeBranch"), {Value::Bool(false), Point.Get()}).AsObject() ==
@@ -333,6 +345,9 @@ void Test(const std::filesystem::path& File, const char* Symbols) {
     }
     {
         auto Empty = Machine.AddToRoot(Machine.Call(Machine.GetGlobal("EmptyBoolArray"), {}));
+        // Fill the initial buffer so the next append must exercise the growth miss.
+        constexpr size_t Count = 64;
+        Empty.Get().AsScriptObject()->SetArrayLength(Count);
         auto Append = Machine.GetGlobal("AppendBool");
         const auto& Fn = FunctionObject::FromObject(Append.AsObject())->Runtime;
         static FeatherAotEntry Saved;
@@ -348,8 +363,8 @@ void Test(const std::filesystem::path& File, const char* Symbols) {
         auto Result = Machine.Call(Append, {Empty.Get(), Value::Bool(true)});
         Fn.AotEntry = Saved;
         auto* Array = Empty.Get().AsScriptObject();
-        Check(Misses == 1 && !Result.IsError() && Array->GetArrayLength() == 1 &&
-              Array->GetArrayElement(0).AsBool(), "failed native growth must replay the append once");
+        Check(Misses == 1 && !Result.IsError() && Array->GetArrayLength() == Count + 1 &&
+              Array->GetArrayElement(Count).AsBool(), "failed native growth must replay the append once");
     }
     TestCallableValues(Machine);
     const auto& CallValue = FunctionObject::FromObject(Machine.GetGlobal("CallValue").AsObject())->Runtime;

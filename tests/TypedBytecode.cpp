@@ -38,12 +38,31 @@ void LiveTemporaries() {
     F.Code[2].sBx = -2;
     Module M;
     auto V = Bytecode::VerifyFunction(M,F);
-    Check(V.Live(0,0) && !V.Live(0,65) && V.Live(2,65) && !V.Live(3,65), "loop-carried temporary");
+    Check(!V.Live(0,0) && !V.Live(0,65) && V.Live(2,65) && !V.Live(3,65), "loop-carried temporary");
     Check(V.Live(1,66) && V.Live(1,69) && !V.Live(3,1) && V.Live(4,1), "call window and destination");
     Check(V.EntryClearEnd == 70 && !V.ClearAfterCall, "wide frame entry and consumed window");
     F.Code[4].A = 68;
     V = Bytecode::VerifyFunction(M,F);
     Check(V.ClearAfterCall, "read of consumed argument must see null");
+
+    auto Guarded = std::make_shared<FunctionPrototype>();
+    Guarded->ReturnType = "dynamic";
+    Guarded->MaxRegisters = 2;
+    Guarded->LocalCount = 1;
+    Builder B;
+    B.ABC(Op::LoadBool,0,1);
+    B.ABC(Op::Move,1,0);
+    B.ABx(Op::CheckType,1,M.AddType("bool"));
+    B.ABC(Op::ReturnNull,0);
+    B.ABC(Op::ReturnNull,0);
+    Guarded->Code = std::move(B).Finish();
+    Guarded->Handlers.push_back({2,3,4,0,0});
+    M.AddFunction(Guarded);
+    M.Validate();
+    Bytecode::Specialize(M);
+    M.Validate();
+    Check(Guarded->Code[1].Code == Op::Move && Guarded->Code[2].Code == Op::CheckType,
+          "retained exception boundary lost its input");
 }
 void ReusedWindows() {
     auto M = std::make_shared<Module>();
@@ -487,6 +506,11 @@ void Execution() {
         def accumulate(item:Base):void { item.z += item.z; }
         def increment(n:number, k:number):number { n += k; return n; }
         def inclusive(n:number, k:number):bool { if (n <= k) { return true; } return false; }
+        def inside(n:number, k:number):bool {
+            if (!(n < 0 || n >= k) && k > 0) { return true; }
+            return false;
+        }
+        def indexed(a:Array<bool>, n:number):bool { return a[n - 1]; }
         def negate(n:number):number { return -n; }
         def bytes(n:byte,m:number):number {return n+m;}
         def less(n:number,m:number):bool {return n<m;}
@@ -509,6 +533,18 @@ void Execution() {
     auto& Increment = Function(Loaded, "increment").Code;
     Check(std::ranges::none_of(Increment, [](auto I) { return I.Code == Op::Move; }),
           "arithmetic assignment used a redundant register");
+    const auto& Indexed = Function(Loaded, "indexed").Code;
+    Check(std::ranges::none_of(Indexed, [](auto I) { return I.Code == Op::Move && I.BC.B == 0; }),
+          "removed receiver check kept the array copy live");
+    const auto& Inside = Function(Loaded, "inside").Code;
+    Check(std::ranges::count_if(Inside, [](auto I) {
+        return I.Code == Op::BranchLess || I.Code == Op::BranchLessConst;
+    }) == 3 && std::ranges::none_of(Inside, [](auto I) {
+        return I.Code == Op::NumCmp || I.Code == Op::JumpIfTrue || I.Code == Op::JumpIfFalse;
+    }), "short-circuit condition materialized a comparison");
+    for (double N : {-1., 0., 2., 3., double(NAN)})
+        Check(Run("inside", {Value::Number(N), Value::Number(3)}).AsBool() == !(N < 0 || N >= 3),
+              "negated comparison changed unordered semantics");
     auto& Inclusive = Function(Loaded, "inclusive").Code;
     Check(std::ranges::any_of(Inclusive, [](auto I) {
         return I.Code == Op::BranchLess && (I.Flags & Instruction::Inclusive);

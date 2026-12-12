@@ -42,7 +42,9 @@ const TypeDescriptor* Vm::DeclarationType(const Module& Module, std::string_view
         if (Link == Links.end()) {
             auto* Identity = C != Owner->Classes.end() || Enum ? Owner : nullptr;
             if (Identity) Retain();
-            return &*Descriptors.insert({TypeKind::DeclRef, std::string(Name), Identity}).first;
+            TypeDescriptor T{TypeKind::DeclRef, std::string(Name), Identity};
+            if (C != Owner->Classes.end()) T.ClassIndex = static_cast<uint32_t>(C - Owner->Classes.begin());
+            return &*Descriptors.insert(std::move(T)).first;
         }
         Dependency = Link->second.first.lock();
         if (!Dependency) throw std::invalid_argument("unbound imported type");
@@ -142,9 +144,8 @@ const TypeDescriptor* Vm::ProjectType(const TypeDescriptor& Actual, const TypeDe
         if (It == NativeDeclarations.end()) return nullptr;
         Owner = It->second.first;
         C = &Owner->Classes[It->second.second];
-    } else if (Owner) {
-        auto It = std::ranges::find(Owner->Classes, Origin.Name, &Feather::ClassLayout::Name);
-        if (It != Owner->Classes.end()) C = &*It;
+    } else if (Origin.ClassIndex != UINT32_MAX) {
+        C = &Owner->Classes.at(Origin.ClassIndex);
     }
     if (!C) return nullptr;
     // BaseContracts already contains the transitive, substituted interface and parent list.
@@ -213,6 +214,15 @@ bool MatchesGuard(Codegen::TypeGuard& G, VmValue Value, const TypeDescriptor* En
 }
 
 bool Vm::Accepts(const TypeDescriptor& Type, const Value& Input) {
+    // Bound script classes are nullable. Exact identities need neither text
+    // reconstruction nor a second lookup through the module's import table.
+    if (Type.ClassIndex != UINT32_MAX) {
+        if (Input.GetType() == ValueType::Null) return true;
+        if (Input.IsScriptObject()) {
+            auto* Actual = Input.AsScriptObject()->GetTypeDescriptor();
+            if (Actual && &Actual->Base() == &Type) return true;
+        }
+    }
     if (Type.Kind == TypeKind::Apply) {
         if (Input.GetType() == ValueType::Null) return Accepts(Type.Base(), Input);
         const auto* Actual = TypeOfInstance(Input);
@@ -257,7 +267,9 @@ bool Vm::Accepts(const TypeDescriptor& Type, const Value& Input) {
             ? Input.AsNativeObject()->GetInstanceClass() : nullptr;
         return Instance && Instance->IsA(Type.Native->GetId());
     }
-    return (Type.Owner ? Type.Owner : Program.get())->Accepts(Type.Text(), Input, true);
+    auto* Owner = Type.Owner ? Type.Owner : Program.get();
+    if (Type.Children.empty()) return Owner->Accepts(Type.Name, Input, true);
+    return Owner->Accepts(Type.Text(), Input, true);
 }
 
 } // namespace Feather

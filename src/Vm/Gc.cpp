@@ -22,18 +22,22 @@ void Vm::UpdateCollectionThresholds(Collection Kind) {
     NextMinorCollectionCount = YoungScriptHeap.size() + std::min(NurseryAllowance, ScriptObjectLimit - GetScriptObjectCount());
     if (Kind == Collection::Major) {
         NextMajorCollectionCount = NextSweepSize(OldScriptHeap.size(), 2048);
-        // A wrapper-triggered major traces every old object as well as the wrappers.
-        NextWrapperSweep = NextSweepSize(StringHeap.size() + NativeHeap.size(),
-                                         std::max(MinimumCollectionGrowth, OldScriptHeap.size() / 2));
+        // A wrapper-triggered collection also scans the script heap. Budget
+        // at least one allocation per live script, up to the nursery ceiling.
+        auto Growth = std::clamp(OldScriptHeap.size(), MinimumCollectionGrowth, MaximumNurseryAllowance);
+        NextWrapperSweep = NextSweepSize(StringHeap.size() + NativeHeap.size(), Growth);
         NextNativeRegistrySweep = NextSweepSize(NativeRegistry.size());
     }
+    // Only the current survivors can be promoted by the next minor. If they
+    // would fill the old generation, scan both generations once at that poll.
+    MajorOnNurseryFull = GetScriptObjectCount() >= NextMajorCollectionCount;
     RefreshCollectionPending();
 }
 
 bool Vm::MajorCollectionDue() const {
     return GetScriptObjectCount() >= ScriptObjectLimit ||
-           (!GcSuppressionDepth && (OldScriptHeap.size() >= NextMajorCollectionCount ||
-                                    StringHeap.size() + NativeHeap.size() >= NextWrapperSweep));
+           (!GcSuppressionDepth && (StringHeap.size() + NativeHeap.size() >= NextWrapperSweep ||
+                                    (MajorOnNurseryFull && YoungScriptHeap.size() >= NextMinorCollectionCount)));
 }
 
 void Vm::RefreshCollectionPending() {
@@ -125,6 +129,7 @@ std::size_t Vm::CollectGarbageImpl(Collection Kind) {
         else if (Input.IsString()) Input.StringBox()->Marked = true;
         else if (Input.IsNativeObject()) {
             auto* Box = Input.NativeBox();
+            if (Box->Marked) return;
             Box->Marked = true;
             if (SeenNative.insert(Box->Object.get()).second) NativeWork.push_back(Box->Object);
         }
@@ -160,9 +165,11 @@ std::size_t Vm::CollectGarbageImpl(Collection Kind) {
             const auto End = I + 1 < Frames.size() ? Frames[I + 1].ReturnBase() : Current.Extent();
             const auto& Verified = Current.Runtime->Verified;
             const auto Pc = Current.SitePc();
+            const auto DebugLocals = HasDebugger() ? Current.Runtime->Body->LocalCount : 0;
             for (auto Slot = Current.LocalsBase; Slot < End; ++Slot) {
                 auto& Value = State->Values[Slot];
-                if (Verified.Live(Pc, Slot - Current.LocalsBase)) MarkValue(Value);
+                auto R = static_cast<unsigned>(Slot - Current.LocalsBase);
+                if (R < DebugLocals || Verified.Live(Pc, R)) MarkValue(Value);
                 else Value = VmValue::Null();
             }
             if (I + 1 < Frames.size()) {
@@ -320,7 +327,7 @@ GcStatistics Vm::GetGcStatistics() const {
     auto CountObject = [&](const auto& Script) {
         Result.EstimatedScriptBytes += Script->AllocationSize();
         if (Script->IsArray()) {
-            Result.EstimatedScriptBytes += StoragePool::AllocationSize(Script->Elements().Capacity * Script->Elements().Stride());
+            Result.EstimatedScriptBytes += StoragePool::AllocationSize(Script->Elements().ExternalBytes());
         } else if (Script->Shape) {
             Result.ScriptMemberCount += Script->Shape->Layout ? Script->Shape->Layout->Locations.size() : Script->Shape->FieldSlots.size();
             if (Script->ExternalCapacity)

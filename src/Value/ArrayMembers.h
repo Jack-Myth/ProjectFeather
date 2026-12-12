@@ -10,6 +10,9 @@ struct Method {
     const char* Parameters[2];
     const char* Result;
     bool AcceptsCount(std::size_t N) const { return N >= Required && N <= Count; }
+    bool ChecksElement(std::size_t N) const {
+        return Action == Operation::Add || Action == Operation::Insert || (Action == Operation::SetLength && N == 2);
+    }
 };
 inline constexpr Method Methods[] = {
     {Operation::Add, "Add", 1, 1, {"T"}, "bool"},

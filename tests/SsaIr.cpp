@@ -72,6 +72,9 @@ void Structure(const FunctionIR& IR, const Counts& Before, const IrOptimizationS
             (Merge && !std::ranges::any_of(IR.Nodes, [](auto& N) { return N.Op == K::Phi && N.Type == Repr::F64; })))
             throw std::runtime_error("missing scalar replacement or field merge in " + Name + "\n" + FormatIr(IR));
     }
+    if (Name == "ScalarArray")
+        Check(Stats.ObjectsReplaced == 1 && !Count(IR, K::NewArray) && !Count(IR, K::GuardBounds) &&
+              !Count(IR, K::ArrayAppend) && Count(IR, K::GuardAllocation) == 1, "private scalar array");
     if (Name == "ScalarReplay")
         Check(Stats.ObjectsReplaced == 1 && std::ranges::any_of(IR.Nodes, [](auto& N) {
             return N.Op == K::GuardNonNull && N.Speculative;
@@ -143,11 +146,13 @@ void Structure(const FunctionIR& IR, const Counts& Before, const IrOptimizationS
         Check(Stats.LoadsHoisted > 0 && Stats.GuardsHoisted > 0, "missing loop-invariant loads or non-null proof");
         Check(Count(IR, K::F64Bin) > 30 && Count(IR, K::Box) + Count(IR, K::Unbox) < Before.Boxes,
               "boxed numeric loop");
-        Check(std::ranges::any_of(IR.States, [&](const auto& S) {
-            return std::ranges::any_of(S.Slots, [&](const auto& Slot) {
-                return Slot.Present != NoId && IR.Nodes[Slot.Value].Type == Repr::F64;
-            });
-        }), "lost optional numeric temporary at Newton loop entry");
+        // Dead loop locals must disappear instead of carrying a nullable
+        // numeric phi just to recover an unused value at the Newton loop.
+        for (const auto& S : IR.States) {
+            const auto& Body = *IR.Owner->Constants[S.Function].Function;
+            for (const auto& Slot : S.Slots)
+                Check(IR.Owner->Verification(Body).Live(S.Pc, Slot.Register), "dead register in Newton snapshot");
+        }
     }
     if (Name == "ParticleMethods")
         Check(Inlined(IR, "Particle.Advance") && Count(IR, K::GuardCallable) == 0, "closed particle method was not directly inlined");
@@ -505,6 +510,30 @@ void Adversarial() {
             return before+c.x+c.y;
         }
         def grow(a:Array<number>):void { a.Add(1); }
+        def growSecond(other:Array<number>,dst:Array<number>):void { grow(dst); }
+        def scratch(a:Array<number>):number {
+            var tmp:Array<number> = [];
+            growSecond(a,tmp);
+            return tmp.Length;
+        }
+        def distinct(a:Array<number>):number {
+            var tmp:Array<number> = [];
+            var n=a.Length;
+            try { growSecond(a,tmp); } catch(err) { return -1; }
+            return n+a.Length;
+        }
+        def maybeAlias(a:Array<number>,b:Array<number>):number {
+            var n=a.Length;
+            try { growSecond(a,b); } catch(err) { return -1; }
+            return n+a.Length;
+        }
+        def rebind(a:Array<number>,b:Array<number>):void { a=b; grow(a); }
+        def both(a:Array<number>,b:Array<number>):void { grow(a); grow(b); }
+        def opaque(a:Array<number>,b:Array<number>,cb:()->void):void { b.Add(1); cb(); }
+        def indirect(cb:()->void):void {
+            var a:Array<number> = [];
+            opaque(a,a,cb);
+        }
         def findValue(a:Array<number>):number {
             var n=a.Length;
             if(a.Contains(7)) { return -1; }
@@ -517,6 +546,12 @@ void Adversarial() {
             a.Reserve(512);
             return n+a.Length+a[0];
         }
+        def resized(a:Array<number>, n:number):number {
+            var before=a.Length+a[0];
+            a.SetLength(n);
+            return before+a.Length+a[0];
+        }
+        def fillWith(a:Array<dynamic>, v:dynamic):void { a.SetLength(8,v); }
         def clearRead(a:Array<number>):number { var n=a.Length; a.Clear(); return n+a.Length; }
         def sliceRead(a:Array<number>):number { var n=a.Length; a.Slice(0); return n+a.Length; }
         def setFirst(a:Array<number>):void { a[0]=3; }
@@ -552,13 +587,15 @@ void Adversarial() {
             while(k<4 && a[base+k]>0) { alias.Add(1); k+=1; }
             return k;
         }
-        def compactArray():bool { var flags:Array<bool>=[]; flags.Add(true); return flags[0]; }
+        def compactArray(i:number):bool { var flags:Array<bool>=[]; flags.Add(true); return flags[i]; }
         def mutableArray(a:Array<number>, i:number) {
             var old=a[i]; a.Add(9); return old+a[i];
         }
         def dynamicIndex(a:dynamic,i:number):dynamic { return (a as Array)[i]; }
         def signedZero() { var i=-0.0; while(i<3) { i=i+1; } return i; }
         def oversized() { var i=0; while(i<9007199254740994) { i=i+1; } return i; }
+        def indexedArray(i:number):number { var a = [1,2]; return a[i]; }
+        def invalidIndex():number { var a = [1,2]; return a[2]; }
         def privateBools():dynamic { var a=array(); a.Add(true); a[0]=false; return a[0]; }
         def escapedBools() { var a=array(); a.Add(true); return a; }
         def mixedArray():dynamic { var a=array(); a.Add(true); a.Add(7); return a[0]; }
@@ -586,6 +623,11 @@ void Adversarial() {
         auto F = P.Functions.at(Name);
         return BuildIr(M, F, M->Verification(*M->Constants[F].Function), MonomorphicSites(*M));
     };
+    for (auto Name : {"indexedArray", "invalidIndex"}) {
+        auto A = Build(Name);
+        OptimizeIr(A);
+        Check(Count(A, K::NewArray) && Count(A, K::GuardBounds), "lost a potentially failing array access");
+    }
     for (auto Name : {"privateBools", "escapedBools", "mixedArray"}) {
         auto Array = Build(Name);
         OptimizeIr(Array);
@@ -692,8 +734,20 @@ void Adversarial() {
     Check(!Writes("setFirst").Unknown && Writes("setFirst").Elements && !Writes("setFirst").Length &&
           !Writes("grow").Unknown && Writes("grow").Length && Writes("grow").Elements, "array effects");
     Check(Writes("findValue") == Bytecode::HeapWrites{} &&
-          Writes("viaWrapper") == Bytecode::HeapWrites{.Elements = true} &&
+          Writes("viaWrapper") == Bytecode::HeapWrites{.Elements = true, .Parameter = 0} &&
           Writes("clearRead") == Writes("grow"), "built-in writes through script calls");
+    Check(Writes("growSecond").Parameter == 1 && Writes("scratch") == Bytecode::HeapWrites{},
+          "writes were not mapped through arguments or fresh storage");
+    Check(Writes("rebind").Parameter != 0 && !Writes("both").Parameter && Writes("both").Length,
+          "incorrect unique receiver after assignment or multiple writes");
+    Check(Writes("indirect").Unknown && !Writes("indirect").Parameter,
+          "unknown callback retained a callee argument index");
+    for (auto Name : {"distinct", "maybeAlias"}) {
+        auto F = Build(Name);
+        OptimizeIr(F);
+        Check(Count(F, K::CallDirect) == 1 && Count(F, K::LoadArrayLen) == (std::string_view(Name) == "distinct" ? 1 : 2),
+              "cross-call array alias analysis");
+    }
     auto ArrayCall = [](const FunctionIR& F) -> const IrNode& {
         auto It = std::ranges::find_if(F.Nodes, [](const auto& N) {
             return N.Op == K::RuntimeOp && N.Key == unsigned(Op::CallArrayMethod);
@@ -709,6 +763,15 @@ void Adversarial() {
     OptimizeIr(Reserve);
     Check(Count(Reserve, K::LoadArrayLen) == 1 && Count(Reserve, K::LoadArrayData) == 2 &&
           (ArrayCall(Reserve).Effects & MayThrow) && !MayCollectOnDirectPath(Reserve), "reserve invalidates storage only");
+    auto Resize = Build("resized");
+    OptimizeIr(Resize);
+    Check(ArrayCall(Resize).IsLeafArrayCall() && !MayCollectOnDirectPath(Resize) &&
+          Count(Resize, K::LoadArrayLen) == 2 && Count(Resize, K::LoadArrayData) == 2,
+          "default resize must invalidate length and storage without a GC point");
+    auto Fill = Build("fillWith");
+    OptimizeIr(Fill);
+    Check(ArrayCall(Fill).IsLeafArrayCall() && (ArrayCall(Fill).Effects & MayDeopt) &&
+          !MayCollectOnDirectPath(Fill), "explicit fill needs a guarded contract check");
     auto Clear = Build("clearRead");
     OptimizeIr(Clear);
     Check(Count(Clear, K::LoadArrayLen) == 2 && !MayCollectOnDirectPath(Clear), "clear invalidates length");

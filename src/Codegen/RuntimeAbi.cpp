@@ -74,6 +74,7 @@ const FeatherRuntimeAbi* FeatherGetRuntimeAbi(void) {
                                            Feather::RuntimeBridge::ResumeDirect,
                                            Feather::RuntimeBridge::TryNativeMember,
                                            Feather::RuntimeBridge::TryCallNative,
+                                           Feather::RuntimeBridge::ArrayOp,
                                            Feather::RuntimeBridge::TryGrowArray,
                                            [](void* Site, uint64_t Bits, const void* Hidden, uint64_t Self) -> uint32_t {
                                                auto& G = *static_cast<Feather::Codegen::TypeGuard*>(Site);

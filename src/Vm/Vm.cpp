@@ -193,22 +193,6 @@ void InitializeFrame(Vm& Machine, ExecutionState& Execution, VmValue Target, con
     PrepareRegisters(Machine, Next, Values, Args.size(), Closure);
 }
 
-double ArithmeticResult(Op Instruction, double A, double B) {
-    switch (Instruction) {
-    case Op::Add: case Op::AddConst: return A + B;
-    case Op::Sub: case Op::SubConst: return A - B;
-    case Op::Mul: case Op::MulConst: return A * B;
-    case Op::Div:
-        // Preserve explicit IEEE-754 behavior with host divide-by-zero traps.
-        if (B == 0) {
-            if (A == 0 || std::isnan(A))
-                return std::numeric_limits<double>::quiet_NaN();
-            return std::copysign(std::numeric_limits<double>::infinity(), A * std::copysign(1.0, B));
-        }
-        return A / B;
-    default: throw std::logic_error("invalid arithmetic opcode");
-    }
-}
 struct ActiveRunGuard {
     explicit ActiveRunGuard(std::uint32_t& Count, std::function<void()> Finish = {})
         : Count(Count), Finish(std::move(Finish)) { ++Count; }
@@ -679,7 +663,7 @@ static Value ImplicitDefault(const TypeDescriptor& Type) {
     if (Type.Name == "byte") return Value::Byte(0);
     if (Type.Name == "bool") return Value::Bool(false);
     if (Type.Name == "string") return Value::String("");
-    if (Type.Owner) {
+    if (Type.Owner && Type.ClassIndex == UINT32_MAX) {
         auto E = std::ranges::find(Type.Owner->Enums, Type.Name, &EnumLayout::Name);
         if (E != Type.Owner->Enums.end()) return Value::Number(E->Entries.front().Value);
     }
@@ -694,17 +678,22 @@ void ScriptObject::SetArrayLength(std::size_t Length, const std::optional<Value>
 
 bool ScriptObject::ResizeArray(std::size_t Length, std::optional<VmValue> Fill) {
     auto& E = Elements();
-    if (Length > E.Size && !Fill)
+    // Declared scalar layouts all have an all-zero default. A narrowed
+    // dynamic array still defaults to null and must widen before filling.
+    const bool Zero = !Fill && ElementMask != UINT8_MAX && E.Kind != StorageKind::Boxed;
+    if (Length > E.Size && !Fill && !Zero)
         Fill = ElementMask == UINT8_MAX ? VmValue{} : Owner->ImportValue(ImplicitDefault(*ArrayElementType()));
     if (Fill && !AcceptsElement(*Fill)) return false;
     if (Length > E.Size) {
-        PrepareArrayWrite(*Fill);
+        if (Fill) PrepareArrayWrite(*Fill);
         if (Length > E.Capacity) ReserveArray(std::max(Length, E.Capacity * 2));
-        if (E.Stride() == 1)
-            std::memset(static_cast<std::byte*>(E.Data) + E.Size, Fill->AsByte(), Length - E.Size);
-        else
+        if (Zero || E.Stride() == 1) {
+            auto* Start = static_cast<std::byte*>(E.Data) + E.Size * E.Stride();
+            std::memset(Start, Zero ? 0 : Fill->AsByte(), (Length - E.Size) * E.Stride());
+        } else {
             std::fill_n(static_cast<VmValue*>(E.Data) + E.Size, Length - E.Size, *Fill);
-        if (E.Kind == StorageKind::Boxed) WriteBarrier(*Fill);
+            if (E.Kind == StorageKind::Boxed) WriteBarrier(*Fill);
+        }
     }
     E.Size = Length;
     return true;
@@ -1088,17 +1077,7 @@ void Vm::BindConstants(const std::shared_ptr<const Module>& Owner, bool Rooted, 
         case Constant::Kind::Byte: Values.push_back(VmValue::FromByte(Item.ByteValue)); break;
         case Constant::Kind::String: Values.push_back(ImportValue(Value::String(Item.Text))); break;
         case Constant::Kind::Function: {
-            const auto& Body = *Item.Function;
-            bool Writes = std::any_of(Body.Handlers.begin(), Body.Handlers.end(),
-                [&](const auto& H) { return H.CatchLocal < Body.CaptureCount + Body.ParameterCount; });
-            for (const auto& I : Body.Code) {
-                const auto& D = Bytecode::Describe(I.Code);
-                Writes |= (D.A == Bytecode::Role::Destination && I.A < Body.CaptureCount + Body.ParameterCount &&
-                          !(I.Flags & Instruction::Discard &&
-                              (D.B == Bytecode::Role::Window || I.Code == Op::SetField || I.Code == Op::SetIndex))) ||
-                          (I.Code == Op::LocalRef && I.BC.B < Body.CaptureCount + Body.ParameterCount);
-            }
-            auto Function = std::make_shared<FunctionObject>(Owner, static_cast<uint32_t>(Values.size()), Writes, Rooted);
+            auto Function = std::make_shared<FunctionObject>(Owner, static_cast<uint32_t>(Values.size()), Rooted);
             Values.push_back(VmValue::FromNative(BoxNative(Function, Instance)));
             break;
         }
@@ -1151,6 +1130,7 @@ VmNativeBox* Vm::BoxNative(const std::shared_ptr<NativeObject>& Native, ModuleIn
                 Runtime.TypeGuards = (Instance ? Instance->Types : Lifetime->Types).Guards.data();
                 Runtime.BindParameterGuards();
                 Runtime.Instance = Instance;
+                Runtime.Fields = Fn->GetOwner()->FieldLocations.data();
                 Runtime.Imports = Fn->GetOwner()->FunctionImports.data();
                 Runtime.Constants = (Instance ? Instance->ConstantValues : ConstantValues).data();
 #if FEATHER_ENABLE_CODEGEN
@@ -1775,9 +1755,7 @@ ScriptObject* Vm::AllocateTyped(Op Opcode, Codegen::TypeGuard& Guard, bool WarmO
     const auto& Base = Type->Base();
     if (!Base.Owner) throw std::invalid_argument("expected script class");
     const auto& Owner = Base.Owner == Program.get() ? Program : ModuleByProgram.at(Base.Owner)->Program;
-    const auto Class = std::ranges::find(Owner->Classes, Base.Name, &Feather::ClassLayout::Name);
-    auto Index = static_cast<std::uint32_t>(Class - Owner->Classes.begin());
-    return CreateInstance(Owner, Index, Type);
+    return CreateInstance(Owner, Base.ClassIndex, Type);
 }
 ScriptObject* Vm::AllocateInstance(const ClassLayout& Layout, bool WarmOnly) {
     // Native workers have unpublished frame homes. Defer a compound allocation
@@ -2357,6 +2335,23 @@ FEATHER_NOINLINE void FrameStack::Grow() {
 
 struct ScriptFault { VmValue Error; };
 
+static FEATHER_FORCEINLINE double ArithmeticResult(Op Instruction, double A, double B) {
+    switch (Instruction) {
+    case Op::Add: case Op::AddConst: return A + B;
+    case Op::Sub: case Op::SubConst: return A - B;
+    case Op::Mul: case Op::MulConst: return A * B;
+    case Op::Div:
+        // Preserve explicit IEEE-754 behavior with host divide-by-zero traps.
+        if (B == 0) {
+            if (A == 0 || std::isnan(A))
+                return std::numeric_limits<double>::quiet_NaN();
+            return std::copysign(std::numeric_limits<double>::infinity(), A * std::copysign(1.0, B));
+        }
+        return A / B;
+    default: throw std::logic_error("invalid arithmetic opcode");
+    }
+}
+
 // Per-run state shared by the dispatch loop and operations that can suspend it.
 struct Vm::Dispatch : NativeContext {
     using Continuation = Frame::Continuation;
@@ -2494,7 +2489,7 @@ struct Vm::Dispatch : NativeContext {
                   Continuation Action, VmValue Callable);
     void Rare(const Instruction& I);
     template<Op Operation>
-    void Arithmetic(const Instruction& I, VmValue* Registers, const VmValue* Constants) {
+    FEATHER_FORCEINLINE void Arithmetic(const Instruction& I, VmValue* Registers, const VmValue* Constants) {
         constexpr bool Immediate = Operation == Op::AddConst || Operation == Op::SubConst || Operation == Op::MulConst;
         const auto& Left = Registers[I.BC.B];
         const auto& Right = Immediate ? Constants[I.BC.C] : Registers[I.BC.C];
@@ -3646,7 +3641,7 @@ InterpretSite:
             CallBuiltin(I);
             break;
         case Op::ArrayLength:
-            Registers[I.A] = VmValue::FromNumberRaw(static_cast<double>(Registers[I.BC.B].AsScriptObject()->GetArrayLength()));
+            Registers[I.A] = VmValue::FromNumberRaw(static_cast<double>(Registers[I.BC.B].AsScriptObject()->Elements().Size));
             break;
         case Op::ArrayGet: case Op::ArraySet: {
             auto& Array = *Registers[I.BC.B].AsScriptObject();
@@ -3661,20 +3656,22 @@ InterpretSite:
         case Op::NumNeg: Registers[I.A] = VmValue::FromNumber(-Registers[I.BC.B].AsNumber()); break;
         case Op::ByteToNum: Registers[I.A] = VmValue::FromNumberRaw(Registers[I.BC.B].AsByte()); break;
         case Op::CheckNonNull:
-            if (!Checked(Registers[I.A]).IsScriptObject() || !Registers[I.A].AsScriptObject()->GetClassModule())
+            // The verifier already proved a nullable class receiver.
+            if (Registers[I.A].IsNull()) [[unlikely]]
                 Raise(Value::Error("value has no members"), DebugErrorOrigin::Operation);
             break;
         case Op::LoadSlot: case Op::StoreSlot: {
             const auto Receiver = Registers[I.BC.B];
             if ((I.Flags & Instruction::CheckReceiver) && Receiver.IsNull()) [[unlikely]]
                 Raise(Value::Error("value has no members"), DebugErrorOrigin::Operation);
-            const auto& Owner = *Runtime.Function->GetOwner();
-            const auto Slot = Owner.FieldSlots[I.BC.C];
             auto& Object = *Receiver.AsScriptObject();
-            if (Instruction == Op::LoadSlot) Registers[I.A] = Checked(Object.ReadSlot(Slot));
-            else if (I.Flags & Instruction::Proven) {
-                Object.WriteSlot(Slot, Registers[I.A]);
+            if (Instruction == Op::LoadSlot || (I.Flags & Instruction::Proven)) {
+                auto Field = Runtime.Fields[I.BC.C];
+                if (Field.Offset == UINT32_MAX) Field = Object.Shape->Locations[Runtime.Function->GetOwner()->FieldSlots[I.BC.C]];
+                if (Instruction == Op::LoadSlot) Registers[I.A] = Checked(Object.ReadSlot(Field));
+                else Object.WriteSlot(Field, Registers[I.A]);
             } else {
+                const auto Slot = Runtime.Function->GetOwner()->FieldSlots[I.BC.C];
                 auto Value = Checked(Registers[I.A]);
                 Checked(Object.StoreClassSlot(Slot, Value));
 #if FEATHER_ENABLE_CODEGEN
@@ -3941,6 +3938,22 @@ uint32_t RuntimeBridge::Poll(FeatherNativeActivation* A) noexcept {
         Machine.MaybeCollectGarbage();
         return !Machine.CollectionPending;
     }) == 1;
+}
+
+uint64_t RuntimeBridge::ArrayOp(uint32_t Index, uint64_t Self, uint64_t First, uint64_t Second) noexcept {
+    const auto& Method = ArrayMembers::Methods[Index];
+    auto& Array = *VmValue{Self}.AsScriptObject();
+    const VmValue Args[] = {{First}, {Second}};
+    const size_t Count = First == UINT64_MAX ? 0 : Second == UINT64_MAX ? 1 : 2;
+    // A native value can re-enter the VM during a contract check. Resume
+    // the original call with published roots before checking that value.
+    if (!Array.ElementMask && Method.ChecksElement(Count) && Args[Count - 1].IsNativeObject()) return UINT64_MAX;
+    try {
+        auto Result = ScriptObject::ArrayMethod::Invoke(Array, Method, {Args, Count});
+        return Result.IsRaised() ? UINT64_MAX : Result.Bits;
+    } catch (...) {
+        return UINT64_MAX; // Resume before the operation to report the failure.
+    }
 }
 
 uint64_t RuntimeBridge::WorkerOp(FeatherNativeActivation* A, uint32_t Function, uint32_t Pc,

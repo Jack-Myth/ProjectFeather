@@ -9,6 +9,8 @@ using K = IrOp;
 using T = Bytecode::Kind;
 using Location = std::pair<BlockId, size_t>;
 
+bool Allocation(const IrNode& N) { return N.Op == K::NewInstance || N.Op == K::NewArray; }
+
 // Include implicit users of the identity: materialization of any inline frame,
 // exceptional continuations, edge arguments (including loop-carried copies),
 // and interior field pointers. Never infer an identity from a class contract.
@@ -33,7 +35,7 @@ struct ObjectUses {
             while (!Known[A]) {
                 Known[A] = true;
                 const auto& N = IR.Nodes[A];
-                if (N.Op == K::NewInstance) Origin[A] = A;
+                if (Allocation(N)) Origin[A] = A;
                 if (N.Op != K::GuardNonNull && N.Op != K::InlineArgument &&
                     N.Op != K::CheckValue && N.Op != K::CheckReturn) break;
                 Path.push_back(A);
@@ -257,11 +259,79 @@ bool GuardsCovered(const FunctionIR& IR, ValueId Object, std::vector<Location> W
     return true;
 }
 
+void ElideAllocation(FunctionIR& IR, ValueId Object, unsigned Depth,
+                     const std::vector<std::pair<ValueId, ValueId>>& Copies) {
+    auto& Alloc = IR.Nodes[Object];
+    Alloc.Op = K::GuardAllocation;
+    Alloc.Type = Repr::Void;
+    Alloc.Key = Depth;
+    Alloc.Effects = MayDeopt;
+    ForwardValues(IR, Copies);
+    PackIr(IR, true);
+}
+
+// Simulate the contents of a private array in program order. Reject any
+// observable identity, recovery point or access without a proven index.
+bool ReplaceArray(FunctionIR& IR, const ObjectUses& Uses, ValueId Object) {
+    const auto& Alloc = IR.Nodes[Object];
+    auto Type = TypeId(Alloc.Key);
+    if (!Alloc.Inputs.empty() || !IR.Owner->IsClosedType(Type) || !IsLocalContract(*IR.Owner, Type) ||
+        !Uses.Metadata[Object].empty()) return false;
+    auto Users = Uses.Users[Object];
+    auto Block = Uses.Position[Object].first;
+    for (auto V : Users)
+        if (Uses.Position[V].first != Block) return false;
+    std::ranges::sort(Users, {}, [&](ValueId V) { return Uses.Position[V].second; });
+    std::vector<ValueId> Elements;
+    std::map<ValueId, size_t> Lengths;
+    std::vector<std::pair<ValueId, ValueId>> Copies;
+    for (auto V : Users) {
+        const auto& N = IR.Nodes[V];
+        if (N.Op == K::GuardBounds) {
+            auto Length = Lengths.find(N.Inputs[1]);
+            const auto& Index = IR.Nodes[N.Inputs[0]];
+            if (Length == Lengths.end() || Index.Op != K::Constant || Index.Key >= Length->second) return false;
+            continue;
+        }
+        if (N.Inputs.empty() || N.Inputs.front() != Object) return false;
+        switch (N.Op) {
+        case K::GuardAppendCapacity: case K::LoadArrayData: break;
+        case K::LoadArrayLen: Lengths.emplace(V, Elements.size()); break;
+        case K::ArrayAppend: case K::StoreArrayElem: case K::LoadArrayElem: {
+            if (N.Op != K::LoadArrayElem) {
+                const auto& I = BodyOf(IR, N.Function).Code[N.Pc];
+                if (!(I.Flags & Instruction::Proven) || IR.Nodes[N.Inputs.back()].Type == Repr::Boxed) return false;
+            }
+            if (N.Op == K::ArrayAppend) {
+                Elements.push_back(N.Inputs.back());
+                break;
+            }
+            const auto& Index = IR.Nodes[N.Inputs[2]];
+            if (Index.Op != K::Constant || Index.Key >= Elements.size()) return false;
+            auto& Value = Elements[Index.Key];
+            if (N.Op == K::StoreArrayElem) Value = N.Inputs.back();
+            else if (IR.Nodes[Value].Type == N.Type) Copies.emplace_back(V, Value);
+            else return false;
+            break;
+        }
+        default: return false;
+        }
+    }
+    for (auto V : Users) IR.Nodes[V].Effects = 0;
+    for (auto [V, Size] : Lengths) {
+        auto& N = IR.Nodes[V];
+        N = {K::Constant, Repr::I64, N.Function, N.Pc, {}, Size};
+    }
+    ElideAllocation(IR, Object, 0, Copies);
+    return true;
+}
+
 bool Replace(FunctionIR& IR, const ObjectUses& Uses, ValueId Object) {
     const auto& Users = Uses.Users[Object];
     const auto At = Uses.Position[Object];
-    if ((!Users.empty() && Users.back() == NoId) || !IR.Blocks[At.first].Exceptions.empty() ||
-        !SimpleConstruction(IR, IR.Nodes[Object])) return false;
+    if ((!Users.empty() && Users.back() == NoId) || !IR.Blocks[At.first].Exceptions.empty()) return false;
+    if (IR.Nodes[Object].Op == K::NewArray) return ReplaceArray(IR, Uses, Object);
+    if (!SimpleConstruction(IR, IR.Nodes[Object])) return false;
 
     FieldValues Fields{IR, Object, At};
     std::vector<ValueId> Reads, Detach, Drop;
@@ -364,13 +434,7 @@ bool Replace(FunctionIR& IR, const ObjectUses& Uses, ValueId Object) {
         IR.Nodes[V].Effects = 0;
         IR.Nodes[V].Committed = NoId;
     }
-    auto& Alloc = IR.Nodes[Object];
-    Alloc.Op = K::GuardAllocation;
-    Alloc.Type = Repr::Void;
-    Alloc.Key = Depth;
-    Alloc.Effects = MayDeopt;
-    ForwardValues(IR, Copies);
-    PackIr(IR, true);
+    ElideAllocation(IR, Object, Depth, Copies);
     return true;
 }
 } // namespace
@@ -378,13 +442,13 @@ bool Replace(FunctionIR& IR, const ObjectUses& Uses, ValueId Object) {
 unsigned ReplaceLocalObjects(FunctionIR& IR) {
     unsigned Count = 0;
     for (;;) {
-        if (std::ranges::none_of(IR.Nodes, [](auto& N) { return N.Op == K::NewInstance; })) break;
+        if (std::ranges::none_of(IR.Nodes, Allocation)) break;
         ObjectUses Uses(IR);
         // Later objects often disappear first. Rebuild the use index after a
         // successful rewrite: an earlier object's only observer may be gone.
         bool Changed = false;
         for (auto V = ValueId(IR.Nodes.size()); V-- > 0;)
-            if (IR.Nodes[V].Op == K::NewInstance && Replace(IR, Uses, V)) {
+            if (Allocation(IR.Nodes[V]) && Replace(IR, Uses, V)) {
                 ++Count;
                 Changed = true;
                 break;

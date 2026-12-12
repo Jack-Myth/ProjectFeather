@@ -384,6 +384,10 @@ int RunGenericsTests(int Count, char** Args) {
         auto Archive = Machine.SerializeArguments(std::array{Box.Get()});
         Vm Worker(Image.Program);
         auto Copy = Worker.DeserializeArguments(Archive).front();
+        const auto& Base = Copy.AsScriptObject()->GetTypeDescriptor()->Base();
+        if (Base.Owner != Copy.AsScriptObject()->GetClassModule() || Base.Owner == Object->GetClassModule() ||
+            Base.ClassIndex != Copy.AsScriptObject()->GetClassIndex() || Base.ClassIndex != Object->GetClassIndex())
+            throw std::runtime_error("message lost resolved class identity");
         if (!Copy.AsScriptObject()->SetRaw(Key, Bad).IsError() || !Copy.AsScriptObject()->GetRaw(Key)->Equals(Value::Number(0)))
             throw std::runtime_error("message lost field contract");
         if (!Machine.Run(Image.Functions.at("badEnum"), {}).IsError())

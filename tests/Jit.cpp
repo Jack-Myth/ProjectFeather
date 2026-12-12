@@ -42,26 +42,36 @@ void CheckObjectPool(const CompiledProgram& Program) {
         Machine.CollectGarbage();
         const auto Live = Machine.GetScriptObjectCount();
         constexpr unsigned Batch = 1024;
-        std::set<ScriptObject*> Addresses;
-        Value Stale;
-        for (unsigned N = 0; N < Batch; ++N) {
-            auto* Object = Machine.CreateArray();
-            Object->AppendArray(Value::Number(N));
-            Stale = Value::FromScript(Object);
-            Addresses.insert(Object);
+        // Arrays and open objects have separate pool bins. Force address
+        // reuse in each bin, including arrays that grew out of inline storage.
+        for (bool Arrays : {true, false}) {
+            std::set<ScriptObject*> Addresses;
+            Value Stale;
+            for (unsigned N = 0; N < Batch; ++N) {
+                auto* Object = Arrays ? Machine.CreateArray() : Machine.CreateScriptObject();
+                if (Arrays) {
+                    if (N % 2) Object->ReserveArray(64);
+                    Object->AppendArray(Value::Number(N));
+                } else Object->SetRaw(Value::String("key"), Value::Number(N));
+                Stale = Value::FromScript(Object);
+                Addresses.insert(Object);
+            }
+            Require(Addresses.size() == Batch && Machine.CollectGarbage() == Batch, "multi-slab sweep");
+            for (unsigned N = 0; N < Batch; ++N) {
+                auto* Object = Arrays ? Machine.CreateArray(Machine.PrimitiveDescriptor(ValueType::Bool))
+                                      : Machine.CreateScriptObject();
+                Require(Addresses.erase(Object) == 1 && Object->IsArray() == Arrays, "pool did not recycle its slots");
+                if (Arrays) {
+                    Require(!Object->GetArrayLength(), "recycled array has old elements");
+                    Object->AppendArray(Value::Bool(true));
+                } else Require(!Object->GetRaw(Value::String("key")), "recycled object has old fields");
+            }
+            bool Rejected = false;
+            try { Machine.ValidateOwnedValue(Stale); }
+            catch (const std::invalid_argument&) { Rejected = true; }
+            Require(Rejected && Machine.CollectGarbage() == Batch && Machine.GetScriptObjectCount() == Live,
+                    "recycled allocation identity");
         }
-        Require(Addresses.size() == Batch && Machine.CollectGarbage() == Batch, "multi-slab sweep");
-        for (unsigned N = 0; N < Batch; ++N) {
-            auto* Object = Machine.CreateScriptObject();
-            Require(Addresses.erase(Object) == 1 && !Object->IsArray() &&
-                    !Object->GetRaw(Value::String("key")), "recycled slot has old state");
-            Object->SetRaw(Value::String("key"), Value::Number(N));
-        }
-        bool Rejected = false;
-        try { Machine.ValidateOwnedValue(Stale); }
-        catch (const std::invalid_argument&) { Rejected = true; }
-        Require(Rejected && Machine.CollectGarbage() == Batch && Machine.GetScriptObjectCount() == Live,
-                "recycled allocation identity");
         Require(Keep.Get().AsScriptObject()->GetRaw(Value::String("n"))->AsNumber() == 37,
                 "sweep corrupted a live neighbor");
         // Leave live instances with shared module ownership for VM teardown.
@@ -244,7 +254,7 @@ void CheckNativeExit() {
     Body->Code = std::move(Code).Finish();
     auto Id = Owner->AddFunction(Body);
     Owner->Validate();
-    FunctionObject Function(Owner->FreezeModule(), Id, true, true);
+    FunctionObject Function(Owner->FreezeModule(), Id, true);
     bool Pending = false;
     auto Backend = Jit::CreateX64Backend();
     auto Native = Backend->Compile(Function.Runtime, &Pending, 65536);
@@ -283,7 +293,7 @@ void CheckHelperLiveness() {
     Body->Code = std::move(Code).Finish();
     auto Id = Owner->AddFunction(Body);
     Owner->Validate();
-    FunctionObject Function(Owner->FreezeModule(), Id, true, true);
+    FunctionObject Function(Owner->FreezeModule(), Id, true);
     bool Pending = false;
     auto Backend = Jit::CreateX64Backend();
     auto Native = Backend->Compile(Function.Runtime,&Pending,1u<<20);
@@ -310,7 +320,7 @@ void CheckNativeOsr() {
     Body->Code = std::move(Code).Finish();
     auto Id = Owner->AddFunction(Body);
     Owner->Validate();
-    FunctionObject Function(Owner->FreezeModule(), Id, true, true);
+    FunctionObject Function(Owner->FreezeModule(), Id, true);
     bool Pending = false;
     auto Backend = Jit::CreateX64Backend();
     auto Native = Backend->Compile(Function.Runtime, &Pending, 65536);
@@ -587,6 +597,10 @@ int RunJitTests(int Count, char** Args) {
         TestCallableValues(GuardVm);
         TestCallableValues(Interpreter);
         TestScalarCalls(GuardVm, Interpreter);
+        GuardVm.CollectGarbage();
+        auto BeforeArray = GuardVm.GetGcStatistics().TotalAllocatedScriptObjects;
+        Require(GuardVm.Call(GuardVm.GetGlobal("ScalarArray"), {Value::Number(5), Value::Number(7)}).AsNumber() == 19 &&
+                GuardVm.GetGcStatistics().TotalAllocatedScriptObjects == BeforeArray, "private scalar array");
         auto Observe = [](const FunctionRuntime& F, uint32_t Pc, auto Test) {
             static Jit::NativeEntry Original;
             auto* Saved = F.Sites.Native;

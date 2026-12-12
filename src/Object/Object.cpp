@@ -93,7 +93,10 @@ std::uint32_t ScriptObject::GetClassIndex() const {
 
 ScriptObject::~ScriptObject() {
     if (Shape) ReleaseSlots();
-    else if (IsArray()) Owner->Pool.Release(Elements().Data, Elements().Capacity * Elements().Stride());
+    else if (IsArray()) {
+        auto& E = Elements();
+        if (!E.IsInline()) Owner->Pool.Release(E.Data, E.ExternalBytes());
+    }
     else std::destroy_at(&Payload<Dictionary>());
 }
 
@@ -129,11 +132,12 @@ void Vm::StoragePool::Release(void* Data, std::size_t Bytes) noexcept {
 }
 
 ScriptObject::ArrayStorage::ArrayStorage(const TypeDescriptor& Element) noexcept
-    : Kind(Element.Kind == TypeKind::Primitive ? PrimitiveStorage(Element.Name) : StorageKind::Boxed) {}
+    : Kind(Element.Kind == TypeKind::Primitive ? PrimitiveStorage(Element.Name) : StorageKind::Boxed) {
+    Capacity = sizeof(Inline) / Stride();
+}
 
 void ScriptObject::GrowArray() {
-    const auto Capacity = Elements().Capacity;
-    ReserveArray(Capacity ? Capacity * 2 : 4);
+    ReserveArray(Elements().Capacity * 2);
 }
 
 void ScriptObject::ReserveArray(std::size_t Capacity) {
@@ -145,18 +149,21 @@ void ScriptObject::ReserveArray(std::size_t Capacity) {
     const auto Stride = E.Stride();
     auto* Buffer = Owner->Pool.Allocate(Capacity * Stride);
     if (E.Size) std::memcpy(Buffer, E.Data, E.Size * Stride);
-    Owner->Pool.Release(E.Data, E.Capacity * Stride);
+    if (!E.IsInline()) Owner->Pool.Release(E.Data, E.Capacity * Stride);
     E.Data = Buffer;
     E.Capacity = Capacity;
 }
 
 void ScriptObject::WidenArray() {
-    if (Elements().Capacity > SIZE_MAX / sizeof(VmValue)) throw std::length_error("array capacity overflow");
-    auto* Buffer = static_cast<VmValue*>(Owner->Pool.Allocate(Elements().Capacity * sizeof(VmValue)));
-    for (size_t I = 0; I < Elements().Size; ++I) std::construct_at(Buffer + I, Elements().Get(I));
-    Owner->Pool.Release(Elements().Data, Elements().Capacity * Elements().Stride());
-    Elements().Data = Buffer;
-    Elements().Kind = StorageKind::Boxed;
+    auto& E = Elements();
+    // Only dynamic arrays can widen. Their original capacity is measured
+    // in boxed slots even when the optimizer predicts a narrower layout.
+    auto* Buffer = E.IsInline() ? reinterpret_cast<VmValue*>(E.Inline)
+                                : static_cast<VmValue*>(Owner->Pool.Allocate(E.Capacity * sizeof(VmValue)));
+    for (auto I = E.Size; I; --I) std::construct_at(Buffer + I - 1, E.Get(I - 1));
+    if (!E.IsInline()) Owner->Pool.Release(E.Data, E.Capacity * E.Stride());
+    E.Data = Buffer;
+    E.Kind = StorageKind::Boxed;
 }
 
 void ScriptObject::ArrayStorage::Erase(std::size_t Index) {

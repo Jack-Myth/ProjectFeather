@@ -44,7 +44,7 @@ int RunVmGcTests(int argc, char** argv) try {
         std::ifstream Input(argv[1], std::ios::binary);
         Program = Compile(std::string(std::istreambuf_iterator<char>(Input), {}));
     }
-    for (std::string_view Name : {"Nested", "Fail", "Explicit", "Emergency", "CollectNow", "Wrappers", "Callables", "Invalid"}) {
+    for (std::string_view Name : {"Nested", "Fail", "Explicit", "Emergency", "LocalLifetime", "CatchLifetime", "CollectNow", "Wrappers", "Callables", "Invalid"}) {
         Vm Machine(Program.Program, Name == "Emergency" ? 64 : 8192);
 #if FEATHER_ENABLE_JIT
         Machine.SetJitMode(argc > 2 ? JitMode::Eager : JitMode::Off);
@@ -90,6 +90,11 @@ int RunVmGcTests(int argc, char** argv) try {
         } else if (Name == "Emergency") {
             Check(Counts.size() == 1 && Counts[0] > 0 && Counts[0] == Stats.MajorCollectionCount &&
                   Stats.MinorCollectionCount == 0 && Stats.TotalCollectedScriptObjects >= 1200, "emergency major");
+        } else if (Name == "LocalLifetime") {
+            Check(Stats.TotalCollectedScriptObjects == 3 && Stats.ScriptObjectCount == 1,
+                  "dead local arrays survived a full collection or a live array was lost");
+        } else if (Name == "CatchLifetime") {
+            Check(Stats.TotalCollectedScriptObjects == 1 && Stats.ScriptObjectCount == 1, "exception edge liveness");
         } else if (Name == "CollectNow") {
             Check(Stats.CollectionCount == 1 && Stats.MajorCollectionCount == 1 &&
                   Stats.TotalCollectedScriptObjects >= 15, "explicit major below threshold");

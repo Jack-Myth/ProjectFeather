@@ -75,7 +75,10 @@ void CyclesAndRoots() {
 
     auto Array = Machine.CreateArray();
     auto EmptyBytes = Machine.GetGcStatistics().EstimatedScriptBytes;
-    for (int I = 0; I < 256; ++I) Array->AppendArray(Value::Number(I));
+    for (int I = 0; I < 4; ++I) Array->AppendArray(Value::Number(I));
+    Check(Machine.GetGcStatistics().EstimatedScriptBytes == EmptyBytes, "small array allocated an external buffer");
+    for (int I = 4; I < 256; ++I) Array->AppendArray(Value::Number(I));
+    Check(Array->GetArrayElement(3).AsNumber() == 3, "inline elements lost on growth");
     Check(Machine.GetGcStatistics().EstimatedScriptBytes >= EmptyBytes + 256 * sizeof(VmValue),
           "array storage missing from GC statistics");
     Machine.CollectGarbage();
@@ -396,7 +399,9 @@ void GenerationalCollection() {
     Machine.Run(Source.Functions.at("idle"));
     auto After = Machine.GetGcStatistics();
     Check(After.MajorCollectionCount == Before.MajorCollectionCount + 1 &&
-          After.MinorCollectionCount == Before.MinorCollectionCount + 1, "old-generation growth missed the major threshold");
+          After.MinorCollectionCount == Before.MinorCollectionCount, "promotion pressure should need only one full scan");
+    Check(After.OldScriptObjectCount == Before.ScriptObjectCount && After.ScriptObjectCount == Before.ScriptObjectCount,
+          "combined sweep lost survivors or promoted dead objects");
 }
 
 void MajorCollectionAfterBatch() {
@@ -421,6 +426,21 @@ void MajorCollectionAfterBatch() {
     Graph.Reset();
     Machine.CollectGarbage();
     Check(Machine.GetScriptObjectCount() == 0, "released batch survived collection");
+}
+void WrapperPressure() {
+    auto Source = Compile("def idle() {}");
+    Vm Machine(Source.Program);
+    auto Root = Machine.AddToRoot(Value::FromScript(Machine.CreateArray()));
+    for (unsigned I = 0; I < 4096; ++I)
+        Root.Get().AsScriptObject()->AppendArray(Value::FromScript(Machine.CreateScriptObject()));
+    Machine.CollectGarbage();
+    auto Batch = [&] {
+        for (unsigned I = 0; I < 3000; ++I) Machine.ImportValue(Value::String(std::string(64, 'x')));
+        Machine.Run(Source.Functions.at("idle"));
+        return Machine.GetGcStatistics().MajorCollectionCount;
+    };
+    Check(Batch() == 1, "short-lived wrappers caused an early full heap scan");
+    Check(Batch() == 2, "wrapper pressure failed to trigger collection");
 }
 void SparseOwnershipAfterCollection() {
     Vm Machine(Program());
@@ -718,7 +738,7 @@ void FatalAllocationPath() {
 int RunM3Tests(int, char**) {
     try {
         CyclesAndRoots(); NativeVisibilityAndBoundaries(); GlobalRoots();
-        GenerationalCollection(); MajorCollectionAfterBatch(); SparseOwnershipAfterCollection();
+        GenerationalCollection(); MajorCollectionAfterBatch(); WrapperPressure(); SparseOwnershipAfterCollection();
         AdaptiveNursery(); LargeOldGeneration(); CompactArrayAccounting(); InstanceStorage(); RecycledBuffers();
         AutomaticCollection(); CollectionPendingAtThreshold(); NativeCollectionDeferral();
         CollectionAfterWindowReuse(JitMode::Off);

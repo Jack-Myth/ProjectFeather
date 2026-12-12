@@ -86,6 +86,17 @@ void TestLayoutGuards(Vm& Machine, Enter RunNative) {
         return Slots;
     };
 
+    {
+        // The first open field can be byte-aligned even after a narrow prefix.
+        auto Cell = Machine.AddToRoot(Call("MakePrefixedCell"));
+        auto* Object = Cell.Get().AsScriptObject();
+        Require(Call("ReadPrefixed", {Cell.Get()}).AsByte() == 19, "generic field read");
+        Native("ReadPrefixed", {Cell.Get()}, Op::Return, Value::Byte(19));
+        Require(Call("WritePrefixed", {Cell.Get(), Value::Byte(20)}).AsByte() == 20, "generic field warmup");
+        Native("WritePrefixed", {Cell.Get(), Value::Byte(21)}, Op::Return, Value::Byte(21));
+        Require(Object->GetRaw(Value::String("item"))->AsByte() == 21 &&
+                Object->GetRaw(Value::String("tail"))->AsNumber() == 123, "misaligned generic field store");
+    }
     for (auto [Factory, Good, Bad] : {std::tuple{"ByteCell", Value::Byte(19), Value::Bool(true)},
                                       std::tuple{"BoolCell", Value::Bool(true), Value::Byte(19)}}) {
         auto Cell = Machine.AddToRoot(Call(Factory));
@@ -328,6 +339,19 @@ inline void TestNumericAndBufferOperations(Vm& Machine, Vm& Interpreter) {
         auto Run = [&](const char* Name, std::vector<Value> Args = {}) {
             return Engine->Call(Engine->GetGlobal(Name), std::move(Args));
         };
+        for (bool Left : {false, true}) for (bool Right : {false, true}) {
+            auto Expected = Left ? (Right ? 112 : 123) : (Right ? 11344 : 1134);
+            Require(Run("ShortCircuit", {Value::Bool(Left), Value::Bool(Right)}).AsNumber() == Expected,
+                    "short-circuit condition skipped or repeated a side effect");
+        }
+        Require(Run("FillBuffers", {ByteBufferLibrary(*Engine).Create("abc")}).AsNumber() == 103,
+                "native array contract replay changed the element or repeated insertion");
+        for (int N : {3, 4, 5, 32, 33, 129})
+            Require(Run("ArrayDefaults", {Value::Number(N)}).AsBool(), "array storage transition or default");
+        for (double N : {-1., 0.5, double(NAN)})
+            Require(Run("ArrayResizeError", {Value::Number(N)}).AsNumber() == 43, "resize error changed the receiver");
+        auto Cell = Engine->AddToRoot(Run("MakePrefixedCell"));
+        Require(Run("ReadPrefixed", {Cell.Get()}).AsByte() == 19, "first generic field after a bool");
         for (uint8_t Byte : {uint8_t(0), uint8_t(127), uint8_t(255)})
             Require(Run("PackedBytes", {Value::Byte(Byte)}).AsByte() == Byte, "generic byte field and byte array");
         // Materialize the storage header a native exit would publish for a
@@ -336,13 +360,15 @@ inline void TestNumericAndBufferOperations(Vm& Machine, Vm& Interpreter) {
         auto* Header = reinterpret_cast<std::byte*>(Local.Get().AsScriptObject());
         *reinterpret_cast<StorageKind*>(Header + NativeObjectLayout::Kind) = StorageKind::Bool8;
         *reinterpret_cast<uint8_t*>(Header + NativeObjectLayout::StoreMask) = TypeBit(ValueType::Bool);
-        Local.Get().AsScriptObject()->AppendArray(Value::Bool(true));
+        for (bool Bit : {true, false, true, true}) Local.Get().AsScriptObject()->AppendArray(Value::Bool(Bit));
         Engine->CollectGarbage();
         auto Before = Engine->GetGcStatistics().RememberedObjectCount;
         auto Child = Value::FromScript(Engine->CreateScriptObject());
         Require(Local.Get().AsScriptObject()->SetRaw(Value::Number(0), Child).Equals(Child) &&
                 Engine->GetGcStatistics().RememberedObjectCount == Before + 1 &&
                 Local.Get().AsScriptObject()->GetArrayElement(0).Equals(Child), "widened array lost old-to-young barrier");
+        Require(!Local.Get().AsScriptObject()->GetArrayElement(1).AsBool() &&
+                Local.Get().AsScriptObject()->GetArrayElement(3).AsBool(), "in-place array widening clobbered a neighbor");
         auto Parent = Engine->AddToRoot(Run("NewPacked"));
         auto Array = Engine->AddToRoot(Run("NumberCell"));
         auto* Object = Parent.Get().AsScriptObject();

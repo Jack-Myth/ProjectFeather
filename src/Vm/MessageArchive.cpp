@@ -202,13 +202,15 @@ private:
             T.Kind == TypeKind::FunctionSignature ? !Count : T.Kind == TypeKind::Qualified ? Count != 1 : Count != 0))
             throw std::invalid_argument("invalid message type arguments");
         while (Count--) T.Children.push_back(ReadType(Target, Depth + 1));
+        if (T.Owner) return Target.DeclarationType(*T.Owner, T.Name);
         if (T.Kind == TypeKind::Apply) {
             const auto& Base = *T.Children.front();
             if (Base.Kind != TypeKind::DeclRef) throw std::invalid_argument("invalid message applied type");
             if (Base.Owner) {
-                auto C = std::ranges::find(Base.Owner->Classes, Base.Name, &ClassLayout::Name);
-                if (C == Base.Owner->Classes.end() || !C->Signature ||
-                    C->Signature->Parameters.size() != T.Children.size()-1) throw std::invalid_argument("invalid message type arity");
+                if (Base.ClassIndex == UINT32_MAX) throw std::invalid_argument("invalid message type arity");
+                const auto& C = Base.Owner->Classes.at(Base.ClassIndex);
+                if (!C.Signature || C.Signature->Parameters.size() != T.Children.size()-1)
+                    throw std::invalid_argument("invalid message type arity");
             }
         }
         return &*Target.Descriptors.insert(std::move(T)).first;
@@ -221,9 +223,8 @@ private:
             auto* Definition = Type->Base().Owner;
             if (!Definition) throw std::invalid_argument("invalid message class");
             auto Owner = Definition == Target.Program.get() ? Target.Program : Target.ModuleByProgram.at(Definition)->Program;
-            auto It = std::ranges::find(Owner->Classes, Type->Base().Name, &ClassLayout::Name);
-            if (It == Owner->Classes.end()) throw std::invalid_argument("unknown message class");
-            return Value::FromScript(Target.CreateInstance(Owner, static_cast<std::uint32_t>(It - Owner->Classes.begin()), Type));
+            if (Type->Base().ClassIndex == UINT32_MAX) throw std::invalid_argument("unknown message class");
+            return Value::FromScript(Target.CreateInstance(Owner, Type->Base().ClassIndex, Type));
         }
         case Tag::Object: return Value::FromScript(Target.CreateScriptObject());
         case Tag::Array: {

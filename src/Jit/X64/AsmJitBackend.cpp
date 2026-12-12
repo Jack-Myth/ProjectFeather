@@ -2160,6 +2160,19 @@ void Emitter::Emit(ValueId V) {
         break;
     }
     case K::RuntimeOp:
+        if (N.IsLeafArrayCall()) {
+            ImmArg(0, I.BC.C);
+            for (unsigned J = 0; J < 3; ++J) {
+                if (J < N.Inputs.size()) {
+                    Box(N.Inputs[J]);
+                    Arg(J + 1, rax);
+                } else ImmArg(J + 1, UINT64_MAX);
+            }
+            Call(Abi->ArrayOp, 4);
+            A.cmp(rax, -1);
+            A.je(Miss());
+            break;
+        }
         if (I.Code == Op::LocalRef || I.Code == Op::ReadRef || I.Code == Op::WriteRef || I.Code == Op::CallArrayMethod) {
             RootSpan(N, true);
             const auto Offset = unsigned(N.Roots.size()) * 8;

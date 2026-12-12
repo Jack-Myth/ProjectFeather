@@ -33,7 +33,7 @@ int RunProgram(const CompiledProgram& Program, const std::filesystem::path& Entr
                ModuleFileKind Kind, RunOptions Options) {
     if (Program.UsesQuickOperators)
         throw std::runtime_error("quick operators require host-provided __quick_operator_ functions");
-    constexpr std::size_t MaxCliScriptObjects = 100'000;
+    constexpr std::size_t MaxCliScriptObjects = 1'000'000;
     // constexpr std::size_t MaxCliInstructions = 10'000'000;
     NativeModules Native(std::cin, std::cout);
     Vm Machine(Program.Program, MaxCliScriptObjects);

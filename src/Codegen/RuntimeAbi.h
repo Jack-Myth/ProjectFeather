@@ -17,7 +17,7 @@ typedef struct FeatherNativeContext FeatherNativeContext;
 typedef struct FeatherFrame FeatherFrame;
 #endif
 
-enum { FeatherRuntimeAbiVersion = 38 };
+enum { FeatherRuntimeAbiVersion = 39 };
 #define FEATHER_NATIVE_TRANSFER UINT32_MAX
 // Nested native calls consume DepthBudget. On transfer, the host resumes the active VM frame.
 typedef struct FeatherRootSpan {
@@ -102,6 +102,8 @@ typedef struct FeatherRuntimeAbi {
     uint64_t (*TryNativeMember)(FeatherNativeActivation*, uint32_t Function, uint32_t Pc,
                                 uint64_t Receiver, uint64_t* Second);
     uint64_t (*TryCallNative)(FeatherNativeActivation*, const uint64_t* Window, uint32_t Count, uint32_t Method);
+    // No VM collection. UINT64_MAX denotes an omitted argument or a miss before commit.
+    uint64_t (*ArrayOp)(uint32_t Method, uint64_t Self, uint64_t First, uint64_t Second);
     // Owner is a checked, full array. Growing its backing storage cannot run VM collection
     // or enter script. Zero requests a cold exit before committing the append.
     uint32_t (*TryGrowArray)(FeatherNativeActivation*, uint64_t Owner);
