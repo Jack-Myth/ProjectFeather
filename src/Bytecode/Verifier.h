@@ -26,6 +26,14 @@ struct VerifiedFunction {
     std::vector<EntryKind> NativeEntries; // Indexed by bytecode PC.
     std::vector<CallWindow> Calls;
     std::set<unsigned> AddressTaken;
+    // Live-in bits by PC. Locals always have homes for debugging and recovery.
+    unsigned FirstTemp = 0, Words = 0;
+    std::vector<uint64_t> LiveTemps;
+    bool Live(unsigned Pc, unsigned R) const {
+        if (R < FirstTemp || LiveTemps.empty()) return true;
+        auto Temp = R - FirstTemp;
+        return (LiveTemps[size_t(Pc) * Words + Temp / 64] >> (Temp % 64)) & 1;
+    }
     bool HasTypedInstructions = false;
 };
 FEATHER_API VerifiedFunction VerifyFunction(const Module& Owner, const FunctionPrototype& Body);

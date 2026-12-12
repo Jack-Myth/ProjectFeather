@@ -26,10 +26,11 @@ struct FeatherAotHeader {
     uint32_t Magic, Version, Target, AbiVersion, AbiSize, ModuleCount;
     uint32_t IsaLevel; // Cumulative x86-64 psABI level (1 = baseline).
     const FeatherAotModule* Modules;
+    uint64_t Layout;
 };
 namespace Feather::Aot {
 inline constexpr uint32_t Magic = 0x31434e46;
-inline constexpr uint32_t FormatVersion = 17;
+inline constexpr uint32_t FormatVersion = 18;
 inline constexpr uint32_t WindowsX64 = 1;
 inline constexpr uint32_t LinuxX64 = 2;
 inline constexpr uint32_t CurrentTarget() {

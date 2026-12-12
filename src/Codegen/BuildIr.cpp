@@ -53,7 +53,7 @@ struct Builder {
         FrameState S{IR.Function, Resume, Stage};
         for (unsigned R = 0; R < Regs.size(); ++R) {
             bool Home = Verified.AddressTaken.contains(R);
-            if (!Home && Regs[R] == Absent) continue;
+            if (!Home && (Regs[R] == Absent || !Verified.Live(Resume, R))) continue;
             S.Slots.push_back({R, Home ? NoId : Regs[R], Home});
             if (At(Types, R).Tag == Kind::Ref) S.Byrefs.push_back(R);
         }

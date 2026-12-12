@@ -4,7 +4,7 @@
 #include "Linker.h"
 #include "../Bytecode/Instruction.h"
 #include "../Codegen/Ir.h"
-#include "../Codegen/Sites.h"
+#include "../Codegen/ObjectLayout.h"
 #include "../Codegen/BoxedType.hpp"
 #include <algorithm>
 #include <bit>
@@ -25,6 +25,7 @@ using V = llvm::Value;
 using Block = llvm::BasicBlock;
 using C = llvm::Constant;
 using K = IrOp;
+using Layout = NativeObjectLayout;
 // Both sentinels are outside the boxed Value domain. A contract miss has executed no script.
 constexpr uint64_t ArgumentMiss = UINT64_MAX - 1;
 constexpr auto Internal = llvm::GlobalValue::InternalLinkage;
@@ -262,7 +263,7 @@ struct FunctionEmitter {
         auto Target = F.Owner->Constants[N.Function].Function->Code[N.Pc].BC.B;
         auto Bits = Helper(offsetof(FeatherRuntimeAbi, MaterializeClosure), B.getInt64Ty(),
                            {Arg(4), B.getInt32(Target), Operands, Def == Source ? llvm::ConstantPointerNull::get(B.getPtrTy())
-                             : Field(Box(Source), offsetof(FeatherObjectOffsets, ClosureEnvironment), B.getPtrTy())});
+                             : Field(Box(Source), Layout::ClosureEnvironment, B.getPtrTy())});
         Continue(B.CreateICmpNE(Bits, B.getInt64(UINT64_MAX)), Transfer);
         B.CreateStore(Bits, CellPtr);
         auto Created = B.GetInsertBlock();
@@ -332,9 +333,9 @@ struct FunctionEmitter {
     V* HiddenEnvironment(const IrNode& N) {
         auto P = B.getPtrTy();
         if (auto Id = InlineClosure(F, N.State); Id != NoId)
-            return Field(Box(Id), offsetof(FeatherObjectOffsets, ClosureEnvironment), P);
+            return Field(Box(Id), Layout::ClosureEnvironment, P);
         if (F.States[N.State].Caller != NoId) return llvm::ConstantPointerNull::get(P);
-        return Fast ? Load(LayoutField(Environment(), offsetof(FeatherObjectOffsets, ClosureEnvironment)), P, ImmutableTag)
+        return Fast ? Load(Addr(Environment(), Layout::ClosureEnvironment), P, ImmutableTag)
                     : At(Arg(4), offsetof(FeatherNativeActivation, TypeEnvironment), P);
     }
     void SaveFrames(StateId Id) {
@@ -377,15 +378,9 @@ struct FunctionEmitter {
     }
     V* Object(V* Bits) { return B.CreateIntToPtr(B.CreateAnd(Bits, B.getInt64(VmValue::Payload)), B.getPtrTy()); }
     V* Tagged(V* Bits, uint64_t Tag) { return B.CreateICmpEQ(B.CreateLShr(Bits, 48), B.getInt64(Tag >> 48)); }
-    V* LayoutField(V* Base, size_t Member) {
-        auto Offsets = Load(Addr(Arg(0), offsetof(FeatherRuntimeAbi, ObjectOffsets)), B.getPtrTy(), ImmutableTag);
-        return B.CreateGEP(B.getInt8Ty(), Base, B.CreateZExt(Load(Addr(Offsets, Member), B.getInt32Ty(), ImmutableTag), B.getInt64Ty()));
-    }
-    V* ObjectField(V* Bits, size_t Member) { return LayoutField(Object(Bits), Member); }
-    V* Field(V* Bits, size_t Member, llvm::Type* T) {
-        const bool Immutable = Member == offsetof(FeatherObjectOffsets, StringLength) ||
-                               Member == offsetof(FeatherObjectOffsets, StringData);
-        return Load(ObjectField(Bits, Member), T, Immutable ? ImmutableTag : RuntimeTag);
+    V* ObjectField(V* Bits, size_t Offset) { return Addr(Object(Bits), Offset); }
+    V* Field(V* Bits, size_t Offset, llvm::Type* T) {
+        return Load(ObjectField(Bits, Offset), T, RuntimeTag);
     }
     V* Sites(unsigned Function) {
         auto S = Arg(1);
@@ -491,7 +486,7 @@ struct FunctionEmitter {
     }
     void GuardOpenObject(V* Bits, Block* Miss) {
         Continue(Tagged(Bits, VmValue::ScriptTag), Miss);
-        Continue(B.CreateIsNull(Field(Bits, offsetof(FeatherObjectOffsets, InstanceType), B.getPtrTy())), Miss);
+        Continue(B.CreateIsNull(Field(Bits, Layout::InstanceType, B.getPtrTy())), Miss);
     }
     void CheckCallArguments(const IrNode& N, unsigned TargetId) {
         const auto& I = F.Owner->Constants[N.Function].Function->Code[N.Pc];
@@ -596,7 +591,7 @@ struct FunctionEmitter {
         auto P = B.getPtrTy();
         auto U64 = B.getInt64Ty();
         Continue(Tagged(Callable, VmValue::NativeTag), Native);
-        auto Binding = Field(Callable, offsetof(FeatherObjectOffsets, CallableSites), P);
+        auto Binding = Field(Callable, Layout::CallableSites, P);
         Continue(B.CreateIsNotNull(Binding), Native);
         auto EntryPoint = At(Binding, offsetof(SiteView, CallableEntry), P);
         auto Count = unsigned(N.Inputs.size()) - First;
@@ -697,7 +692,7 @@ struct FunctionEmitter {
         auto Slow = NewBlock("virtual.slow"), Done = NewBlock();
         auto Self = Box(N.Inputs.front());
         Continue(Tagged(Self, VmValue::ScriptTag), Slow);
-        auto Shape = Field(Self, offsetof(FeatherObjectOffsets, Shape), B.getPtrTy());
+        auto Shape = Field(Self, Layout::Shape, B.getPtrTy());
         Continue(B.CreateIsNotNull(Shape), Slow);
         auto Target = CachedMethod(N, Shape, Slow);
         auto Result = llvm::PHINode::Create(B.getInt64Ty(), 2, "virtual.result", Done);
@@ -747,7 +742,7 @@ struct FunctionEmitter {
         Result->addIncoming(Same, B.GetInsertBlock());
         B.CreateCondBr(B.CreateAnd(B.CreateAnd(LS, RS), B.CreateNot(Same)), Distinct, Done);
         B.SetInsertPoint(Distinct);
-        auto Length = [&](V* S) { return Field(S, offsetof(FeatherObjectOffsets, StringLength), B.getInt64Ty()); };
+        auto Length = [&](V* S) { return Load(ObjectField(S, Layout::StringLength), B.getInt64Ty(), ImmutableTag); };
         Result->addIncoming(B.getFalse(), Distinct);
         B.CreateCondBr(B.CreateICmpEQ(Length(L), Length(R)), Bytes, Done);
         B.SetInsertPoint(Bytes);
@@ -836,14 +831,14 @@ struct FunctionEmitter {
                 V* Address;
                 if (K == Kind::Utf8) {
                     Guard(Tagged(Bits, VmValue::StringTag));
-                    Guard(B.CreateICmpEQ(Field(Bits, offsetof(FeatherObjectOffsets, StringNul), B.getInt8Ty()),
+                    Guard(B.CreateICmpEQ(Field(Bits, Layout::StringNul, B.getInt8Ty()),
                                          B.getInt8(uint8_t(VmString::NulState::Absent))));
-                    Address = Field(Bits, offsetof(FeatherObjectOffsets, StringData), P);
+                    Address = Load(ObjectField(Bits, Layout::StringData), P, ImmutableTag);
                 } else {
                     Guard(Tagged(Bits, VmValue::NativeTag));
-                    Guard(B.CreateICmpEQ(Field(Bits, offsetof(FeatherObjectOffsets, NativeMemoryKind), B.getInt8Ty()),
+                    Guard(B.CreateICmpEQ(Field(Bits, Layout::NativeMemoryKind, B.getInt8Ty()),
                                          B.getInt8(unsigned(VmNativeBox::MemoryKind::ForeignPointer))));
-                    auto Slot = Field(Bits, offsetof(FeatherObjectOffsets, NativeMemory), P);
+                    auto Slot = Field(Bits, Layout::NativeMemory, P);
                     Address = B.CreateLoad(P, Slot);
                 }
                 auto Valid = B.GetInsertBlock();
@@ -917,7 +912,7 @@ struct FunctionEmitter {
         return BoxC(S.Result, 0, Raw, B.getInt64(VmValue::NullTag));
     }
     V* IsArray(V* Bits) {
-        auto State = Field(Bits, offsetof(FeatherObjectOffsets, ScriptState), B.getInt8Ty());
+        auto State = Field(Bits, Layout::State, B.getInt8Ty());
         return B.CreateIsNotNull(B.CreateAnd(State, B.getInt8(ScriptIndexed)));
     }
     V* MatchesArray(V* Bits, uint8_t Mask) {
@@ -927,7 +922,7 @@ struct FunctionEmitter {
         B.SetInsertPoint(Object);
         V* Matches = IsArray(Bits);
         if (Mask) Matches = B.CreateAnd(Matches, B.CreateICmpEQ(
-            Field(Bits, offsetof(FeatherObjectOffsets, ElementMask), B.getInt8Ty()), B.getInt8(Mask)));
+            Field(Bits, Layout::ElementMask, B.getInt8Ty()), B.getInt8(Mask)));
         B.CreateBr(Done);
         B.SetInsertPoint(Done);
         auto Result = B.CreatePHI(B.getInt1Ty(), 2);
@@ -968,7 +963,7 @@ struct FunctionEmitter {
             if (Fast) {
                 auto Captures = F.Owner->Constants[F.Function].Function->CaptureCount;
                 if (Key < Captures) {
-                    auto Data = Load(LayoutField(Environment(), offsetof(FeatherObjectOffsets, Captures)), P, ImmutableTag);
+                    auto Data = Load(Addr(Environment(), Layout::Captures), P, ImmutableTag);
                     return Load(Cell(Data, Key), U64, ImmutableTag);
                 }
                 return ScalarBits(B, Actuals[Key - Captures]);
@@ -1034,21 +1029,21 @@ struct FunctionEmitter {
                     V* Env = Hidden;
                     if (R) {
                         Continue(B.CreateAnd(B.CreateIsNull(Hidden), Tagged(R, VmValue::ScriptTag)), Slow);
-                        Env = Field(R, offsetof(FeatherObjectOffsets, InstanceType), P);
+                        Env = Field(R, Layout::InstanceType, P);
                     }
                     Continue(B.CreateICmpEQ(Env, At(Site, offsetof(TypeGuard, Environment), P)), Slow);
                 }
                 auto Expected = At(Site, offsetof(TypeGuard, Expected), P);
                 B.CreateCondBr(Tagged(L, VmValue::ScriptTag), Script, Other);
                 B.SetInsertPoint(Script);
-                auto Actual = Field(L, offsetof(FeatherObjectOffsets, InstanceType), P);
+                auto Actual = Field(L, Layout::InstanceType, P);
                 auto Fits = B.CreateOr(B.CreateICmpEQ(Actual, Expected),
                     B.CreateICmpEQ(Actual, At(Site, offsetof(TypeGuard, AcceptedInstance), P)));
                 B.CreateCondBr(B.CreateAnd(B.CreateIsNotNull(Actual), Fits), Done, Slow);
                 B.SetInsertPoint(Other);
                 B.CreateCondBr(Tagged(L, VmValue::NativeTag), Callable, Slow);
                 B.SetInsertPoint(Callable);
-                auto Signature = Field(L, offsetof(FeatherObjectOffsets, VerifiedSignature), P);
+                auto Signature = Field(L, Layout::VerifiedSignature, P);
                 B.CreateCondBr(B.CreateAnd(B.CreateIsNotNull(Expected), B.CreateICmpEQ(Signature, Expected)), Done, Slow);
                 B.SetInsertPoint(Slow);
                 auto Hit = Helper(offsetof(FeatherRuntimeAbi, MatchType), B.getInt32Ty(),
@@ -1175,19 +1170,19 @@ struct FunctionEmitter {
             return L;
         case K::GuardBuffer:
             Guard(Tagged(L, VmValue::NativeTag));
-            Guard(B.CreateICmpEQ(Field(L, offsetof(FeatherObjectOffsets, NativeMemoryKind), B.getInt8Ty()),
+            Guard(B.CreateICmpEQ(Field(L, Layout::NativeMemoryKind, B.getInt8Ty()),
                                  B.getInt8(unsigned(VmNativeBox::MemoryKind::Buffer))));
             return L;
         case K::LoadStringByte: {
-            auto Data = Field(L, offsetof(FeatherObjectOffsets, StringData), P);
+            auto Data = Load(ObjectField(L, Layout::StringData), P, ImmutableTag);
             return B.CreateZExt(Load(B.CreateGEP(B.getInt8Ty(), Data, R), B.getInt8Ty(), StringBytesTag), U64);
         }
-        case K::StringLength: return Field(L, offsetof(FeatherObjectOffsets, StringLength), U64);
+        case K::StringLength: return Load(ObjectField(L, Layout::StringLength), U64, ImmutableTag);
         case K::BufferLength: case K::LoadBufferByte: case K::StoreBufferByte: {
-            auto View = Field(L, offsetof(FeatherObjectOffsets, NativeMemory), P);
+            auto View = Field(L, Layout::NativeMemory, P);
             if (N.Op == K::BufferLength)
-                return Load(LayoutField(View, offsetof(FeatherObjectOffsets, BufferSize)), U64, ImmutableTag);
-            auto Data = Load(LayoutField(View, offsetof(FeatherObjectOffsets, BufferData)), P, ImmutableTag);
+                return Load(Addr(View, Layout::BufferSize), U64, ImmutableTag);
+            auto Data = Load(Addr(View, Layout::BufferData), P, ImmutableTag);
             auto Address = B.CreateGEP(B.getInt8Ty(), Data, R);
             if (N.Op == K::LoadBufferByte) return B.CreateZExt(Load(Address, B.getInt8Ty(), BufferBytesTag), U64);
             Guard(B.CreateIsNotNull(Helper(offsetof(FeatherRuntimeAbi, CanStoreBufferByte), B.getInt32Ty(), {L})));
@@ -1245,13 +1240,13 @@ struct FunctionEmitter {
             Store(R, L, ValueTag);
             return nullptr;
         case K::LoadArrayData:
-            return Field(L, offsetof(FeatherObjectOffsets, Data), P);
+            return Field(L, Layout::Data, P);
         case K::LoadArrayLen:
-            return Field(L, offsetof(FeatherObjectOffsets, Count), U64);
+            return Field(L, Layout::Count, U64);
         case K::GuardAppendCapacity: {
-            auto Size = Field(L, offsetof(FeatherObjectOffsets, Count), U64);
+            auto Size = Field(L, Layout::Count, U64);
             auto Full = NewBlock(), Ready = NewBlock();
-            auto Capacity = Field(L, offsetof(FeatherObjectOffsets, Capacity), U64);
+            auto Capacity = Field(L, Layout::Capacity, U64);
             B.CreateCondBr(B.CreateICmpEQ(Size, Capacity), Full, Ready, ColdWeights());
             B.SetInsertPoint(Full);
             Guard(B.CreateIsNotNull(Helper(offsetof(FeatherRuntimeAbi, TryGrowArray), B.getInt32Ty(), {Arg(4), L})));
@@ -1264,7 +1259,7 @@ struct FunctionEmitter {
         case K::StoreArrayElem: {
             const bool Append = N.Op == K::ArrayAppend, Read = N.Op == K::LoadArrayElem;
             auto Index = Append ? R : Values[N.Inputs[2]];
-            auto Data = Append ? Field(L, offsetof(FeatherObjectOffsets, Data), P) : R;
+            auto Data = Append ? Field(L, Layout::Data, P) : R;
             auto Access = [&](StorageKind Kind) -> V* {
                 auto T = B.getIntNTy(8 * StorageWidth(Kind));
                 auto Cell = B.CreateGEP(T, Data, Index);
@@ -1274,10 +1269,10 @@ struct FunctionEmitter {
             };
             V* Result = nullptr;
             if (N.Elements == ArrayLayout::Runtime && !DynamicArrays.contains(L)) {
-                auto Kind = Field(L, offsetof(FeatherObjectOffsets, Kind), B.getInt8Ty());
+                auto Kind = Field(L, Layout::Kind, B.getInt8Ty());
                 Result = DispatchStorage(Kind, Read, Access);
             } else Result = Access(N.Elements == ArrayLayout::Runtime ? StorageKind::Boxed : N.Elements);
-            if (Append) Store(B.CreateAdd(Index, B.getInt64(1)), ObjectField(L, offsetof(FeatherObjectOffsets, Count)), RuntimeTag);
+            if (Append) Store(B.CreateAdd(Index, B.getInt64(1)), ObjectField(L, Layout::Count), RuntimeTag);
             if (Read && (N.Effects & MayThrow)) Guard(B.CreateICmpULT(Result, B.getInt64(VmValue::RaisedTag)));
             return Result;
         }
@@ -1290,7 +1285,7 @@ struct FunctionEmitter {
             else {
                 auto Shape = At(Cache(N), offsetof(ShapeSite, Shape), P);
                 Guard(B.CreateAnd(B.CreateIsNotNull(Shape),
-                                  B.CreateICmpEQ(Shape, Field(L, offsetof(FeatherObjectOffsets, Shape), P))));
+                                  B.CreateICmpEQ(Shape, Field(L, Layout::Shape, P))));
             }
             return L;
         }
@@ -1327,13 +1322,13 @@ struct FunctionEmitter {
             if (!FieldStore && DynamicArrays.contains(L)) return nullptr;
             auto Site = FieldStore ? Cache(I.Code == Op::StoreSlot ? N : F.Nodes[N.Inputs[0]]) : nullptr;
             if (I.Code == Op::StoreSlot) {
-                auto Receiver = Field(L, offsetof(FeatherObjectOffsets, Shape), P);
+                auto Receiver = Field(L, Layout::Shape, P);
                 Guard(B.CreateAnd(B.CreateIsNotNull(Receiver),
                                   B.CreateICmpEQ(Receiver, At(Site, offsetof(ShapeSite, Shape), P))));
             }
             auto Mask = FieldStore
                             ? At(Site, offsetof(ShapeSite, AcceptedTypes), B.getInt8Ty())
-                            : Field(L, offsetof(FeatherObjectOffsets, StoreMask), B.getInt8Ty());
+                            : Field(L, Layout::StoreMask, B.getInt8Ty());
             auto Done = NewBlock();
             if (Slow) {
                 IR::InsertPointGuard Save(B);
@@ -1372,14 +1367,14 @@ struct FunctionEmitter {
                 Guard(Tagged(R, VmValue::ScriptTag));
                 auto Type = At(Site, offsetof(ShapeSite, AcceptedInstance), P);
                 Guard(B.CreateAnd(B.CreateIsNotNull(Type),
-                                  B.CreateICmpEQ(Type, Field(R, offsetof(FeatherObjectOffsets, InstanceType), P))));
+                                  B.CreateICmpEQ(Type, Field(R, Layout::InstanceType, P))));
             } else Guard(Accepted);
             B.CreateBr(Done);
             B.SetInsertPoint(Done);
             return nullptr;
         }
         case K::LoadFieldBase:
-            return Field(L, offsetof(FeatherObjectOffsets, Fields), P);
+            return Field(L, Layout::Fields, P);
         case K::LoadSlot:
         case K::StoreSlot:
         case K::LoadDynField:
@@ -1391,9 +1386,9 @@ struct FunctionEmitter {
                 B.CreateCondBr(Tagged(L, VmValue::ScriptTag), Script, Native);
                 B.SetInsertPoint(Script);
                 auto Site = Cache(N);
-                auto Shape = Field(L, offsetof(FeatherObjectOffsets, Shape), P);
+                auto Shape = Field(L, Layout::Shape, P);
                 Guard(B.CreateAnd(B.CreateIsNotNull(Shape), B.CreateICmpEQ(Shape, At(Site, offsetof(ShapeSite, Shape), P))));
-                auto Base = Field(L, offsetof(FeatherObjectOffsets, Fields), P);
+                auto Base = Field(L, Layout::Fields, P);
                 auto Bits = CachedField(N, Base, Site, FieldTag(F.Owner->Constants[Key].Text));
                 Guard(B.CreateICmpULT(Bits, B.getInt64(VmValue::RaisedTag)));
                 Result->addIncoming(Bits, B.GetInsertBlock());
@@ -1409,7 +1404,7 @@ struct FunctionEmitter {
             if (Dynamic && !N.Guarded) return Step(N);
             auto Tag = FieldTag(Dynamic ? F.Owner->Constants[Key].Text : F.Owner->FieldRefs[I.BC.C].Name);
             if (Dynamic) {
-                auto Base = Field(L, offsetof(FeatherObjectOffsets, Fields), P);
+                auto Base = Field(L, Layout::Fields, P);
                 auto Stored = N.Op == K::StoreDynField ? R : nullptr;
                 auto Bits = CachedField(N, Base, Cache(F.Nodes[N.Inputs[0]]), Tag, Stored);
                 if (Stored) return Stored;
@@ -1421,8 +1416,8 @@ struct FunctionEmitter {
             V* A = R;
             V* Locations = nullptr;
             if (Field.Kind == StorageKind::Runtime || Field.Offset == UINT32_MAX) {
-                auto Shape = this->Field(L, offsetof(FeatherObjectOffsets, Shape), P);
-                Locations = Load(LayoutField(Shape, offsetof(FeatherObjectOffsets, Locations)), P, ImmutableTag);
+                auto Shape = this->Field(L, Layout::Shape, P);
+                Locations = Load(Addr(Shape, Layout::Locations), P, ImmutableTag);
             }
             if (Field.Offset == UINT32_MAX) {
                 auto Offset = Load(Addr(Locations, Key * sizeof(FieldLocation) + offsetof(FieldLocation, Offset)),
@@ -1455,14 +1450,14 @@ struct FunctionEmitter {
             if (Tag == T::Number || Tag == T::Bool || Tag == T::Null || Tag == T::Byte || Tag == T::String) return nullptr;
             auto Done = NewBlock(), Remember = NewBlock();
             B.CreateCondBr(B.CreateAnd(Tagged(R, VmValue::ScriptTag),
-                                       B.CreateICmpEQ(Field(L, offsetof(FeatherObjectOffsets, Age), B.getInt8Ty()),
+                                       B.CreateICmpEQ(Field(L, Layout::Age, B.getInt8Ty()),
                                                       B.getInt8(unsigned(ScriptAge::Old)))),
                            Remember, Done, ColdWeights());
             B.SetInsertPoint(Remember);
-            auto Head = LayoutField(Field(L, offsetof(FeatherObjectOffsets, OwnerVm), P), offsetof(FeatherObjectOffsets, RememberedHead));
-            Store(Load(Head, P, RuntimeTag), ObjectField(L, offsetof(FeatherObjectOffsets, RememberedNext)), RuntimeTag);
+            auto Head = Addr(Field(L, Layout::OwnerVm, P), Layout::RememberedHead);
+            Store(Load(Head, P, RuntimeTag), ObjectField(L, Layout::RememberedNext), RuntimeTag);
             Store(Object(L), Head, RuntimeTag);
-            Store(B.getInt8(unsigned(ScriptAge::Remembered)), ObjectField(L, offsetof(FeatherObjectOffsets, Age)), RuntimeTag);
+            Store(B.getInt8(unsigned(ScriptAge::Remembered)), ObjectField(L, Layout::Age), RuntimeTag);
             B.CreateBr(Done);
             B.SetInsertPoint(Done);
             return nullptr;
@@ -1485,18 +1480,18 @@ struct FunctionEmitter {
         }
         case K::GuardClosure:
             Guard(Tagged(L, VmValue::NativeTag));
-            Guard(B.CreateICmpEQ(Field(L, offsetof(FeatherObjectOffsets, CallableSites), P), Sites(N.Target)));
-            Guard(B.CreateIsNull(Field(L, offsetof(FeatherObjectOffsets, ClosureEnvironment), P)));
+            Guard(B.CreateICmpEQ(Field(L, Layout::CallableSites, P), Sites(N.Target)));
+            Guard(B.CreateIsNull(Field(L, Layout::ClosureEnvironment, P)));
             return L;
         case K::LoadCapture: {
-            auto Data = Load(ObjectField(L, offsetof(FeatherObjectOffsets, Captures)), P, ImmutableTag);
+            auto Data = Load(ObjectField(L, Layout::Captures), P, ImmutableTag);
             return Load(Cell(Data, Key), U64, ImmutableTag);
         }
         case K::GuardCallable: {
             auto Expected = Load(Cell(Arg(5), N.Target), U64, ImmutableTag);
             if (I.Code == Op::CallVirtual) {
                 auto Cache = Addr(At(Sites(N.Function), offsetof(SiteView, Methods), P), N.Pc * sizeof(MethodSite));
-                auto Shape = Field(L, offsetof(FeatherObjectOffsets, Shape), P);
+                auto Shape = Field(L, Layout::Shape, P);
                 V* Hit = B.getFalse();
                 for (unsigned J = 0; J < PicEntries; ++J) {
                     auto E = Addr(Cache, J * sizeof(MethodEntry));
@@ -1533,7 +1528,7 @@ struct FunctionEmitter {
         case K::CallScalar: {
             Guard(B.CreateAnd(ClearFlag(), B.CreateAnd(B.CreateICmpEQ(L, B.getInt64(VmValue::NullTag)),
                                                        Tagged(R, VmValue::NativeTag))));
-            auto Target = Field(R, offsetof(FeatherObjectOffsets, FastNative), P);
+            auto Target = Field(R, Layout::FastNative, P);
             Guard(B.CreateIsNotNull(Target));
             Guard(B.CreateICmpEQ(At(Target, offsetof(FastNativeTarget, Signature), B.getInt16Ty()), B.getInt16(I.BC.B)));
             auto EntryPoint = At(Target, offsetof(FastNativeTarget, Entry), P);
@@ -1613,7 +1608,7 @@ struct FunctionEmitter {
                 Self->addIncoming(Load(Second, U64), B.GetInsertBlock());
                 B.CreateBr(Done);
                 B.SetInsertPoint(Script);
-                auto Shape = Field(L, offsetof(FeatherObjectOffsets, Shape), P);
+                auto Shape = Field(L, Layout::Shape, P);
                 Guard(B.CreateOr(B.CreateIsNotNull(Shape), IsArray(L)));
                 auto View = Sites(N.Function);
                 auto Key = B.CreateSelect(B.CreateIsNotNull(Shape), Shape, At(View, offsetof(SiteView, ArrayReceiver), P));
@@ -1952,7 +1947,7 @@ void BuildModule(llvm::Module& M, const CompiledProgram& Program, std::string_vi
     auto Entry = llvm::FunctionType::get(U32, {P, P, P, P, P, P, U32}, false);
     auto Binding = llvm::StructType::get(U32, U32, P, P, P, U32);
     auto Image = llvm::StructType::get(P, P, P, P, P, U32, U32, U32);
-    auto Header = llvm::StructType::get(U32, U32, U32, U32, U32, U32, U32, P);
+    auto Header = llvm::StructType::get(U32, U32, U32, U32, U32, U32, U32, P, B.getInt64Ty());
     auto Owner = Program.Program->FreezeModule();
     const auto Profile = PredictIrSites(*Owner);
     Graphs Functions(Owner->Constants.size());
@@ -2054,7 +2049,8 @@ void BuildModule(llvm::Module& M, const CompiledProgram& Program, std::string_vi
                                           B.getInt32(static_cast<uint32_t>(Table.size()))));
     auto Descriptor = Data(M, llvm::ConstantStruct::get(Header, B.getInt32(Magic), B.getInt32(FormatVersion),
                                                         B.getInt32(Target.Id), B.getInt32(FeatherRuntimeAbiVersion),
-                                                        B.getInt32(sizeof(FeatherRuntimeAbi)), B.getInt32(1), B.getInt32(Target.IsaLevel), Module));
+                                                        B.getInt32(sizeof(FeatherRuntimeAbi)), B.getInt32(1), B.getInt32(Target.IsaLevel), Module,
+                                                        B.getInt64(Layout::Fingerprint())));
     auto Query = llvm::Function::Create(llvm::FunctionType::get(P, false), llvm::GlobalValue::ExternalLinkage,
                                         "FeatherAotQueryModule", M);
     Query->addFnAttr("target-cpu", "x86-64"); // Called before the loader checks IsaLevel.

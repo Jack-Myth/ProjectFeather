@@ -550,7 +550,7 @@ void NativeCollectionDeferral() {
           Statistics.ScriptObjectCount == 1,
           "native allocations were not collected at the next safe point");
 }
-void SparseRegisterRoots(JitMode Mode) {
+void SparseRegisterRoots(JitMode Mode, bool UseBoth) {
     auto ModuleValue = std::make_shared<Module>();
     auto Body = std::make_shared<FunctionPrototype>();
     Body->ReturnType = "dynamic";
@@ -559,6 +559,8 @@ void SparseRegisterRoots(JitMode Mode) {
     // register window while the second native call fills the heap and forces collection.
     Code.ABC(Op::CallGlobal, 62, ModuleValue->AddString("allocate"), 0);
     Code.ABC(Op::CallGlobal, 63, ModuleValue->AddString("allocate"), 0);
+    // Collection runs before the next instruction. Only its live inputs need roots.
+    if (UseBoth) Code.ABC(Op::Equal, 61, 62, 63);
     Code.ABC(Op::Return, 62);
     Body->MaxRegisters = 64;
     Body->Code = std::move(Code).Finish();
@@ -569,8 +571,9 @@ void SparseRegisterRoots(JitMode Mode) {
     auto Result = Machine.Run(Entry);
     Machine.ValidateOwnedValue(Result);
     auto Stats = Machine.GetGcStatistics();
-    Check(Result.IsScriptObject() && Stats.TotalCollectedScriptObjects == 12 &&
-          Stats.ScriptObjectCount == 2, "sparse register root lost across allocation");
+    const unsigned Live = UseBoth ? 2 : 1;
+    Check(Result.IsScriptObject() && Stats.TotalCollectedScriptObjects == 14 - Live &&
+          Stats.ScriptObjectCount == Live, "incorrect sparse register roots at collection");
 }
 void CompactArrayAccounting() {
     Vm Machine(Program());
@@ -642,9 +645,11 @@ int RunM3Tests(int, char**) {
         GenerationalCollection(); MajorCollectionAfterBatch(); SparseOwnershipAfterCollection();
         AdaptiveNursery(); LargeOldGeneration(); CompactArrayAccounting(); RecycledBuffers();
         AutomaticCollection(); CollectionPendingAtThreshold(); NativeCollectionDeferral();
-        CollectionAfterWindowReuse(JitMode::Off); SparseRegisterRoots(JitMode::Off);
+        CollectionAfterWindowReuse(JitMode::Off);
+        for (bool Both : {false, true}) SparseRegisterRoots(JitMode::Off, Both);
 #if FEATHER_ENABLE_JIT
-        CollectionAfterWindowReuse(JitMode::Eager); SparseRegisterRoots(JitMode::Eager);
+        CollectionAfterWindowReuse(JitMode::Eager);
+        for (bool Both : {false, true}) SparseRegisterRoots(JitMode::Eager, Both);
 #endif
         FatalAllocationPath(); NativeRegistryChurn(); BoxedValues(); ShortStringReuse(); SubstringStorageAndWrapperPressure();
         std::cout << "M3 tests passed\n";

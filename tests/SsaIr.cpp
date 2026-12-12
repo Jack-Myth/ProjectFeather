@@ -387,7 +387,8 @@ void ObjectEscapes() {
         if (Name == "recur") {
             Check(Count(IR,K::CallDirect) != 0 && Stats.CallsInlined <= OrdinaryInlineDepth,
                   "unbounded recursive inline");
-        } else if (Name == "wrap") {
+        } else if (Name == "wrap" || Name == "recovery") {
+            // Wrapper(m).item no longer retains its dead receiver in the return snapshot.
             Check(Before == 1 && Stats.ObjectsReplaced == 1 && Count(IR,K::WriteBarrier) == 0 &&
                   !Count(IR,K::NewInstance), "retained reference field or barrier");
         } else if (Name == "typed") {

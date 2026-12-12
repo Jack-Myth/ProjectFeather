@@ -23,6 +23,27 @@ Instruction& Site(FunctionPrototype& F, Op Code) {
     if (It == F.Code.end()) throw std::runtime_error("missing expected opcode " + std::to_string(unsigned(Code)));
     return *It;
 }
+void LiveTemporaries() {
+    FunctionPrototype F;
+    F.ReturnType = "dynamic";
+    F.MaxRegisters = 70;
+    F.LocalCount = 1;
+    F.Code = {
+        {Op::LoadBool, 0, 65, {{1, 0}}},
+        {Op::Move, 0, 1, {{65, 0}}},
+        {Op::JumpIfTrue, 0, 1, {}},
+        {Op::Call, 0, 1, {{66, 3}}},
+        {Op::Return, 0, 1, {}}
+    };
+    F.Code[2].sBx = -2;
+    Module M;
+    auto V = Bytecode::VerifyFunction(M,F);
+    Check(V.Live(0,0) && !V.Live(0,65) && V.Live(2,65) && !V.Live(3,65), "loop-carried temporary");
+    Check(V.Live(1,66) && V.Live(1,69) && !V.Live(3,1) && V.Live(4,1), "call window and destination");
+    F.Code[1] = {Op::Clear, 0, 1, {{65,0}}};
+    V = Bytecode::VerifyFunction(M,F);
+    Check(!V.Live(1,1) && V.Live(2,1) && V.Live(1,66), "wide clear range");
+}
 void InvalidPrograms() {
     auto Source = Compile(R"(
         export class Box { var x: number; def Hit(y: number): number { return this.x; } }
@@ -33,6 +54,7 @@ void InvalidPrograms() {
         def octet(s: string): byte { return s.ByteAt(0); }
         def square(n: number): number { return n*n; }
         def append() { var flags:Array<bool>=[]; flags.Add(true); }
+        def replace(flags:Array<bool>) { flags[0] = false; }
         def call(): number { return square(4); }
         def write(byref n: number) { n = 1; }
     )");
@@ -60,6 +82,11 @@ void InvalidPrograms() {
         auto& Append = Site(F, Op::ArrayAppend);
         Check(Append.Flags == Instruction::Proven, "missing append element proof");
         Append.BC.B = Append.A;
+    });
+    Change("replace", [](auto& F) {
+        auto& Set = Site(F, Op::ArraySet);
+        Check(Set.Flags == Instruction::Proven, "missing array store proof");
+        Set.A = Set.BC.B;
     });
     Change("square", [](auto& F) { F.ParameterTypes[0] = "dynamic"; });
     Change("square", [](auto& F) { Site(F,Op::NumBin).Flags = 255; });
@@ -360,7 +387,7 @@ void CastConversions() {
 }
 }
 int RunTypedBytecodeTests(int, char**) {
-    try { InvalidPrograms(); Execution(); Imports(); DiamondImports(); CastConversions(); }
+    try { LiveTemporaries(); InvalidPrograms(); Execution(); Imports(); DiamondImports(); CastConversions(); }
     catch (const std::exception& E) { std::cerr << E.what() << '\n'; return 1; }
     return 0;
 }

@@ -6,9 +6,6 @@
 #include <Feather/ByteBuffer.h>
 #include <cstring>
 #include "../Vm/Internal.h"
-#if FEATHER_ENABLE_AOT
-#include "ObjectLayout.h"
-#endif
 
 static_assert(offsetof(FeatherRuntimeAbi, Version) == 0 && offsetof(FeatherRuntimeAbi, StructSize) == 4);
 static_assert(sizeof(FeatherStepResult) == 16);
@@ -39,18 +36,6 @@ static uint64_t* FeatherStateBuffer(FeatherNativeActivation* A, uint64_t* Buffer
     }
 }
 const FeatherRuntimeAbi* FeatherGetRuntimeAbi(void) {
-#if FEATHER_ENABLE_AOT
-    using Layout = Feather::NativeObjectLayout;
-    static constexpr FeatherObjectOffsets Offsets{Layout::Shape, Layout::Locations, Layout::Fields,
-        Layout::State, Layout::Data, Layout::Count,
-        offsetof(Feather::VmString, Length), offsetof(Feather::VmNativeBox, Buffer),
-        offsetof(Feather::ByteBufferStorage, Data), offsetof(Feather::ByteBufferStorage, Size),
-        offsetof(Feather::VmString, Nul), offsetof(Feather::VmString, Data), offsetof(Feather::VmNativeBox, Memory),
-        offsetof(Feather::VmNativeBox, CallableSites), offsetof(Feather::VmNativeBox, Captures), offsetof(Feather::VmNativeBox, FastNative),
-        Layout::Age, Layout::OwnerVm, Layout::ElementMask, Layout::StoreMask,
-        Layout::Capacity, Layout::Kind, Layout::RememberedNext, Layout::RememberedHead, Layout::InstanceType,
-        offsetof(Feather::VmNativeBox, VerifiedSignature), offsetof(Feather::VmNativeBox, ClosureEnvironment)};
-#endif
     static constexpr FeatherRuntimeAbi Abi{FeatherRuntimeAbiVersion,
                                            sizeof(FeatherRuntimeAbi),
                                            [](uint64_t Left, uint64_t Right) -> uint32_t {
@@ -62,11 +47,6 @@ const FeatherRuntimeAbi* FeatherGetRuntimeAbi(void) {
                                            Feather::RuntimeBridge::LookupStringSlot,
                                            Feather::RuntimeBridge::ConcatStrings,
                                            Feather::RuntimeBridge::Substring,
-#if FEATHER_ENABLE_AOT
-                                           &Offsets,
-#else
-                                           nullptr,
-#endif
                                            Feather::RuntimeBridge::AcceptsArrayElement,
                                            [](uint64_t V) { return Feather::IntegerBits(std::bit_cast<double>(V)); },
                                            [](uint64_t V) -> uint32_t {

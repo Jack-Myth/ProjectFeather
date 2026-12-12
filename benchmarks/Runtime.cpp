@@ -46,6 +46,13 @@ public:
 
 int main(int ArgCount, char** Arguments) {
     try {
+        const auto Child = Compile(R"(
+            export def arithmetic() {
+                var i = 0;
+                while (i < 500000) { i = i + 1; }
+                return i;
+            }
+        )");
         auto Program = Compile(R"(
             import child;
             export def arithmetic() {
@@ -63,8 +70,8 @@ int main(int ArgCount, char** Arguments) {
                 var item = object();
                 item.width = 0;
                 var i = 0;
-                while (i < 200000) { item.width = item.width + 1; i = i + 1; }
-                return item.width;
+                while (i < 200000) { item.width = (item.width as number) + 1; i = i + 1; }
+                return item.width as number;
             }
             def module_loop() { return child.arithmetic(); }
             interface Incrementable {
@@ -105,14 +112,14 @@ int main(int ArgCount, char** Arguments) {
                 items.Add(Counter());
                 var i = 0;
                 while (i < 200000) { increment_void(items[0] as Counter); i = i + 1; }
-                return items[0].width;
+                return (items[0] as Counter).width;
             }
             def array_method_calls() {
                 var items = array();
                 items.Add(Counter());
                 var i = 0;
-                while (i < 200000) { items[0].Increment(); i = i + 1; }
-                return items[0].width;
+                while (i < 200000) { (items[0] as Counter).Increment(); i = i + 1; }
+                return (items[0] as Counter).width;
             }
             def interface_calls() {
                 var item = Counter();
@@ -121,7 +128,10 @@ int main(int ArgCount, char** Arguments) {
                 while (i < 200000) { target.Increment(); i = i + 1; }
                 return item.width;
             }
-        )");
+        )", [&](std::string_view Name) -> std::optional<CompiledProgram> {
+            if (Name == "child") return Child;
+            return std::nullopt;
+        });
 #if FEATHER_ENABLE_AOT
         std::shared_ptr<const Aot::NativeImage> Native;
         if (ArgCount == 3 && std::string_view(Arguments[1]) == "--aot") {
@@ -140,19 +150,23 @@ int main(int ArgCount, char** Arguments) {
         }
 #endif
         else if (ArgCount != 1) throw std::invalid_argument("usage: runtime-bench [--jit=off|auto|eager]");
-        Program.LoadInto(Machine, "child");
+        const auto* ChildModule = &Child;
+#if FEATHER_ENABLE_AOT
+        if (Native) ChildModule = &Program;
+#endif
+        ChildModule->LoadInto(Machine, "child");
 #if FEATHER_ENABLE_AOT
         if (Native) Native->Bind(Machine, "child");
 #endif
         RegisterModuleImport(Machine, [&](std::string_view, std::string_view) { return Machine.GetModuleNamespace("child"); });
-        if (Program.InitializeModule(Machine, "child").IsError() || Program.Initialize(Machine).IsError())
+        if (ChildModule->InitializeModule(Machine, "child").IsError() || Program.Initialize(Machine).IsError())
             throw std::runtime_error("benchmark initialization failed");
 
         std::cout << std::fixed << std::setprecision(3) << "workload,median_ms,max_ms\n";
         for (int Count : {16, 256, 2048}) {
             std::string Source;
             for (int I = 0; I < Count; ++I)
-                Source += "def f" + std::to_string(I) + "(x){return x * 2 + 1;}\n";
+                Source += "def f" + std::to_string(I) + "(x: number){return x * 2 + 1;}\n";
             auto Image = DeserializeProgram(SerializeProgram(Compile(Source)));
             auto Name = "module-load-" + std::to_string(Count);
             Report(Name.c_str(), [&] {

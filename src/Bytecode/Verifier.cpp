@@ -320,6 +320,87 @@ unsigned WindowBase(const Instruction& I) {
     return Describe(I.Code).A == Role::Window ? I.A : I.BC.B;
 }
 
+CallWindow WindowAt(const Instruction& I, unsigned Pc) {
+    auto Base = WindowBase(I);
+    auto Head = (I.Code == Op::CallVirtual || I.Code == Op::Call) ? 1u :
+        (I.Code == Op::CallScalar || I.Code == Op::CallMethod ||
+         (I.Code == Op::CallDirect && (I.Flags & Instruction::ImportTarget))) ? 2u : 0u;
+    return {Pc, Base, Base + Head + I.BC.C};
+}
+
+// Compute one word at a time so wide register ranges cost a constant per word.
+// Excessive analysis cost simply leaves all slots live.
+void FindLiveTemps(const Module& M, const FunctionPrototype& F, VerifiedFunction& V) {
+    V.FirstTemp = F.LocalCount;
+    V.Words = (F.MaxRegisters - F.LocalCount + 63) / 64;
+    if (!V.Words || F.Code.size() * V.Words > (1u << 20)) return;
+    V.LiveTemps.resize(F.Code.size() * V.Words);
+    std::vector<std::vector<unsigned>> Pred(V.Blocks.size());
+    for (unsigned B = 0; B < V.Blocks.size(); ++B)
+        for (auto Next : V.Blocks[B].Successors) Pred[Next].push_back(B);
+    size_t Budget = 8u << 20;
+    for (unsigned W = 0; W < V.Words; ++W) {
+        auto First = V.FirstTemp + 64 * W;
+        auto Prefix = [First](unsigned End) -> uint64_t {
+            if (End <= First) return 0;
+            return End >= First + 64 ? UINT64_MAX : (uint64_t{1} << (End - First)) - 1;
+        };
+        auto Slot = [&](unsigned R) { return Prefix(R+1) ^ Prefix(R); };
+        auto At = [&](unsigned Pc) -> uint64_t& { return V.LiveTemps[size_t(Pc) * V.Words + W]; };
+        std::vector<unsigned> Work;
+        std::vector<bool> Queued(V.Blocks.size(), true);
+        for (unsigned B = 0; B < V.Blocks.size(); ++B) Work.push_back(B);
+        while (!Work.empty()) {
+            auto Id = Work.back();
+            Work.pop_back();
+            Queued[Id] = false;
+            auto& Block = V.Blocks[Id];
+            auto Old = At(Block.Begin);
+            uint64_t Live = 0;
+            for (auto Next : Block.Successors) Live |= At(V.Blocks[Next].Begin);
+            // A throw can expose the protected prefix before the instruction commits.
+            auto Protected = Block.Handler ? Prefix(F.LocalCount + F.Handlers[*Block.Handler].LiveTemporaries) : 0;
+            for (auto P = Block.End; P > Block.Begin;) {
+                if (!Budget--) { V.LiveTemps.clear(); return; }
+                auto& I = F.Code[--P];
+                auto& D = Describe(I.Code);
+                unsigned A = I.A, B = I.BC.B, C = I.BC.C;
+                if (D.A == Role::Window || D.B == Role::Window) {
+                    auto Call = WindowAt(I, P);
+                    Live &= Prefix(Call.Base);
+                    if (!(I.Flags & Instruction::Discard)) Live &= ~Slot(A);
+                    Live |= Prefix(Call.End) ^ Prefix(Call.Base);
+                } else {
+                    if (D.A == Role::Destination) Live &= ~Slot(A);
+                    if (D.A == Role::PairDestination) Live &= ~(Slot(A) | Slot(A+1));
+                    if (D.A == Role::Register) Live |= Slot(A);
+                    if (D.B == Role::Register) Live |= Slot(B);
+                    if (D.C == Role::Register) Live |= Slot(C);
+                    switch (I.Code) {
+                    case Op::Clear: Live &= ~(Prefix(B+1) ^ Prefix(A)); break;
+                    case Op::SetField: case Op::SetIndex: case Op::MinAssign: case Op::IncrementBranchLessConst:
+                    case Op::IsType: case Op::Cast: case Op::MakeCallback: Live |= Slot(A); break;
+                    case Op::CallForeign: Live |= Prefix(A+1+C) ^ Prefix(A); break;
+                    case Op::CallStringMethod: case Op::CallBufferMethod: Live |= Prefix(B+1+I.Flags) ^ Prefix(B); break;
+                    case Op::ConcatStrings: Live |= Prefix(B+C) ^ Prefix(B); break;
+                    case Op::MakeClosure: Live |= Prefix(C+M.Constants[B].Function->CaptureCount) ^ Prefix(C); break;
+                    default: break;
+                    }
+                }
+                At(P) = Live |= Protected;
+            }
+            if (Old != Live) for (auto P : Pred[Id]) if (!Queued[P]) {
+                Work.push_back(P);
+                Queued[P] = true;
+            }
+        }
+    }
+}
+
+bool Scalar(Kind Tag) {
+    return Tag == Kind::Null || Tag == Kind::Bool || Tag == Kind::Number || Tag == Kind::Byte;
+}
+
 struct Analysis {
     const Module& M;
     const FunctionPrototype& F;
@@ -378,9 +459,7 @@ struct Analysis {
             Result.HasTypedInstructions |= (I.Code >= Op::NumBin && I.Code <= Op::ArrayAppend) ||
                                            I.Code >= Op::StringLength;
             if (D.A == Role::Window || D.B == Role::Window) {
-                auto B = WindowBase(I);
-                Result.Calls.push_back({P, B, B + I.BC.C + (I.Code == Op::CallVirtual) +
-                    (I.Code == Op::Call) + 2u * (I.Code == Op::CallScalar || I.Code == Op::CallMethod || (I.Code == Op::CallDirect && (I.Flags & Instruction::ImportTarget)))});
+                Result.Calls.push_back(WindowAt(I, P));
             }
         }
         for (unsigned P = 0; P <= Count; ++P) if (Start[P]) Leaders.push_back(P);
@@ -622,7 +701,11 @@ struct Analysis {
             Assign(S,WindowBase(I),F.MaxRegisters,{});
             if (!(I.Flags & Instruction::Discard)) Put(S,A,Out);
             return;
-        case Op::Move: Out = L; break;
+        case Op::Move:
+            // Preserve raised-value checks and the lifetime of overwritten references.
+            if (Rewrite && Scalar(L.Tag) && Scalar(V.Tag) && !Result.Live(Pc+1, A)) Redundant[Pc] = true;
+            Out = L;
+            break;
         case Op::LoadNull: Out = {Kind::Null}; break;
         case Op::LoadBool: case Op::Equal: case Op::NotEqual: case Op::Less: case Op::LessEqual: case Op::IsType:
             Out = {Kind::Bool}; break;
@@ -645,7 +728,14 @@ struct Analysis {
             }
             break;
         case Op::MakeClosure: Out = Callable(*M.Constants[B].Function); break;
-        case Op::Clear: Assign(S,A,B+1,{Kind::Null}); return;
+        case Op::Clear:
+            if (Rewrite && !Result.LiveTemps.empty()) {
+                unsigned Slot = A;
+                while (Slot <= B && Scalar(Read(S, Slot).Tag) && !Result.Live(Pc+1, Slot)) ++Slot;
+                Redundant[Pc] = Slot > B;
+            }
+            Assign(S,A,B+1,{Kind::Null});
+            return;
         case Op::BranchEqual: case Op::BranchNotEqual: {
             auto Release = [&](unsigned Reg, Fact Input) {
                 switch (Input.Tag) {
@@ -781,7 +871,10 @@ struct Analysis {
             }
             for (auto Next : Block.Successors) Merge(Next, S);
         }
-        if (Rewrite) Redundant.resize(F.Code.size());
+        if (Rewrite) {
+            FindLiveTemps(M,F,Result);
+            Redundant.resize(F.Code.size());
+        }
         if (Rewrite) for (auto& Block : Result.Blocks) if (Block.Entry) {
             auto S = *Block.Entry;
             for (auto P = Block.Begin; P < Block.End; ++P) {
@@ -795,6 +888,7 @@ struct Analysis {
 VerifiedFunction VerifyFunction(const Module& M, const FunctionPrototype& F) {
     VerifyStructure(M,F);
     Analysis A{M,F}; A.Run(nullptr);
+    FindLiveTemps(M,F,A.Result);
     auto& Entries = A.Result.NativeEntries;
     Entries.resize(F.Code.size());
     Entries[0] = VerifiedFunction::FrameEntry;

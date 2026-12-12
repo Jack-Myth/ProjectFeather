@@ -157,7 +157,16 @@ std::size_t Vm::CollectGarbageImpl(Collection Kind) {
             const auto& Initialized = Current.Runtime->Initialized;
             if (Initialized) {
                 // A clear bit may still contain an old pointer. Erase it before sweeping its target.
-                auto Mask = Initialized[Current.SitePc()];
+                auto Pc = Current.SitePc();
+                auto Mask = Initialized[Pc];
+                // A native exit publishes only live temporaries. A slot initialized
+                // by bytecode can still hold stale storage in this physical frame.
+                const auto& Fn = *Current.Runtime;
+                const auto& Verified = Fn.Function->GetOwner()->Verification(*Fn.Body);
+                if (!Verified.LiveTemps.empty()) {
+                    // AnalyzeRegisters only enables lazy clearing for frames of at most 64 slots.
+                    Mask &= ((uint64_t{1} << Verified.FirstTemp) - 1) | (Verified.LiveTemps[Pc] << Verified.FirstTemp);
+                }
                 for (auto Slot = Current.LocalsBase; Slot < End; ++Slot, Mask >>= 1) {
                     auto& Value = State->Values[Slot];
                     if (Mask & 1) {

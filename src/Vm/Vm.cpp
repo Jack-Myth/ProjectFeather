@@ -3594,10 +3594,14 @@ InterpretSite:
                                               O == Op::Less ? L < R : L <= R);
             break;
         }
-        case Op::ArrayAppend:
-            if (!Registers[I.A].AsScriptObject()->AppendArrayValue(Checked(Registers[I.BC.B])))
+        case Op::ArrayAppend: {
+            auto& Array = *Registers[I.A].AsScriptObject();
+            auto Value = Checked(Registers[I.BC.B]);
+            if (!(I.Flags & Instruction::Proven) && !Array.AcceptsElement(Value))
                 Raise(Value::Error("invalid array element"));
+            Array.CommitArrayAppend(Value);
             break;
+        }
         case Op::IsBuiltinBuffer: {
             auto Self = Checked(Registers[I.BC.B]);
             Registers[I.A] = VmValue::FromBool(Self.IsNativeObject() && Self.NativeBox()->Memory == VmNativeBox::MemoryKind::Buffer);
@@ -3656,6 +3660,7 @@ InterpretSite:
             auto Index = Key.IsNumeric() ? Array.GetArrayIndex(Key.NumericValue()) : std::nullopt;
             if (!Index) Raise(Value::Error("invalid array index"));
             if (Instruction == Op::ArrayGet) Registers[I.A] = Checked(Array.Elements.Get(*Index));
+            else if (I.Flags & Instruction::Proven) Array.CommitArrayWrite(*Index, Checked(Registers[I.A]));
             else Checked(Array.SetArrayValue(*Index, Registers[I.A]));
             break;
         }
@@ -4041,6 +4046,29 @@ uint64_t RuntimeBridge::TryNewInstance(FeatherNativeActivation* A, uint32_t Func
     catch (const std::bad_alloc&) { return UINT64_MAX; }
 }
 
+#if FEATHER_ENABLE_JIT
+const void* Jit::ResolveCall(FeatherNativeActivation* A, const VmValue* Constants,
+                             const VmValue* Window, unsigned Count) noexcept {
+    if (!Window->IsNativeObject()) return nullptr;
+    auto* Box = Window->NativeBox();
+    auto* Function = CallablePrototype(Box->Object.get());
+    if (!Function) return nullptr;
+    const auto& Target = Function->Runtime;
+    if (Target.Constants != Constants || !Target.Native || !Target.Native->DirectEntry ||
+        Target.Body->ParameterCount != Count || (!Target.Body->CaptureCount && Box->ClosureEnvironment) ||
+        (Target.Body->CaptureCount && !Box->Captures)) return nullptr;
+    // Host type checks can re-enter the VM. Leave them to the ordinary call path.
+    std::span Args(Window + 1, Count);
+    for (auto Arg : Args)
+        if (Arg.IsRaised() || (Arg.IsNativeObject() && !CallablePrototype(Arg.AsNativeObject()))) return nullptr;
+    try {
+        if (Target.CheckParameters && CheckArguments(A->Context->Machine, Target, Args, Box->ClosureEnvironment).IsError())
+            return nullptr;
+        return Target.Native->DirectEntry;
+    } catch (...) { return nullptr; }
+}
+#endif
+
 uint32_t RuntimeBridge::AcceptsParameter(FeatherNativeActivation* A, uint32_t Function, uint32_t Index,
                                          uint64_t Bits, uint64_t FirstArgument, const void* CallableBox) noexcept {
     if (!A || !A->Context) return 0;
@@ -4069,10 +4097,10 @@ uint64_t* RuntimeBridge::BeginDirectExit(FeatherNativeActivation* A, uint32_t Fu
         const auto& Body = *D.Context->Constants[Function].NativeBox()->Script->Body;
         const auto* Closure = ClosureBox
             ? ClosureObject::FromObject(static_cast<const VmNativeBox*>(ClosureBox)->Object.get()) : nullptr;
-        std::vector<uint64_t> Buffer(Body.ParameterCount + Body.MaxRegisters, VmValue::NullTag);
-        auto& Frame = E.DirectFrames.emplace_back(ExecutionState::DirectFrame{
-            Function, Pc, Body.ParameterCount, Closure, std::move(Buffer)});
-        return Frame.Buffer.data();
+        auto Offset = E.DirectValues.size();
+        E.DirectValues.resize(Offset + Body.ParameterCount + Body.MaxRegisters, VmValue::NullTag);
+        E.DirectFrames.push_back({Function, Pc, Body.ParameterCount, Closure, Offset});
+        return E.DirectValues.data() + Offset;
     } catch (...) { E.NativeException = std::current_exception(); return nullptr; }
 }
 
@@ -4080,12 +4108,15 @@ uint32_t RuntimeBridge::ResumeDirect(FeatherNativeActivation* A, uint32_t CallPc
     auto& E = A->Context->Execution;
     for (auto J = E.DirectFrames.size(); J && !E.NativeException; --J) {
         auto& S = E.DirectFrames[J - 1];
-        auto* Window = static_cast<uint64_t*>(RestoreFrame(A, CallPc, S.Function, S.Buffer.data(), S.Arguments, S.Closure));
+        auto* Buffer = E.DirectValues.data() + S.Offset;
+        auto* Window = static_cast<uint64_t*>(RestoreFrame(A, CallPc, S.Function, Buffer, S.Arguments, S.Closure));
         if (!Window) break;
-        std::copy(S.Buffer.begin() + S.Arguments, S.Buffer.end(), Window);
+        std::copy(Buffer + S.Arguments, E.DirectValues.data() + E.DirectValues.size(), Window);
+        E.DirectValues.resize(S.Offset);
         CallPc = S.Pc;
     }
     E.DirectFrames.clear();
+    E.DirectValues.clear();
     return E.NativeException ? FEATHER_NATIVE_TRANSFER : ResumeAt(A, CallPc);
 }
 

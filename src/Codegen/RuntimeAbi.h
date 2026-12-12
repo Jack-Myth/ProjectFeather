@@ -17,7 +17,7 @@ typedef struct FeatherNativeContext FeatherNativeContext;
 typedef struct FeatherFrame FeatherFrame;
 #endif
 
-enum { FeatherRuntimeAbiVersion = 32 };
+enum { FeatherRuntimeAbiVersion = 33 };
 #define FEATHER_NATIVE_TRANSFER UINT32_MAX
 // Nested native calls consume DepthBudget. On transfer, the host resumes the active VM frame.
 typedef struct FeatherRootSpan {
@@ -39,15 +39,6 @@ typedef struct FeatherStepResult {
     uint64_t Value;
 } FeatherStepResult;
 
-// Byte offsets supplied by the host. The artifact never embeds a C++ object layout.
-typedef struct FeatherObjectOffsets {
-    uint32_t Shape, Locations, Fields, ScriptState, Data, Count;
-    uint32_t StringLength, NativeMemory, BufferData, BufferSize;
-    uint32_t StringNul, StringData, NativeMemoryKind;
-    uint32_t CallableSites, Captures, FastNative;
-    uint32_t Age, OwnerVm, ElementMask, StoreMask, Capacity, Kind, RememberedNext, RememberedHead;
-    uint32_t InstanceType, VerifiedSignature, ClosureEnvironment;
-} FeatherObjectOffsets;
 // Passed through native direct calls. Bindings and constants belong to the
 // physical caller's frozen module. Workers receive the remaining depth and verified
 // parameters. A capturing LLVM worker also receives its current closure box.
@@ -69,7 +60,6 @@ typedef struct FeatherRuntimeAbi {
     // Allocating string operations. Roots links the live native frames until return.
     uint64_t (*ConcatStrings)(FeatherNativeActivation*, const uint64_t* Parts, uint32_t Count);
     uint64_t (*Substring)(FeatherNativeActivation*, uint64_t Self, uint64_t Start, uint64_t Length, uint32_t HasLength);
-    const FeatherObjectOffsets* ObjectOffsets;
     // Check a module-dependent element descriptor before a native store. Cannot enter script or collect.
     uint32_t (*AcceptsArrayElement)(FeatherScriptObject* Owner, uint64_t Value);
     // Binary64 words keep leaf calls independent of platform floating-point argument registers.

@@ -155,6 +155,26 @@ void CheckLeafCalls(const CompiledProgram& Program) {
         Require(Run("ApplyField", {Pair}).AsNumber() == 27, "callable field omits self");
         Require(Run("ApplyMethod", {}).AsNumber() == 32, "method prepends self");
     }
+    auto Closure = Machine.AddToRoot(Run("Capture", {Value::Number(7), Value::Number(11)}));
+    auto Zero = Machine.AddToRoot(Run("CaptureZero", {Value::Number(42)}));
+    Machine.CollectGarbage();
+    Require(Run("InvokeZero", {Zero.Get()}).AsNumber() == 42, "capture without arguments");
+    Require(Run("Invoke", {Closure.Get(), Value::Number(2)}).AsNumber() == 43, "captures and stack arguments");
+    Require(std::isinf(Run("Invoke", {Closure.Get(), Value::Number(0)}).AsNumber()), "closure division exit");
+    Require(Run("Invoke", {Closure.Get(), Value::Number(-1)}).IsError(), "throw from captured worker");
+    auto& Target = CallablePrototype(Closure.Get().AsObject())->Runtime;
+    Require(Target.Native && Target.Native->DirectEntry, "missing captured worker");
+    // Distinguish direct dispatch from an equivalent result through the VM.
+    auto* Saved = Target.Native;
+    Jit::NativeFunction Probe = *Saved;
+    Probe.DirectEntry = reinterpret_cast<const void*>(+[](FeatherDirectContext*, uint32_t,
+            uint64_t, uint64_t, uint64_t, uint64_t Callable) {
+        return VmValue::FromNumber(VmValue{Callable}.IsNativeObject() ? 123 : 0).Bits;
+    });
+    Target.Native = &Probe;
+    auto Probed = Run("Invoke", {Closure.Get(), Value::Number(2)});
+    Target.Native = Saved;
+    Require(Probed.AsNumber() == 123, "dynamic invocation missed its direct worker");
     Machine.SetGlobal("pairTarget", Machine.GetGlobal("WithDefault"));
     Require(Run("ApplyMutable", {}).AsNumber() == 34 && Run("ApplyGlobal", {}).AsNumber() == 27, "rebound target and default argument");
     Vm Reference(Program.Program);
@@ -383,6 +403,15 @@ int RunJitTests(int Count, char** Args) {
             def WithDefault(a:number,b:number,c = 7) { return a * 10 + b + c; }
             var pairTarget = Pair;
             def ApplyMutable() { return pairTarget(2,7); }
+            def Capture(a:number,b:number) {
+                return @[a,b](x:number,y:number,z:number):number {
+                    if (z < 0) { throw Error("closure failure"); }
+                    return a*x + b*y + 14/z;
+                };
+            }
+            def CaptureZero(a:number) { return @[a]():number { return a; }; }
+            def InvokeZero(f:()->number):number { return f(); }
+            def Invoke(f:(number,number,number)->number,z:number):number { return f(2,2,z); }
             def ApplyGlobal() { return Pair(2,7); }
             def ApplyValue(f:(number,number)->number) { return f(2,7); }
             def ApplyField(f:(number,number)->number) { var holder = object(); holder.fn = f; return (holder.fn as (number,number)->number)(2,7); }

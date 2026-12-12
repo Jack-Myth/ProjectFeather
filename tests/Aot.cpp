@@ -1,6 +1,7 @@
 #include <Feather/Import.h>
 #include "../src/Aot/FncLoader.h"
 #include "../src/Aot/Cpu.h"
+#include "../src/Codegen/ObjectLayout.h"
 #include "NativeGuards.hpp"
 #include "NativeGuardFixture.hpp"
 #include <Feather/NativeClass.h>
@@ -158,7 +159,13 @@ void Test(const std::filesystem::path& File, const char* Symbols) {
     const auto& OriginalDescriptor = Aot::ImageLoader::Descriptor(*Loaded);
     auto Runtime = FeatherGetRuntimeAbi();
     FeatherAotHeader Header{Aot::Magic, Aot::FormatVersion, Aot::CurrentTarget(), Runtime->Version,
-                           Runtime->StructSize, 1, 1, &OriginalDescriptor};
+                           Runtime->StructSize, 1, 1, &OriginalDescriptor, NativeObjectLayout::Fingerprint()};
+    auto WrongLayout = Header;
+    WrongLayout.Layout ^= 1;
+    bool Rejected = false;
+    try { Aot::ImageLoader::Open(&WrongLayout, {}); }
+    catch (const std::runtime_error&) { Rejected = true; }
+    Check(Rejected, "accepted incompatible object layout");
     for (auto Field : {&FeatherAotHeader::Magic, &FeatherAotHeader::Version, &FeatherAotHeader::Target,
                        &FeatherAotHeader::AbiVersion, &FeatherAotHeader::AbiSize}) {
         auto Incompatible = Header;

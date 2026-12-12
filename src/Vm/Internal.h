@@ -39,20 +39,28 @@ inline void ScriptObject::PrepareArrayWrite(VmValue Input) {
 
 inline VmValue ScriptObject::SetArrayValue(std::size_t Index, VmValue Input) {
     if (!AcceptsElement(Input)) return Input.IsRaised() ? Input : Owner->ImportValue(Value::Error("invalid array element"));
-    PrepareArrayWrite(Input);
-    if (Elements.Kind == StorageKind::Boxed) WriteBarrier(Input);
-    Elements.Set(Index, Input);
+    CommitArrayWrite(Index, Input);
     return Input;
 }
 
 inline bool ScriptObject::AppendArrayValue(VmValue Input) {
     if (!AcceptsElement(Input)) return false;
+    CommitArrayAppend(Input);
+    return true;
+}
+
+inline void ScriptObject::CommitArrayWrite(std::size_t Index, VmValue Input) {
+    PrepareArrayWrite(Input);
+    Elements.Set(Index, Input);
+    if (Elements.Kind == StorageKind::Boxed) WriteBarrier(Input);
+}
+
+inline void ScriptObject::CommitArrayAppend(VmValue Input) {
     PrepareArrayWrite(Input);
     if (Elements.Size == Elements.Capacity) GrowArray();
     Elements.Set(Elements.Size, Input);
     ++Elements.Size;
     if (Elements.Kind == StorageKind::Boxed) WriteBarrier(Input);
-    return true;
 }
 
 inline std::optional<std::size_t> ScriptObject::GetArrayIndex(double Key) const {
@@ -387,9 +395,11 @@ struct ExecutionState {
     struct DirectFrame {
         uint32_t Function, Pc, Arguments;
         const ClosureObject* Closure;
-        std::vector<uint64_t> Buffer;
+        std::size_t Offset;
     };
     std::vector<DirectFrame> DirectFrames;
+    // Exit records survive vector growth by storing offsets. Reuse capacity across exits.
+    std::vector<uint64_t> DirectValues;
     std::exception_ptr NativeException;
 #endif
     ExecutionState() { Values.reserve(512); }

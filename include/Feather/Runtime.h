@@ -305,6 +305,8 @@ private:
     bool InsertArrayValue(std::size_t Index, VmValue Input);
     bool AcceptsElement(VmValue Input) const;
     void PrepareArrayWrite(VmValue Input);
+    void CommitArrayWrite(std::size_t Index, VmValue Input);
+    void CommitArrayAppend(VmValue Input);
     void GrowArray();
     void WidenArray();
     VmValue SetArrayValue(std::size_t Index, VmValue Input);

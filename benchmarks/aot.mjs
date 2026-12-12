@@ -9,7 +9,8 @@ const build = resolve(process.argv[2] ?? 'build/aot-release');
 const compiler = join(build, 'featherc.exe');
 const vm = join(build, 'feathervm.exe');
 const cpp = readFileSync(new URL('./Runtime.cpp', import.meta.url), 'utf8');
-const source = cpp.match(/auto Program = Compile\(R"\(([\s\S]*?)\)"\);/)[1];
+const source = cpp.match(/auto Program = Compile\(R"\(([\s\S]*?)\)"/)[1];
+const childSource = cpp.match(/const auto Child = Compile\(R"\(([\s\S]*?)\)"/)[1];
 const workloads = [...cpp.matchAll(/MeasureFunction\("([^"]+)", Machine, Program.Functions.at\("([^"]+)"\), (\d+)\);/g)];
 const directory = mkdtempSync(join(tmpdir(), 'feather-bench-'));
 const rounds = 7, batch = 4;
@@ -29,7 +30,7 @@ try {
     writeFileSync(join(directory, 'main.fe'), 'import stdio;\n' + source.replace('import child;', 'import child from "./child";') +
         '\ndef main() { stdio.Console.PrintLine("ready"); while (true) { var command = stdio.Console.InputLine();' +
         'if (command == "stop") { return; }' + main + 'stdio.Console.PrintLine("done"); } }');
-    writeFileSync(join(directory, 'child.fe'), source.match(/export def arithmetic\(\) \{[\s\S]*?return i;\s*\}/)[0]);
+    writeFileSync(join(directory, 'child.fe'), childSource);
     for (const name of ['child', 'main']) {
         execFileSync(compiler, [name + '.fe', '-o', name + '.fbc'], {cwd: directory});
         execFileSync(compiler, ['--aot', name + '.fe'], {cwd: directory});

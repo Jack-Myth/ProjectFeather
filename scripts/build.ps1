@@ -239,7 +239,7 @@ function Build-WithPgo {
 if ($UsePgo) { Build-WithPgo } else { Invoke-Checked meson $CompileArguments }
 if (-not $SkipTests -and $Settings.build_cli -eq 'true' -and $Settings.build_tests -eq 'true') {
     Write-Host 'Testing build'
-    $TestArguments = @('test', '-C', $Build, '--no-rebuild', '--print-errorlogs')
+    $TestArguments = @('test', '-C', $Build, '--print-errorlogs', '--suite', 'project-feather')
     if ($Jobs -gt 0) { $TestArguments += @('--num-processes', $Jobs.ToString()) }
     Invoke-Checked meson $TestArguments
 }

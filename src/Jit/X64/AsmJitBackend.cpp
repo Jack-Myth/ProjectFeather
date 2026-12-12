@@ -52,11 +52,17 @@ struct Emitter {
     uint32_t NonvolatileGp() const { return (Places.GpMask & PreservedGp) | (Fast ? 0 : 0xc000); }
     unsigned CallGp(unsigned I) { return CallSave + Before(Places.GpMask & ~PreservedGp, I) * 8; }
     unsigned CallXmm(unsigned I) { return CallGp(16) + Before(Places.XmmMask & ~PreservedXmm, I) * 8; }
+    bool Capturing() const { return F.Owner->Constants[F.Function].Function->CaptureCount != 0; }
+    bool Indirect(const IrNode& N) const {
+        if (N.Op != K::CallDynamic) return false;
+        auto OpCode = F.Owner->Constants[N.Function].Function->Code[N.Pc].Code;
+        return OpCode == Op::Call || OpCode == Op::CallGlobal;
+    }
     Emitter(CodeHolder& Code, const FunctionIR& F, const std::vector<const FunctionRuntime*>& Functions,
             const bool* Flag, bool Fast = false)
         : F(F), Functions(Functions), Pending(Flag), A(&Code), Places(F, Fast), Fast(Fast),
           KnownClear(Fast && !MayCollectOnDirectPath(F)) {
-        if (Fast) {
+        if (Fast && !Capturing()) {
             for (auto V : F.Blocks.front().Code) {
                 auto& N = F.Nodes[V];
                 if (N.Op != K::Parameter && N.Op != K::Null && N.Op != K::Absent && N.Op != K::Constant) break;
@@ -107,8 +113,9 @@ struct Emitter {
                 ForeignCount = std::max(ForeignCount, Arity + 1);
                 Outgoing = std::max(Outgoing, Arity);
             }
+            if (Indirect(N)) Capacity = std::max(Capacity, unsigned(N.Inputs.size()));
             if (N.Op == K::CallScalar) Outgoing = std::max(Outgoing, unsigned(N.Inputs.size() - 2));
-            if (N.Op == K::CallVirtual || CanCallDirect(F, N))
+            if (N.Op == K::CallVirtual || Indirect(N) || CanCallDirect(F, N))
                 Outgoing = std::max(Outgoing, 2 + unsigned(N.Inputs.size()));
             if (N.Op == K::ConcatStrings) Outgoing = std::max(Outgoing, 4 + unsigned(N.Inputs.size()));
             if (N.Op == K::Projection) Outputs.try_emplace({N.Inputs[0], unsigned(N.Key)}, unsigned(Outputs.size()));
@@ -124,7 +131,7 @@ struct Emitter {
 #ifdef _WIN32
         CallSave = Actuals;
 #else
-        CallSave = Actuals + (Fast ? Fn(F.Function).Body->ParameterCount * 8 : 0);
+        CallSave = Actuals + (Fast ? (Fn(F.Function).Body->ParameterCount + Capturing()) * 8 : 0);
 #endif
         OutputsBase = CallXmm(16);
         Spills = OutputsBase + unsigned(Outputs.size()) * 8;
@@ -560,10 +567,18 @@ struct Emitter {
         Read(rax, Loc(V));
         A.and_(r11, rax);
     }
+    // Capturing workers receive the boxed callable after the ordinary arguments.
+    void LoadClosure(Gp Dest) {
+        A.mov(Dest, Word(Actuals + 8 * Fn(F.Function).Body->ParameterCount));
+        A.and_(Dest, LiteralWord(VmValue::Payload));
+    }
     void ReadEnvironment(const IrNode& N) {
         if (auto Id = InlineClosure(F, N.State); Id != NoId) {
             ObjectPointer(Id);
-            A.mov(rax, qword_ptr(r11, offsetof(VmNativeBox, ClosureEnvironment)));
+            A.mov(rax, qword_ptr(r11, Layout::ClosureEnvironment));
+        } else if (Fast && Capturing() && F.States[N.State].Caller == NoId) {
+            LoadClosure(rax);
+            A.mov(rax, qword_ptr(rax, Layout::ClosureEnvironment));
         } else if (!Fast && F.States[N.State].Caller == NoId)
             A.mov(rax, qword_ptr(r15, offsetof(FeatherNativeActivation, TypeEnvironment)));
         else A.xor_(eax, eax);
@@ -618,7 +633,10 @@ struct Emitter {
             ActivationArg();
             ImmArg(1, State.Function);
             ImmArg(2, State.Pc);
-            ImmArg(3, 0); // JIT workers have no closure environment.
+            if (State.Caller == NoId && Capturing()) {
+                LoadClosure(rax);
+                Arg(3, rax);
+            } else ImmArg(3, 0);
             Call(Abi->BeginDirectExit, 4);
             A.test(rax, rax);
             A.jz(Transfer);
@@ -698,13 +716,24 @@ struct Emitter {
         }
 #endif
         bool Virtual = N.Op == K::CallVirtual;
-        if (!Virtual && (!CanCallDirect(F, N) || Fn(N.Target).Body->CaptureCount)) {
+        bool Dynamic = Indirect(N);
+        if (!Virtual && !Dynamic && !CanCallDirect(F, N)) {
             Step(V);
             return;
         }
         auto Slow = A.new_label(), End = A.new_label();
-        bool Self = !Virtual && N.Target == F.Function;
-        if (!Virtual) CheckCallArguments(N);
+        bool Self = !Virtual && !Dynamic && N.Target == F.Function;
+        if (Dynamic) {
+            Pack(N.Inputs);
+            ActivationArg();
+            ImmArg(1, reinterpret_cast<uintptr_t>(Fn(F.Function).Constants));
+            AddrArg(2, Scratch);
+            ImmArg(3, N.Inputs.size() - 1);
+            Call(ResolveCall, 4);
+            A.test(rax, rax);
+            A.jz(Slow);
+            A.mov(r11, rax);
+        } else if (!Virtual) CheckCallArguments(N);
         if (Virtual) {
             const auto& I = Inst(N);
             const auto& Name = F.Owner->MethodRefs[N.Key].Name;
@@ -754,7 +783,7 @@ struct Emitter {
         A.jb(ExitAt(N.State));
         A.sub(eax, Cost);
         A.mov(r10d, eax);
-        if (!Self) {
+        if (!Self && !Dynamic) {
             if (!Virtual) A.mov(r11, reinterpret_cast<uintptr_t>(&Fn(N.Target).Native));
             A.mov(r11, qword_ptr(r11));
             A.test(r11, r11);
@@ -771,12 +800,14 @@ struct Emitter {
         SaveVolatile(true);
         std::vector<Copy> Args;
         auto Actual = CallArguments(F, N);
-        for (unsigned J = 0; J < Actual.size(); ++J) {
+        bool PassCallable = Dynamic || (!Virtual && Fn(N.Target).Body->CaptureCount);
+        for (unsigned J = 0; J < Actual.size() + PassCallable; ++J) {
+            auto Source = Loc(J < Actual.size() ? Actual[J] : N.Inputs.front());
             unsigned Index = J + 2;
             if (Index < Arguments.size())
-                Args.push_back({{Bank::Gp, Arguments[Index].id()}, Loc(Actual[J])});
+                Args.push_back({{Bank::Gp, Arguments[Index].id()}, Source});
             else {
-                Read(rax, Loc(Actual[J]));
+                Read(rax, Source);
                 A.mov(Word(ShadowSpace + 8 * (Index - unsigned(Arguments.size()))), rax);
             }
         }
@@ -933,7 +964,7 @@ struct Emitter {
         if (Fast) {
             A.mov(Word(Context), Arguments[0]);
             A.mov(dword_ptr(rsp, Depth), Arguments[1].r32());
-            for (unsigned J = 0; J < Fn(F.Function).Body->ParameterCount; ++J) {
+            for (unsigned J = 0; J < Fn(F.Function).Body->ParameterCount + Capturing(); ++J) {
                 unsigned Index = J + 2;
                 if (Index < Arguments.size())
                     A.mov(Word(Actuals + 8 * J), Arguments[Index]);
@@ -947,7 +978,7 @@ struct Emitter {
             A.mov(r14, Arguments[0]);
             A.mov(r15, Arguments[1]);
             A.mov(Word(StartPc), Arguments[2]);
-            if (std::ranges::any_of(F.Nodes, [&](auto& N) { return N.Op == K::CallVirtual || CanCallDirect(F, N); })) {
+            if (std::ranges::any_of(F.Nodes, [&](auto& N) { return N.Op == K::CallVirtual || Indirect(N) || CanCallDirect(F, N); })) {
                 const auto& FnRoot = Fn(F.Function);
                 A.mov(rax, reinterpret_cast<uintptr_t>(Abi));
                 A.mov(Word(Context + offsetof(FeatherDirectContext, Abi)), rax);
@@ -1096,11 +1127,11 @@ void Emitter::ForeignCall(ValueId V) {
             A.jne(Miss);
             A.and_(rax, LiteralWord(VmValue::Payload));
             if (K == Kind::Utf8) {
-                A.cmp(byte_ptr(rax, offsetof(VmString, Nul)), unsigned(VmString::NulState::Absent));
+                A.cmp(byte_ptr(rax, Layout::StringNul), unsigned(VmString::NulState::Absent));
                 A.jne(Miss);
-                A.mov(rax, qword_ptr(rax, offsetof(VmString, Data)));
+                A.mov(rax, qword_ptr(rax, Layout::StringData));
             } else {
-                A.cmp(byte_ptr(rax, offsetof(VmNativeBox, Memory)), unsigned(VmNativeBox::MemoryKind::ForeignPointer));
+                A.cmp(byte_ptr(rax, Layout::NativeMemoryKind), unsigned(VmNativeBox::MemoryKind::ForeignPointer));
                 A.jne(Miss);
                 A.mov(rax, qword_ptr(rax, offsetof(VmNativeBox, ForeignAddress)));
                 A.mov(rax, qword_ptr(rax));
@@ -1255,7 +1286,12 @@ void Emitter::Emit(ValueId V) {
     case K::CatchSlot:
     case K::HomeLoad:
     case K::Parameter:
-        A.mov(rax, Fast ? Word(Actuals + 8 * Key) : qword_ptr(r14, 8 * Key));
+        if (!Fast) A.mov(rax, qword_ptr(r14, 8 * Key));
+        else if (auto Count = Fn(F.Function).Body->CaptureCount; Key < Count) {
+            LoadClosure(rax);
+            A.mov(rax, qword_ptr(rax, Layout::Captures));
+            A.mov(rax, qword_ptr(rax, 8 * Key));
+        } else A.mov(rax, Word(Actuals + 8 * (Key - Count)));
         break;
     case K::HomeStore:
         Left();
@@ -1299,7 +1335,7 @@ void Emitter::Emit(ValueId V) {
         Read(rax, Input(1));
         GuardRange(VmValue::NativeTag, VmValue::RaisedTag, Miss());
         A.and_(rax, LiteralWord(VmValue::Payload));
-        A.mov(r11, qword_ptr(rax, offsetof(VmNativeBox, FastNative)));
+        A.mov(r11, qword_ptr(rax, Layout::FastNative));
         A.test(r11, r11);
         A.jz(Miss());
         A.cmp(word_ptr(r11, offsetof(FastNativeTarget, Signature)), Key);
@@ -1358,7 +1394,7 @@ void Emitter::Emit(ValueId V) {
         auto& Site = Fn(N.Function).TypeGuards[Key];
         auto Slow = A.new_label(), Other = A.new_label(), Hit = A.new_label();
         bool Open = !F.Owner->IsClosedType(static_cast<TypeId>(Key));
-        bool PhysicalEnv = Open && (InlineClosure(F, N.State) != NoId || (!Fast && F.States[N.State].Caller == NoId));
+        bool PhysicalEnv = Open && (InlineClosure(F, N.State) != NoId || ((!Fast || Capturing()) && F.States[N.State].Caller == NoId));
         A.mov(r11, reinterpret_cast<uintptr_t>(&Site));
         if (Open) {
             if (PhysicalEnv) ReadEnvironment(N);
@@ -1388,7 +1424,7 @@ void Emitter::Emit(ValueId V) {
         A.cmp(r10d, unsigned(VmValue::NativeTag >> 48));
         A.jne(Slow);
         A.and_(rax, LiteralWord(VmValue::Payload));
-        A.mov(rax, qword_ptr(rax, offsetof(VmNativeBox, VerifiedSignature)));
+        A.mov(rax, qword_ptr(rax, Layout::VerifiedSignature));
         A.test(rax, rax);
         A.jz(Slow);
         A.cmp(rax, qword_ptr(r11, offsetof(Codegen::TypeGuard, Expected)));
@@ -1631,20 +1667,20 @@ void Emitter::Emit(ValueId V) {
         A.jne(Miss());
         if (N.Op == K::GuardBuffer) {
             ObjectPointer(N.Inputs[0]);
-            A.cmp(byte_ptr(r11, offsetof(VmNativeBox, Memory)), unsigned(VmNativeBox::MemoryKind::Buffer));
+            A.cmp(byte_ptr(r11, Layout::NativeMemoryKind), unsigned(VmNativeBox::MemoryKind::Buffer));
             A.jne(Miss());
         }
         break;
     }
     case K::LoadStringByte:
         ObjectPointer(N.Inputs[0]);
-        A.mov(r11, qword_ptr(r11, offsetof(VmString, Data)));
+        A.mov(r11, qword_ptr(r11, Layout::StringData));
         Read(r10, Input(1));
         A.movzx(eax, byte_ptr(r11, r10));
         break;
     case K::StringLength:
         ObjectPointer(N.Inputs[0]);
-        A.mov(rax, qword_ptr(r11, offsetof(VmString, Length)));
+        A.mov(rax, qword_ptr(r11, Layout::StringLength));
         break;
     case K::StoreBufferByte: case K::LoadBufferByte: case K::BufferLength: {
         if (N.Op == K::StoreBufferByte) {
@@ -1655,12 +1691,12 @@ void Emitter::Emit(ValueId V) {
             A.jz(Miss());
         }
         ObjectPointer(N.Inputs[0]);
-        A.mov(r11, qword_ptr(r11, offsetof(VmNativeBox, Buffer)));
+        A.mov(r11, qword_ptr(r11, Layout::NativeMemory));
         if (N.Op == K::BufferLength) {
-            A.mov(rax, qword_ptr(r11, offsetof(ByteBufferStorage, Size)));
+            A.mov(rax, qword_ptr(r11, Layout::BufferSize));
             break;
         }
-        A.mov(r11, qword_ptr(r11, offsetof(ByteBufferStorage, Data)));
+        A.mov(r11, qword_ptr(r11, Layout::BufferData));
         Read(r10, Input(1));
         if (N.Op == K::LoadBufferByte) A.movzx(eax, byte_ptr(r11, r10));
         else {
@@ -1960,14 +1996,14 @@ void Emitter::Emit(ValueId V) {
         GuardRange(VmValue::NativeTag, VmValue::RaisedTag, Miss());
         ObjectPointer(N.Inputs.front());
         A.mov(r10, reinterpret_cast<uintptr_t>(&Fn(N.Target).Sites));
-        A.cmp(qword_ptr(r11, offsetof(VmNativeBox, CallableSites)), r10);
+        A.cmp(qword_ptr(r11, Layout::CallableSites), r10);
         A.jne(Miss());
-        A.cmp(qword_ptr(r11, offsetof(VmNativeBox, ClosureEnvironment)), 0);
+        A.cmp(qword_ptr(r11, Layout::ClosureEnvironment), 0);
         A.jne(Miss());
         break;
     case K::LoadCapture:
         ObjectPointer(N.Inputs.front());
-        A.mov(r11, qword_ptr(r11, offsetof(VmNativeBox, Captures)));
+        A.mov(r11, qword_ptr(r11, Layout::Captures));
         A.mov(rax, qword_ptr(r11, Key * 8));
         break;
     case K::GuardCallable: {
@@ -2060,7 +2096,7 @@ void Emitter::Emit(ValueId V) {
                 auto Inner = ClosureOffsets.find(Def);
                 if (Inner == ClosureOffsets.end()) {
                     ObjectPointer(Def);
-                    A.mov(r11, qword_ptr(r11, offsetof(VmNativeBox, Captures)));
+                    A.mov(r11, qword_ptr(r11, Layout::Captures));
                 }
                 for (unsigned J = 0; J < Literal.Inputs.size(); ++J) {
                     A.mov(rax, Inner == ClosureOffsets.end() ? qword_ptr(r11, 8 * J)
@@ -2075,7 +2111,7 @@ void Emitter::Emit(ValueId V) {
                 Call(Abi->ClosurePrototype, 6);
                 A.cmp(rax, -1); A.je(Miss());
                 A.mov(r11, VmValue::Payload); A.and_(r11, rax);
-                A.mov(r10, qword_ptr(r11, offsetof(VmNativeBox, ClosureEnvironment)));
+                A.mov(r10, qword_ptr(r11, Layout::ClosureEnvironment));
                 A.mov(Word(Slot + 8), r10);
             }
             break;
@@ -2212,8 +2248,8 @@ void Emitter::Emit(ValueId V) {
                 Arg(1, r10);
                 A.and_(rax, LiteralWord(VmValue::Payload));
                 A.and_(r10, LiteralWord(VmValue::Payload));
-                A.mov(r11, qword_ptr(rax, offsetof(VmString, Length)));
-                A.cmp(r11, qword_ptr(r10, offsetof(VmString, Length)));
+                A.mov(r11, qword_ptr(rax, Layout::StringLength));
+                A.cmp(r11, qword_ptr(r10, Layout::StringLength));
                 A.jne(Mixed);
                 Call(Abi->EqualStringBytes, 2);
                 A.jmp(Done);
@@ -2242,9 +2278,10 @@ void Emitter::Emit(ValueId V) {
             }
             break;
         }
-        [[fallthrough]];
-    case K::CallDynamic:
         Step(V);
+        return;
+    case K::CallDynamic:
+        Direct(V);
         return;
     case K::NewArray:
     case K::NewInstance:
@@ -2359,14 +2396,14 @@ class X64Backend final : public Backend {
         Result->Rows.push_back(Generate.UnwindRow);
 #endif
         Label Direct;
-        if (!Function.Body->CaptureCount && HasDirectEntry(*Owner, Id)) {
+        if (HasDirectEntry(*Owner, Id)) {
             auto Graph = BuildIr(Owner, Id, Owner->Verification(*Function.Body), Profile);
             OptimizeIr(Graph, Profile);
             Emitter Fast(Code, Graph, Functions, Pending, true);
             Fast.A.set_offset(Code.code_size());
             Fast.Entry = Fast.SelfDirect = Generate.SelfDirect;
             Fast.Run();
-            Result->Replayable = ReplayableCallback(Graph);
+            Result->Replayable = !Function.Body->CaptureCount && ReplayableCallback(Graph);
             Direct = Fast.Entry;
 #ifdef _WIN32
             Result->Rows.push_back(Fast.UnwindRow);
