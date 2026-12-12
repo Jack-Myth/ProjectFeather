@@ -654,8 +654,23 @@ struct Emitter {
         A.mov(rax, UINT64_MAX);
         A.jmp(Done);
     }
+    // rax holds the hidden environment. Only an absent binding falls back to self.
+    void ProbeEnvironment(const Codegen::TypeGuard& Site, ValueId Self, Label Slow) {
+        if (Self != Codegen::NoId) {
+            auto Bound = A.new_label();
+            A.test(rax, rax);
+            A.jnz(Bound);
+            Read(rax, Loc(Self));
+            ScriptObject(Slow);
+            A.mov(rax, qword_ptr(r10, Layout::InstanceType));
+            A.bind(Bound);
+        }
+        A.mov(r11, reinterpret_cast<uintptr_t>(&Site));
+        A.cmp(rax, qword_ptr(r11, offsetof(Codegen::TypeGuard, Environment)));
+        A.jne(Slow);
+    }
     // rax holds the boxed value and r11 the VM-local guard for this substitution.
-    void ProbeTypeIdentity(Label Slow, Label Hit) {
+    void ProbeTypeIdentity(Label Slow, Label Hit, bool Scalar = false) {
         auto Other = A.new_label();
         ScriptObject(Other);
         A.mov(rax, qword_ptr(r10, Layout::InstanceType));
@@ -667,6 +682,12 @@ struct Emitter {
         A.je(Hit);
         A.jmp(Slow);
         A.bind(Other);
+        if (Scalar) {
+            A.cmp(rax, qword_ptr(r11, Layout::ScalarFirst));
+            A.jb(Slow);
+            A.cmp(rax, qword_ptr(r11, Layout::ScalarLimit));
+            A.jb(Hit);
+        }
         A.cmp(r10d, unsigned(VmValue::NativeTag >> 48));
         A.jne(Slow);
         A.and_(rax, LiteralWord(VmValue::Payload));
@@ -682,7 +703,7 @@ struct Emitter {
         auto Args = CallArguments(F, N);
         auto Miss = ExitAt(N.State);
         for (unsigned J = 0; J < Target.ParameterTypes.size(); ++J) {
-            if (J == 0 && CallReceiverProven(F, N)) continue;
+            if (CallArgumentProven(F, N, N.Target, J)) continue;
             const auto& Type = Target.ParameterTypes[J];
             if (IsOpenObjectContract(*F.Owner, Type)) {
                 Read(rax, Loc(Args[J]));
@@ -698,8 +719,14 @@ struct Emitter {
                 const auto& Guards = Fn(N.Target).ParameterGuards;
                 if (J < Guards.size() && Guards[J]) {
                     auto Slow = A.new_label();
+                    if (Guards[J]->Open) {
+                        if (Target.CaptureCount) {
+                            ObjectPointer(N.Inputs.front());
+                            A.mov(rax, qword_ptr(r11, Layout::ClosureEnvironment));
+                        } else A.xor_(eax, eax);
+                        ProbeEnvironment(*Guards[J], Args.front(), Slow);
+                    } else A.mov(r11, reinterpret_cast<uintptr_t>(Guards[J]));
                     Read(rax, Loc(Args[J]));
-                    A.mov(r11, reinterpret_cast<uintptr_t>(Guards[J]));
                     ProbeTypeIdentity(Slow, Hit);
                     A.bind(Slow);
                 }
@@ -761,7 +788,8 @@ struct Emitter {
             ImmArg(1, reinterpret_cast<uintptr_t>(Fn(F.Function).Constants));
             AddrArg(2, Scratch);
             ImmArg(3, N.Inputs.size() - 1);
-            Call(ResolveCall, 4);
+            ImmArg(4, ProvenCallSignature(F, N));
+            Call(ResolveCall, 5);
             A.test(rax, rax);
             A.jz(Slow);
             A.mov(r11, rax);
@@ -1421,23 +1449,13 @@ void Emitter::Emit(ValueId V) {
         auto Slow = A.new_label(), Hit = A.new_label();
         bool Open = !F.Owner->IsClosedType(static_cast<TypeId>(Key));
         bool PhysicalEnv = Open && (InlineClosure(F, N.State) != NoId || ((!Fast || Capturing()) && F.States[N.State].Caller == NoId));
-        A.mov(r11, reinterpret_cast<uintptr_t>(&Site));
         if (Open) {
             if (PhysicalEnv) ReadEnvironment(N);
             else A.xor_(eax, eax);
-            if (N.Inputs.size() == 2) {
-                A.test(rax, rax);
-                A.jnz(Slow);
-                Read(rax, Input(1));
-                ScriptObject(Slow);
-                A.mov(rax, qword_ptr(r10, Layout::InstanceType));
-            }
-            A.mov(r11, reinterpret_cast<uintptr_t>(&Site));
-            A.cmp(rax, qword_ptr(r11, offsetof(Codegen::TypeGuard, Environment)));
-            A.jne(Slow);
+            ProbeEnvironment(Site, N.Inputs.size() == 2 ? N.Inputs[1] : NoId, Slow);
             Left();
-        }
-        ProbeTypeIdentity(Slow, Hit);
+        } else A.mov(r11, reinterpret_cast<uintptr_t>(&Site));
+        ProbeTypeIdentity(Slow, Hit, T.Kind == TypeKind::TypeParam);
         A.bind(Slow);
         ImmArg(0, reinterpret_cast<uintptr_t>(&Site));
         Left();

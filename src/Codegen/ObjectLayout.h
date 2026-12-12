@@ -37,6 +37,9 @@ struct NativeObjectLayout {
     static constexpr int VerifiedSignature = offsetof(VmNativeBox, VerifiedSignature);
     static constexpr int ClosureEnvironment = offsetof(VmNativeBox, ClosureEnvironment);
 
+    static constexpr int ScalarFirst = offsetof(Codegen::TypeGuard, Scalars) + offsetof(Codegen::BoxedTypeRange, First);
+    static constexpr int ScalarLimit = offsetof(Codegen::TypeGuard, Scalars) + offsetof(Codegen::BoxedTypeRange, Limit);
+
     // FNC code embeds these displacements. Check them before binding any entry.
     static constexpr uint64_t Fingerprint() {
         using Guard = Codegen::TypeGuard;
@@ -44,7 +47,7 @@ struct NativeObjectLayout {
         for (int Offset : {Shape, Locations, Fields, InlineFields, OwnerVm, Age, State, InstanceType, ElementMask, StoreMask,
                            Data, Count, Capacity, Kind, RememberedNext, RememberedHead, StringLength, StringNul,
                            StringData, BufferData, BufferSize, NativeMemory, NativeMemoryKind, CallableSites,
-                           Captures, FastNative, VerifiedSignature, ClosureEnvironment, int(sizeof(Guard)),
+                           Captures, FastNative, VerifiedSignature, ClosureEnvironment, ScalarFirst, ScalarLimit, int(sizeof(Guard)),
                            int(offsetof(Guard, Environment)), int(offsetof(Guard, Expected)), int(offsetof(Guard, AcceptedInstance))})
             Hash = (Hash ^ Offset) * 1099511628211ull;
         return Hash;

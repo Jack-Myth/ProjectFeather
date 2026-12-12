@@ -16,10 +16,22 @@ inline bool IsLocalContract(const Module& Owner, TypeId Id) {
     }
     return std::ranges::all_of(E.Children, [&](TypeId I) { return IsLocalContract(Owner, I); });
 }
-// The call boundary checks the erased declaration. A generic function
-// checks the full application in its body, using the actual environment.
+// Callback signatures are checked structurally at entry, even when erasure
+// spells the parameter "Function". Open signatures need the callee's environment.
+inline std::optional<TypeId> SignatureParameter(const Module& Owner, const FunctionPrototype& Body, unsigned I) {
+    if (!Body.DeclaredType || I >= Body.ParameterTypes.size()) return {};
+    const auto& Name = Body.ParameterTypes[I];
+    if (Name != "Function" && !Name.starts_with("(")) return {};
+    auto Id = Owner.Types.at(*Body.DeclaredType).Children.at(I);
+    if (Owner.Types.at(Id).Kind != TypeKind::FunctionSignature) return {};
+    return Id;
+}
+
+// Other applied types check the erased declaration at entry and the full
+// application inside the callee.
 inline std::optional<TypeId> ParameterContract(const Module& Owner, const FunctionPrototype& Body, unsigned I) {
     if (!Body.DeclaredType) return {};
+    if (auto Signature = SignatureParameter(Owner, Body, I)) return Signature;
     auto Id = Owner.Types[*Body.DeclaredType].Children[I];
     if (Owner.TypeName(Id) != Body.ParameterTypes[I]) {
         if (Owner.Types[Id].Kind != TypeKind::Apply) return {};
@@ -27,9 +39,18 @@ inline std::optional<TypeId> ParameterContract(const Module& Owner, const Functi
         if (Owner.TypeName(Id) != Body.ParameterTypes[I]) return {};
     }
     auto Kind = Owner.Types[Id].Kind;
-    if (!Owner.IsClosedType(Id) || (Kind != TypeKind::DeclRef && Kind != TypeKind::FunctionSignature &&
+    if (!Owner.IsClosedType(Id) || (Kind != TypeKind::DeclRef &&
         Kind != TypeKind::Primitive && Kind != TypeKind::Dynamic)) return {};
     return Id;
+}
+// Module-local signature IDs can authorize an indirect call only if every
+// declared input agrees with what the executable actually checks.
+inline std::optional<TypeId> EntrySignature(const Module& Owner, const FunctionPrototype& Body) {
+    if (!Body.DeclaredType || !Body.RestType.empty() || !IsLocalContract(Owner, *Body.DeclaredType)) return {};
+    const auto& Parts = Owner.Types[*Body.DeclaredType].Children;
+    for (unsigned I = 0; I < Body.ParameterCount; ++I)
+        if (ParameterContract(Owner, Body, I) != Parts[I]) return {};
+    return Body.DeclaredType;
 }
 inline std::string EraseType(const std::string& Name, std::span<const std::string> Params) {
     if (Name.find('<') == Name.npos && Params.empty()) return Name;

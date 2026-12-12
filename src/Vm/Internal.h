@@ -161,7 +161,7 @@ struct FunctionRuntime {
     mutable std::vector<Codegen::ShapeSite> ShapeCache;
     Codegen::TypeGuard* TypeGuards = nullptr;
     std::vector<Codegen::TypeGuard*> ParameterGuards;
-    bool ExactSignature = false;
+    std::optional<TypeId> EntrySignature;
     void BindParameterGuards();
     mutable std::vector<Codegen::MethodSite> MethodCache;
     mutable std::vector<VmValue*> GlobalCache;

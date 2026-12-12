@@ -1,5 +1,5 @@
 #pragma once
-#include <Feather/Detail/VmValue.hpp>
+#include "BoxedType.hpp"
 #include <array>
 #include <cstddef>
 
@@ -40,7 +40,7 @@ struct TypeGuard {
     const TypeDescriptor* Environment = nullptr;
     const TypeDescriptor* Expected = nullptr;
     const TypeDescriptor* AcceptedInstance = nullptr;
-    uint8_t AcceptedTypes = 0;
+    BoxedTypeRange Scalars{};
     const ObjectShape* InstanceShape = nullptr;
     const TypeDescriptor* ArrayApplication = nullptr; // Array<Expected>, populated on first allocation.
 };

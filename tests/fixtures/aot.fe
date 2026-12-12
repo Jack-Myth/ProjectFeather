@@ -659,11 +659,16 @@ def RootedCallback(seed: number): number {
 interface CallbackDispatch { def Same(x: dynamic): bool; }
 class BoundCallbacks<T> implement CallbackDispatch {
     def Same(x: dynamic): bool { return this.Matches(x as T); }
+    def AcceptPredicate(fn: (T)->bool): bool { return true; }
     def ApplyOne(fn: (T)->bool, x: T): bool { return fn(x); }
     def Matches(x: T): bool {
         return this.ApplyOne(@[x](v: T): bool { return v == x; }, x);
     }
 }
+def NumberPredicate(x: number): bool { return true; }
+def StringPredicate(x: string): bool { return true; }
+// NativeGuardFixture supplies the unchecked bytecode call windows.
+def PassPredicate(owner: dynamic, fn: dynamic): dynamic { return null; }
 def NumberCallbacks(): dynamic { return BoundCallbacks<number>(); }
 def StringCallbacks(): dynamic { return BoundCallbacks<string>(); }
 def BoundMatch(owner: CallbackDispatch, x: dynamic): bool { return owner.Same(x); }
@@ -682,6 +687,8 @@ def ScalarLoop(n:number):number {
     return sum;
 }
 def IndirectArgument(fn:(ScalarBase)->number, arg:ScalarBase):number { return 1 + fn(arg); }
+def MismatchedEntry(arg:ScalarBase):number { return 12; }
+def UncheckedArgument(fn:(ScalarBase)->number, arg:dynamic):dynamic { return null; }
 def MakeScalarBase():ScalarBase { return ScalarBase(); }
 def InspectScalarBase(p:ScalarBase):number { if (p==null) { return 0; } return 41; }
 def ReadScalarBase(p:ScalarBase):number { return 1 + p.Read(); }

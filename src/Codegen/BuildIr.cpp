@@ -740,7 +740,7 @@ std::span<const ValueId> CallArguments(const FunctionIR& F, const IrNode& N) {
     // The callable identity guard excludes the [null, field] method convention.
     return std::span(N.Inputs).subspan(O == Op::Call || O == Op::CallMethod || O == Op::CallGlobal);
 }
-bool CallReceiverProven(const FunctionIR& F, const IrNode& N) {
+static bool CallReceiverProven(const FunctionIR& F, const IrNode& N) {
     const auto& I = F.Owner->Constants[N.Function].Function->Code[N.Pc];
     if (N.Guarded && I.Code == Op::CallVirtual) return true;
     if (!N.Guarded || I.Code != Op::CallMethod || N.Inputs.size() < 2) return false;
@@ -754,6 +754,34 @@ bool CallReceiverProven(const FunctionIR& F, const IrNode& N) {
                       std::ranges::find(C.Supertypes, Params[0]) != C.Supertypes.end() ||
                       std::ranges::none_of(C.Methods, [&](auto& M) { return M.second == N.Target; });
            });
+}
+static bool ArgumentFits(const Module& M, const IrNode& Arg, TypeId Id) {
+    auto Expected = Bytecode::Contract(M, Id);
+    if (!Bytecode::PlainValue(Expected.Tag) && M.Types[Id].Kind != TypeKind::FunctionSignature) return false;
+    return Implies(M, Arg, Expected);
+}
+// The bytecode flag covers a whole window. A resolved target or an inline
+// caller can supply stronger facts for individual arguments, independently.
+bool CallArgumentProven(const FunctionIR& F, const IrNode& N, unsigned Target, unsigned Index) {
+    if (!Index && (N.Op == IrOp::CallVirtual || CallReceiverProven(F, N))) return true;
+    const auto& M = *F.Owner;
+    auto Id = ParameterContract(M, BodyOf(F, Target), Index);
+    return Id && IsLocalContract(M, *Id) && ArgumentFits(M, F.Nodes[CallArguments(F, N)[Index]], *Id);
+}
+// This proves the arguments, not the callable identity. The resolved target
+// must independently match the same module, arity and executable signature.
+unsigned ProvenCallSignature(const FunctionIR& F, const IrNode& N) {
+    if (N.Op != IrOp::CallDynamic || BodyOf(F, N.Function).Code[N.Pc].Code != Op::Call) return NoId;
+    const auto& M = *F.Owner;
+    auto Callable = F.Nodes[N.Inputs.front()].Fact;
+    if (Callable.Tag != Bytecode::Kind::Contract) return NoId;
+    auto Id = static_cast<TypeId>(Callable.Id);
+    const auto& T = M.Types[Id];
+    if (T.Kind != TypeKind::FunctionSignature || T.Children.size() != N.Inputs.size() || !IsLocalContract(M, Id))
+        return NoId;
+    for (unsigned I = 1; I < N.Inputs.size(); ++I)
+        if (!ArgumentFits(M, F.Nodes[N.Inputs[I]], T.Children[I - 1])) return NoId;
+    return Id;
 }
 bool CanCallDirect(const FunctionIR& F, const IrNode& N) {
     if (N.Op != IrOp::CallDirect || !HasDirectEntry(*F.Owner, N.Target)) return false;

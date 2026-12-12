@@ -326,7 +326,8 @@ void ClassCalls() {
         OptimizeIr(IR, Profile);
         auto Call = std::ranges::find(IR.Nodes, K::CallDirect, &IrNode::Op);
         Check(Call != IR.Nodes.end() && Call->Guarded && CanCallDirect(IR, *Call), "guarded direct entry");
-        Check(CallReceiverProven(IR, *Call), "inherited receiver contract after callable guard");
+        Check(CallArgumentProven(IR, *Call, Call->Target, 0), "inherited receiver contract after callable guard");
+        Check(CallArgumentProven(IR, *Call, Call->Target, 1), "known scalar argument after callable guard");
         auto& I = M->Constants[Id].Function->Code[Call->Pc];
         auto Args = CallArguments(IR, *Call);
         Check(Args.size() == 2 && Args.front() == Call->Inputs[I.Code == Op::CallMethod], "method argument window");

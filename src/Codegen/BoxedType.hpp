@@ -6,6 +6,7 @@ namespace Feather::Codegen {
 // A zero limit denotes a type that needs module-dependent resolution.
 struct BoxedTypeRange {
     uint64_t First, Limit;
+    bool Contains(VmValue Value) const { return Value.Bits - First < Limit - First; }
 };
 
 inline bool IsOpenObjectContract(const Module& Owner, std::string_view Name) {

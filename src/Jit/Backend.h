@@ -3,7 +3,7 @@
 namespace Feather::Jit {
 // Resolve a boxed call without entering script or collecting. A miss leaves the call unexecuted.
 const void* ResolveCall(FeatherNativeActivation*, const VmValue* Constants, const VmValue* Window,
-                        unsigned Count) noexcept;
+                        unsigned Count, unsigned Signature) noexcept;
 
 struct NativeFunction {
     virtual ~NativeFunction() = default;

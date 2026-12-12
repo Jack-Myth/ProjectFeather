@@ -17,6 +17,7 @@ inline bool PlainValue(Kind Tag) {
 
 // Whether every value described by Actual satisfies Expected.
 bool Implies(const Module&, Fact Actual, Fact Expected);
+Fact Contract(const Module&, TypeId);
 // Keys start runs of equal facts. The implicit initial run is Uninit.
 using RegisterState = std::map<unsigned, Fact>;
 struct VerifiedBlock {

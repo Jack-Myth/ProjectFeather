@@ -137,7 +137,10 @@ void TestWorkers(Vm& Machine, Vm& Reference) {
           !WorkerProbe::FrameSteps && !WorkerProbe::Exits, "exact argument needed a helper");
     Check(Indirect(Point.Get()).AsNumber() == 42 && !WorkerProbe::ParameterChecks &&
           !WorkerProbe::FrameSteps && !WorkerProbe::Exits, "positive subtype witness was not reused");
-    Check(Indirect(Value{}).AsNumber() == 1 && WorkerProbe::ParameterChecks, "nullable class argument fallback");
+    Check(Indirect(Value{}).AsNumber() == 1 && !WorkerProbe::ParameterChecks &&
+          !WorkerProbe::Exits && !WorkerProbe::FrameSteps, "nullable class argument lost its signature proof");
+    Check(WorkerProbe::Call(Machine, "UncheckedArgument", {Machine.GetGlobal("InspectScalarBase"), Value{}}).AsNumber() == 0 &&
+          WorkerProbe::ParameterChecks, "dynamic argument incorrectly inherited a signature proof");
     auto Other = Machine.AddToRoot(Machine.Call(Machine.GetGlobal("MakeDynamicCell"), {}));
     Check(Indirect(Other.Get()).IsError(),
           "unrelated object passed a cached parameter check");

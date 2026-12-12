@@ -60,7 +60,7 @@ void TypeBindings::Reset() {
         if (!IsLocalContract(*G.Owner, G.Id)) {
             G.Environment = G.Expected = G.ArrayApplication = nullptr;
             G.InstanceShape = nullptr;
-            G.AcceptedTypes = 0;
+            G.Scalars = {};
         }
     }
 }
@@ -112,8 +112,8 @@ const TypeDescriptor* Vm::BindType(const Module& Owner, TypeId Id, const TypeDes
     G.ArrayApplication = nullptr;
     G.InstanceShape = nullptr;
     G.AcceptedInstance = nullptr;
-    G.AcceptedTypes = Bound->Kind == TypeKind::Primitive || Bound->Kind == TypeKind::Dynamic
-        ? PrimitiveTypeMask(Bound->Name) : 0;
+    G.Scalars = Bound->Kind == TypeKind::Primitive || Bound->Kind == TypeKind::Dynamic
+        ? Codegen::PrimitiveRange(Bound->Name) : Codegen::BoxedTypeRange{};
     return Bound;
 }
 
@@ -181,7 +181,7 @@ bool MatchesGuard(Codegen::TypeGuard& G, VmValue Value, const TypeDescriptor* En
     auto* Expected = G.Expected;
     if (!Expected || (G.Open && Environment != G.Environment))
         Expected = G.Machine->BindType(*G.Owner, G.Id, Environment);
-    if (G.AcceptedTypes & TypeBit(Value.ValueTypeTag())) return true;
+    if (G.Scalars.Contains(Value)) return true;
     auto* Instance = Value.IsScriptObject() ? Value.AsScriptObject()->GetTypeDescriptor() : nullptr;
     if (Instance) {
         if (Instance == Expected || Instance == G.AcceptedInstance) return true;
@@ -203,7 +203,7 @@ bool MatchesGuard(Codegen::TypeGuard& G, VmValue Value, const TypeDescriptor* En
     }
     if (!G.Machine->Accepts(*Expected, Vm::ExportValue(Value))) return false;
     if (G.Expected == Expected) {
-        if (Value.IsNull()) G.AcceptedTypes |= TypeBit(ValueType::Null);
+        if (Value.IsNull()) G.Scalars = Codegen::PrimitiveRange("null");
         else if (Instance) {
             G.Bindings->InstanceProofs.emplace(Expected, Instance);
             G.AcceptedInstance = Instance;

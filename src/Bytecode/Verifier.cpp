@@ -247,6 +247,7 @@ Fact Named(const Module& M, std::string_view Name) {
     if (C != M.Classes.end() && !C->NativeModule) return {Kind::Class, static_cast<unsigned>(C - M.Classes.begin())};
     return {Kind::Dynamic};
 }
+}
 Fact Contract(const Module& M, TypeId Id) {
     const auto& T = M.Types[Id];
     if (T.Kind == TypeKind::Primitive || T.Kind == TypeKind::DeclRef ||
@@ -257,6 +258,7 @@ Fact Contract(const Module& M, TypeId Id) {
     }
     return T.Kind == TypeKind::Dynamic ? Fact{Kind::Dynamic} : Fact{Kind::Contract, Id};
 }
+namespace {
 Fact Read(const RegisterState& State, unsigned N) {
     auto It = State.upper_bound(N);
     return It == State.begin() ? Fact{} : std::prev(It)->second;
@@ -537,13 +539,9 @@ struct Analysis {
 
     // A signature checked at entry is usable inside the callee and by a
     // caller forwarding that value. Open signatures require the actual frame.
-    std::optional<TypeId> SignatureParameter(const FunctionPrototype& Body, unsigned I) const {
-        if (!Body.DeclaredType || I >= Body.ParameterTypes.size()) return {};
-        auto& Name = Body.ParameterTypes[I];
-        if (Name != "Function" && !Name.starts_with("(")) return {};
-        auto Id = M.Types.at(*Body.DeclaredType).Children.at(I);
-        if (M.Types.at(Id).Kind != TypeKind::FunctionSignature || !Types.Closed[Id] ||
-            !IsLocalContract(M, Id)) return {};
+    std::optional<TypeId> ClosedSignatureParameter(const FunctionPrototype& Body, unsigned I) const {
+        auto Id = SignatureParameter(M, Body, I);
+        if (!Id || !Types.Closed[*Id] || !IsLocalContract(M, *Id)) return {};
         return Id;
     }
 
@@ -727,7 +725,7 @@ struct Analysis {
                 } else if (Expected.Tag != Kind::Dynamic) Require(Expected == Actual);
                 else if (!Name.empty() && Name != "dynamic") {
                     if (O == Op::CallDirect) {
-                        if (auto Signature = SignatureParameter(*Target, N)) {
+                        if (auto Signature = ClosedSignatureParameter(*Target, N)) {
                             Proven &= Actual == Contract(M, *Signature);
                             continue;
                         }
@@ -844,7 +842,7 @@ struct Analysis {
             const auto& Name = F.ParameterTypes[I];
             auto Input = Named(M, Name);
             if (Name.starts_with("byref ")) Input = {Kind::Ref, RefParameter + I};
-            else if (auto Signature = SignatureParameter(F, I)) Input = Contract(M, *Signature);
+            else if (auto Signature = ClosedSignatureParameter(F, I)) Input = Contract(M, *Signature);
             else if (Input.Tag == Kind::Dynamic) {
                 // Entry argument checks use the erased declaration. An applied contract
                 // becomes available after a successful CheckType in this frame.

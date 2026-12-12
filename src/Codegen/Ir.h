@@ -201,7 +201,8 @@ FEATHER_API bool HasInlineTailCaller(const FunctionIR&, StateId);
 FEATHER_API unsigned CallDepth(const FunctionIR&, StateId);
 FEATHER_API bool HasDirectEntry(const Module&, unsigned Function);
 FEATHER_API std::span<const ValueId> CallArguments(const FunctionIR&, const IrNode&);
-FEATHER_API bool CallReceiverProven(const FunctionIR&, const IrNode&);
+FEATHER_API bool CallArgumentProven(const FunctionIR&, const IrNode&, unsigned Target, unsigned Index);
+FEATHER_API unsigned ProvenCallSignature(const FunctionIR&, const IrNode&);
 FEATHER_API bool CanCallDirect(const FunctionIR&, const IrNode&);
 struct IrOptimizationStats {
     unsigned CallsInlined = 0, LoadsHoisted = 0, GuardsHoisted = 0, IntegerCounters = 0;

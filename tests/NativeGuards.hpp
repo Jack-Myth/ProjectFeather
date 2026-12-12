@@ -890,6 +890,24 @@ void TestNativeFrames(Vm& Machine, Vm& Reference, WithProbe Observe) {
     auto Function = [&](const char* Name) -> const FunctionRuntime& {
         return FunctionObject::FromObject(Machine.GetGlobal(Name).AsObject())->Runtime;
     };
+    // Alternate substitutions at the same call site. The callee never invokes
+    // the predicate, so a wrong signature must fail at the argument boundary.
+    for (auto* M : {&Reference, &Machine}) {
+        auto Numbers = M->AddToRoot(Run(*M, "NumberCallbacks", {}));
+        auto Strings = M->AddToRoot(Run(*M, "StringCallbacks", {}));
+        auto Number = M->GetGlobal("NumberPredicate"), String = M->GetGlobal("StringPredicate");
+        for (unsigned J = 0; J < 4; ++J) {
+            Require(Run(*M, "PassPredicate", {Numbers.Get(), Number}).AsBool() &&
+                    Run(*M, "PassPredicate", {Strings.Get(), Number}).IsError() &&
+                    Run(*M, "PassPredicate", {Strings.Get(), String}).AsBool() &&
+                    Run(*M, "PassPredicate", {Numbers.Get(), String}).IsError(), "stale generic callback signature");
+        }
+        Require(Run(*M, "IndirectArgument", {M->GetGlobal("MismatchedEntry"), Value{}}).IsError(),
+                "a declared signature bypassed a different executable parameter");
+        auto Inspect = M->GetGlobal("InspectScalarBase");
+        Require(Run(*M, "UncheckedArgument", {Inspect, Value{}}).AsNumber() == 0 &&
+                Run(*M, "UncheckedArgument", {Inspect, Value::Number(1)}).IsError(), "unchecked indirect argument");
+    }
     for (auto Factory : {"NumberCallbacks", "StringCallbacks"}) {
         auto Test = [&](Vm& M) {
             auto Owner = M.AddToRoot(Run(M, Factory, {}));

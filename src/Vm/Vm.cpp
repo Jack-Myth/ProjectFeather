@@ -94,20 +94,20 @@ void PrepareRegisters(Vm& Machine, Frame& Next, std::vector<VmValue>& Values, st
         if (Body.Defaults[I]) Values[Parameters + I] = Machine.ImportValue(*Body.Defaults[I]);
 }
 
-// Only share proofs for contracts whose declared and executable parameter types agree.
-bool ParameterProven(const FunctionRuntime& Callee, size_t Index, VmValue Arg) {
+bool ParameterProven(const FunctionRuntime& Callee, size_t Index, VmValue Arg, const TypeDescriptor* Environment) {
     if (Index >= Callee.ParameterGuards.size()) return false;
     auto* Guard = Callee.ParameterGuards[Index];
-    if (!Guard || !Guard->Expected || Arg.IsRaised()) return false;
-    if (Guard->AcceptedTypes & TypeBit(Arg.ValueTypeTag())) return true;
+    if (!Guard || Arg.IsRaised()) return false;
+    if (Guard->Open) return MatchesGuard(*Guard, Arg, Environment);
+    if (!Guard->Expected) return false;
+    if (Guard->Scalars.Contains(Arg)) return true;
     if (Arg.IsScriptObject()) {
         auto* Actual = Arg.AsScriptObject()->GetTypeDescriptor();
         if (Actual && (Actual == Guard->Expected || Actual == Guard->AcceptedInstance)) return true;
     }
     if (Arg.IsNativeObject()) {
         if (Arg.NativeBox()->VerifiedSignature == Guard->Expected) return true;
-        auto* Fn = CallablePrototype(Arg.AsNativeObject());
-        if (!Fn || !Fn->Runtime.ExactSignature) return false;
+        if (Guard->Expected->Kind != TypeKind::FunctionSignature) return false;
     } else if (!Arg.IsScriptObject() && !Arg.IsNull()) return false;
     return MatchesGuard(*Guard, Arg, nullptr);
 }
@@ -166,7 +166,7 @@ Value CheckArguments(Vm& Machine, const FunctionRuntime& Callee, std::span<const
         VmValue Arg{};
         if (I < Args.size()) Arg = Args[I];
         else if (Body.Defaults[I]) Arg = Machine.ImportValue(*Body.Defaults[I]);
-        if (ParameterProven(Callee, I, Arg)) continue;
+        if (ParameterProven(Callee, I, Arg, Environment)) continue;
         auto Result = CheckArgumentSlow(Machine, Callee, I, Arg, Environment);
         if (Result.IsError()) return Result;
     }
@@ -987,11 +987,9 @@ void Vm::BindConstants(const std::shared_ptr<const Module>& Owner, bool Rooted, 
 void FunctionRuntime::BindParameterGuards() {
     if (!Body->DeclaredType) return;
     const auto& Owner = *Function->GetOwner();
-    const auto& Parts = Owner.Types[*Body->DeclaredType].Children;
-    ExactSignature = Owner.IsClosedType(*Body->DeclaredType) && Owner.TypeName(Parts.back()) == Body->ReturnType;
+    EntrySignature = Feather::EntrySignature(Owner, *Body);
     for (unsigned I = 0; I < Body->ParameterCount; ++I) {
         auto Id = ParameterContract(Owner, *Body, I);
-        ExactSignature &= Id && *Id == Parts[I];
         if (!Id) continue;
         if (ParameterGuards.empty()) ParameterGuards.resize(Body->ParameterCount);
         ParameterGuards[I] = TypeGuards + *Id;
@@ -2717,6 +2715,12 @@ FEATHER_NOINLINE void Vm::Dispatch::CallSlow(const Instruction& I, std::size_t B
                             std::size_t Count, Continuation Action, VmValue Callable) {
     Current->SavedIp = Fetched + 1;
     if (Callable.IsNativeObject()) {
+        // A closure already has both a script entry and a capture snapshot.
+        // Only forwarding callables need a separately assembled argument list.
+        if (auto* Closure = ClosureObject::FromObject(Callable.AsNativeObject())) {
+            Enter(Closure->Function->Runtime, Base, First, Count, Action, I.A, nullptr, Closure);
+            return;
+        }
         if (const auto* Fast = Callable.NativeBox()->FastNative; Fast &&
             (I.Code != Op::CallScalar || I.BC.B == Fast->Signature)) {
             VmValue Result;
@@ -3897,15 +3901,15 @@ uint64_t RuntimeBridge::TryNewInstance(FeatherNativeActivation* A, uint32_t Func
 static bool NativeArgument(Vm& Machine, const FunctionRuntime& Fn, unsigned Index, VmValue Arg,
                            VmValue First, const VmNativeBox* Callable) {
     if (Arg.IsRaised() || (Arg.IsNativeObject() && !CallablePrototype(Arg.AsNativeObject()))) return false;
-    if (!Fn.CheckParameters || ParameterProven(Fn, Index, Arg)) return true;
+    if (!Fn.CheckParameters) return true;
     auto* Env = Callable ? Callable->ClosureEnvironment : nullptr;
     if (!Env && First.IsScriptObject()) Env = First.AsScriptObject()->GetTypeDescriptor();
-    return !CheckArgumentSlow(Machine, Fn, Index, Arg, Env).IsError();
+    return ParameterProven(Fn, Index, Arg, Env) || !CheckArgumentSlow(Machine, Fn, Index, Arg, Env).IsError();
 }
 
 #if FEATHER_ENABLE_JIT
 const void* Jit::ResolveCall(FeatherNativeActivation* A, const VmValue* Constants,
-                             const VmValue* Window, unsigned Count) noexcept {
+                             const VmValue* Window, unsigned Count, unsigned Signature) noexcept {
     if (!A || !A->Context || !Window->IsNativeObject()) return nullptr;
     auto* Box = Window->NativeBox();
     auto* Function = CallablePrototype(Box->Object.get());
@@ -3914,6 +3918,7 @@ const void* Jit::ResolveCall(FeatherNativeActivation* A, const VmValue* Constant
     if (Target.Constants != Constants || !Target.Native || !Target.Native->DirectEntry ||
         Target.Body->ParameterCount != Count || (!Target.Body->CaptureCount && Box->ClosureEnvironment) ||
         (Target.Body->CaptureCount && !Box->Captures)) return nullptr;
+    if (Target.EntrySignature == Signature) return Target.Native->DirectEntry;
     try {
         for (unsigned J = 0; J < Count; ++J)
             if (!NativeArgument(A->Context->Machine, Target, J, Window[J + 1], Window[1], Box)) return nullptr;

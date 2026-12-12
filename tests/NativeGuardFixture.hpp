@@ -51,12 +51,16 @@ inline CompiledProgram NativeGuardFixture(const char* SourceFile) {
     };
     Method("ReadNative", "ReadValue", 0);
     Method("AddResult", "Add", 1);
+    Method("PassPredicate", "AcceptPredicate", 1);
     Builder Invoke;
     Invoke.ABC(Op::Move, 2, 0);
     Invoke.ABC(Op::Move, 3, 1);
     Invoke.ABC(Op::Call, 0, 2, 1);
     Invoke.ABC(Op::Return, 0);
     Body("ParseWith", 4, Invoke);
+    Body("UncheckedArgument", 4, Invoke);
+    // A producer's structural declaration need not describe the executable ABI.
+    P.Program->Constants.at(P.Functions.at("MismatchedEntry")).EditFunction().ParameterTypes[0] = "number";
     Body("CallValue", 4, std::move(Invoke));
     Builder Square;
     Square.ABC(Op::Mul, 1, 0, 0);

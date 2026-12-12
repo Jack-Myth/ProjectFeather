@@ -54,6 +54,35 @@ void ContextAttributes(llvm::Function& Fn, size_t Bytes) {
     Fn.addDereferenceableParamAttr(0, Bytes);
 }
 
+// Closure and factory bindings take precedence over the current first argument.
+// Never read a receiver descriptor unless its word actually denotes a script object.
+void ProbeEnvironment(IR& B, V* Site, V* Hidden, V* First, Block* Slow) {
+    auto P = B.getPtrTy();
+    auto Start = B.GetInsertBlock();
+    auto Next = [&] { return Block::Create(B.getContext(), "", Start->getParent()); };
+    V* Env = Hidden;
+    if (First) {
+        auto Fallback = Next(), Receiver = Next(), Bound = Next();
+        B.CreateCondBr(B.CreateIsNotNull(Hidden), Bound, Fallback);
+        B.SetInsertPoint(Fallback);
+        auto Tag = B.CreateLShr(First, 48);
+        B.CreateCondBr(B.CreateICmpEQ(Tag, B.getInt64(VmValue::ScriptTag >> 48)), Receiver, Slow);
+        B.SetInsertPoint(Receiver);
+        auto Self = B.CreateIntToPtr(B.CreateAnd(First, B.getInt64(VmValue::Payload)), P);
+        auto Type = B.CreateLoad(P, B.CreateConstGEP1_64(B.getInt8Ty(), Self, Layout::InstanceType));
+        B.CreateBr(Bound);
+        B.SetInsertPoint(Bound);
+        auto Binding = B.CreatePHI(P, 2);
+        Binding->addIncoming(Hidden, Start);
+        Binding->addIncoming(Type, Receiver);
+        Env = Binding;
+    }
+    auto Cached = B.CreateLoad(P, B.CreateConstGEP1_64(B.getInt8Ty(), Site, offsetof(TypeGuard, Environment)));
+    auto Hit = Next();
+    B.CreateCondBr(B.CreateICmpEQ(Env, Cached), Hit, Slow);
+    B.SetInsertPoint(Hit);
+}
+
 V* ParameterFits(IR& B, V* Context, const Module& Owner, unsigned Function, unsigned Index,
                  V* Bits, V* First, V* Callable = nullptr) {
     auto& Body = *Owner.Constants[Function].Function;
@@ -81,6 +110,11 @@ V* ParameterFits(IR& B, V* Context, const Module& Owner, unsigned Function, unsi
         auto Sites = Pointer(Functions, Function * sizeof(void*));
         auto Types = Pointer(Sites, offsetof(SiteView, Types));
         auto Guard = B.CreateConstGEP1_64(B.getInt8Ty(), Types, *Id * sizeof(TypeGuard));
+        if (!Owner.IsClosedType(*Id)) {
+            V* Hidden = llvm::ConstantPointerNull::get(P);
+            if (Callable) Hidden = Pointer(Callable, Layout::ClosureEnvironment);
+            ProbeEnvironment(B, Guard, Hidden, First, Slow);
+        }
         auto Object = B.CreateIntToPtr(B.CreateAnd(Bits, B.getInt64(VmValue::Payload)), P);
         auto Actual = Pointer(Object, Signature ? Layout::VerifiedSignature : Layout::InstanceType);
         V* Fits = B.CreateICmpEQ(Actual, Pointer(Guard, offsetof(TypeGuard, Expected)));
@@ -529,7 +563,7 @@ struct FunctionEmitter {
         if ((I.Flags & Instruction::ArgumentsProven) || !Target.NeedsParameterCheck()) return;
         auto Args = CallArguments(F, N);
         for (unsigned J = 0; J < Target.ParameterTypes.size(); ++J) {
-            if (J == 0 && (N.Op == K::CallVirtual || CallReceiverProven(F, N))) continue;
+            if (CallArgumentProven(F, N, TargetId, J)) continue;
             auto Bits = Box(Args[J]);
             auto Miss = ExitBlock(N.State);
             const auto& Type = Target.ParameterTypes[J];
@@ -634,7 +668,7 @@ struct FunctionEmitter {
                                     At(Arg(1), offsetof(SiteView, Functions), P));
         auto Arity = B.CreateICmpEQ(At(Binding, offsetof(SiteView, ParameterCount), B.getInt32Ty()), B.getInt32(Count));
         Continue(B.CreateAnd(Local, B.CreateAnd(Arity, B.CreateIsNotNull(EntryPoint))), ExitBlock(N.State));
-        std::vector<V*> Args{DirectContext, WorkerBudget(N), Object(Callable)};
+        std::vector<V*> Args{DirectContext, WorkerBudget(N), Object(Callable), B.getInt32(ProvenCallSignature(F, N))};
         for (unsigned J = First; J < N.Inputs.size(); ++J) Args.push_back(Box(N.Inputs[J]));
         std::vector<llvm::Type*> Types;
         for (auto Arg : Args) Types.push_back(Arg->getType());
@@ -1044,12 +1078,7 @@ struct FunctionEmitter {
                 V* Hidden = llvm::ConstantPointerNull::get(P);
                 if (Open) {
                     Hidden = HiddenEnvironment(N);
-                    V* Env = Hidden;
-                    if (R) {
-                        Continue(B.CreateAnd(B.CreateIsNull(Hidden), Tagged(R, VmValue::ScriptTag)), Slow);
-                        Env = Field(R, Layout::InstanceType, P);
-                    }
-                    Continue(B.CreateICmpEQ(Env, At(Site, offsetof(TypeGuard, Environment), P)), Slow);
+                    ProbeEnvironment(B, Site, Hidden, R, Slow);
                 }
                 auto Expected = At(Site, offsetof(TypeGuard, Expected), P);
                 B.CreateCondBr(Tagged(L, VmValue::ScriptTag), Script, Other);
@@ -1059,6 +1088,13 @@ struct FunctionEmitter {
                     B.CreateICmpEQ(Actual, At(Site, offsetof(TypeGuard, AcceptedInstance), P)));
                 B.CreateCondBr(B.CreateAnd(B.CreateIsNotNull(Actual), Fits), Done, Slow);
                 B.SetInsertPoint(Other);
+                if (T.Kind == TypeKind::TypeParam) {
+                    auto First = At(Site, Layout::ScalarFirst, U64);
+                    auto Limit = At(Site, Layout::ScalarLimit, U64);
+                    auto Object = NewBlock();
+                    B.CreateCondBr(B.CreateICmpULT(B.CreateSub(L, First), B.CreateSub(Limit, First)), Done, Object);
+                    B.SetInsertPoint(Object);
+                }
                 B.CreateCondBr(Tagged(L, VmValue::NativeTag), Callable, Slow);
                 B.SetInsertPoint(Callable);
                 auto Signature = Field(L, Layout::VerifiedSignature, P);
@@ -1912,7 +1948,7 @@ llvm::Function* BoxedAdapter(llvm::Function& Worker, IR& B, const Module& Owner,
     const bool Callable = Kind == AdapterKind::Callable;
     auto U64 = B.getInt64Ty();
     std::vector<llvm::Type*> Types{B.getPtrTy(), B.getInt32Ty()};
-    if (Callable) Types.push_back(B.getPtrTy());
+    if (Callable) Types.insert(Types.end(), {B.getPtrTy(), B.getInt32Ty()});
     const unsigned First = unsigned(Types.size());
     Types.resize(First + Body.ParameterCount, U64);
     auto Adapter = llvm::Function::Create(llvm::FunctionType::get(U64, Types, false), Internal,
@@ -1921,24 +1957,27 @@ llvm::Function* BoxedAdapter(llvm::Function& Worker, IR& B, const Module& Owner,
     ContextAttributes(*Adapter, sizeof(FeatherDirectContext));
     B.SetInsertPoint(Block::Create(B.getContext(), "entry", Adapter));
     std::vector<V*> Args{Adapter->getArg(0), Adapter->getArg(1)};
-    Block* Miss = nullptr;
-    const bool CheckParameters = Callable && Body.NeedsParameterCheck();
-    for (unsigned J = 0; J < Body.ParameterCount; ++J) {
-        auto Bits = Adapter->getArg(First + J);
-        if (CheckParameters) {
-            if (!Miss) {
-                IR::InsertPointGuard Save(B);
-                Miss = Block::Create(B.getContext(), "contract.miss", Adapter);
-                B.SetInsertPoint(Miss);
-                B.CreateRet(B.getInt64(ArgumentMiss));
-            }
+    if (Callable && Body.NeedsParameterCheck()) {
+        auto Miss = Block::Create(B.getContext(), "contract.miss", Adapter);
+        auto Ready = Block::Create(B.getContext(), "ready", Adapter);
+        if (auto Signature = EntrySignature(Owner, Body)) {
+            auto Check = Block::Create(B.getContext(), "check", Adapter);
+            B.CreateCondBr(B.CreateICmpEQ(Adapter->getArg(3), B.getInt32(*Signature)), Ready, Check);
+            B.SetInsertPoint(Check);
+        }
+        for (unsigned J = 0; J < Body.ParameterCount; ++J) {
             auto Next = Block::Create(B.getContext(), "checked", Adapter);
-            B.CreateCondBr(ParameterFits(B, Args[0], Owner, Function, J, Bits,
+            B.CreateCondBr(ParameterFits(B, Args[0], Owner, Function, J, Adapter->getArg(First + J),
                                          Adapter->getArg(First), Adapter->getArg(2)), Next, Miss);
             B.SetInsertPoint(Next);
         }
-        Args.push_back(UnboxScalar(B, Bits, Worker.getArg(2 + J)->getType()));
+        B.CreateBr(Ready);
+        B.SetInsertPoint(Miss);
+        B.CreateRet(B.getInt64(ArgumentMiss));
+        B.SetInsertPoint(Ready);
     }
+    for (unsigned J = 0; J < Body.ParameterCount; ++J)
+        Args.push_back(UnboxScalar(B, Adapter->getArg(First + J), Worker.getArg(2 + J)->getType()));
     // Replayable callbacks have no closure and cannot execute environment-sensitive operations.
     Args.push_back(Callable ? static_cast<V*>(Adapter->getArg(2)) : llvm::ConstantPointerNull::get(B.getPtrTy()));
     auto Call = B.CreateCall(&Worker, Args);
