@@ -54,6 +54,14 @@ struct HeapWrites {
         return *this != Old;
     }
 };
+// Effects of a verified built-in call on existing storage. The result may
+// be a fresh allocation even when Writes is empty.
+struct BuiltinEffects {
+    HeapWrites Writes;
+    bool MayThrow, MayGC;
+};
+BuiltinEffects DescribeBuiltin(const Instruction&);
+
 struct VerificationTypes {
     std::vector<bool> Closed;
     std::optional<TypeId> ObjectType;

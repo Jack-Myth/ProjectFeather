@@ -127,7 +127,9 @@ struct Emitter {
                 ForeignCount = std::max(ForeignCount, Arity + 1);
                 Outgoing = std::max(Outgoing, Arity);
             }
-            if (Indirect(N) || N.Op == K::RuntimeOp) Capacity = std::max(Capacity, unsigned(N.Inputs.size()));
+            if (Indirect(N)) Capacity = std::max(Capacity, unsigned(N.Inputs.size()));
+            // Worker operands and published roots must coexist during a collecting call.
+            if (N.Op == K::RuntimeOp) Capacity = std::max(Capacity, unsigned(N.Roots.size() + N.Inputs.size()));
             if (N.Op == K::CallScalar) Outgoing = std::max(Outgoing, unsigned(N.Inputs.size() - 2));
             if (N.Op == K::CallVirtual || Indirect(N) || CanCallDirect(F, N))
                 Outgoing = std::max(Outgoing, 2 + unsigned(N.Inputs.size()));
@@ -380,7 +382,8 @@ struct Emitter {
         if (N.Roots.empty()) return;
         unsigned Record = Scratch + Capacity * 8;
         if (Enter) Pack(N.Roots);
-        auto Head = qword_ptr(Activation(rax), offsetof(FeatherNativeActivation, Roots));
+        // Leave the worker result in rax intact when unlinking the span.
+        auto Head = qword_ptr(Activation(Enter ? rax : r11), offsetof(FeatherNativeActivation, Roots));
         if (Enter) {
             A.mov(r10, Head);
             A.mov(Word(Record + offsetof(FeatherRootSpan, Parent)), r10);
@@ -445,10 +448,10 @@ struct Emitter {
         A.mov(r11, Word(ClosureBase + ClosureBytes));
         A.bind(Hit);
     }
-    void Pack(const std::vector<ValueId>& Values, bool Materialize = false) {
+    void Pack(const std::vector<ValueId>& Values, bool Materialize = false, unsigned Offset = 0) {
         for (unsigned I = 0; I < Values.size(); ++I) {
             PublishedValue(Values[I], Materialize);
-            A.mov(Word(Scratch + 8 * I), rax);
+            A.mov(Word(Scratch + Offset + 8 * I), rax);
         }
     }
     void Spill(const FrameState& S, Gp Base) {
@@ -947,11 +950,7 @@ struct Emitter {
         else
             A.call(r11);
         SaveVolatile(false);
-        if (PublishRoots) {
-            A.mov(r11, rax);
-            RootSpan(N, false);
-            A.mov(rax, r11);
-        }
+        if (PublishRoots) RootSpan(N, false);
         if (Import) {
             A.mov(r10, reinterpret_cast<uintptr_t>(Fn(F.Function).Constants));
             A.mov(qword_ptr(Activation(r11), offsetof(FeatherNativeActivation, Constants)), r10);
@@ -1839,9 +1838,7 @@ void Emitter::Emit(ValueId V) {
             ImmArg(2, N.Inputs.size());
             Call(Abi->ConcatStrings, 3);
         }
-        A.mov(r11, rax);
         RootSpan(N, false);
-        A.mov(rax, r11);
         A.cmp(rax, -1);
         A.je(Miss());
         A.bind(Done);
@@ -2176,15 +2173,18 @@ void Emitter::Emit(ValueId V) {
         break;
     }
     case K::RuntimeOp:
-        if (I.Code == Op::LocalRef || I.Code == Op::ReadRef || I.Code == Op::WriteRef) {
-            Pack(N.Inputs);
+        if (I.Code == Op::LocalRef || I.Code == Op::ReadRef || I.Code == Op::WriteRef || I.Code == Op::CallArrayMethod) {
+            RootSpan(N, true);
+            const auto Offset = unsigned(N.Roots.size()) * 8;
+            Pack(N.Inputs, false, Offset);
             ActivationArg();
             ImmArg(1, N.Function);
             ImmArg(2, N.Pc);
             ImmArg(3, 0);
-            AddrArg(4, Scratch);
+            AddrArg(4, Scratch + Offset);
             ImmArg(5, 0);
             Call(Abi->WorkerOp, 6);
+            RootSpan(N, false);
             A.cmp(rax, -1);
             A.je(Miss());
             break;
@@ -2361,6 +2361,9 @@ void Emitter::Emit(ValueId V) {
                 A.and_(r10, LiteralWord(VmValue::Payload));
                 A.mov(r11, qword_ptr(rax, Layout::StringLength));
                 A.cmp(r11, qword_ptr(r10, Layout::StringLength));
+                A.jne(Mixed);
+                A.mov(r11, qword_ptr(rax, Layout::StringHash));
+                A.cmp(r11, qword_ptr(r10, Layout::StringHash));
                 A.jne(Mixed);
                 Call(Abi->EqualStringBytes, 2);
                 A.jmp(Done);

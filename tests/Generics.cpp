@@ -30,6 +30,9 @@ int RunGenericsTests(int Count, char** Args) {
         Reject("interface I<T>{def F(x:T):T;} class C:I<number>{def F(x:string):string{return x;}}", "missing interface method");
         Reject("class B<T>{def F(x:T):T{return x;}} class C:B<string>{override def F(x:number):number{return x;}}", "override signature");
         Reject("var a:Array<number>=array(); a.Add(true);", "expected number");
+        Reject("var a:Array<number>=[]; a.SetLength(3,true);", "expected number");
+        Reject("var a:Array<number>=[]; a.Reserve(false);", "expected number");
+        Reject("var a:Array<number>=[]; a.SetLength();", "wrong argument count");
         Reject("var a:Array<string>=array(); a[0]=42;", "expected string");
         Reject("var a:Array<string>=array(); var x:number=a[0];", "expected number");
         Reject("var a:Array<string,number>=array();", "type argument count");

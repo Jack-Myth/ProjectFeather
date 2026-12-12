@@ -291,6 +291,9 @@ Object literals allocate an ordinary `object()` and evaluate field values from l
 - `a.Pop()` removes and returns the last element. An empty array raises `Error`.
 - `a.Insert(index, value)` shifts later elements right, inserts the value and returns `true`. The index may equal `Length`.
 - `a.Clear()` removes all elements and returns void.
+- `a.Reserve(capacity)` ensures room for at least `capacity` elements without changing `Length` or existing elements. Smaller requests do nothing.
+- `a.SetLength(length, fill?)` preserves the common prefix. Shrinking drops the suffix without releasing capacity. Growing initializes each new element with the supplied value (a shallow copy) or the element type's implicit field default. Numeric and byte defaults are zero, bool defaults to false, string to the empty string, and enums to the first enumerator. Other types use null where allowed. Supply a fill value when the element type has no valid default.
+- Both operations return void and require a finite non-negative integral size that fits array storage. An explicit fill must satisfy the actual array element contract even when shrinking or keeping the same length. Invalid sizes and fills raise `Error` without changing the elements or length.
 - `a.Slice(start, count?)` returns a fresh shallow copy of the specified range, retaining the static array element type. Omitting the count copies through the end. Bounds must be finite non-negative integers, with `start <= Length` and `count <= Length - start`. Invalid indices and counts raise `Error`.
 - `a.Contains(value)` tests membership using `==`. `a.IndexOf(value)` returns the first matching index, or `-1`. On `Array<T>`, insertion and search check the value against `T`, and popping checks the returned value when the element type has a runtime contract.
 

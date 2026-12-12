@@ -115,9 +115,10 @@ void CheckRegisterInstructions() {
     Reject([&] { Store.Program->Validate(); }, "invalid register destination accepted");
     Check(StoreVm.Run(Index, {Value::Number(17)}).AsNumber() == 2, "builder mutation changed a live VM");
 
-    for (auto Method : {Op::CallStringMethod, Op::CallBufferMethod}) {
+    for (auto Method : {Op::CallStringMethod, Op::CallBufferMethod, Op::CallArrayMethod}) {
         auto Builtin = Compile(Method == Op::CallStringMethod
             ? "def f(s:string) { return s.Substring(0); }"
+            : Method == Op::CallArrayMethod ? "def f(a:Array<number>) { a.SetLength(1); }"
             : "def f(b:ByteBuffer) { return b.ToString(); }");
         auto& Code = Builtin.Program->Constants[Builtin.Functions.at("f")].EditFunction().Code;
         auto Call = std::find_if(Code.begin(), Code.end(), [&](auto I) { return I.Code == Method; });
@@ -150,11 +151,11 @@ int RunArtifactTests(int, char**) {
         Check(Unused.StartPc == Unused.EndPc, "scope dropped at the next instruction must have an empty debug range");
         auto Source = Compile("var base = 2; def score(x = 3) { return base + x; }");
         auto Bytes = SerializeProgram(Source);
-        Check(Bytes.size() > 16 && Bytes[8] == 33 && Bytes[9] == 0,
+        Check(Bytes.size() > 16 && Bytes[8] == 35 && Bytes[9] == 0,
               "unexpected current bytecode version");
         Check(Bytes == SerializeProgram(Source), "artifact is not deterministic");
         // Independent little-endian fixture. Load true into register 256 and return it.
-        std::vector<std::uint8_t> Wire{'F','T','H','R','R','G',0,0,33,0,0,0,127,0,0,0,
+        std::vector<std::uint8_t> Wire{'F','T','H','R','R','G',0,0,35,0,0,0,127,0,0,0,
             255,255,255,255,255,255,255,255, 1,0,0,0, 2,
             0,0,0,0, 0,0,0,0, 0,0,0,0, 1,1,0,0, 0,0,0,0, 2,0,0,0,
             3,0,0,1,1,0,0,0, 36,0,0,1,0,0,0,0,

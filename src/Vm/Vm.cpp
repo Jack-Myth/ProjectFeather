@@ -674,6 +674,42 @@ bool AcceptsReflectionType(std::string_view Type, const Value& Input) {
     return Type.substr(std::string_view("descriptor:").size()) == R->StaticType;
 }
 
+static Value ImplicitDefault(const TypeDescriptor& Type) {
+    if (Type.Name == "number") return Value::Number(0);
+    if (Type.Name == "byte") return Value::Byte(0);
+    if (Type.Name == "bool") return Value::Bool(false);
+    if (Type.Name == "string") return Value::String("");
+    if (Type.Owner) {
+        auto E = std::ranges::find(Type.Owner->Enums, Type.Name, &EnumLayout::Name);
+        if (E != Type.Owner->Enums.end()) return Value::Number(E->Entries.front().Value);
+    }
+    return {};
+}
+
+void ScriptObject::SetArrayLength(std::size_t Length, const std::optional<Value>& Fill) {
+    if (!IsArray()) throw std::logic_error("SetArrayLength requires an array");
+    if (!ResizeArray(Length, Fill ? std::optional(Owner->ImportValue(*Fill)) : std::nullopt))
+        throw std::invalid_argument("invalid array element");
+}
+
+bool ScriptObject::ResizeArray(std::size_t Length, std::optional<VmValue> Fill) {
+    auto& E = Elements();
+    if (Length > E.Size && !Fill)
+        Fill = ElementMask == UINT8_MAX ? VmValue{} : Owner->ImportValue(ImplicitDefault(*ArrayElementType()));
+    if (Fill && !AcceptsElement(*Fill)) return false;
+    if (Length > E.Size) {
+        PrepareArrayWrite(*Fill);
+        if (Length > E.Capacity) ReserveArray(std::max(Length, E.Capacity * 2));
+        if (E.Stride() == 1)
+            std::memset(static_cast<std::byte*>(E.Data) + E.Size, Fill->AsByte(), Length - E.Size);
+        else
+            std::fill_n(static_cast<VmValue*>(E.Data) + E.Size, Length - E.Size, *Fill);
+        if (E.Kind == StorageKind::Boxed) WriteBarrier(*Fill);
+    }
+    E.Size = Length;
+    return true;
+}
+
 class ScriptObject::ArrayMethod final : public TypedNativeCallable {
 public:
     using Operation = ArrayMembers::Operation;
@@ -691,13 +727,13 @@ public:
                MatchesBuiltin(Method, T, Receiver.AsScriptObject()->GetTypeDescriptor());
     }
     Value Call(std::span<const Value> Arguments) override {
-        if (Arguments.size() > 2) return ArityError(Method);
+        if (!Method.AcceptsCount(Arguments.size())) return ArityError(Method);
         if (Lifetime.expired() || !Machine->OwnsScript(Receiver))
             return Value::Error("array receiver is no longer available");
 
         VmValue Window[2];
         for (size_t I = 0; I < Arguments.size(); ++I) Window[I] = Machine->ImportValue(Arguments[I]);
-        return Invoke(*Receiver.AsScriptObject(), Method, {Window, Arguments.size()});
+        return Vm::ExportValue(Invoke(*Receiver.AsScriptObject(), Method, {Window, Arguments.size()}));
     }
 
     // ResolveMethod supplies self in the call window. This callable can be
@@ -715,12 +751,12 @@ public:
             return CallWindow({Window, Args.size()});
         }
         Value CallWindow(std::span<const VmValue> Args) const {
-            if (Args.empty()) return ArityError(Method);
+            if (Args.empty() || !Method.AcceptsCount(Args.size() - 1)) return ArityError(Method);
             if (Lifetime.expired() || !Args[0].IsScriptObject() || Args[0].AsScriptObject()->Owner != &Machine)
                 return Value::Error("array receiver is no longer available");
             auto& Self = *Args[0].AsScriptObject();
             if (!Self.IsArray()) return Value::Error("invalid array receiver");
-            return Invoke(Self, Method, Args.subspan(1));
+            return Vm::ExportValue(Invoke(Self, Method, Args.subspan(1)));
         }
     private:
         Vm& Machine;
@@ -741,13 +777,15 @@ public:
         return Value::Error("wrong argument count for Array." + std::string(Method.Name));
     }
 
-    static Value Invoke(ScriptObject& Receiver, const ArrayMembers::Method& Method, std::span<const VmValue> Args) {
+    // CallArrayMethod windows are verified on load. Bound and dynamic calls
+    // validate arity at their respective entry points.
+    static VmValue Invoke(ScriptObject& Receiver, const ArrayMembers::Method& Method, std::span<const VmValue> Args) {
         const auto Action = Method.Action;
-        if (Args.size() < Method.Required || Args.size() > Method.Count) return ArityError(Method);
+        auto Error = [&](const char* Message) { return Receiver.Owner->ImportValue(Value::Error(Message)); };
         const auto& Elements = Receiver.Elements();
         if (Action == Operation::Pop) {
-            if (!Elements.Size) return Value::Error("cannot pop an empty array");
-            auto Result = Vm::ExportValue(Elements.Get(Elements.Size - 1));
+            if (!Elements.Size) return Error("cannot pop an empty array");
+            auto Result = Elements.Get(Elements.Size - 1);
             Receiver.RemoveArrayAt(Elements.Size - 1);
             return Result;
         }
@@ -756,6 +794,17 @@ public:
             return {};
         }
         auto Input = Args.front();
+        if (Action == Operation::Reserve || Action == Operation::SetLength) {
+            if (!Input.IsNumeric()) return Error("invalid array size");
+            const double Size = Input.NumericValue();
+            if (!(Size >= 0 && Size < static_cast<double>(PTRDIFF_MAX / sizeof(VmValue))) || Size != std::trunc(Size))
+                return Error("invalid array size");
+            const auto Count = static_cast<size_t>(Size);
+            if (Action == Operation::Reserve) Receiver.ReserveArray(Count);
+            else if (!Receiver.ResizeArray(Count, Args.size() == 2 ? std::optional(Args[1]) : std::nullopt))
+                return Error("invalid array element");
+            return {};
+        }
         if (Action == Operation::Insert || Action == Operation::Slice) {
             auto Bound = [](VmValue V, size_t Max) -> std::optional<size_t> {
                 if (!V.IsNumeric()) return {};
@@ -764,34 +813,44 @@ public:
                 return static_cast<size_t>(N);
             };
             auto Start = Bound(Input, Elements.Size);
-            if (!Start) return Value::Error("invalid array index");
+            if (!Start) return Error("invalid array index");
             if (Action == Operation::Insert) {
-                if (!Receiver.InsertArrayValue(*Start, Args[1])) return Value::Error("invalid array element");
-                return Value::Bool(true);
+                if (!Receiver.InsertArrayValue(*Start, Args[1])) return Error("invalid array element");
+                return VmValue::FromBool(true);
             }
             auto Remaining = Elements.Size - *Start;
             auto Count = Args.size() == 1 ? std::optional(Remaining) : Bound(Args[1], Remaining);
-            if (!Count) return Value::Error("invalid array slice count");
-            auto* Result = Receiver.Owner->CreateArray(Receiver.ArrayElementType());
-            for (size_t I = 0; I < *Count; ++I) Result->AppendArrayValue(Elements.Get(*Start + I));
-            return Value::FromScript(Result);
+            if (!Count) return Error("invalid array slice count");
+            // The fresh young array has the same contract. Preserve the physical
+            // layout too, including the widening mask of compact dynamic arrays.
+            auto* Result = Receiver.Owner->AllocateArray(*Receiver.InstanceType);
+            auto& Copy = Result->Elements();
+            Copy.Kind = Elements.Kind;
+            Copy.StoreMask = Elements.StoreMask;
+            if (*Count) {
+                Result->ReserveArray(*Count);
+                const auto Stride = Elements.Stride();
+                std::memcpy(Copy.Data, static_cast<const std::byte*>(Elements.Data) + *Start * Stride, *Count * Stride);
+                Copy.Size = *Count;
+            }
+            return VmValue::FromScript(Result);
         }
         if (Action == Operation::Add) {
-            if (!Receiver.AppendArrayValue(Input)) return Value::Error("invalid array element");
-            return Value::Bool(true);
+            if (!Receiver.AppendArrayValue(Input)) return Error("invalid array element");
+            return VmValue::FromBool(true);
         }
         if (Action == Operation::RemoveAt) {
             auto Index = Input.IsNumeric() ? Receiver.GetArrayIndex(Input.NumericValue()) : std::nullopt;
-            if (!Index || !Receiver.RemoveArrayAt(*Index)) return Value::Error("invalid array index");
-            return Value::Bool(true);
+            if (!Index || !Receiver.RemoveArrayAt(*Index)) return Error("invalid array index");
+            return VmValue::FromBool(true);
         }
         size_t Found = 0;
         while (Found < Elements.Size && !Elements.Get(Found).Equals(Input)) ++Found;
-        if (Action == Operation::Contains) return Value::Bool(Found < Elements.Size);
-        if (Action == Operation::IndexOf) return Value::Number(Found == Elements.Size ? -1.0 : static_cast<double>(Found));
-        if (Found == Elements.Size) return Value::Bool(false);
+        if (Action == Operation::Contains) return VmValue::FromBool(Found < Elements.Size);
+        if (Action == Operation::IndexOf) return VmValue::FromNumber(Found == Elements.Size ? -1.0 : static_cast<double>(Found));
+        if (Found == Elements.Size) return VmValue::FromBool(false);
         Receiver.RemoveArrayAt(Found);
-        return Value::Bool(true);
+        return VmValue::FromBool(true);
     }
 
 private:
@@ -1681,16 +1740,8 @@ ScriptObject* Vm::CreateInstance(const std::shared_ptr<const Module>& Owner, std
         for (std::uint32_t I = 0; I < Fields.size(); ++I) {
             auto* Type = New.Fields[I];
             Value Default = Fields[I].Default;
-            if (Fields[I].Initializer == FieldDefault::Implicit && Default.GetType() == ValueType::Null) {
-                if (Type->Name == "number") Default = Value::Number(0);
-                else if (Type->Name == "byte") Default = Value::Byte(0);
-                else if (Type->Name == "bool") Default = Value::Bool(false);
-                else if (Type->Name == "string") Default = Value::String("");
-                else if (Type->Owner) {
-                    auto E = std::ranges::find(Type->Owner->Enums, Type->Name, &EnumLayout::Name);
-                    if (E != Type->Owner->Enums.end()) Default = Value::Number(E->Entries.front().Value);
-                }
-            }
+            if (Fields[I].Initializer == FieldDefault::Implicit && Default.GetType() == ValueType::Null)
+                Default = ImplicitDefault(*Type);
             if (Fields[I].Initializer == FieldDefault::EmptyArray) New.ArrayDefaults.push_back(I);
             else if (!Accepts(*Type, Default))
                 throw std::invalid_argument("invalid default for " + Owner->Classes[Index].Name + "." + Fields[I].Name);
@@ -3588,6 +3639,13 @@ InterpretSite:
             }
             break;
         }
+        case Op::CallArrayMethod: {
+            auto* Window = Registers + I.BC.B;
+            auto& Array = *Window->AsScriptObject();
+            auto Result = ScriptObject::ArrayMethod::Invoke(Array, ArrayMembers::Methods[I.BC.C], {Window + 1, I.Flags});
+            Store(I.A, Result);
+            break;
+        }
         case Op::CallStringMethod: case Op::CallBufferMethod:
             CallBuiltin(I);
             break;
@@ -3611,9 +3669,12 @@ InterpretSite:
                 Raise(Value::Error("value has no members"), DebugErrorOrigin::Operation);
             break;
         case Op::LoadSlot: case Op::StoreSlot: {
+            const auto Receiver = Registers[I.BC.B];
+            if ((I.Flags & Instruction::CheckReceiver) && Receiver.IsNull()) [[unlikely]]
+                Raise(Value::Error("value has no members"), DebugErrorOrigin::Operation);
             const auto& Owner = *Runtime.Function->GetOwner();
             const auto Slot = Owner.FieldSlots[I.BC.C];
-            auto& Object = *Registers[I.BC.B].AsScriptObject();
+            auto& Object = *Receiver.AsScriptObject();
             if (Instruction == Op::LoadSlot) Registers[I.A] = Checked(Object.ReadSlot(Slot));
             else if (I.Flags & Instruction::Proven) {
                 Object.WriteSlot(Slot, Registers[I.A]);
@@ -3642,7 +3703,8 @@ InterpretSite:
         }
         case Op::BranchLess: case Op::BranchLessConst: {
             const auto& Right = Instruction == Op::BranchLessConst ? Constants[I.BC.B] : Registers[I.BC.B];
-            if (Less(Registers[I.A], Right) != bool(I.Flags)) Ip += std::bit_cast<std::int16_t>(I.BC.C);
+            const bool Taken = I.Flags & Instruction::Inclusive ? Less<true>(Registers[I.A], Right) : Less(Registers[I.A], Right);
+            if (Taken != bool(I.Flags & Instruction::Invert)) Ip += std::bit_cast<std::int16_t>(I.BC.C);
             break;
         }
         case Op::BranchEqual: case Op::BranchNotEqual: {
@@ -3892,6 +3954,13 @@ uint64_t RuntimeBridge::WorkerOp(FeatherNativeActivation* A, uint32_t Function, 
     const auto& Fn = *ActiveConstants(A)[Function].NativeBox()->Script;
     const auto& I = Fn.Code[Pc];
     return WithNativeRoots(A, [&](Vm& Machine) -> uint64_t {
+        if (I.Code == Op::CallArrayMethod) {
+            auto& Array = *VmValue{Operands[0]}.AsScriptObject();
+            VmValue Args[2];
+            for (unsigned J = 0; J < I.Flags; ++J) Args[J] = VmValue{Operands[J + 1]};
+            auto Result = ScriptObject::ArrayMethod::Invoke(Array, ArrayMembers::Methods[I.BC.C], {Args, I.Flags});
+            return Result.IsRaised() ? UINT64_MAX : Result.Bits;
+        }
         if (I.Code == Op::LocalRef) {
             // Only physical frames have addressable homes.
             if (D.Context != &Fn) return UINT64_MAX;

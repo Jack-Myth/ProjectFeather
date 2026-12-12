@@ -39,7 +39,7 @@ class Sieve {
 
   def Benchmark(): number {
     var flags: Array<bool> = [];
-    for (var i = 0; i < 5000; i += 1) { flags.Add(true); }
+    flags.SetLength(5000, true);
     return this.ComputeSieve(flags, 5000);
   }
 

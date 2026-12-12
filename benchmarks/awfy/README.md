@@ -47,6 +47,6 @@ python benchmarks/awfy/compare.py --upstream $awfy --build build/aot-pgo-final -
 - 每个“引擎 × 基准”启动一个进程。默认在进程内运行 1 次预热和 3 次正式样本，引擎启动顺序随基准轮换。计时涵盖算法和官方验证，编译、进程启动与打印在计时区外。Lua 使用 Windows QPC，其余语言使用 Feather Monotonic、Node hrtime 或 Python perf_counter_ns。
 - F-Interp 和 F-JIT 共用同一 FBC，分别使用 `--jit=off`、`--jit=auto`。F-AOT 从该 FBC 生成 FNC。JSON 保存样本、中位数、参数、输入源码与 Feather 二进制的哈希及错误。胜负按各项中位数比较，GeoMean 按基准等权，计算“对手耗时 ÷ F-AOT 耗时”的几何平均。
 - 数组字段可用 `= []` 为每个实例创建独立数组。SOM Vector 保留首次写入时分配存储的行为，泛型集合直接接收具体签名的闭包。
-- SOM Vector 保留前后游标、容量翻倍和复制，集合保留线性身份查找，字典保留分桶链和扩容分裂。CD 使用红黑树，Json 使用逐字符的脚本解析器。Storage 的节点和叶均为脚本数组，其递归数组或空槽用 `Array<dynamic>` 表示。
+- SOM Vector 保留前后游标和容量翻倍，扩容使用 `SetLength` 保留原有元素。集合保留线性身份查找，字典保留分桶链和扩容分裂。CD 使用红黑树，Json 使用逐字符的脚本解析器。Storage 的节点和叶均为脚本数组，其递归数组或空槽用 `Array<dynamic>` 表示。已知长度的数组使用 `SetLength` 初始化，包括 Storage 的叶节点和 Sieve 的标记数组。与旧版逐项 `Add` 的成绩比较时需要考虑这一源码变化。
 
 移植保留各文件的原作者声明。许可和作者名录见 [LICENSE.md](LICENSE.md) 与 [AUTHORS.md](AUTHORS.md)。

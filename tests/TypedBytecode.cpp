@@ -146,6 +146,7 @@ void FlowProofs() {
             return 0;
         }
         def twice(c:Counter):number { return c.read() + c.read(); }
+        def firstField(c:Counter):number { return c.value + c.read(); }
         def changed(c:Counter):number {
             if (c == null) { return 0; }
             c = null;
@@ -172,6 +173,9 @@ void FlowProofs() {
         return std::ranges::count(Function(P, Name).Code, Op::CheckNonNull, &Instruction::Code);
     };
     Check(!Guards("read") && !Guards("reverse") && Guards("twice") == 1, "lost non-null proof");
+    Check(!Guards("firstField") && std::ranges::any_of(Function(P, "firstField").Code, [](auto I) {
+        return I.Code == Op::LoadSlot && (I.Flags & Instruction::CheckReceiver);
+    }), "checked field access lost its non-null proof");
     auto Wrong = M;
     auto& Body = Wrong.Constants[P.Functions.at("reverse")].EditFunction();
     auto Test = std::ranges::find_if(Body.Code, [](auto I) {
@@ -209,6 +213,7 @@ void InvalidPrograms() {
         def square(n: number): number { return n*n; }
         def append() { var flags:Array<bool>=[]; flags.Add(true); }
         def replace(flags:Array<bool>) { flags[0] = false; }
+        def resize(n:number, flags:Array<bool>) { flags.SetLength(n); }
         def call(): number { return square(4); }
         def write(byref n: number) { n = 1; }
     )");
@@ -244,6 +249,13 @@ void InvalidPrograms() {
         Check(Append.Flags == Instruction::Proven, "missing append element proof");
         Append.BC.B = Append.A;
     });
+    Change("resize", [](auto& F) { Site(F, Op::CallArrayMethod).Flags = 3; });
+    Change("resize", [](auto& F) {
+        auto Self = Site(F, Op::CallArrayMethod).BC.B;
+        auto It = std::ranges::find_if(F.Code, [&](auto I) { return I.Code == Op::Move && I.A == Self; });
+        Check(It != F.Code.end(), "missing array receiver");
+        It->BC.B = 0;
+    });
     Change("replace", [](auto& F) {
         auto& Set = Site(F, Op::ArraySet);
         Check(Set.Flags == Instruction::Proven, "missing array store proof");
@@ -252,7 +264,7 @@ void InvalidPrograms() {
     Change("square", [](auto& F) { F.ParameterTypes[0] = "dynamic"; });
     Change("square", [](auto& F) { Site(F,Op::NumBin).Flags = 255; });
     Change("read", [](auto& F) { Site(F,Op::LoadSlot).BC.C = UINT16_MAX; });
-    Change("read", [](auto& F) { auto& I = Site(F,Op::CheckNonNull); I = {Op::Move,0,I.A,{{I.A,0}}}; });
+    Change("read", [](auto& F) { Site(F,Op::LoadSlot).Flags = 0; });
     Change("read", [](auto& F) { F.ParameterTypes[0] = "dynamic"; });
     Change("square", [](auto& F) { Site(F,Op::NumBin).Code = Op::NumCmp; });
     Change("hit", [](auto& F) { Site(F,Op::CallVirtual).BC.B = UINT16_MAX; });
@@ -472,6 +484,9 @@ void Execution() {
         def project():number { var n=Numbers(); n.item = 7; return n.item; }
         def flags():bool { var a:Array<bool>=[]; a.Add(true); a[0]=false; return a[0]; }
         def count(a:Array<Base>):number { return a.Length + a[0].z; }
+        def accumulate(item:Base):void { item.z += item.z; }
+        def increment(n:number, k:number):number { n += k; return n; }
+        def inclusive(n:number, k:number):bool { if (n <= k) { return true; } return false; }
         def negate(n:number):number { return -n; }
         def bytes(n:byte,m:number):number {return n+m;}
         def less(n:number,m:number):bool {return n<m;}
@@ -486,6 +501,18 @@ void Execution() {
     auto LongPart = Value::String(std::string(64, 'x'));
     auto Identity = Run("identity", {LongPart});
     Check(&Identity.AsString() == &LongPart.AsString(), "single nonempty part lost its storage");
+    auto& Updates = Function(Loaded, "accumulate").Code;
+    Check(std::ranges::count(Updates, Op::CheckNonNull, &Instruction::Code) == 0 &&
+          std::ranges::count_if(Updates, [](auto I) {
+              return (I.Code == Op::LoadSlot || I.Code == Op::StoreSlot) && (I.Flags & Instruction::CheckReceiver);
+          }) == 1, "compound update must check the receiver on the first field access only");
+    auto& Increment = Function(Loaded, "increment").Code;
+    Check(std::ranges::none_of(Increment, [](auto I) { return I.Code == Op::Move; }),
+          "arithmetic assignment used a redundant register");
+    auto& Inclusive = Function(Loaded, "inclusive").Code;
+    Check(std::ranges::any_of(Inclusive, [](auto I) {
+        return I.Code == Op::BranchLess && (I.Flags & Instruction::Inclusive);
+    }), "ordered condition materialized a boolean");
     Check(!Run("flags").AsBool(), "typed array writes");
     const auto& Flags = Function(Loaded,"flags").Code;
     for (auto O : {Op::NewArray, Op::ArrayAppend, Op::ArraySet, Op::ArrayGet})

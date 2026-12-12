@@ -505,6 +505,20 @@ void Adversarial() {
             return before+c.x+c.y;
         }
         def grow(a:Array<number>):void { a.Add(1); }
+        def findValue(a:Array<number>):number {
+            var n=a.Length;
+            if(a.Contains(7)) { return -1; }
+            return n+a.Length;
+        }
+        def ensureRoom(a:Array<number>):void { a.Reserve(512); }
+        def viaWrapper(a:Array<number>):void { ensureRoom(a); }
+        def reserveRead(a:Array<number>):number {
+            var n=a.Length+a[0];
+            a.Reserve(512);
+            return n+a.Length+a[0];
+        }
+        def clearRead(a:Array<number>):number { var n=a.Length; a.Clear(); return n+a.Length; }
+        def sliceRead(a:Array<number>):number { var n=a.Length; a.Slice(0); return n+a.Length; }
         def setFirst(a:Array<number>):void { a[0]=3; }
         def repeatRead(a:Array<number>,i:number):number { return a[i]+a[i]; }
         def aliasWrite(a:Array<number>,b:Array<number>,i:number):number { var x=a[i]; b[i]=1; return x+a[i]; }
@@ -553,10 +567,9 @@ void Adversarial() {
     // The source compiler already drops adjacent checks. A valid unspecialized
     // bytecode producer may retain them, and both inputs go through the same IR.
     auto& Body = P.Program->Constants[P.Functions.at("fault")].EditFunction();
-    auto Guard = std::ranges::find(Body.Code, Op::CheckNonNull, &Instruction::Code);
-    Check(Guard != Body.Code.end(), "missing non-null fixture");
-    auto Copy = *Guard;
-    Body.Code.insert(Guard, Copy);
+    auto Store = std::ranges::find(Body.Code, Op::StoreSlot, &Instruction::Code);
+    Check(Store != Body.Code.end() && (Store->Flags & Instruction::CheckReceiver), "missing non-null fixture");
+    Body.Code.insert(Store, Instruction{Op::CheckNonNull, 0, Store->BC.B, {}});
     Body.Locations.clear();
     Body.LocalVariables.clear();
     // A profile can specialize a generic bytecode producer's indexed lookup.
@@ -678,6 +691,32 @@ void Adversarial() {
     Check(Writes("fields").Unknown, "dynamic callback effects");
     Check(!Writes("setFirst").Unknown && Writes("setFirst").Elements && !Writes("setFirst").Length &&
           !Writes("grow").Unknown && Writes("grow").Length && Writes("grow").Elements, "array effects");
+    Check(Writes("findValue") == Bytecode::HeapWrites{} &&
+          Writes("viaWrapper") == Bytecode::HeapWrites{.Elements = true} &&
+          Writes("clearRead") == Writes("grow"), "built-in writes through script calls");
+    auto ArrayCall = [](const FunctionIR& F) -> const IrNode& {
+        auto It = std::ranges::find_if(F.Nodes, [](const auto& N) {
+            return N.Op == K::RuntimeOp && N.Key == unsigned(Op::CallArrayMethod);
+        });
+        Check(It != F.Nodes.end(), "missing array method");
+        return *It;
+    };
+    auto Find = Build("findValue");
+    OptimizeIr(Find);
+    Check(Count(Find, K::LoadArrayLen) == 1 && ArrayCall(Find).Effects == MayCall &&
+          ArrayCall(Find).Roots.empty() && !MayCollectOnDirectPath(Find), "read-only array query");
+    auto Reserve = Build("reserveRead");
+    OptimizeIr(Reserve);
+    Check(Count(Reserve, K::LoadArrayLen) == 1 && Count(Reserve, K::LoadArrayData) == 2 &&
+          (ArrayCall(Reserve).Effects & MayThrow) && !MayCollectOnDirectPath(Reserve), "reserve invalidates storage only");
+    auto Clear = Build("clearRead");
+    OptimizeIr(Clear);
+    Check(Count(Clear, K::LoadArrayLen) == 2 && !MayCollectOnDirectPath(Clear), "clear invalidates length");
+    auto Slice = Build("sliceRead");
+    OptimizeIr(Slice);
+    const auto& SliceCall = ArrayCall(Slice);
+    Check(Count(Slice, K::LoadArrayLen) == 1 && MayCollectOnDirectPath(Slice) &&
+          std::ranges::find(SliceCall.Roots, SliceCall.Inputs[0]) != SliceCall.Roots.end(), "allocating array query");
     auto Repeated = Build("repeatRead");
     auto Aliased = Build("aliasWrite");
     OptimizeIr(Repeated);

@@ -52,7 +52,7 @@ class Storage {
     if (depth == 1) {
       var length = (random.Next() % 10) + 1;
       var leaf: Array<dynamic> = [];
-      for (var i = 0; i < length; i += 1) { leaf.Add(null); }
+      leaf.SetLength(length);
       return leaf;
     }
     var arr: Array<dynamic> = [];

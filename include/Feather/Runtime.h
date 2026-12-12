@@ -240,6 +240,8 @@ public:
     Value SetRaw(const Value& Key, const Value& Input);
     Value SetRawString(std::string_view Key, const Value& Input);
     void AppendArray(const Value& Input);
+    void ReserveArray(std::size_t Capacity);
+    void SetArrayLength(std::size_t Length, const std::optional<Value>& Fill = std::nullopt);
     bool RemoveArrayAt(std::size_t Index);
     void SwapArrayElements(std::size_t First, std::size_t Second);
     std::size_t GetArrayLength() const;
@@ -306,6 +308,7 @@ private:
     void CommitArrayWrite(std::size_t Index, VmValue Input);
     void CommitArrayAppend(VmValue Input);
     void GrowArray();
+    bool ResizeArray(std::size_t Length, std::optional<VmValue> Fill);
     void WidenArray();
     VmValue SetArrayValue(std::size_t Index, VmValue Input);
     std::optional<std::size_t> GetArrayIndex(double Key) const;
@@ -510,7 +513,7 @@ enum class Op : std::uint8_t {
     Mod, BitAnd, BitOr, BitXor, ShiftLeft, ShiftRight, MakeClosure, PublishDef, NewTypedInstance, BindFactory, NewArray,
     NumBin, NumCmp, NumNeg, ByteToNum, CheckNonNull, LoadSlot, StoreSlot, CallDirect, CallVirtual, ArrayGet, ArraySet, ArrayLength, ArrayAppend, BindImport, LoadImport,
     StringLength, ByteBufferLength, CheckStringReceiver, IsBuiltinBuffer, ByteBufferGet, ByteBufferSet,
-    CallStringMethod, CallBufferMethod, StringByteAt, ConcatStrings, Cast, ResolveNative, CallScalar
+    CallStringMethod, CallBufferMethod, StringByteAt, ConcatStrings, Cast, ResolveNative, CallScalar, CallArrayMethod
 };
 
 struct Instruction {
@@ -519,7 +522,7 @@ struct Instruction {
     std::uint16_t A;
     struct Pair { std::uint16_t B, C; };
     union { Pair BC; std::uint32_t Bx; std::int32_t sBx; };
-    enum Flag : std::uint8_t { ArgumentsProven = 16, Proven = 1, Invert = 1, Discard = 1, Tail = 2, VirtualOnly = 1 };
+    enum Flag : std::uint8_t { ArgumentsProven = 16, Proven = 1, CheckReceiver = 2, Invert = 1, Inclusive = 2, Discard = 1, Tail = 2, VirtualOnly = 1 };
 };
 static_assert(sizeof(Op) == 1 && sizeof(Instruction) == 8);
 static_assert(offsetof(Instruction, A) == 2 && offsetof(Instruction, BC) == 4);

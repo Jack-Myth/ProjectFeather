@@ -82,6 +82,15 @@ unsigned RequiredEffects(const IrNode& N, const Instruction& I) {
     case K::LoadImport:
     case K::LoadGlobal: return MayThrow | MayDeopt;
     case K::RuntimeOp:
+        if (I.Code == Op::CallArrayMethod) {
+            auto E = Bytecode::DescribeBuiltin(I);
+            if (E.Writes.Unknown) return Unknown;
+            unsigned Effects = MayCall; // Still crosses the native calling convention.
+            if (E.MayThrow) Effects |= MayThrow;
+            if (E.MayGC) Effects |= MayGC;
+            if (E.Writes.Elements) Effects |= MayResize | MayWrite;
+            return Effects;
+        }
         if (I.Code == Op::MethodRef || I.Code == Op::NewObject) return MayGC;
         // Decisions and comparisons can inspect boxed values but cannot invoke a script method.
         if (Bytecode::Describe(I.Code).Control == Bytecode::Flow::Branch ||
@@ -176,6 +185,18 @@ bool Invalidates(const FunctionIR& IR, const IrNode& Write, const IrNode& Read) 
         return O == K::LoadSlot || O == K::LoadDynField || O == K::StoreSlot || O == K::StoreDynField;
     };
     if (Read.Op == K::LookupStringSlot) return Write.Effects & (MayCall | MayResize | MayGC);
+    // Only reuse reads whose owners remain rooted and whose storage is unchanged.
+    auto Clobbers = [&](const Bytecode::HeapWrites& W) {
+        if (W.Unknown) return true;
+        switch (Read.Op) {
+        case K::LoadSlot: return (W.Fields & Bytecode::HeapWrites::Field(unsigned(Read.Key))) != 0;
+        case K::LoadArrayLen: return W.Length;
+        case K::LoadArrayData: case K::LoadArrayElem: return W.Elements;
+        default: return true;
+        }
+    };
+    if (Write.Op == K::StringSubstring || (Write.Op == K::RuntimeOp && Write.Key == unsigned(Op::CallArrayMethod)))
+        return Clobbers(Bytecode::DescribeBuiltin(BodyOf(IR, Write.Function).Code.at(Write.Pc)).Writes);
     if (Write.Op == K::CallDirect) {
         auto& I = BodyOf(IR, Write.Function).Code.at(Write.Pc);
         bool Bound = Write.Guarded || (I.Code == Op::CallDirect && I.BC.B == Write.Target);
@@ -185,16 +206,7 @@ bool Invalidates(const FunctionIR& IR, const IrNode& Write, const IrNode& Read) 
                 for (unsigned J = 0; J < Target.ParameterCount; ++J)
                     if (!CallArgumentProven(IR, Write, Write.Target, J)) return true;
             }
-            const auto& W = IR.Owner->Verification(Target).Writes;
-            if (W.Unknown) return true;
-            // Keep the call ordered, throwing and collecting. Only reuse reads
-            // whose owners remain rooted and whose storage the call cannot change.
-            switch (Read.Op) {
-            case K::LoadSlot: return (W.Fields & Bytecode::HeapWrites::Field(unsigned(Read.Key))) != 0;
-            case K::LoadArrayLen: return W.Length;
-            case K::LoadArrayData: case K::LoadArrayElem: return W.Elements;
-            default: return true;
-            }
+            return Clobbers(IR.Owner->Verification(Target).Writes);
         }
     }
     if (Write.Effects & MayCall) return true;

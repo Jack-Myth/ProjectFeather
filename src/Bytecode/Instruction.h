@@ -34,8 +34,8 @@ inline constexpr Descriptor Instructions[] = {
     {Form::AsBx, Role::Zero, Role::Jump, Role::Zero, 0, Flow::Jump}, // Jump
     {Form::AsBx, Role::Register, Role::Jump, Role::Zero, 0, Flow::Branch}, // JumpIfFalse
     {Form::AsBx, Role::Register, Role::Jump, Role::Zero, 0, Flow::Branch}, // JumpIfTrue
-    {Form::ABC, Role::Register, Role::Register, Role::ShortJump, Instruction::Invert, Flow::Branch}, // BranchLess
-    {Form::ABC, Role::Register, Role::Numeric, Role::ShortJump, Instruction::Invert, Flow::Branch}, // BranchLessConst
+    {Form::ABC, Role::Register, Role::Register, Role::ShortJump, Instruction::Invert | Instruction::Inclusive, Flow::Branch}, // BranchLess
+    {Form::ABC, Role::Register, Role::Numeric, Role::ShortJump, Instruction::Invert | Instruction::Inclusive, Flow::Branch}, // BranchLessConst
     {Form::ABC, Role::Register, Role::Register, Role::ShortJump, Instruction::Invert, Flow::Branch}, // BranchEqual
     {Form::ABC, Role::Register, Role::Register, Role::ShortJump, Instruction::Invert, Flow::Branch}, // BranchNotEqual
     {Form::ABC, Role::Destination, Role::Zero, Role::Zero, 0, Flow::Next}, // NewObject
@@ -83,8 +83,8 @@ inline constexpr Descriptor Instructions[] = {
     {Form::ABC, Role::Destination, Role::Register, Role::Zero, 0, Flow::Next}, // NumNeg
     {Form::ABC, Role::Destination, Role::Register, Role::Zero, 0, Flow::Next}, // ByteToNum
     {Form::ABC, Role::Register, Role::Zero, Role::Zero, 0, Flow::Next}, // CheckNonNull
-    {Form::ABC, Role::Destination, Role::Register, Role::FieldRef, 0, Flow::Next}, // LoadSlot
-    {Form::ABC, Role::Register, Role::Register, Role::FieldRef, 1, Flow::Next}, // StoreSlot (value, receiver, reference)
+    {Form::ABC, Role::Destination, Role::Register, Role::FieldRef, Instruction::CheckReceiver, Flow::Next}, // LoadSlot
+    {Form::ABC, Role::Register, Role::Register, Role::FieldRef, Instruction::CheckReceiver | Instruction::Proven, Flow::Next}, // StoreSlot (value, receiver, reference)
     {Form::ABC, Role::Window, Role::Function, Role::Immediate, Instruction::Discard | Instruction::Tail | Instruction::ArgumentsProven, Flow::Next}, // CallDirect
     {Form::ABC, Role::Window, Role::MethodRef, Role::Immediate, Instruction::Discard | Instruction::Tail | Instruction::ArgumentsProven, Flow::Next}, // CallVirtual
     {Form::ABC, Role::Destination, Role::Register, Role::Register, 0, Flow::Next}, // ArrayGet
@@ -106,6 +106,7 @@ inline constexpr Descriptor Instructions[] = {
     {Form::ABx, Role::Destination, Role::Type, Role::Zero, 0, Flow::Next}, // Cast
     {Form::ABC, Role::PairDestination, Role::Register, Role::String, 0, Flow::Next}, // ResolveNative
     {Form::ABC, Role::Window, Role::Immediate, Role::Immediate, Instruction::Discard, Flow::Next}, // CallScalar
+    {Form::ABC, Role::Destination, Role::Temporary, Role::Immediate, 3, Flow::Next}, // CallArrayMethod
 };
 inline constexpr bool IsNumericBinary(Op OpCode) {
     return (OpCode >= Op::Add && OpCode <= Op::Div) || (OpCode >= Op::Mod && OpCode <= Op::ShiftRight);

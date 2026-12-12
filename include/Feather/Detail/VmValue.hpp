@@ -182,7 +182,12 @@ inline bool VmValue::IsTruthy() const {
 }
 inline bool VmValue::Equals(VmValue Other) const {
     if (IsNumeric() && Other.IsNumeric()) return NumericValue() == Other.NumericValue();
-    if (IsString() && Other.IsString()) return AsString() == Other.AsString();
+    if (IsString() && Other.IsString()) {
+        if (Bits == Other.Bits) return true;
+        auto* L = StringBox();
+        auto* R = Other.StringBox();
+        return L->Length == R->Length && L->Hash == R->Hash && std::memcmp(L->Data, R->Data, L->Length) == 0;
+    }
     if (IsNativeObject() && Other.IsNativeObject()) return AsNativeObject() == Other.AsNativeObject();
     return Bits == Other.Bits;
 }

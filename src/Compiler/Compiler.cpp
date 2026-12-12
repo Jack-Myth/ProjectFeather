@@ -1880,17 +1880,21 @@ private:
                 Negate = true;
             }
         }
-        if (N->Kind == NodeKind::Binary && (N->Operator == TokenKind::Equal ||
-            N->Operator == TokenKind::NotEqual || N->Operator == TokenKind::Less)) {
+        const auto OpKind = N->Operator;
+        const bool Equality = OpKind == TokenKind::Equal || OpKind == TokenKind::NotEqual;
+        const bool Reverse = OpKind == TokenKind::Greater || OpKind == TokenKind::GreaterEqual;
+        const bool Inclusive = OpKind == TokenKind::LessEqual || OpKind == TokenKind::GreaterEqual;
+        if (N->Kind == NodeKind::Binary && (Equality || Reverse || Inclusive || OpKind == TokenKind::Less)) {
             const auto& Left = *N->Children[0];
             const auto& Right = *N->Children[1];
-            bool Less = N->Operator == TokenKind::Less;
-            bool Constant = Less && Right.Kind == NodeKind::Literal && Right.Literal.IsNumeric();
-            Op Branch = Less ? (Constant ? Op::BranchLessConst : Op::BranchLess)
-                             : ((N->Operator == TokenKind::NotEqual) != Negate ? Op::BranchNotEqual : Op::BranchEqual);
+            bool Constant = !Equality && !Reverse && Right.Kind == NodeKind::Literal && Right.Literal.IsNumeric();
+            Op Branch = Equality ? ((OpKind == TokenKind::NotEqual) != Negate ? Op::BranchNotEqual : Op::BranchEqual)
+                                 : (Constant ? Op::BranchLessConst : Op::BranchLess);
             auto A = Operand(Left, CanDefer(Left, Right));
             auto B = Constant ? ConstantFor(Right.Literal, Right.At) : Operand(Right);
-            unsigned Flags = JumpOnTrue ? Instruction::Invert : 0;
+            // Evaluate operands in source order. Inverting < would be incorrect for NaN.
+            if (Reverse) std::swap(A, B);
+            unsigned Flags = (JumpOnTrue ? Instruction::Invert : 0) | (Inclusive ? Instruction::Inclusive : 0);
             ABC(Branch, A, B, 1, Flags);
             Release(Mark);
             ConditionalJumps.push_back(Jump());
@@ -1929,7 +1933,7 @@ private:
             const auto Mark = FreeReg;
             const auto Operation = *N.Builtin;
             const auto Count = unsigned(N.Children.size() - 1);
-            const bool Buffer = Operation != Op::CallStringMethod && Operation != Op::StringByteAt;
+            const bool Buffer = Operation == Op::CallBufferMethod || Operation == Op::ByteBufferGet || Operation == Op::ByteBufferSet;
             // Snapshot the receiver and resolve host overrides before evaluating arguments.
             auto Standard = Buffer ? Reserve() : 0;
             auto Base = Buffer ? Reserve() : 0;
@@ -1940,7 +1944,8 @@ private:
                 auto Ready = Jump(Op::JumpIfTrue, Standard);
                 ABC(Op::ResolveMethod, Base, Self, ConstantFor(Target.Children[1]->Literal, Target.At));
                 Code.PatchJump(Ready, Code.Offset());
-            } else ABC(Op::CheckStringReceiver, Self);
+            } else if (N.ArrayReceiver) ABx(Op::CheckType, Self, *N.ArrayReceiver);
+            else ABC(Op::CheckStringReceiver, Self);
             for (unsigned I = 1; I <= Count; ++I) EmitArgument(*N.Children[I], Reserve());
 
             auto Fallback = Buffer ? Jump(Op::JumpIfFalse, Standard) : 0;
@@ -1960,7 +1965,8 @@ private:
         }
         if (N.ArrayReceiver) {
             auto Mark = FreeReg;
-            auto Self = Operand(*Target.Children[0], false);
+            const auto& Receiver = *Target.Children[0];
+            auto Self = Operand(Receiver, CanDefer(Receiver, *N.Children[1]));
             ABx(Op::CheckType, Self, *N.ArrayReceiver);
             auto Value = Operand(*N.Children[1]);
             ABC(Op::ArrayAppend, Self, Value);
@@ -2150,12 +2156,10 @@ private:
                 Application = Bind(*Application);
                 if (!Program.IsClosedType(*Application)) Application.reset();
             }
-            if (Application) {
-                ABx(Op::CheckType, Receiver, *Application);
-                ABC(Op::CheckNonNull, Receiver);
-            } else GuardReceiver(Receiver, *Target.FixedOwner);
+            auto Type = Application ? *Application : Program.AddType(Program.Classes[*Target.FixedOwner].Name);
+            ABx(Op::CheckType, Receiver, Type);
             auto Ref = MemberRef(Program.FieldRefs, *Target.FixedOwner, Target.Children[1]->Literal.AsString(), Application);
-            ABC(Store ? Op::StoreSlot : Op::LoadSlot, Value, Receiver, Ref);
+            ABC(Store ? Op::StoreSlot : Op::LoadSlot, Value, Receiver, Ref, Instruction::CheckReceiver);
         } else {
             auto O = Store ? (Named ? Op::SetField : Op::SetIndex) : (Named ? Op::GetField : Op::GetIndex);
             ABC(O, Value, Receiver, Key, Flags);
@@ -2226,12 +2230,22 @@ private:
                 return;
             }
         }
+        if (auto Local = PlainLocal(Target)) {
+            const auto& Input = *N.Children[1];
+            auto Left = Operand(Target, CanDefer(Target, Input));
+            ABC(ArithmeticOp(N.Operator), *Local, Left, Operand(Input));
+            if (Dst != *Local) ABC(Op::Move, Dst, *Local);
+            return;
+        }
         const auto Value = Reserve();
         unsigned Receiver = 0, Key = 0;
         bool Named = Target.At.Kind == TokenKind::Dot;
         if (Target.Kind == NodeKind::Member) {
-            Receiver = Operand(*Target.Children[0], false);
-            Key = Named ? ConstantFor(Target.Children[1]->Literal, Target.At) : Operand(*Target.Children[1], false);
+            const auto& Base = *Target.Children[0];
+            const auto& Index = *Target.Children[1];
+            const auto& Input = *N.Children[1];
+            Receiver = Operand(Base, (Named || CanDefer(Base, Index)) && CanDefer(Base, Input));
+            Key = Named ? ConstantFor(Index.Literal, Target.At) : Operand(Index, CanDefer(Index, Input));
             FieldOp(Target, false, Named, Value, Receiver, Key);
             if (Target.ReadContract) ABx(Op::CheckType, Value, *Target.ReadContract);
         } else EmitExpr(Target, Value);

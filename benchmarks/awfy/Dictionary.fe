@@ -20,10 +20,10 @@ class IdentityDictionary<V> {
   private var buckets: Array<DictEntry<V>> = [];
   var count: number;
   var empty: V;
-  def IdentityDictionary() { for (var i = 0; i < 16; i += 1) { this.buckets.Add(null); } }
+  def IdentityDictionary() { this.buckets.SetLength(16); }
   def Allocate(capacity: number): void {
     var buckets: Array<DictEntry<V>> = [];
-    while (buckets.Length < capacity) { buckets.Add(null); }
+    buckets.SetLength(capacity);
     this.buckets = buckets;
   }
   def Hash(key: HashKey): number {

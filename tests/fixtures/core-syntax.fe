@@ -70,6 +70,64 @@ def ArrayMask(a: Array<number>, mask: number): number {
 def Width(options: object) { return options.Width as number; }
 def ArrayMarker(): number { return 42; }
 def CallArrayParameter(array: () -> number): number { return array(); }
+enum Initial { First = 7, Last }
+def FieldChecks(item: Box<number>) {
+    trace = "";
+    var errors = 0;
+    try { item.Value = Rhs(); } catch (e) { errors += 1; }
+    try { item.Value += Rhs(); } catch (e) { errors += 1; }
+    Check(errors == 2 && trace == "v", "field receiver failure and rhs order");
+    trace = "";
+}
+def ArraySizes() {
+    var xs = [1, 2];
+    var reserve = xs.Reserve;
+    reserve(128);
+    xs.Reserve(1);
+    Check(xs.Length == 2 && xs[1] == 2, "reserve preserves length and elements");
+    xs.SetLength(5, 7);
+    Check(xs[0] == 1 && xs[2] == 7 && xs[4] == 7, "fill new elements");
+    var resize: (number)->void = xs.SetLength;
+    resize(1);
+    resize(3);
+    Check(xs.Length == 3 && xs[0] == 1 && xs[1] == 0 && xs[2] == 0, "truncation and regrowth");
+    var flags: Array<bool> = [];
+    flags.SetLength(19, true);
+    flags.SetLength(21);
+    Check(flags[18] && !flags[20], "bool storage");
+    var bytes: Array<byte> = [];
+    bytes.SetLength(byte(5), byte(255));
+    bytes.Reserve(30);
+    bytes.SetLength(6);
+    Check(bytes[4] == byte(255) && bytes[5] == byte(0), "byte storage");
+    var sub = bytes.Slice(4);
+    sub[1] = byte(3);
+    Check(sub[0] == byte(255) && sub[1] == byte(3) && bytes[5] == byte(0), "independent byte slice");
+    var text: Array<string> = [];
+    text.SetLength(1);
+    var options: Array<Initial> = [];
+    options.SetLength(2);
+    Check(text[0] == "" && options[1] == Initial.First, "typed defaults");
+    var boxes: Array<Box<number>> = [];
+    boxes.SetLength(2, box);
+    boxes.SetLength(3);
+    Check(boxes[0] == boxes[1] && boxes[2] == null, "reference fill is shallow");
+    var copies = boxes.Slice(1);
+    boxes.Clear();
+    Check(copies[0] == box && copies[1] == null, "shallow reference slice");
+    var alias: dynamic = xs;
+    var errors = 0;
+    try { (alias as Array).SetLength(5, "bad"); } catch (e) { errors += 1; }
+    try { (alias as Array).SetLength(1, "bad"); } catch (e) { errors += 1; }
+    try { xs.Reserve(-1); } catch (e) { errors += 1; }
+    try { xs.SetLength(1.5); } catch (e) { errors += 1; }
+    try { xs.SetLength(0 % 0); } catch (e) { errors += 1; }
+    try { xs.Reserve(100000000000000000000.0); } catch (e) { errors += 1; }
+    Check(errors == 6 && xs.Length == 3 && xs[0] == 1, "invalid resize is atomic");
+    xs.SetLength(0);
+    xs.Add(9);
+    Check(xs.Length == 1 && xs[0] == 9, "append after resize");
+}
 def Containers() {
     Check(CallArrayParameter(ArrayMarker) == 42, "local array constructor shadow");
     var array = 0;
@@ -86,6 +144,7 @@ def Containers() {
     var a = [1, 2, 3];
     Check(a.Insert(0, 5) && a.Insert(a.Length, 2), "inclusive insert bounds");
     Check(a.Contains(2) && !a.Contains(9) && a.IndexOf(2) == 2 && a.IndexOf(9) == -1, "array search");
+    try { a.Contains(0); } catch (e) { throw Error("unexpected query failure"); }
     var slice = a.Slice;
     var tail: (number)->Array<number> = a.Slice;
     Check(tail(4).Length == 1, "bound slice with contextual arity");
@@ -228,6 +287,15 @@ def main() {
     mutate();
     Check(read is () -> number && read() == 41, "captured generic receiver");
     Containers();
+    FieldChecks(null);
+    ArraySizes();
+    trace = "";
+    if (Key() >= Rhs()) { throw Error("ordered comparison"); }
+    Check(trace == "kv", "reversed comparison evaluation order");
+    var orig = [1, 2];
+    var first = orig;
+    orig[0] += (orig = [4, 5])[0];
+    Check(first[0] == 5 && orig[0] == 4, "compound receiver snapshot");
     CleanupTests();
     trace = "";
     Check(Word(0) == "XXX" && Word(1) == "YYY" && Word(2) == "early" && Word(3) == "nested" && Word(4) == "ZZZ", "select outputs");
@@ -279,6 +347,9 @@ def main() {
     Check(trace == "f" && !null && !byte(0) && !"" && !!object(), "truthiness");
     Check(13 % 5 * 2 == 6 && -5.5 % byte(2) == -1.5, "remainder");
     var nan = 1 % 0;
+    if (nan <= 1) { throw Error("unordered <="); }
+    if (nan >= 1) { throw Error("unordered >="); }
+    if (nan > 1) { throw Error("unordered >"); }
     Check(nan != nan && (nan | 1) == 1, "NaN");
     Check((1 | 2 ^ 3 & 1) == 3 && (1 << 2 + 1) == 8, "precedence");
     Check(1 << 2 is number && 1 << 2 < 5, "shift and type precedence");

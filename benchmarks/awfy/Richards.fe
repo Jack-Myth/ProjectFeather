@@ -240,7 +240,7 @@ class Scheduler extend RBObject {
     // init scheduler
     this.queuePacketCount = 0;
     this.holdCount = 0;
-    for (var i = 0; i < NUM_TYPES; i += 1) { this.taskTable.Add(null); }
+    this.taskTable.SetLength(NUM_TYPES);
     this.taskList = null;
 
     this.currentTask = null;

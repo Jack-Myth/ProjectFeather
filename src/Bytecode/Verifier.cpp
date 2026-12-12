@@ -2,6 +2,7 @@
 #include "../ForeignAbi.hpp"
 #include "Instruction.h"
 #include "../Value/StringMembers.h"
+#include "../Value/ArrayMembers.h"
 #include "../Value/BufferMembers.h"
 #include "../TypeParameters.hpp"
 #include <Feather/Utf8.hpp>
@@ -141,13 +142,15 @@ static void VerifyStructure(const Module& Program, const FunctionPrototype& Func
         }
         if (I.Code == Op::ConcatStrings && (I.BC.C < 2 || I.BC.C > MaxConcatParts || unsigned(I.BC.B) + I.BC.C > Function.MaxRegisters))
             Invalid("invalid string concatenation window");
-        if (I.Code == Op::CallStringMethod || I.Code == Op::CallBufferMethod) {
+        if (I.Code == Op::CallStringMethod || I.Code == Op::CallBufferMethod || I.Code == Op::CallArrayMethod) {
             if (I.BC.B + unsigned(I.Flags) >= Function.MaxRegisters) Invalid("invalid builtin argument window");
             auto Valid = [&](const auto& Methods) {
                 return I.BC.C < std::size(Methods) && I.Flags >= Methods[I.BC.C].Required && I.Flags <= Methods[I.BC.C].Count;
             };
             if (I.Code == Op::CallStringMethod) {
                 if (!Valid(StringMembers::Methods)) Invalid("invalid string method");
+            } else if (I.Code == Op::CallArrayMethod) {
+                if (!Valid(ArrayMembers::Methods)) Invalid("invalid array method");
             } else if (!Valid(BufferMembers::Methods)) Invalid("invalid buffer method");
         }
         if (D.B == Role::Window &&
@@ -318,8 +321,9 @@ bool MergeState(const Module& M, RegisterState& Entry, const RegisterState& Inco
     return true;
 }
 
-bool MayThrow(Op O) {
-    switch (O) {
+bool MayThrow(const Instruction& I) {
+    switch (I.Code) {
+    case Op::CallArrayMethod: return DescribeBuiltin(I).MayThrow;
     case Op::LoadConst: case Op::LoadNull: case Op::LoadBool: case Op::Jump:
     case Op::NewObject: case Op::MethodRef:
     case Op::NumBin: case Op::NumCmp: case Op::NumNeg: case Op::ByteToNum:
@@ -405,7 +409,7 @@ void FindLiveTemps(const Module& M, const FunctionPrototype& F, VerifiedFunction
                     case Op::SetField: case Op::SetIndex: case Op::MinAssign: case Op::IncrementBranchLessConst:
                     case Op::IsType: case Op::Cast: case Op::MakeCallback: Live |= Slot(A); break;
                     case Op::CallForeign: Live |= Prefix(A+1+C) ^ Prefix(A); break;
-                    case Op::CallStringMethod: case Op::CallBufferMethod: Live |= Prefix(B+1+I.Flags) ^ Prefix(B); break;
+                    case Op::CallArrayMethod: case Op::CallStringMethod: case Op::CallBufferMethod: Live |= Prefix(B+1+I.Flags) ^ Prefix(B); break;
                     case Op::ConcatStrings: Live |= Prefix(B+C) ^ Prefix(B); break;
                     case Op::MakeClosure: Live |= Prefix(C+M.Constants[B].Function->CaptureCount) ^ Prefix(C); break;
                     default: break;
@@ -449,7 +453,10 @@ struct Copies {
             return;
         }
         if (D.A == Role::Register) Use(I.A);
-        if (D.B == Role::Register && I.Code != Op::ConcatStrings) Use(I.BC.B);
+        // A successful checked access refines the receiver register in place.
+        if ((I.Code == Op::LoadSlot || I.Code == Op::StoreSlot) && (I.Flags & Instruction::CheckReceiver))
+            Define(I.BC.B);
+        else if (D.B == Role::Register && I.Code != Op::ConcatStrings) Use(I.BC.B);
         if (D.C == Role::Register) Use(I.BC.C);
         if (D.A == Role::Destination || D.A == Role::PairDestination) Define(I.A);
         if (D.A == Role::PairDestination) Define(I.A + 1);
@@ -526,7 +533,7 @@ struct Analysis {
             if (!Active.empty()) {
                 Out.Handler = Active.back();
                 for (unsigned P = Out.Begin; P < Out.End; ++P)
-                    if (MayThrow(F.Code[P].Code)) Out.ThrowSites.push_back(P);
+                    if (MayThrow(F.Code[P])) Out.ThrowSites.push_back(P);
             }
             auto Pc = Out.End - 1;
             auto Flow = Describe(F.Code[Pc].Code).Control;
@@ -658,6 +665,12 @@ struct Analysis {
             Require(L.Tag == Kind::String);
             Out = Named(M, StringMembers::Methods[C].Result);
             break;
+        case Op::CallArrayMethod: {
+            Require(HasBuiltinReceiver(L, Op::NewArray));
+            std::string_view Type = ArrayMembers::Methods[C].Result;
+            if (Type == "bool" || Type == "number") Out = Named(M, Type);
+            break;
+        }
         case Op::CallBufferMethod: Out = Named(M, BufferMembers::Methods[C].Result); break;
         case Op::NumNeg: case Op::ByteToNum:
             Require(L.Tag == (O == Op::NumNeg ? Kind::Number : Kind::Byte)); Out = {Kind::Number}; break;
@@ -667,6 +680,13 @@ struct Analysis {
             Put(S,A,{Kind::NonNullClass, V.Id, V.Application}); return;
         case Op::LoadSlot: case Op::StoreSlot: {
             const auto& Ref = M.FieldRefs[C];
+            if (I.Flags & Instruction::CheckReceiver) {
+                if (Rewrite && L.Tag == Kind::NonNullClass) Rewrite->Flags &= ~Instruction::CheckReceiver;
+                if (L.Tag == Kind::Class) {
+                    L.Tag = Kind::NonNullClass;
+                    Put(S, B, L);
+                }
+            }
             Receiver(L, Ref);
 
             const auto& Fields = M.Classes[Ref.Owner].Fields;
@@ -688,8 +708,8 @@ struct Analysis {
                 Out = Contract(M, *FieldType);
             if (O == Op::StoreSlot) {
                 bool Proven = FieldType && ProvesStore(*FieldType, V);
-                Require(!I.Flags || Proven);
-                if (Rewrite && Proven) Rewrite->Flags = Instruction::Proven;
+                Require(!(I.Flags & Instruction::Proven) || Proven);
+                if (Rewrite && Proven) Rewrite->Flags |= Instruction::Proven;
                 return;
             }
             break;
@@ -932,7 +952,7 @@ struct Analysis {
                 const auto& I = F.Code[P];
                 // An escaped local may have been changed by a host callback.
                 InvalidateHomes(Result, S);
-                if (Block.Handler && MayThrow(I.Code)) {
+                if (Block.Handler && MayThrow(I)) {
                     Charge(S.size());
                     auto Catch = S;
                     const auto& H = F.Handlers[*Block.Handler];
@@ -974,8 +994,11 @@ struct Analysis {
                 InvalidateHomes(Result, S);
                 auto& I = Rewrite->Code[P];
                 // A dynamic Move checks raised errors at the original PC.
-                bool Plain = I.Code == Op::Move && I.A >= F.LocalCount &&
-                             !Result.AddressTaken.contains(I.BC.B) && PlainValue(Read(S, I.BC.B).Tag);
+                bool Plain = false;
+                if (I.Code == Op::Move && I.A >= F.LocalCount && !Result.AddressTaken.contains(I.BC.B)) {
+                    auto Source = Read(S, I.BC.B);
+                    Plain = PlainValue(Source.Tag) || HasBuiltinReceiver(Source, Op::NewArray);
+                }
                 Transfer(S, P, &I);
                 if (!Redundant[P]) Copy.Forward(I, P, Plain);
                 if (Plain) Moves.push_back(P);
@@ -1005,6 +1028,28 @@ VerificationTypes::VerificationTypes(const Module& M) {
         }
     }
 }
+BuiltinEffects DescribeBuiltin(const Instruction& I) {
+    if (I.Code == Op::CallArrayMethod) {
+        using A = ArrayMembers::Operation;
+        constexpr HeapWrites Resize{.Elements = true, .Length = true};
+        switch (ArrayMembers::Methods[I.BC.C].Action) {
+        case A::Contains: case A::IndexOf: return {{}, false, false};
+        case A::Clear: case A::Remove: return {Resize, false, false};
+        case A::Pop: case A::RemoveAt: return {Resize, true, false};
+        case A::Reserve: return {{.Elements = true}, true, false};
+        case A::Slice: return {{}, true, true};
+        // Checking a supplied element against a runtime contract can enter host code.
+        case A::Add: case A::Insert: case A::SetLength: break;
+        }
+    }
+    if (I.Code == Op::CallStringMethod) {
+        const auto& M = StringMembers::Methods[I.BC.C];
+        if (M.IsQuery()) return {{}, true, false};
+        if (M.Action == StringMembers::Op::Substring) return {{}, true, true};
+    }
+    return {{.Unknown = true}, true, true};
+}
+
 void SummarizeWrites(const Module& M, std::span<const std::shared_ptr<VerifiedFunction>> Functions) {
     std::vector<std::vector<unsigned>> Callers(Functions.size());
     std::vector<unsigned> Work;
@@ -1026,8 +1071,8 @@ void SummarizeWrites(const Module& M, std::span<const std::shared_ptr<VerifiedFu
             case Op::LoadSlot: case Op::ArrayGet: case Op::ArrayLength: case Op::NewArray:
             case Op::StringLength: case Op::StringByteAt: case Op::ConcatStrings: case Op::CheckStringReceiver:
                 break;
-            case Op::CallStringMethod:
-                if (!StringMembers::Methods[I.BC.C].IsQuery()) W.Unknown = true;
+            case Op::CallStringMethod: case Op::CallArrayMethod:
+                W.Merge(DescribeBuiltin(I).Writes);
                 break;
             case Op::CheckType:
                 if (!IsLocalContract(M, static_cast<TypeId>(I.Bx))) W.Unknown = true;

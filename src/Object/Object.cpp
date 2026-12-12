@@ -132,14 +132,22 @@ ScriptObject::ArrayStorage::ArrayStorage(const TypeDescriptor& Element) noexcept
     : Kind(Element.Kind == TypeKind::Primitive ? PrimitiveStorage(Element.Name) : StorageKind::Boxed) {}
 
 void ScriptObject::GrowArray() {
-    const auto Stride = Elements().Stride();
-    if (Elements().Capacity > SIZE_MAX / Stride / 2) throw std::length_error("array capacity overflow");
-    const auto Next = Elements().Capacity ? Elements().Capacity * 2 : 4;
-    auto* Buffer = Owner->Pool.Allocate(Next * Stride);
-    if (Elements().Size) std::memcpy(Buffer, Elements().Data, Elements().Size * Stride);
-    Owner->Pool.Release(Elements().Data, Elements().Capacity * Stride);
-    Elements().Data = Buffer;
-    Elements().Capacity = Next;
+    const auto Capacity = Elements().Capacity;
+    ReserveArray(Capacity ? Capacity * 2 : 4);
+}
+
+void ScriptObject::ReserveArray(std::size_t Capacity) {
+    if (!IsArray()) throw std::logic_error("ReserveArray requires an array");
+    auto& E = Elements();
+    if (Capacity <= E.Capacity) return;
+    // Even compact arrays may later widen to boxed storage.
+    if (Capacity > PTRDIFF_MAX / sizeof(VmValue)) throw std::length_error("array capacity overflow");
+    const auto Stride = E.Stride();
+    auto* Buffer = Owner->Pool.Allocate(Capacity * Stride);
+    if (E.Size) std::memcpy(Buffer, E.Data, E.Size * Stride);
+    Owner->Pool.Release(E.Data, E.Capacity * Stride);
+    E.Data = Buffer;
+    E.Capacity = Capacity;
 }
 
 void ScriptObject::WidenArray() {

@@ -24,6 +24,7 @@ struct NativeObjectLayout {
     static constexpr int Kind = sizeof(ScriptObject) + offsetof(Storage, Kind);
     static constexpr int RememberedNext = offsetof(ScriptObject, RememberedNext);
     static constexpr int RememberedHead = offsetof(Vm, RememberedHead);
+    static constexpr int StringHash = offsetof(VmString, Hash);
     static constexpr int StringLength = offsetof(VmString, Length);
     static constexpr int StringNul = offsetof(VmString, Nul);
     static constexpr int StringData = offsetof(VmString, Data);
@@ -45,7 +46,7 @@ struct NativeObjectLayout {
         using Guard = Codegen::TypeGuard;
         uint64_t Hash = 14695981039346656037ull;
         for (int Offset : {Shape, Locations, ExternalCapacity, InlineFields, OwnerVm, Age, State, InstanceType, ElementMask, StoreMask,
-                           Data, Count, Capacity, Kind, RememberedNext, RememberedHead, StringLength, StringNul,
+                           Data, Count, Capacity, Kind, RememberedNext, RememberedHead, StringHash, StringLength, StringNul,
                            StringData, BufferData, BufferSize, NativeMemory, NativeMemoryKind, CallableSites,
                            Captures, FastNative, VerifiedSignature, ClosureEnvironment, ScalarFirst, ScalarLimit, int(sizeof(Guard)),
                            int(offsetof(Guard, Environment)), int(offsetof(Guard, Expected)), int(offsetof(Guard, AcceptedInstance))})

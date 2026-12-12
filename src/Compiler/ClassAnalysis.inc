@@ -1170,11 +1170,6 @@ class ClassAnalysis {
                 ? ArrayMembers::Find(MemberKey.Literal.AsString()) : nullptr;
             if (Owner == "dynamic")
                 Fail(Member->At, "cast dynamic with as before member access");
-            if (Call && ArrayMethod && ArrayMethod->Action == ArrayMembers::Operation::Add &&
-                Member->At.Kind == TokenKind::Dot && N.Children.size() == 2 && !N.Children[1]->ByRef &&
-                (Owner == "Array" || Owner.starts_with("Array<"))) {
-                N.ArrayReceiver = Contract(Owner);
-            }
             if (ArrayMethod && !Writing &&
                 (Owner == "Array" || Owner.starts_with("Array<"))) {
                 auto Args = Arguments(Owner);
@@ -1185,8 +1180,15 @@ class ClassAnalysis {
                 };
                 auto Result = Resolve(ArrayMethod->Result);
                 if (!Call) return BuiltinSignature(*ArrayMethod, Resolve);
+                if (Member->At.Kind == TokenKind::Dot) {
+                    N.ArrayReceiver = Contract(Owner);
+                    if (ArrayMethod->Action != ArrayMembers::Operation::Add) {
+                        N.Builtin = Op::CallArrayMethod;
+                        N.BuiltinMethod = uint16_t(ArrayMethod - ArrayMembers::Methods);
+                    }
+                }
                 auto Count = N.Children.size() - 1;
-                if (Count < ArrayMethod->Required || Count > ArrayMethod->Count)
+                if (!ArrayMethod->AcceptsCount(Count))
                     Fail(N.At, "wrong argument count for Array." + MemberKey.Literal.AsString());
                 for (unsigned I = 0; I < Count; ++I) {
                     auto& Arg = *N.Children[I + 1];

@@ -449,12 +449,10 @@ class HavlakLoopFinder {
         this.last = [];
         this.nodes = [];
       }
-      for (var i = 0; i < size; i += 1) {
-        this.header.Add(0);
-        this.blockType.Add("");
-        this.last.Add(0);
-        this.nodes.Add(null);
-      }
+      this.header.SetLength(size);
+      this.blockType.SetLength(size);
+      this.last.SetLength(size);
+      this.nodes.SetLength(size);
       this.maxSize = size;
     }
 

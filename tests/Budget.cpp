@@ -215,7 +215,17 @@ void CheckLocalIndices() {
           Run("plus", One).AsNumber() == 10 && Run("minus", One).AsNumber() == 8,
           "array read consumers lost their index or arithmetic constant");
     auto* Source = Machine.CreateArray();
-    Source->AppendArray(Value::String("copied"));
+    Source->ReserveArray(16);
+    Source->SetArrayLength(4, Value::String("copied"));
+    Source->SetArrayLength(1);
+    Check(Source->GetArrayLength() == 1 && Source->GetArrayElement(0).AsString() == "copied",
+          "native array resize lost prefix");
+    Check(Machine.Call(Source->GetRaw(Value::String("Slice")).value()).IsError() &&
+          Machine.Call(Source->GetRaw(Value::String("Clear")).value(), {One}).IsError() &&
+          Source->GetArrayLength() == 1, "bound array method accepted the wrong arity");
+    bool Overflow = false;
+    try { Source->ReserveArray(SIZE_MAX); } catch (const std::length_error&) { Overflow = true; }
+    Check(Overflow && Source->GetArrayLength() == 1, "oversized array reserve");
     Check(Call("copy", {Target, Zero, Value::FromScript(Source), Zero}).AsString() == "copied" &&
           Array->GetArrayElement(0).AsString() == "copied", "copy between distinct arrays");
     Check(Call("store", {Dictionary, One, Value::Byte(31)}).AsByte() == 31 &&
@@ -246,6 +256,18 @@ void CheckLocalIndices() {
     Machine.SetDebugController(Debug);
     Check(Run("update", Value::Number(1)).AsNumber() == 1 && Debug->Count > 0,
           "debugger must observe every instruction of an array update");
+
+    auto Root = Machine.AddToRoot(Target);
+    Machine.CollectGarbage();
+    auto* Child = Machine.CreateScriptObject();
+    Child->SetRawString("id", Value::Number(42));
+    Array->SetArrayLength(8, Value::FromScript(Child));
+    const auto Before = Machine.GetGcStatistics();
+    while (Machine.GetScriptObjectCount() < Before.NextCollectionObjectCount) Machine.CreateScriptObject();
+    Run("load", Zero);
+    Check(Machine.GetGcStatistics().MinorCollectionCount > Before.MinorCollectionCount &&
+          Array->GetArrayElement(7).AsScriptObject()->GetRaw(Value::String("id"))->AsNumber() == 42,
+          "array fill lost a young reference during minor GC");
 }
 
 void CheckFieldUpdates() {

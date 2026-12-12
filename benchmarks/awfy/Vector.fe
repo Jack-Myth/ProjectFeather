@@ -13,13 +13,11 @@ class Vector<T> {
   }
 
   def Resize(capacity: number): void {
-    var data: Array<T> = [];
-    if (!(this.storage is null)) {
-      var previous = this.storage as Array<T>;
-      for (var i = 0; i < previous.Length; i += 1) { data.Add(previous[i]); }
+    if (this.storage is null) {
+      var data: Array<T> = [];
+      this.storage = data;
     }
-    while (data.Length < capacity) { data.Add(this.empty); }
-    this.storage = data;
+    (this.storage as Array<T>).SetLength(capacity, this.empty);
   }
 
   def Size(): number { return this.lastIdx - this.firstIdx; }
@@ -74,7 +72,7 @@ class Vector<T> {
     if (this.IsEmpty()) { return false; }
     var data: Array<T> = [];
     var previous = this.storage as Array<T>;
-    for (var i = 0; i < previous.Length; i += 1) { data.Add(this.empty); }
+    data.SetLength(previous.Length, this.empty);
     var last = 0;
     var found = false;
     for (var i = this.firstIdx; i < this.lastIdx; i += 1) {

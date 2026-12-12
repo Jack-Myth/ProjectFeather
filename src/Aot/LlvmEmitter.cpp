@@ -500,7 +500,7 @@ struct FunctionEmitter {
             return WorkerOperation(N, N.Inputs, Env);
         }
         if (Opcode == Op::MakeClosure || Opcode == Op::NewObject || Opcode == Op::LocalRef ||
-            Opcode == Op::ReadRef || Opcode == Op::WriteRef)
+            Opcode == Op::ReadRef || Opcode == Op::WriteRef || Opcode == Op::CallArrayMethod)
             return WorkerOperation(N, N.Inputs);
         if (Opcode == Op::SetField) {
             std::array<ValueId, 2> Args{N.Inputs[0], N.Inputs[1]};
@@ -834,9 +834,12 @@ struct FunctionEmitter {
         Result->addIncoming(Same, B.GetInsertBlock());
         B.CreateCondBr(B.CreateAnd(B.CreateAnd(LS, RS), B.CreateNot(Same)), Distinct, Done);
         B.SetInsertPoint(Distinct);
-        auto Length = [&](V* S) { return Load(ObjectField(S, Layout::StringLength), B.getInt64Ty(), ImmutableTag); };
+        auto SameField = [&](int Offset) {
+            auto Field = [&](V* S) { return Load(ObjectField(S, Offset), B.getInt64Ty(), ImmutableTag); };
+            return B.CreateICmpEQ(Field(L), Field(R));
+        };
         Result->addIncoming(B.getFalse(), Distinct);
-        B.CreateCondBr(B.CreateICmpEQ(Length(L), Length(R)), Bytes, Done);
+        B.CreateCondBr(B.CreateAnd(SameField(Layout::StringLength), SameField(Layout::StringHash)), Bytes, Done);
         B.SetInsertPoint(Bytes);
         auto Match = Helper(offsetof(FeatherRuntimeAbi, EqualStringBytes), B.getInt32Ty(), {L, R});
         Result->addIncoming(B.CreateIsNotNull(Match), Bytes);

@@ -284,6 +284,12 @@ struct Builder {
             bool Load = O == Op::LoadSlot || O == Op::GetField;
             bool Fast = !Fixed && Site && Site->Tag == IrSite::Kind::Field;
             auto Self = Read(B);
+            if (Fixed && (Inst.Flags & Instruction::CheckReceiver)) {
+                auto Proof = At(*Facts, B);
+                Proof.Tag = Kind::NonNullClass;
+                Self = Emit(K::GuardNonNull, Repr::Boxed, {Self}, 0, Proof);
+                Write(B, Self);
+            }
             // A first write on a fresh open object creates a shape. A slot
             // overwrite guard can only match the post-transition layout.
             if (O == Op::SetField && IR.Nodes[Self].Op == K::RuntimeOp &&
@@ -389,7 +395,7 @@ struct Builder {
             }
             break;
         }
-        case Op::CallBufferMethod: case Op::CallStringMethod: {
+        case Op::CallArrayMethod: case Op::CallBufferMethod: case Op::CallStringMethod: {
             std::vector<ValueId> Args;
             for (unsigned J = 0; J <= Inst.Flags; ++J) Args.push_back(Read(B + J));
             auto* M = O == Op::CallStringMethod ? &StringMembers::Methods[C] : nullptr;
@@ -543,7 +549,7 @@ struct Builder {
                     ((Site && Site->Tag == IrSite::Kind::Number) || (At(*Facts, A).Tag == Kind::Number &&
                     (O == Op::BranchLessConst || At(*Facts, B).Tag == Kind::Number)))) {
                     auto L = Num(A);
-                    Test = Numeric(Op::Less, L, O == Op::BranchLessConst ? NumConst(B) : Num(B));
+                    Test = Numeric(Inst.Flags & Instruction::Inclusive ? Op::LessEqual : Op::Less, L, O == Op::BranchLessConst ? NumConst(B) : Num(B));
                     // Numeric comparison yields the native predicate; edge order handles invert.
                 } else {
                     Test = Generic(std::move(Args), Repr::Bool); // helper yields taken, including flags
@@ -731,9 +737,8 @@ bool ReplayableCallback(const FunctionIR& F) {
 // guarantees it is clear. Cold exits transfer control without returning a value.
 bool MayCollectOnDirectPath(const FunctionIR& F) {
     return std::ranges::any_of(F.Nodes, [](const IrNode& N) {
-        if (!(N.Effects & (MayGC | MayCall))) return false;
-        return N.Op != IrOp::InlineEnter && N.Op != IrOp::SafepointPoll &&
-               N.Op != IrOp::CallDirect && N.Op != IrOp::CallScalar;
+        if (!(N.Effects & MayGC)) return false;
+        return N.Op != IrOp::InlineEnter && N.Op != IrOp::SafepointPoll && N.Op != IrOp::CallDirect;
     });
 }
 bool HasInlineTailCaller(const FunctionIR& F, StateId S) {

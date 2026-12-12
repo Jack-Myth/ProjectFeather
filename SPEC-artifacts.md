@@ -6,11 +6,11 @@
 
 CallForeign A B C 以字符串常量 B 指定声明的库、符号及 ABI 签名，从 A+1 开始读取 C 个实参，将结果写入 A。标志位 0 置位时，互不别名的局部引用在实参窗口中传入并接收写回值，后续指令将其写回原局部变量。其余引用按实际存储位置合并。验证器检查签名与窗口边界。
 
-加载器仅接受 v31。`CallStringMethod` 和 `CallBufferMethod` 的 C 操作数是各自内建方法表的索引。加载时校验索引、参数数量和寄存器窗口。方法表顺序属于字节码格式。ByteBuffer 的宿主覆盖仍在求值实参前按名称解析。
+加载器仅接受 v35。`CallArrayMethod`、`CallStringMethod` 和 `CallBufferMethod` 的 C 操作数是各自内建方法表的索引。加载时校验索引、参数数量和寄存器窗口。方法表顺序属于字节码格式。ByteBuffer 的宿主覆盖仍在求值实参前按名称解析。
 
 捕获值占据函数的前几个局部槽位，后接普通形参。ABC 指令 `MakeClosure A B C` 从寄存器 C 开始读取函数常量 B 指定数量的捕获值，将闭包写入 A。`Mod`、`BitAnd`、`BitOr`、`BitXor`、`ShiftLeft` 和 `ShiftRight` 从寄存器 B、C 读取操作数，将 number 结果写入 A。
 
-string 和 ByteBuffer 有专用指令读取长度、检查接收者、读写字节和直接调用内建方法。直接方法调用将接收者放在寄存器 B，实参从 B + 1 起连续排列，C 指向方法名常量，flags 字节记录实参数量。写字节时，A 是待写入的值，B 是缓冲区，C 是索引。
+string 和 ByteBuffer 有专用指令读取长度、检查接收者、读写字节和直接调用内建方法。直接方法调用将接收者放在寄存器 B，实参从 B + 1 起连续排列，C 为内建方法表索引，flags 字节记录实参数量。写字节时，A 是待写入的值，B 是缓冲区，C 是索引。
 
 `StringByteAt A,B,C` 从字符串寄存器 B 读取寄存器 C 指定的字节，结果以 `byte` 写入 A。验证器要求 B 为 `string`、C 为 `number` 或 `byte`。执行时检查索引的整数性和字节边界 `0 <= C < B.Length`。
 
@@ -51,7 +51,7 @@ string 和 ByteBuffer 有专用指令读取长度、检查接收者、读写字�
 | `NumBin A,B,C`、`NumCmp A,B,C` | B、C 均须证明为 number。flags 存放对应算术、位运算或比较操作的 Op 编号。结果分别为 number 和 bool |
 | `NumNeg A,B`、`ByteToNum A,B` | B 分别须为 number 或 byte。结果写入 A |
 | `CheckNonNull A` | 接收者须有脚本类或接口契约。成功后将该类型细化为非空 |
-| `LoadSlot A,B,C`、`StoreSlot A,B,C` | B 为已证明非空的接收者，C 为字段引用，A 为读目的或写入值。StoreSlot 的位 0 要求校验器证明标量写入契约 |
+| `LoadSlot A,B,C`、`StoreSlot A,B,C` | B 为脚本类接收者，C 为字段引用，A 为读目的或写入值。位 1 表示访问前检查 B 非空，成功后 B 获得非空证明（若被读结果覆盖则以新值为准）。未置位时校验器必须已证明 B 非空。StoreSlot 的位 0 要求校验器证明写入契约 |
 | `CallDirect A,B,C`、`CallVirtual A,B,C` | C 为显式实参数。直调从 A 开始传参，虚调在 A 放接收者，实参从 A+1 开始。返回结果覆盖 A。Discard 与 Tail 沿用原调用规则 |
 | `BindImport A,Bx` | 在原初始化语句位置将 A 绑定到 Bx 指定的 import 名称，同时解析该别名的声明 |
 | `ResolveImport A,B,C` | 在求实参前把导入函数 C 解析到 A、A+1。对应的 CallDirect 使用位 3 和相同引用，窗口含这两个头槽，显式实参从 A+2 开始。宿主代理采用动态成员调用规则 |

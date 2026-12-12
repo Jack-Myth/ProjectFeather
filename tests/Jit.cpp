@@ -96,6 +96,9 @@ void CheckModes(const CompiledProgram& Program) {
             Require(Run("Join", {Value::String("one"), Value::String("two")}).AsString() == "onetwo",
                     "short concat after wrapper sweep");
         }
+        const auto BeforeSlices = Machine.GetGcStatistics().CollectionCount;
+        Require(Run("SliceStress").AsNumber() == 512, "live slice receiver or sibling lost during GC");
+        Require(Machine.GetGcStatistics().CollectionCount > BeforeSlices, "slice stress did not collect");
         Require(Run("Stress").AsNumber() == 512, "GC, array or field update");
         Require(Machine.GetGcStatistics().CollectionCount > 0, "GC was never triggered");
         auto Error = Value::Error("passed through");
@@ -425,6 +428,11 @@ int RunJitTests(int Count, char** Args) {
     try {
         const auto* Abi = FeatherGetRuntimeAbi();
         Require(Abi->Version == FeatherRuntimeAbiVersion && Abi->StructSize == sizeof(*Abi) && Abi->StepState && Abi->ResumeDirect, "runtime ABI");
+        // A hash match must never stand in for content equality.
+        VmString Left{std::make_shared<const std::string>("ax"), 42};
+        VmString Right{std::make_shared<const std::string>("ay"), 42};
+        auto L = VmValue::FromString(&Left), R = VmValue::FromString(&Right);
+        Require(!L.Equals(R) && !Abi->EqualStringBytes(L.Bits, R.Bits), "string hash collision");
         auto Program = Compile(R"(
             def Loop() { var n = 0; var sum = 0; while (n < 1000) { sum = sum + n; n = n + 1; } return sum; }
             def Fib(n:number):number { if (n < 2) { return n; } return Fib(n - 1) + Fib(n - 2); }
@@ -497,6 +505,16 @@ int RunJitTests(int Count, char** Args) {
             def Fail() { throw Error("boom"); }
             def Caught() { try { Fail(); } catch (e) { return e.message; } return ""; }
             class Box { var count: number = 0; }
+            def SliceStress():number {
+                var total = 0;
+                for (var i=0; i<512; i+=1) {
+                    var live = [i+1];
+                    var a = [0,i];
+                    var b = a.Slice(1).Slice(0);
+                    total += live[0] - b[0];
+                }
+                return total;
+            }
             def Stress() {
                 var box = Box();
                 var a = array();
