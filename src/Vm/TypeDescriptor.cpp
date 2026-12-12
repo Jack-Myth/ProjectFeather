@@ -58,7 +58,7 @@ void TypeBindings::Reset() {
     for (auto& G : Guards) {
         G.AcceptedInstance = nullptr;
         if (!IsLocalContract(*G.Owner, G.Id)) {
-            G.Environment = G.Expected = nullptr;
+            G.Environment = G.Expected = G.ArrayApplication = nullptr;
             G.AcceptedTypes = 0;
         }
     }
@@ -108,6 +108,7 @@ const TypeDescriptor* Vm::BindType(const Module& Owner, TypeId Id, const TypeDes
     } else Bound = ResolveType(Owner, Id, nullptr);
     G.Environment = Environment;
     G.Expected = Bound;
+    G.ArrayApplication = nullptr;
     G.AcceptedInstance = nullptr;
     G.AcceptedTypes = Bound->Kind == TypeKind::Primitive || Bound->Kind == TypeKind::Dynamic
         ? PrimitiveTypeMask(Bound->Name) : 0;
@@ -192,7 +193,7 @@ bool MatchesGuard(Codegen::TypeGuard& G, VmValue Value, const TypeDescriptor* En
         if (Box->VerifiedSignature == Expected) return true;
         // Other host queries can invoke user code. Leave them to the physical VM frame.
         if (Expected->Kind != TypeKind::FunctionSignature ||
-            !(CallablePrototype(Box->Object.get()) || dynamic_cast<DeclaredHostFunction*>(Box->Object.get()) ||
+            !(CallablePrototype(Box->Object.get()) || dynamic_cast<TypedNativeCallable*>(Box->Object.get()) ||
               dynamic_cast<ScriptMemberInvoker*>(Box->Object.get()))) return false;
         if (!G.Machine->Accepts(*Expected, Vm::ExportValue(Value))) return false;
         Box->VerifiedSignature = Expected;
@@ -216,7 +217,7 @@ bool Vm::Accepts(const TypeDescriptor& Type, const Value& Input) {
         return Actual == &Type || (Actual && ProjectType(*Actual, Type.Base()) == &Type);
     }
     if (Type.Kind == TypeKind::FunctionSignature && Input.GetType() == ValueType::Object) {
-        if (auto* Host = dynamic_cast<const DeclaredHostFunction*>(Input.AsObject())) return Host->Signature() == &Type;
+        if (auto* Host = dynamic_cast<const TypedNativeCallable*>(Input.AsObject())) return Host->Matches(Type);
         auto* Fn = CallablePrototype(Input.AsObject());
         auto* Member = Fn ? nullptr : dynamic_cast<const ScriptMemberInvoker*>(Input.AsObject());
         const auto* Prototype = Fn ? &Fn->GetBody() : Member ? &Member->Signature() : nullptr;

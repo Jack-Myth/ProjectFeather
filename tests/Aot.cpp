@@ -32,13 +32,18 @@ uint32_t Count(const FeatherRuntimeAbi* Abi, const Codegen::SiteView* Sites, voi
 // Count transitions on the real native ABI, including nested fastcc workers.
 struct WorkerProbe {
     static inline FeatherAotEntry Entry;
-    static inline unsigned Exits, Steps, FrameSteps, Closures;
+    static inline unsigned Exits, Steps, FrameSteps, Closures, ParameterChecks;
     static inline const VmValue* ModuleConstants;
     static inline bool ForceCollection;
     static uint32_t Run(const FeatherRuntimeAbi* Abi, const Codegen::SiteView* Sites, void* R,
                         const bool* Pending, FeatherNativeActivation* A, const void* Constants, uint32_t Pc) {
         ModuleConstants = static_cast<const VmValue*>(Constants);
         auto Hooks = *Abi;
+        Hooks.AcceptsParameter = [](FeatherNativeActivation* A, uint32_t F, uint32_t Index,
+                                     uint64_t Bits, uint64_t First, const void* Box) {
+            ++ParameterChecks;
+            return FeatherGetRuntimeAbi()->AcceptsParameter(A, F, Index, Bits, First, Box);
+        };
         Hooks.BeginDirectExit = [](FeatherNativeActivation* A, uint32_t F, uint32_t Pc, const void* Box) {
             ++Exits;
             return FeatherGetRuntimeAbi()->BeginDirectExit(A, F, Pc, Box);
@@ -69,7 +74,7 @@ struct WorkerProbe {
         auto Function = Machine.GetGlobal(Name);
         auto& Fn = FunctionObject::FromObject(Function.AsObject())->Runtime;
         Entry = std::exchange(Fn.AotEntry, Run);
-        Exits = Steps = FrameSteps = Closures = 0;
+        Exits = Steps = FrameSteps = Closures = ParameterChecks = 0;
         auto Result = Machine.Call(Function, Args);
         Fn.AotEntry = Entry;
         return Result;
@@ -124,6 +129,18 @@ void TestWorkers(Vm& Machine, Vm& Reference) {
         Machine.Call(Machine.GetGlobal(Name), Args); // Fill global binding sites.
         return WorkerProbe::Call(Machine, Name, std::move(Args));
     };
+    auto Indirect = [&](Value Input) {
+        return WorkerProbe::Call(Machine, "IndirectArgument", {Machine.GetGlobal("InspectScalarBase"), Input});
+    };
+    auto Base = Machine.AddToRoot(Machine.Call(Machine.GetGlobal("MakeScalarBase"), {}));
+    Check(Indirect(Base.Get()).AsNumber() == 42 && !WorkerProbe::ParameterChecks &&
+          !WorkerProbe::FrameSteps && !WorkerProbe::Exits, "exact argument needed a helper");
+    Check(Indirect(Point.Get()).AsNumber() == 42 && !WorkerProbe::ParameterChecks &&
+          !WorkerProbe::FrameSteps && !WorkerProbe::Exits, "positive subtype witness was not reused");
+    Check(Indirect(Value{}).AsNumber() == 1 && WorkerProbe::ParameterChecks, "nullable class argument fallback");
+    auto Other = Machine.AddToRoot(Machine.Call(Machine.GetGlobal("MakeDynamicCell"), {}));
+    Check(Indirect(Other.Get()).IsError(),
+          "unrelated object passed a cached parameter check");
     Check(Observe("DefaultWorkerCaller").AsNumber() == 8 && !WorkerProbe::Exits && !WorkerProbe::FrameSteps && !WorkerProbe::Steps,
           "default worker left native code");
     Check(Observe("ReflectDefaultCaller").AsNumber() == 14, "lost omitted argument count or value");

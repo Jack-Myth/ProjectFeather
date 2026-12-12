@@ -1,6 +1,7 @@
 #include <Feather/ByteBuffer.h>
 
 #include "BufferMembers.h"
+#include "BuiltinMethod.h"
 #include <algorithm>
 #include <cstring>
 #include <cmath>
@@ -55,12 +56,11 @@ public:
     const ByteBufferStorage Storage;
 };
 
-class BufferMethod final : public NativeObject {
+class BufferMethod final : public TypedNativeCallable {
 public:
     BufferMethod(NativeObjectType& Type, std::shared_ptr<ByteBuffer> Owner, const BufferMembers::Method& Member)
-        : NativeObject(Type), Owner(std::move(Owner)), Member(Member) {}
-    ObjectType GetObjectType() const override { return ObjectType::Host; }
-    bool IsCallable() const override { return true; }
+        : TypedNativeCallable(Type), Owner(std::move(Owner)), Member(Member) {}
+    bool Matches(const TypeDescriptor& T) const override { return MatchesBuiltin(Member, T); }
     Value Call(std::span<const Value> A) override {
         return BufferMembers::Invoke(*Owner, Member, A);
     }

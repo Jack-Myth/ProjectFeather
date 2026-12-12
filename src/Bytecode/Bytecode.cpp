@@ -161,12 +161,12 @@ bool Module::Accepts(std::string_view Type, const Value& Input, bool ResolveImpo
         if (Input.GetType() != ValueType::Object) {
             return false;
         }
-        if (auto* Host = dynamic_cast<const DeclaredHostFunction*>(Input.AsObject())) {
-            auto* Actual = Host->Signature();
-            auto& Machine = Host->GetNativeObjectType()->GetVm();
+        if (auto* Host = dynamic_cast<const TypedNativeCallable*>(Input.AsObject())) {
+            auto* Machine = Host->SignatureVm();
+            if (!Machine) return false;
             for (unsigned I = 0; I < Types.size(); ++I)
                 if (Types[I].Kind == TypeKind::FunctionSignature && TypeName(static_cast<TypeId>(I)) == Type)
-                    return Machine.BindType(*this, static_cast<TypeId>(I)) == Actual;
+                    return Host->Matches(*Machine->BindType(*this, static_cast<TypeId>(I)));
             return false;
         }
         auto* Function = CallablePrototype(Input.AsObject());

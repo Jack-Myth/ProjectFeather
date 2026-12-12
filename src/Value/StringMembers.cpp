@@ -30,12 +30,12 @@ bool InRange(double N, size_t Size) {
     return N >= 0 && N <= static_cast<double>(Size) && std::trunc(N) == N;
 }
 
-class BoundMethod final : public NativeObject {
+class BoundMethod final : public TypedNativeCallable {
 public:
     BoundMethod(Vm& Machine, std::weak_ptr<void> Lifetime, Value Receiver, const Method& M)
         : Machine(Machine), Lifetime(std::move(Lifetime)), Receiver(std::move(Receiver)), M(M) {}
-    ObjectType GetObjectType() const override { return ObjectType::Host; }
-    bool IsCallable() const override { return true; }
+    Vm* SignatureVm() const override { return Lifetime.expired() ? nullptr : &Machine; }
+    bool Matches(const TypeDescriptor& T) const override { return SignatureVm() && MatchesBuiltin(M, T); }
     Value Call(std::span<const Value> Args) override {
         if (Lifetime.expired()) return Value::Error("string method VM is no longer available");
         return Invoke(Machine, Receiver, M, Args);

@@ -1,4 +1,5 @@
 #pragma once
+#include "../Value/BuiltinMethod.h"
 
 #include "VmValue.hpp"
 #include "../Codegen/Sites.h"
@@ -162,10 +163,10 @@ struct FunctionRuntime {
     void BindParameterGuards();
     mutable std::vector<Codegen::MethodSite> MethodCache;
     mutable std::vector<VmValue*> GlobalCache;
+    mutable std::vector<const Vm::InstanceBinding*> Allocations;
 #if FEATHER_ENABLE_CODEGEN
     mutable const Bytecode::VerifiedFunction::EntryKind* NativeEntries = nullptr;
     mutable Codegen::SiteView Sites;
-    mutable std::vector<const Vm::InstanceBinding*> Allocations;
     void BindSsaSites() const;
 #endif
 };
@@ -230,15 +231,14 @@ public:
     HostFunctionObjectType(Vm& Machine, NativeModuleGuid Id) : NativeObjectType(Machine, Id, "HostFunction") {}
 };
 
-class DeclaredHostFunction final : public NativeObject {
+class DeclaredHostFunction final : public TypedNativeCallable {
 public:
     DeclaredHostFunction(NativeObjectType& Type, std::shared_ptr<const Module> Owner, TypeId Contract,
                          std::shared_ptr<NativeObject> Target)
-        : NativeObject(Type), Owner(std::move(Owner)), Contract(Contract), Target(std::move(Target)) {}
-    ObjectType GetObjectType() const override { return ObjectType::Host; }
-    bool IsCallable() const override { return true; }
+        : TypedNativeCallable(Type), Owner(std::move(Owner)), Contract(Contract), Target(std::move(Target)) {}
     Value Call(std::span<const Value> Args) override;
-    const TypeDescriptor* Signature() const { return GetNativeObjectType()->GetVm().BindType(*Owner, Contract); }
+    const TypeDescriptor* Signature() const { return SignatureVm()->BindType(*Owner, Contract); }
+    bool Matches(const TypeDescriptor& Expected) const override { return Signature() == &Expected; }
 private:
     std::shared_ptr<const Module> Owner;
     TypeId Contract;

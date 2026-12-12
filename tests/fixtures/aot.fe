@@ -680,6 +680,9 @@ def ScalarLoop(n:number):number {
     for (var i=0; i<n; i+=1) { sum += ScalarPoint(i).Read(); }
     return sum;
 }
+def IndirectArgument(fn:(ScalarBase)->number, arg:ScalarBase):number { return 1 + fn(arg); }
+def MakeScalarBase():ScalarBase { return ScalarBase(); }
+def InspectScalarBase(p:ScalarBase):number { if (p==null) { return 0; } return 41; }
 def ReadScalarBase(p:ScalarBase):number { return 1 + p.Read(); }
 def FreshScalarCall(n:number):number { return 1 + ReadScalarBase(ScalarPoint(n)); }
 

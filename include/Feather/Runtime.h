@@ -41,6 +41,7 @@ struct ExecutionState;
 namespace Foreign::Detail { class Callback; }
 struct ModuleInstance;
 struct TypeBindings;
+namespace Codegen { struct TypeGuard; }
 struct ObjectShape;
 struct TypeDescriptor;
 
@@ -941,8 +942,7 @@ private:
     ScriptObject* AllocateInstance(const InstanceBinding& Binding, bool WarmOnly = false);
     std::map<LayoutKey, ClassLayout> ClassLayouts;
     std::unordered_map<const TypeDescriptor*, const InstanceBinding*> TypedLayouts;
-    std::unordered_map<const TypeDescriptor*, const TypeDescriptor*> ArrayApplications;
-    ScriptObject* AllocateTyped(Op Opcode, const TypeDescriptor* Type, bool WarmOnly);
+    ScriptObject* AllocateTyped(Op Opcode, Codegen::TypeGuard& Guard, bool WarmOnly);
     TypeBindings* BindingsFor(const Module& Owner);
     void PrebindTypes(const Module& Owner);
     void InvalidateTypeBindings();

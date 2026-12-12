@@ -1,5 +1,5 @@
 #pragma once
-#include <Feather/Runtime.h>
+#include "BuiltinMethod.h"
 #include <array>
 #include <variant>
 
@@ -12,11 +12,13 @@ struct Method {
     std::string_view Name;
     const char* Result;
     std::array<const char*, 2> Parameters{};
-    bool OptionalLast = false;
-    bool AcceptsCount(size_t Count) const {
-        const unsigned Max = (Parameters[0] != nullptr) + (Parameters[1] != nullptr);
-        return Count <= Max && Count >= Max - OptionalLast;
-    }
+    unsigned Required, Count;
+    constexpr Method(Op Action, std::string_view Name, const char* Result,
+                     std::array<const char*, 2> Params = {}, bool OptionalLast = false)
+        : Action(Action), Name(Name), Result(Result), Parameters(Params),
+          Required(unsigned(Params[0] != nullptr) + unsigned(Params[1] != nullptr) - OptionalLast),
+          Count(Required + OptionalLast) {}
+    bool AcceptsCount(size_t N) const { return N >= Required && N <= Count; }
 };
 
 std::variant<uint8_t, const char*> ByteAt(std::string_view Text, std::optional<double> Index);

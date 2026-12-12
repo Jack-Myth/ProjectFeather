@@ -1,4 +1,5 @@
 #include "../ForeignAbi.hpp"
+#include "../TypeParameters.hpp"
 #include "LlvmEmitter.h"
 #include "Format.h"
 #include "Linker.h"
@@ -53,21 +54,57 @@ void ContextAttributes(llvm::Function& Fn, size_t Bytes) {
     Fn.addDereferenceableParamAttr(0, Bytes);
 }
 
-V* ParameterFits(IR& B, V* Context, unsigned Function, unsigned Index, std::string_view Type, V* Bits, V* First, V* Callable = nullptr) {
-    auto Range = PrimitiveRange(Type);
+V* ParameterFits(IR& B, V* Context, const Module& Owner, unsigned Function, unsigned Index,
+                 V* Bits, V* First, V* Callable = nullptr) {
+    auto& Body = *Owner.Constants[Function].Function;
+    auto Range = PrimitiveRange(Body.ParameterTypes[Index]);
     if (Range.Limit)
         return B.CreateICmpULT(B.CreateSub(Bits, B.getInt64(Range.First)), B.getInt64(Range.Limit - Range.First));
     auto P = B.getPtrTy();
     auto Pointer = [&](V* Base, size_t Offset) {
         return B.CreateLoad(P, B.CreateConstGEP1_64(B.getInt8Ty(), Base, Offset));
     };
+    // Probe the same immutable identity or positive subtype witness as the VM.
+    // A miss (including a null or unbound descriptor) still takes the full check.
+    auto* Fn = B.GetInsertBlock()->getParent();
+    Block* Hit = nullptr;
+    auto Id = ParameterContract(Owner, Body, Index);
+    if (Id && (Owner.Types[*Id].Kind == TypeKind::DeclRef || Owner.Types[*Id].Kind == TypeKind::FunctionSignature)) {
+        bool Signature = Owner.Types[*Id].Kind == TypeKind::FunctionSignature;
+        auto Probe = Block::Create(B.getContext(), "argument.probe", Fn);
+        auto Slow = Block::Create(B.getContext(), "argument.slow", Fn);
+        Hit = Block::Create(B.getContext(), "argument.hit", Fn);
+        auto Tag = Signature ? VmValue::NativeTag : VmValue::ScriptTag;
+        B.CreateCondBr(B.CreateICmpEQ(B.CreateLShr(Bits, 48), B.getInt64(Tag >> 48)), Probe, Slow);
+        B.SetInsertPoint(Probe);
+        auto Functions = Pointer(Context, offsetof(FeatherDirectContext, Functions));
+        auto Sites = Pointer(Functions, Function * sizeof(void*));
+        auto Types = Pointer(Sites, offsetof(SiteView, Types));
+        auto Guard = B.CreateConstGEP1_64(B.getInt8Ty(), Types, *Id * sizeof(TypeGuard));
+        auto Object = B.CreateIntToPtr(B.CreateAnd(Bits, B.getInt64(VmValue::Payload)), P);
+        auto Actual = Pointer(Object, Signature ? Layout::VerifiedSignature : Layout::InstanceType);
+        V* Fits = B.CreateICmpEQ(Actual, Pointer(Guard, offsetof(TypeGuard, Expected)));
+        if (!Signature)
+            Fits = B.CreateOr(Fits, B.CreateICmpEQ(Actual, Pointer(Guard, offsetof(TypeGuard, AcceptedInstance))));
+        B.CreateCondBr(B.CreateAnd(B.CreateIsNotNull(Actual), Fits), Hit, Slow);
+        B.SetInsertPoint(Slow);
+    }
     auto Abi = Pointer(Context, offsetof(FeatherDirectContext, Abi));
     auto Activation = Pointer(Context, offsetof(FeatherDirectContext, Activation));
     auto Check = Pointer(Abi, offsetof(FeatherRuntimeAbi, AcceptsParameter));
     auto U32 = B.getInt32Ty();
     auto Signature = llvm::FunctionType::get(U32, {P, U32, U32, B.getInt64Ty(), B.getInt64Ty(), P}, false);
-    return B.CreateIsNotNull(B.CreateCall(Signature, Check, {Activation, B.getInt32(Function), B.getInt32(Index), Bits,
-                                                          First, Callable ? Callable : llvm::ConstantPointerNull::get(P)}));
+    auto Valid = B.CreateIsNotNull(B.CreateCall(Signature, Check, {Activation, B.getInt32(Function), B.getInt32(Index),
+        Bits, First, Callable ? Callable : llvm::ConstantPointerNull::get(P)}));
+    if (!Hit) return Valid;
+    auto Slow = B.GetInsertBlock();
+    auto Probe = Hit->getSinglePredecessor();
+    B.CreateBr(Hit);
+    B.SetInsertPoint(Hit);
+    auto Fits = B.CreatePHI(B.getInt1Ty(), 2);
+    Fits->addIncoming(B.getTrue(), Probe);
+    Fits->addIncoming(Valid, Slow);
+    return Fits;
 }
 
 struct FunctionEmitter {
@@ -497,7 +534,7 @@ struct FunctionEmitter {
             auto Miss = ExitBlock(N.State);
             const auto& Type = Target.ParameterTypes[J];
             if (IsOpenObjectContract(*F.Owner, Type)) GuardOpenObject(Bits, Miss);
-            else Continue(ParameterFits(B, DirectContext, TargetId, J, Type, Bits, Box(Args.front()),
+            else Continue(ParameterFits(B, DirectContext, *F.Owner, TargetId, J, Bits, Box(Args.front()),
                                         Target.CaptureCount ? Object(Box(N.Inputs.front())) : nullptr), Miss);
         }
     }
@@ -1871,8 +1908,9 @@ llvm::Function* CreateWorker(llvm::Module& M, IR& B, const FunctionPrototype& Bo
 // Both adapters expose boxed arguments. A dynamic site validates their contracts
 // before entering the typed worker. A callback's native binding already did so.
 enum class AdapterKind { Callable, Callback };
-llvm::Function* BoxedAdapter(llvm::Function& Worker, IR& B, const FunctionPrototype& Body,
+llvm::Function* BoxedAdapter(llvm::Function& Worker, IR& B, const Module& Owner,
                              unsigned Function, AdapterKind Kind, const std::string& Name) {
+    auto& Body = *Owner.Constants[Function].Function;
     const bool Callable = Kind == AdapterKind::Callable;
     auto U64 = B.getInt64Ty();
     std::vector<llvm::Type*> Types{B.getPtrTy(), B.getInt32Ty()};
@@ -1897,7 +1935,7 @@ llvm::Function* BoxedAdapter(llvm::Function& Worker, IR& B, const FunctionProtot
                 B.CreateRet(B.getInt64(ArgumentMiss));
             }
             auto Next = Block::Create(B.getContext(), "checked", Adapter);
-            B.CreateCondBr(ParameterFits(B, Args[0], Function, J, Body.ParameterTypes[J], Bits,
+            B.CreateCondBr(ParameterFits(B, Args[0], Owner, Function, J, Bits,
                                          Adapter->getArg(First), Adapter->getArg(2)), Next, Miss);
             B.SetInsertPoint(Next);
         }
@@ -1999,9 +2037,9 @@ void BuildModule(llvm::Module& M, const CompiledProgram& Program, std::string_vi
         C* Callable = llvm::ConstantPointerNull::get(P);
         if (Workers[N]) {
             FunctionEmitter{*Functions[N], *Workers[N], Workers, MayCollect, true, IR(M.getContext())}.Run();
-            Callable = BoxedAdapter(*Workers[N], B, Body, N, AdapterKind::Callable, Name(N));
+            Callable = BoxedAdapter(*Workers[N], B, *Owner, N, AdapterKind::Callable, Name(N));
             if (!Body.CaptureCount && ReplayableCallback(*Functions[N]))
-                Callback = BoxedAdapter(*Workers[N], B, Body, N, AdapterKind::Callback, Name(N));
+                Callback = BoxedAdapter(*Workers[N], B, *Owner, N, AdapterKind::Callback, Name(N));
         }
         Table.push_back(llvm::ConstantStruct::get(Binding, B.getInt32(N), B.getInt32(unsigned(Body.Code.size())),
                                                   Ssa, Callback, Callable, B.getInt32(MayCollect[N])));

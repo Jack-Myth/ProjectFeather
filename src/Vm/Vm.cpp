@@ -98,8 +98,14 @@ void PrepareRegisters(Vm& Machine, Frame& Next, std::vector<VmValue>& Values, st
 bool ParameterProven(const FunctionRuntime& Callee, size_t Index, VmValue Arg) {
     if (Index >= Callee.ParameterGuards.size()) return false;
     auto* Guard = Callee.ParameterGuards[Index];
-    if (!Guard || !Guard->Expected) return false;
+    if (!Guard || !Guard->Expected || Arg.IsRaised()) return false;
+    if (Guard->AcceptedTypes & TypeBit(Arg.ValueTypeTag())) return true;
+    if (Arg.IsScriptObject()) {
+        auto* Actual = Arg.AsScriptObject()->GetTypeDescriptor();
+        if (Actual && (Actual == Guard->Expected || Actual == Guard->AcceptedInstance)) return true;
+    }
     if (Arg.IsNativeObject()) {
+        if (Arg.NativeBox()->VerifiedSignature == Guard->Expected) return true;
         auto* Fn = CallablePrototype(Arg.AsNativeObject());
         if (!Fn || !Fn->Runtime.ExactSignature) return false;
     } else if (!Arg.IsScriptObject() && !Arg.IsNull()) return false;
@@ -668,7 +674,7 @@ bool AcceptsReflectionType(std::string_view Type, const Value& Input) {
     return Type.substr(std::string_view("descriptor:").size()) == R->StaticType;
 }
 
-class ScriptObject::ArrayMethod final : public NativeObject {
+class ScriptObject::ArrayMethod final : public TypedNativeCallable {
 public:
     using Operation = ArrayMembers::Operation;
 
@@ -679,8 +685,11 @@ public:
         SetGcVisibleMember("receiver", this->Receiver);
     }
 
-    ObjectType GetObjectType() const override { return ObjectType::Host; }
-    bool IsCallable() const override { return true; }
+    Vm* SignatureVm() const override { return Lifetime.expired() ? nullptr : Machine; }
+    bool Matches(const TypeDescriptor& T) const override {
+        return SignatureVm() && Machine->OwnsScript(Receiver) &&
+               MatchesBuiltin(Method, T, Receiver.AsScriptObject()->GetTypeDescriptor());
+    }
     Value Call(std::span<const Value> Arguments) override {
         if (Arguments.size() > 2) return ArityError(Method);
         if (Lifetime.expired() || !Machine->OwnsScript(Receiver))
@@ -936,7 +945,10 @@ TypeBindings* Vm::BindingsFor(const Module& Owner) {
 void Vm::InvalidateTypeBindings() {
     Lifetime->Types.Reset();
     for (auto& [Owner, Instance] : ModuleByProgram) Instance->Types.Reset();
-    for (auto& [Object, Box] : NativeHeap) Box.VerifiedSignature = nullptr;
+    for (auto& [Object, Box] : NativeHeap) {
+        Box.VerifiedSignature = nullptr;
+        if (Box.Script) std::ranges::fill(Box.Script->Allocations, nullptr);
+    }
 }
 
 void Vm::BindConstants(const std::shared_ptr<const Module>& Owner, bool Rooted, ModuleInstance* Instance) {
@@ -978,18 +990,11 @@ void FunctionRuntime::BindParameterGuards() {
     const auto& Parts = Owner.Types[*Body->DeclaredType].Children;
     ExactSignature = Owner.IsClosedType(*Body->DeclaredType) && Owner.TypeName(Parts.back()) == Body->ReturnType;
     for (unsigned I = 0; I < Body->ParameterCount; ++I) {
-        auto Id = Parts[I];
-        if (Owner.TypeName(Id) != Body->ParameterTypes[I]) {
-            ExactSignature = false;
-            // The call ABI checks the erased class. The function body checks its application.
-            if (Owner.Types[Id].Kind != TypeKind::Apply) continue;
-            Id = Owner.Types[Id].Children.front();
-            if (Owner.TypeName(Id) != Body->ParameterTypes[I]) continue;
-        }
-        const auto Kind = Owner.Types[Id].Kind;
-        if (TypeGuards[Id].Open || (Kind != TypeKind::DeclRef && Kind != TypeKind::FunctionSignature)) continue;
+        auto Id = ParameterContract(Owner, *Body, I);
+        ExactSignature &= Id && *Id == Parts[I];
+        if (!Id) continue;
         if (ParameterGuards.empty()) ParameterGuards.resize(Body->ParameterCount);
-        ParameterGuards[I] = TypeGuards + Id;
+        ParameterGuards[I] = TypeGuards + *Id;
     }
 }
 
@@ -1641,15 +1646,13 @@ ScriptObject* Vm::CreateInstance(const std::shared_ptr<const Module>& Owner, std
     }
     return AllocateInstance(Binding);
 }
-// Both maps are keyed by interned descriptors owned by this VM. Import rebinding
-// selects a new descriptor through BindType. Layouts and array applications are immutable.
-ScriptObject* Vm::AllocateTyped(Op Opcode, const TypeDescriptor* Type, bool WarmOnly) {
+ScriptObject* Vm::AllocateTyped(Op Opcode, Codegen::TypeGuard& Guard, bool WarmOnly) {
+    auto* Type = Guard.Expected;
     if (Opcode == Op::NewArray) {
-        auto Found = ArrayApplications.find(Type);
-        if (Found != ArrayApplications.end()) return AllocateArray(*Found->second);
+        if (Guard.ArrayApplication) return AllocateArray(*Guard.ArrayApplication);
         if (WarmOnly) return nullptr;
         auto* Array = CreateArray(Type);
-        ArrayApplications.emplace(Type, Array->GetTypeDescriptor());
+        Guard.ArrayApplication = Array->GetTypeDescriptor();
         return Array;
     }
     auto Found = TypedLayouts.find(Type);
@@ -2165,9 +2168,6 @@ void FunctionRuntime::BindSsaSites() const {
             if (GlobalCache.empty()) GlobalCache.resize(Count);
             if (I.Code == Op::CallDirect && !(I.Flags & Instruction::ImportTarget)) GlobalCache[Pc] = Constants + Body->Code[Pc].BC.B;
             break;
-        case Op::NewInstance:
-            if (Allocations.empty()) Allocations.resize(Count);
-            break;
         case Op::StoreSlot:
             if (!(I.Flags & Instruction::Proven) && ShapeCache.empty()) ShapeCache.resize(Count);
             break;
@@ -2327,6 +2327,9 @@ struct Vm::Dispatch : NativeContext {
         return true;
     }
     ScriptObject* NewInstance(const FunctionRuntime& Fn, unsigned Pc) {
+        if (Fn.Allocations.empty()) Fn.Allocations.resize(Fn.Body->Code.size());
+        auto& Site = Fn.Allocations[Pc];
+        if (Site) return Machine.AllocateInstance(*Site);
         auto Owner = Fn.Function->GetOwner();
         auto Index = Fn.Code[Pc].Bx;
         while (!Owner->Classes[Index].ImportAlias.empty()) {
@@ -2337,12 +2340,7 @@ struct Vm::Dispatch : NativeContext {
             if (!Owner) throw std::runtime_error("unloaded imported class");
         }
         auto* Object = Machine.CreateInstance(Owner, Index);
-#if FEATHER_ENABLE_CODEGEN
-        if (!Fn.Allocations.empty()) {
-            auto& Site = Fn.Allocations[Pc];
-            if (!Site) Site = &*Machine.ClassLayouts.find({Owner, Index, Object->InstanceType});
-        }
-#endif
+        Site = Object->Shape->Class;
         return Object;
     }
     VmValue* ResolveGlobal(unsigned Name);
@@ -2612,7 +2610,7 @@ FEATHER_NOINLINE void Vm::Dispatch::Rare(const Instruction& I) {
         auto* Type = Machine.BindType(Owner, static_cast<TypeId>(I.Bx), Environment());
         if (Instruction == Op::NewTypedInstance || Instruction == Op::NewArray) {
             try {
-                R[I.A] = VmValue::FromScript(Machine.AllocateTyped(Instruction, Type, false));
+                R[I.A] = VmValue::FromScript(Machine.AllocateTyped(Instruction, Context->TypeGuards[I.Bx], false));
             } catch (const std::invalid_argument& E) {
                 Raise(Value::Error(E.what()), DebugErrorOrigin::Operation);
             }
@@ -3870,9 +3868,9 @@ uint64_t RuntimeBridge::WorkerOp(FeatherNativeActivation* A, uint32_t Function, 
             auto* Env = static_cast<const TypeDescriptor*>(Hidden);
             if (!Env && Operands && VmValue{Operands[0]}.IsScriptObject())
                 Env = VmValue{Operands[0]}.AsScriptObject()->GetTypeDescriptor();
-            auto* Type = Machine.BindType(*Fn.Function->GetOwner(), static_cast<TypeId>(I.Bx), Env);
+            Machine.BindType(*Fn.Function->GetOwner(), static_cast<TypeId>(I.Bx), Env);
             try {
-                auto* Object = Machine.AllocateTyped(I.Code, Type, false);
+                auto* Object = Machine.AllocateTyped(I.Code, Fn.TypeGuards[I.Bx], false);
                 SetStorageHint(*Object, Hint);
                 return VmValue::FromScript(Object).Bits;
             }
@@ -3892,9 +3890,8 @@ uint64_t RuntimeBridge::TryNewTyped(FeatherNativeActivation* A, uint32_t Functio
     auto* Env = static_cast<const TypeDescriptor*>(Hidden);
     if (Guard.Open && !Env && VmValue{Self}.IsScriptObject()) Env = VmValue{Self}.AsScriptObject()->GetTypeDescriptor();
     try {
-        auto* Type = Guard.Expected;
-        if (!Type || (Guard.Open && Guard.Environment != Env)) Type = D.Machine.BindType(*Guard.Owner, Guard.Id, Env);
-        auto* Object = D.Machine.AllocateTyped(I.Code, Type, true);
+        if (!Guard.Expected || (Guard.Open && Guard.Environment != Env)) D.Machine.BindType(*Guard.Owner, Guard.Id, Env);
+        auto* Object = D.Machine.AllocateTyped(I.Code, Guard, true);
         if (!Object) return UINT64_MAX;
         SetStorageHint(*Object, Hint);
         return VmValue::FromScript(Object).Bits;
@@ -3905,6 +3902,7 @@ uint64_t RuntimeBridge::TryNewTyped(FeatherNativeActivation* A, uint32_t Functio
 uint64_t RuntimeBridge::TryNewInstance(FeatherNativeActivation* A, uint32_t Function, uint32_t Pc) noexcept {
     auto& D = *static_cast<Vm::Dispatch*>(A->Context);
     const auto* Runtime = D.Context->Constants[Function].NativeBox()->Script;
+    if (Runtime->Allocations.empty()) return UINT64_MAX;
     auto* Binding = Runtime->Allocations[Pc];
     if (!Binding || D.Machine.CollectionPending) return UINT64_MAX;
     // An allocation may request the next collection. Only a subsequent
@@ -3916,10 +3914,20 @@ uint64_t RuntimeBridge::TryNewInstance(FeatherNativeActivation* A, uint32_t Func
     catch (const std::bad_alloc&) { return UINT64_MAX; }
 }
 
+// Host type queries may re-enter the VM. Only validate script values here.
+static bool NativeArgument(Vm& Machine, const FunctionRuntime& Fn, unsigned Index, VmValue Arg,
+                           VmValue First, const VmNativeBox* Callable) {
+    if (Arg.IsRaised() || (Arg.IsNativeObject() && !CallablePrototype(Arg.AsNativeObject()))) return false;
+    if (!Fn.CheckParameters || ParameterProven(Fn, Index, Arg)) return true;
+    auto* Env = Callable ? Callable->ClosureEnvironment : nullptr;
+    if (!Env && First.IsScriptObject()) Env = First.AsScriptObject()->GetTypeDescriptor();
+    return !CheckArgumentSlow(Machine, Fn, Index, Arg, Env).IsError();
+}
+
 #if FEATHER_ENABLE_JIT
 const void* Jit::ResolveCall(FeatherNativeActivation* A, const VmValue* Constants,
                              const VmValue* Window, unsigned Count) noexcept {
-    if (!Window->IsNativeObject()) return nullptr;
+    if (!A || !A->Context || !Window->IsNativeObject()) return nullptr;
     auto* Box = Window->NativeBox();
     auto* Function = CallablePrototype(Box->Object.get());
     if (!Function) return nullptr;
@@ -3927,13 +3935,9 @@ const void* Jit::ResolveCall(FeatherNativeActivation* A, const VmValue* Constant
     if (Target.Constants != Constants || !Target.Native || !Target.Native->DirectEntry ||
         Target.Body->ParameterCount != Count || (!Target.Body->CaptureCount && Box->ClosureEnvironment) ||
         (Target.Body->CaptureCount && !Box->Captures)) return nullptr;
-    // Host type checks can re-enter the VM. Leave them to the ordinary call path.
-    std::span Args(Window + 1, Count);
-    for (auto Arg : Args)
-        if (Arg.IsRaised() || (Arg.IsNativeObject() && !CallablePrototype(Arg.AsNativeObject()))) return nullptr;
     try {
-        if (Target.CheckParameters && CheckArguments(A->Context->Machine, Target, Args, Box->ClosureEnvironment).IsError())
-            return nullptr;
+        for (unsigned J = 0; J < Count; ++J)
+            if (!NativeArgument(A->Context->Machine, Target, J, Window[J + 1], Window[1], Box)) return nullptr;
         return Target.Native->DirectEntry;
     } catch (...) { return nullptr; }
 }
@@ -3942,17 +3946,11 @@ const void* Jit::ResolveCall(FeatherNativeActivation* A, const VmValue* Constant
 uint32_t RuntimeBridge::AcceptsParameter(FeatherNativeActivation* A, uint32_t Function, uint32_t Index,
                                          uint64_t Bits, uint64_t FirstArgument, const void* CallableBox) noexcept {
     if (!A || !A->Context) return 0;
-    const VmValue Arg{Bits};
-    // Host-defined type queries can run arbitrary code. Validate them on a physical VM frame.
-    if (Arg.IsRaised() || (Arg.IsNativeObject() && !CallablePrototype(Arg.AsNativeObject()))) return 0;
     auto& D = *static_cast<Vm::Dispatch*>(A->Context);
     const auto& Fn = *D.Context->Constants[Function].NativeBox()->Script;
     try {
-        if (ParameterProven(Fn, Index, Arg)) return 1;
-        auto* Box = static_cast<const VmNativeBox*>(CallableBox);
-        auto* Env = Box ? Box->ClosureEnvironment : nullptr;
-        if (!Env && VmValue{FirstArgument}.IsScriptObject()) Env = VmValue{FirstArgument}.AsScriptObject()->GetTypeDescriptor();
-        return !CheckArgumentSlow(D.Machine, Fn, Index, Arg, Env).IsError();
+        return NativeArgument(D.Machine, Fn, Index, VmValue{Bits}, VmValue{FirstArgument},
+                              static_cast<const VmNativeBox*>(CallableBox));
     } catch (...) { return 0; }
 }
 

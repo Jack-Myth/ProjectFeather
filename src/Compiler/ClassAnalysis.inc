@@ -1171,16 +1171,7 @@ class ClassAnalysis {
                     return Args.empty() ? EraseType(Bound, {}) : Bound;
                 };
                 auto Result = Resolve(ArrayMethod->Result);
-                if (!Call) {
-                    FunctionType Signature;
-                    for (unsigned I = 0; I < ArrayMethod->Count; ++I) {
-                        auto P = Resolve(ArrayMethod->Parameters[I]);
-                        if (I >= ArrayMethod->Required) P += '?';
-                        Signature.Parameters.push_back(std::move(P));
-                    }
-                    Signature.Result = Result;
-                    return Signature.Text();
-                }
+                if (!Call) return BuiltinSignature(*ArrayMethod, Resolve);
                 auto Count = N.Children.size() - 1;
                 if (Count < ArrayMethod->Required || Count > ArrayMethod->Count)
                     Fail(N.At, "wrong argument count for Array." + MemberKey.Literal.AsString());
@@ -1228,13 +1219,7 @@ class ClassAnalysis {
                 if (GetterType && (Name == "Length" || StringMembers::Find(Name))) Fail(Key.At, "read-only string member");
                 if (Name == "Length" && !Call && !Writing) { Member->Builtin = Op::StringLength; return "number"; }
                 if (auto* Method = StringMembers::Find(Name); Method && !Writing) {
-                    if (!Call) {
-                        FunctionType Bound;
-                        for (auto* P : Method->Parameters) if (P) Bound.Parameters.emplace_back(P);
-                        if (Method->OptionalLast) Bound.Parameters.back() += '?';
-                        Bound.Result = Method->Result;
-                        return Bound.Text();
-                    }
+                    if (!Call) return BuiltinSignature(*Method, std::identity{});
                     N.Builtin = Method->Action == StringMembers::Op::ByteAt ? Op::StringByteAt : Op::CallStringMethod;
                     auto Count = N.Children.size() - 1;
                     if (!Method->AcceptsCount(Count))
@@ -1283,14 +1268,7 @@ class ClassAnalysis {
                 }
                 auto* Method = BufferMembers::Find(Name);
                 if (!Method) Fail(Key.At, "unknown ByteBuffer member " + Name);
-                if (!Call) {
-                    std::string Signature = "(";
-                    for (unsigned I = 0; I < Method->Count; ++I) {
-                        if (I) Signature += ",";
-                        Signature += Method->Parameters[I];
-                    }
-                    return Signature + ")->" + Method->Result;
-                }
+                if (!Call) return BuiltinSignature(*Method, std::identity{});
                 const auto Count = N.Children.size() - 1;
                 if (Member->At.Kind == TokenKind::Dot)
                     N.Builtin = Method->Operation == BufferMembers::Op::Get ? Op::ByteBufferGet :

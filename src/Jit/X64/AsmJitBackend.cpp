@@ -654,6 +654,28 @@ struct Emitter {
         A.mov(rax, UINT64_MAX);
         A.jmp(Done);
     }
+    // rax holds the boxed value and r11 the VM-local guard for this substitution.
+    void ProbeTypeIdentity(Label Slow, Label Hit) {
+        auto Other = A.new_label();
+        ScriptObject(Other);
+        A.mov(rax, qword_ptr(r10, Layout::InstanceType));
+        A.test(rax, rax);
+        A.jz(Slow);
+        A.cmp(rax, qword_ptr(r11, offsetof(Codegen::TypeGuard, Expected)));
+        A.je(Hit);
+        A.cmp(rax, qword_ptr(r11, offsetof(Codegen::TypeGuard, AcceptedInstance)));
+        A.je(Hit);
+        A.jmp(Slow);
+        A.bind(Other);
+        A.cmp(r10d, unsigned(VmValue::NativeTag >> 48));
+        A.jne(Slow);
+        A.and_(rax, LiteralWord(VmValue::Payload));
+        A.mov(rax, qword_ptr(rax, Layout::VerifiedSignature));
+        A.test(rax, rax);
+        A.jz(Slow);
+        A.cmp(rax, qword_ptr(r11, offsetof(Codegen::TypeGuard, Expected)));
+        A.je(Hit);
+    }
     void CheckCallArguments(const IrNode& N) {
         const auto& Target = *Fn(N.Target).Body;
         if ((Inst(N).Flags & Instruction::ArgumentsProven) || !Target.NeedsParameterCheck()) return;
@@ -672,6 +694,15 @@ struct Emitter {
                 Read(rax, Loc(Args[J]));
                 GuardRange(Range.First, Range.Limit, Miss);
             } else {
+                auto Hit = A.new_label();
+                const auto& Guards = Fn(N.Target).ParameterGuards;
+                if (J < Guards.size() && Guards[J]) {
+                    auto Slow = A.new_label();
+                    Read(rax, Loc(Args[J]));
+                    A.mov(r11, reinterpret_cast<uintptr_t>(Guards[J]));
+                    ProbeTypeIdentity(Slow, Hit);
+                    A.bind(Slow);
+                }
                 ActivationArg();
                 ImmArg(1, N.Target);
                 ImmArg(2, J);
@@ -684,6 +715,7 @@ struct Emitter {
                 Call(Abi->AcceptsParameter, 6);
                 A.test(eax, eax);
                 A.jz(Miss);
+                A.bind(Hit);
             }
         }
     }
@@ -1386,7 +1418,7 @@ void Emitter::Emit(ValueId V) {
             break;
         }
         auto& Site = Fn(N.Function).TypeGuards[Key];
-        auto Slow = A.new_label(), Other = A.new_label(), Hit = A.new_label();
+        auto Slow = A.new_label(), Hit = A.new_label();
         bool Open = !F.Owner->IsClosedType(static_cast<TypeId>(Key));
         bool PhysicalEnv = Open && (InlineClosure(F, N.State) != NoId || ((!Fast || Capturing()) && F.States[N.State].Caller == NoId));
         A.mov(r11, reinterpret_cast<uintptr_t>(&Site));
@@ -1405,24 +1437,7 @@ void Emitter::Emit(ValueId V) {
             A.jne(Slow);
             Left();
         }
-        ScriptObject(Other);
-        A.mov(rax, qword_ptr(r10, Layout::InstanceType));
-        A.test(rax, rax);
-        A.jz(Slow);
-        A.cmp(rax, qword_ptr(r11, offsetof(Codegen::TypeGuard, Expected)));
-        A.je(Hit);
-        A.cmp(rax, qword_ptr(r11, offsetof(Codegen::TypeGuard, AcceptedInstance)));
-        A.je(Hit);
-        A.jmp(Slow);
-        A.bind(Other);
-        A.cmp(r10d, unsigned(VmValue::NativeTag >> 48));
-        A.jne(Slow);
-        A.and_(rax, LiteralWord(VmValue::Payload));
-        A.mov(rax, qword_ptr(rax, Layout::VerifiedSignature));
-        A.test(rax, rax);
-        A.jz(Slow);
-        A.cmp(rax, qword_ptr(r11, offsetof(Codegen::TypeGuard, Expected)));
-        A.je(Hit);
+        ProbeTypeIdentity(Slow, Hit);
         A.bind(Slow);
         ImmArg(0, reinterpret_cast<uintptr_t>(&Site));
         Left();

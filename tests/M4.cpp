@@ -22,12 +22,42 @@ void Reject(std::string_view Source, const char* Message, std::string_view Diagn
     throw std::runtime_error(Message);
 }
 void CheckStringMethodLifetime() {
-    auto Program = Compile("def Bind(s: string) { return s.Split; }");
+    auto Program = Compile(R"(
+        def Bind(s: string) { return s.Split; }
+        def Slice(b: ByteBuffer) { return b.Slice; }
+        def Convert(s: string): (number)->string { return s.Substring; }
+        def Pop(a: Array<number>): ()->number { return a.Pop; }
+        def RawSlice(a: Array) { return a.Slice; }
+        def RawPop(a: Array) { return a.Pop; }
+        def RawAdd(a: Array) { return a.Add; }
+        def CheckMethods(): bool {
+            var b = ByteBuffer(5);
+            var slice = Slice(b);
+            var sub = Convert("abc");
+            var a: Array<number> = [7];
+            var pop = Pop(a);
+            var copy = RawSlice(a);
+            var part = copy(0);
+            var take = RawPop(part);
+            var add = RawAdd(part);
+            try { add("wrong"); } catch (err) {
+                return part.Length == 1 && (take() as number) == 7 &&
+                       slice(2).Length == 3 && sub(1) == "bc" && pop() == 7;
+            }
+            return false;
+        }
+        def Wrong(fn: (number)->Array): void {}
+    )");
     Value Split;
     {
         Vm Machine(Program.Program);
+        Check(!Program.Initialize(Machine).IsError(), "bound method program initialization");
+        Check(Machine.Run(Program.Functions.at("CheckMethods")).AsBool(), "bound builtin signatures");
+        Machine.CollectGarbage();
         auto Live = Machine.GetScriptObjectCount();
         Split = Machine.Run(Program.Functions.at("Bind"), {Value::String(std::string("a\0b", 3))});
+        Check(!Split.IsError(), "bound string signature");
+        Check(Machine.Run(Program.Functions.at("Wrong"), {Split}).IsError(), "wrong bound signature accepted");
         Machine.CollectGarbage();
         {
             auto Result = Machine.Call(Split, {Value::String(std::string(1, '\0'))});
