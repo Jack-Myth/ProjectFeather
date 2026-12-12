@@ -266,6 +266,8 @@ def InvalidConstruction(): dynamic { return ApplyClass(SiteDefaults); }
 def JoinPair(a: string, b: string): string { return a + b; }
 def SliceBytes(s: string, start: number, count: number): string { return s.Substring(start, count); }
 def SliceSuffix(s: string, start: number): string { return s.Substring(start); }
+def FindText(s: string, part: string, start: number): number { return s.IndexOf(part, start); }
+def LastText(s: string, part: string): number { return s.LastIndexOf(part); }
 def IsBoolArray(value: dynamic): bool { return value is Array<bool>; }
 def IsAnyArray(value: dynamic): bool { return value is Array; }
 def EmptyBoolArray(): Array<bool> { return []; }

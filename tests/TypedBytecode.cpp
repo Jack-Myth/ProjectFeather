@@ -73,9 +73,13 @@ void CopyPropagation() {
         ); }
         def change(n:number):number { return n + (n=2); }
         def join(s:string):string { return s+s+s; }
+        def find(s:string):number { return s.IndexOf("a"); }
         def choose(a:number,b:number):number { return a; }
         def pass(n:number):number { return choose(n,n+1); }
     )");
+    auto& Find = Function(P, "find");
+    Check(std::ranges::none_of(Find.Code, [](const auto& I) { return I.Code == Op::CheckStringReceiver; }),
+          "redundant typed string receiver check");
     auto& Forward = Function(P,"forward");
     Check(Forward.Code.size() == 1 && Forward.Code.front().Code == Op::Return &&
           Forward.Code.front().A == 0, "redundant temporary copy");

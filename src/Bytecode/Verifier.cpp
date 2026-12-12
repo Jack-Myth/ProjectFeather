@@ -621,7 +621,10 @@ struct Analysis {
             Require(L.Tag == Kind::Number && R.Tag == Kind::Number);
             Out = {O == Op::NumCmp ? Kind::Bool : Kind::Number}; break;
         case Op::IsBuiltinBuffer: Out = {Kind::Bool}; break;
-        case Op::CheckStringReceiver: Put(S, A, {Kind::String}); return;
+        case Op::CheckStringReceiver:
+            if (Rewrite && V.Tag == Kind::String) Redundant[Pc] = true;
+            Put(S, A, {Kind::String});
+            return;
         case Op::ConcatStrings:
             for (unsigned J = 0; J < C; ++J) Require(Read(S, B + J).Tag == Kind::String);
             Out = {Kind::String}; break;

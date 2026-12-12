@@ -77,7 +77,7 @@ enum class IrOp {
     EntrySlot,
     F64MinAssign,
     CounterStart,
-    TryConcat, ConcatStrings, StringSubstring,
+    TryConcat, ConcatStrings, StringSubstring, StringQuery,
     LookupStringSlot,
     LoadDictionaryValue,
     StoreDictionaryValue,

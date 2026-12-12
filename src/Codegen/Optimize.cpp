@@ -738,9 +738,11 @@ void NumberValues(FunctionIR& IR, bool Guards) {
                     Implies(*IR.Owner, IR.Nodes[Input], N.Fact);
                 if (ExactContract || (N.Op == K::GuardNumber && Tag == Bytecode::Kind::Number) ||
                     (N.Op == K::GuardBool && Tag == Bytecode::Kind::Bool) ||
+                    (N.Op == K::GuardString && Tag == Bytecode::Kind::String) ||
                     (N.Op == K::GuardNonNull && Tag == Bytecode::Kind::NonNullClass) ||
                     (N.Op == K::CheckValue && (Tag == Bytecode::Kind::Number || Tag == Bytecode::Kind::Byte ||
-                                               Tag == Bytecode::Kind::Bool || Tag == Bytecode::Kind::Null))) {
+                                               Tag == Bytecode::Kind::Bool || Tag == Bytecode::Kind::String ||
+                                               Tag == Bytecode::Kind::Null))) {
                     R.Map[V] = Input;
                     Drop[V] = true;
                     continue;

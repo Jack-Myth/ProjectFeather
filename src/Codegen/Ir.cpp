@@ -36,7 +36,7 @@ const char* IrName(K O) {
         "LoadArrayData", "LoadArrayLen",  "LoadArrayElem", "StoreArrayElem", "WriteBarrier",    "CallDirect",
         "CallVirtual",   "CallDynamic",   "GuardAppendCapacity", "ArrayAppend", "NewArray",       "NewInstance", "GuardAllocation", "SafepointPoll",
         "LoadGlobal",    "RuntimeOp",     "InlineEnter",   "CheckReturn",   "InlineLeave",    "InlineArgument",  "CheckStore", "EntryAt", "EntrySlot", "F64MinAssign", "CounterStart",
-        "TryConcat", "ConcatStrings", "StringSubstring", "LookupStringSlot", "LoadDictionaryValue", "StoreDictionaryValue",
+        "TryConcat", "ConcatStrings", "StringSubstring", "StringQuery", "LookupStringSlot", "LoadDictionaryValue", "StoreDictionaryValue",
         "GuardBuffer", "GuardString", "BufferLength", "StringLength", "LoadStringByte", "LoadBufferByte", "StoreBufferByte", "IsType", "CallForeign", "ResolveForeign", "LoadNativeExport", "CallScalar", "GuardBool", "GuardClosure", "LoadCapture", "StringDefault"};
     return Names[static_cast<unsigned>(O)];
 }
@@ -110,6 +110,7 @@ unsigned RequiredEffects(const IrNode& N, const Instruction& I) {
     case K::StringSubstring:
     case K::TryConcat:
         return MayDeopt | MayCall | MayGC | MayThrow;
+    case K::StringQuery:
     case K::LookupStringSlot:
     case K::LoadDictionaryValue:
     case K::CheckStore:
@@ -457,11 +458,13 @@ void Signature(const FunctionIR& IR, const IrNode& N) {
         break;
     case K::StringLength: case K::BufferLength:
         Match(R::I64, {R::Boxed});
-        Require(IR.Nodes[N.Inputs[0]].Op == (N.Op == K::StringLength ? K::GuardString : K::GuardBuffer), "unchecked builtin receiver");
+        Require(N.Op == K::StringLength ? IR.Nodes[N.Inputs[0]].Fact.Tag == Bytecode::Kind::String
+                                       : IR.Nodes[N.Inputs[0]].Op == K::GuardBuffer, "unchecked builtin receiver");
         break;
     case K::LoadStringByte: case K::LoadBufferByte:
         Match(R::I64, {R::Boxed, R::I64});
-        Require(IR.Nodes[N.Inputs[0]].Op == (N.Op == K::LoadStringByte ? K::GuardString : K::GuardBuffer), "unchecked builtin receiver");
+        Require(N.Op == K::LoadStringByte ? IR.Nodes[N.Inputs[0]].Fact.Tag == Bytecode::Kind::String
+                                         : IR.Nodes[N.Inputs[0]].Op == K::GuardBuffer, "unchecked builtin receiver");
         break;
     case K::StoreBufferByte:
         Match(R::Void, {R::Boxed, R::I64, R::I64});
@@ -537,15 +540,19 @@ void Signature(const FunctionIR& IR, const IrNode& N) {
         break;
     case K::TryConcat:
         Match(R::Boxed, {R::Boxed, R::Boxed});
-        Require(std::ranges::all_of(N.Inputs, [&](auto V) { return IR.Nodes[V].Op == K::GuardString; }),
+        Require(std::ranges::all_of(N.Inputs, [&](auto V) { return IR.Nodes[V].Fact.Tag == Bytecode::Kind::String; }),
                 "unchecked concatenation operands");
         break;
+    case K::StringQuery:
     case K::StringSubstring: {
         const auto& I = BodyOf(IR, N.Function).Code[N.Pc];
-        Require(I.Code == Op::CallStringMethod && I.BC.C == unsigned(StringMembers::Op::Substring) &&
-                (I.Flags == 1 || I.Flags == 2) && N.Inputs.size() == 1u + I.Flags && N.Type == R::Boxed &&
+        Require(I.Code == Op::CallStringMethod && N.Key == I.BC.C && N.Key < std::size(StringMembers::Methods),
+                "string method identity");
+        const auto& M = StringMembers::Methods[N.Key];
+        Require((N.Op == K::StringQuery ? M.IsQuery() : M.Action == StringMembers::Op::Substring) &&
+                M.AcceptsCount(I.Flags) && N.Inputs.size() == 1u + I.Flags && N.Type == R::Boxed &&
                 std::ranges::all_of(N.Inputs, [&](auto V) { return IR.Nodes.at(V).Type == R::Boxed; }),
-                "substring signature");
+                "string method signature");
         break;
     }
     case K::LookupStringSlot:

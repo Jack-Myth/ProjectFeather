@@ -65,7 +65,7 @@ void CheckRegisterAllocation(const FunctionRuntime& F) {
             X.punpcklqdq(xmm(I), xmm(I));
         }
     }
-    X.mov(rax, reinterpret_cast<uintptr_t>(F.Native->Entry));
+    X.mov(rax, reinterpret_cast<uintptr_t>(F.Sites.Native->Entry));
     X.call(rax);
     X.mov(r10d, eax);
     auto Fail = X.new_label(), Done = X.new_label();
@@ -106,8 +106,8 @@ void CheckRegisterAllocation(const FunctionRuntime& F) {
         throw std::runtime_error("callee-saved register corruption or imprecise pressure exit");
 #ifdef _WIN32
     DWORD64 Image = 0;
-    auto Begin = reinterpret_cast<DWORD64>(F.Native->Entry);
-    for (unsigned J = 0; J < F.Native->Bytes; ++J) {
+    auto Begin = reinterpret_cast<DWORD64>(F.Sites.Native->Entry);
+    for (unsigned J = 0; J < F.Sites.Native->Bytes; ++J) {
         if (RtlLookupFunctionEntry(Begin + J, &Image, nullptr) && Image == Begin) return;
     }
     throw std::runtime_error("missing x64 unwind registration");

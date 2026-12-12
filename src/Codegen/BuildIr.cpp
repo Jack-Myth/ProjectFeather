@@ -319,7 +319,7 @@ struct Builder {
             Write(A, Box(Emit(K::Constant, Repr::Bool, {}, 1, {Kind::Bool})));
             break;
         case Op::CheckStringReceiver:
-            Emit(K::GuardString, Repr::Boxed, {Read(A)});
+            Write(A, Emit(K::GuardString, Repr::Boxed, {Read(A)}, 0, {Kind::String}));
             break;
         case Op::ResolveNative: {
             auto Target = Emit(K::LoadNativeExport, Repr::Boxed, {Read(B)});
@@ -372,15 +372,18 @@ struct Builder {
         case Op::CallBufferMethod: case Op::CallStringMethod: {
             std::vector<ValueId> Args;
             for (unsigned J = 0; J <= Inst.Flags; ++J) Args.push_back(Read(B + J));
-            auto Substring = O == Op::CallStringMethod && C == unsigned(StringMembers::Op::Substring);
-            Write(A, Substring ? Emit(K::StringSubstring, Repr::Boxed, std::move(Args), 0, Out)
-                               : Generic(std::move(Args)));
+            auto* M = O == Op::CallStringMethod ? &StringMembers::Methods[C] : nullptr;
+            if (M && (M->IsQuery() || M->Action == StringMembers::Op::Substring))
+                Write(A, Emit(M->IsQuery() ? K::StringQuery : K::StringSubstring, Repr::Boxed, std::move(Args), C, Out));
+            else
+                Write(A, Generic(std::move(Args)));
             break;
         }
         case Op::StringByteAt: case Op::ByteBufferGet: case Op::ByteBufferSet:
         case Op::StringLength: case Op::ByteBufferLength: {
             bool String = O == Op::StringLength || O == Op::StringByteAt;
-            auto Self = Emit(String ? K::GuardString : K::GuardBuffer, Repr::Boxed, {Read(B)});
+            auto Self = String ? Emit(K::GuardString, Repr::Boxed, {Read(B)}, 0, {Kind::String})
+                               : Emit(K::GuardBuffer, Repr::Boxed, {Read(B)});
             auto Len = Emit(String ? K::StringLength : K::BufferLength, Repr::I64, {Self});
             if (O == Op::StringLength || O == Op::ByteBufferLength) {
                 Write(A, Box(Emit(K::I64ToF64, Repr::F64, {Len}, 0, {Kind::Number})));

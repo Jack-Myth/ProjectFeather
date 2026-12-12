@@ -743,6 +743,17 @@ void TestSiteOperations(Vm& Machine, WithProbe Observe, bool WholeEntry = true) 
     Call("JoinPair", Pair);
     Check(Direct("JoinPair", Pair, true).AsString() == Prefix + "tail", "binary concatenation at a GC point");
     const auto Text = Value::String(Prefix + "雪!");
+    auto Snow = Value::String("雪");
+    Call("FindText", {Text, Snow, Value::Number(0)});
+    Check(Direct("FindText", {Text, Snow, Value::Number(96)}).AsNumber() == 96, "UTF-8 search byte offset");
+    Check(Direct("FindText", {Text, Snow, Value::Number(97)}).AsNumber() == -1, "search inside UTF-8 sequence");
+    Call("LastText", {Text, Snow});
+    Check(Direct("LastText", {Text, Value::String("")}).AsNumber() == 100, "omitted reverse search offset");
+    for (double Index : {-1., 0.5, 101.}) {
+        auto Error = Call("FindText", {Text, Snow, Value::Number(Index)});
+        Check(Error.IsError() && static_cast<ErrorObject*>(Error.AsObject())->GetMessage() == "string.IndexOf byte range out of bounds" &&
+              Machine.GetErrorLocation(Error).has_value(), "search fault message and source");
+    }
     Call("SliceBytes", {Text, Value::Number(0), Value::Number(1)});
     Check(Direct("SliceBytes", {Text, Value::Number(96), Value::Number(3)}, true).AsString() == "雪", "UTF-8 slice across GC");
     Call("SliceSuffix", {Text, Value::Number(0)});

@@ -105,6 +105,13 @@ void Structure(const FunctionIR& IR, const Counts& Before, const IrOptimizationS
         }
         Check(Shared, "hot dictionary read and write did not share a probe");
     }
+    if (Name == "FindText" || Name == "LastText") {
+        auto Node = std::ranges::find(IR.Nodes, K::StringQuery, &IrNode::Op);
+        Check(Node != IR.Nodes.end() && Node->Effects == MayDeopt && Node->Memory == Address::None && Node->Roots.empty() &&
+              !MayCollectOnDirectPath(IR), "read-only string query treated as a VM call");
+        Check(Node->Inputs.size() == (Name == "FindText" ? 3 : 2) && !Count(IR, K::GuardString),
+              "query arity or redundant receiver guard");
+    }
     if (Name == "JoinPair" || Name == "SliceBytes" || Name == "SliceSuffix") {
         auto Op = Name == "JoinPair" ? K::TryConcat : K::StringSubstring;
         auto Node = std::ranges::find(IR.Nodes, Op, &IrNode::Op);
@@ -115,7 +122,8 @@ void Structure(const FunctionIR& IR, const Counts& Before, const IrOptimizationS
     if (Name == "IsBoolArray" || Name == "IsAnyArray")
         Check(Count(IR, K::IsType) == 1, "array contract type test");
     if (Name == "ReadStringOctet") {
-        Check(Count(IR, K::LoadStringByte) == 1 && Count(IR, K::GuardBounds) == 1, "missing checked string load");
+        Check(!Count(IR, K::GuardString) && Count(IR, K::LoadStringByte) == 1 && Count(IR, K::GuardBounds) == 1,
+              "typed byte access must keep only the index checks");
         for (const auto& N : IR.Nodes) {
             if (N.Op != K::GuardBounds && N.Op != K::F64ToI64Checked) continue;
             const auto& S = IR.States.at(N.State);

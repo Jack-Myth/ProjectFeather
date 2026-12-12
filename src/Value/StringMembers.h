@@ -18,6 +18,7 @@ struct Method {
         : Action(Action), Name(Name), Result(Result), Parameters(Params),
           Required(unsigned(Params[0] != nullptr) + unsigned(Params[1] != nullptr) - OptionalLast),
           Count(Required + OptionalLast) {}
+    bool IsQuery() const { return Action <= Op::LastIndexOf; }
     bool AcceptsCount(size_t N) const { return N >= Required && N <= Count; }
 };
 
@@ -52,6 +53,8 @@ inline const Method* Find(std::string_view Name) {
 
 std::variant<uint8_t, const char*> ByteAt(std::string_view Text, std::optional<double> Index);
 std::variant<std::string_view, const char*> Substring(std::string_view Text, double First, std::optional<double> Count);
+// UINT64_MAX denotes an omitted start on input and a VM slow path on output.
+uint64_t QueryBits(uint32_t Method, uint64_t Receiver, uint64_t Needle, uint64_t Start) noexcept;
 Value Invoke(Vm& Machine, const Value& Receiver, const Method& M, std::span<const Value> Args);
 Value Get(Vm& Machine, std::weak_ptr<void> Lifetime, Value Receiver, std::string_view Name);
 }

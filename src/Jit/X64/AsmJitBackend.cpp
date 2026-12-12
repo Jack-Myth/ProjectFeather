@@ -47,7 +47,7 @@ struct Emitter {
         if (N.Op != K::CallDirect) return true;
         if (N.Target == F.Function) return MayCollect;
         auto* Target = Functions[N.Target];
-        return !Target || !Target->Native || Target->Native->MayCollect;
+        return !Target || !Target->Sites.Native || Target->Sites.Native->MayCollect;
     }
     unsigned Actuals, Context, Depth, ParameterPrefix = 0;
     Label Entry, SelfDirect;
@@ -711,13 +711,13 @@ struct Emitter {
         A.cmp(rax, qword_ptr(r11, offsetof(Codegen::TypeGuard, Expected)));
         A.je(Hit);
     }
-    void CheckCallArguments(const IrNode& N) {
-        const auto& Target = *Fn(N.Target).Body;
+    void CheckCallArguments(const IrNode& N, unsigned Id) {
+        const auto& Target = *Fn(Id).Body;
         if ((Inst(N).Flags & Instruction::ArgumentsProven) || !Target.NeedsParameterCheck()) return;
         auto Args = CallArguments(F, N);
         auto Miss = ExitAt(N.State);
         for (unsigned J = 0; J < Target.ParameterTypes.size(); ++J) {
-            if (CallArgumentProven(F, N, N.Target, J)) continue;
+            if (CallArgumentProven(F, N, Id, J)) continue;
             const auto& Type = Target.ParameterTypes[J];
             if (IsOpenObjectContract(*F.Owner, Type)) {
                 Read(rax, Loc(Args[J]));
@@ -730,7 +730,7 @@ struct Emitter {
                 GuardRange(Range.First, Range.Limit, Miss);
             } else {
                 auto Hit = A.new_label();
-                const auto& Guards = Fn(N.Target).ParameterGuards;
+                const auto& Guards = Fn(Id).ParameterGuards;
                 if (J < Guards.size() && Guards[J]) {
                     auto Slow = A.new_label();
                     if (Guards[J]->Open) {
@@ -745,7 +745,7 @@ struct Emitter {
                     A.bind(Slow);
                 }
                 ActivationArg();
-                ImmArg(1, N.Target);
+                ImmArg(1, Id);
                 ImmArg(2, J);
                 Read(rax, Loc(Args[J]));
                 Arg(3, rax);
@@ -759,6 +759,48 @@ struct Emitter {
                 A.bind(Hit);
             }
         }
+    }
+    // Leave the same direct entry in r11 as a statically resolved call.
+    void ResolveIndirect(const IrNode& N, Label Slow) {
+        const auto Constants = reinterpret_cast<uintptr_t>(Fn(F.Function).Constants);
+        auto Check = A.new_label(), Ready = A.new_label();
+        if (auto Signature = ProvenCallSignature(F, N); Signature != NoId) {
+            Read(rax, Loc(N.Inputs.front()));
+            GuardRange(VmValue::NativeTag, VmValue::RaisedTag, Slow);
+            ObjectPointer(N.Inputs.front());
+            A.cmp(qword_ptr(r11, Layout::ClosureEnvironment), 0);
+            A.jne(Check);
+            A.mov(r11, qword_ptr(r11, Layout::CallableSites));
+            A.test(r11, r11);
+            A.jz(Slow);
+            A.cmp(dword_ptr(r11, offsetof(SiteView, ParameterCount)), unsigned(N.Inputs.size() - 1));
+            A.jne(Slow);
+            A.mov(r11, qword_ptr(r11, offsetof(SiteView, Native)));
+            A.test(r11, r11);
+            A.jz(Slow);
+            // Type ids are local to the module instance. A different signature
+            // can still accept these arguments after individual checks.
+            A.mov(rax, Constants);
+            A.cmp(qword_ptr(r11, offsetof(NativeFunction, Constants)), rax);
+            A.jne(Slow);
+            A.cmp(dword_ptr(r11, offsetof(NativeFunction, EntrySignature)), Signature);
+            A.jne(Check);
+            A.mov(r11, qword_ptr(r11, offsetof(NativeFunction, DirectEntry)));
+            A.test(r11, r11);
+            A.jz(Slow);
+            A.jmp(Ready);
+        }
+        A.bind(Check);
+        Pack(N.Inputs);
+        ActivationArg();
+        ImmArg(1, Constants);
+        AddrArg(2, Scratch);
+        ImmArg(3, N.Inputs.size() - 1);
+        Call(ResolveCall, 4);
+        A.test(rax, rax);
+        A.jz(Slow);
+        A.mov(r11, rax);
+        A.bind(Ready);
     }
     void Direct(ValueId V) {
         const auto& N = F.Nodes[V];
@@ -796,18 +838,8 @@ struct Emitter {
         }
         auto Slow = A.new_label(), End = A.new_label();
         bool Self = !Virtual && !Dynamic && N.Target == F.Function;
-        if (Dynamic) {
-            Pack(N.Inputs);
-            ActivationArg();
-            ImmArg(1, reinterpret_cast<uintptr_t>(Fn(F.Function).Constants));
-            AddrArg(2, Scratch);
-            ImmArg(3, N.Inputs.size() - 1);
-            ImmArg(4, ProvenCallSignature(F, N));
-            Call(ResolveCall, 5);
-            A.test(rax, rax);
-            A.jz(Slow);
-            A.mov(r11, rax);
-        } else if (!Virtual) CheckCallArguments(N);
+        if (Dynamic) ResolveIndirect(N, Slow);
+        else if (!Virtual) CheckCallArguments(N, N.Target);
         if (Virtual) {
             const auto& I = Inst(N);
             const auto& Name = F.Owner->MethodRefs[N.Key].Name;
@@ -816,8 +848,7 @@ struct Emitter {
                 auto It = Type.Methods.find(Name);
                 if (It == Type.Methods.end() || !HasDirectEntry(*F.Owner, It->second)) continue;
                 const auto& Body = *F.Owner->Constants[It->second].Function;
-                if (!Body.CaptureCount && Body.ParameterCount == N.Inputs.size() &&
-                    (!Body.NeedsParameterCheck() || I.Flags & Instruction::ArgumentsProven))
+                if (!Body.CaptureCount && Body.ParameterCount == N.Inputs.size())
                     Candidates.insert(It->second);
             }
             if (Candidates.empty() || Candidates.size() > PicEntries || I.Flags & Instruction::Tail) {
@@ -840,7 +871,8 @@ struct Emitter {
                 A.mov(r10, Fn(N.Function).Constants[Id].Bits);
                 A.cmp(rax, r10);
                 A.jne(Other);
-                A.mov(r11, reinterpret_cast<uintptr_t>(&Fn(Id).Native));
+                CheckCallArguments(N, Id);
+                A.mov(r11, reinterpret_cast<uintptr_t>(&Fn(Id).Sites.Native));
                 A.jmp(Ready);
                 A.bind(Other);
             }
@@ -858,7 +890,7 @@ struct Emitter {
         A.sub(eax, Cost);
         A.mov(r10d, eax);
         if (!Self && !Dynamic) {
-            if (!Virtual) A.mov(r11, reinterpret_cast<uintptr_t>(&Fn(N.Target).Native));
+            if (!Virtual) A.mov(r11, reinterpret_cast<uintptr_t>(&Fn(N.Target).Sites.Native));
             A.mov(r11, qword_ptr(r11));
             A.test(r11, r11);
             A.jz(Slow);
@@ -1748,6 +1780,17 @@ void Emitter::Emit(ValueId V) {
         }
         break;
     }
+    case K::StringQuery:
+        ImmArg(0, Key);
+        for (unsigned J = 0; J < N.Inputs.size(); ++J) {
+            Read(rax, Input(J));
+            Arg(1 + J, rax);
+        }
+        if (N.Inputs.size() == 2) ImmArg(3, UINT64_MAX);
+        Call(Abi->StringQuery, 4);
+        A.cmp(rax, -1);
+        A.je(Miss());
+        break;
     case K::TryConcat:
     case K::ConcatStrings:
     case K::StringSubstring: {
@@ -2091,7 +2134,7 @@ void Emitter::Emit(ValueId V) {
             A.cmp(dword_ptr(r15, offsetof(FeatherNativeActivation, DepthBudget)), Depth);
             A.jb(Miss());
         }
-        CheckCallArguments(N);
+        CheckCallArguments(N, N.Target);
         return;
     }
     case K::CallVirtual:

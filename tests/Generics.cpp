@@ -36,6 +36,8 @@ int RunGenericsTests(int Count, char** Args) {
         Reject("class V<T>{def Each(f:(T)->void):void{}} "
                "var x=V<number>(); x.Each(@[](s:string):void{});", "expected (number)->void");
         Reject("class Bad {var values:Array<number>=[1];}", "field initializer requires a literal");
+        Reject("class Bad {var values:Array<number>;}", "array field requires an empty array initializer");
+        Reject("class Bad<T> {var values:Array<T>;}", "array field requires an empty array initializer");
         auto Library = Compile(R"(
             export interface Reader<T> { def Read(): T; }
             export class Holder<U> : Reader<U> {

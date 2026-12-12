@@ -1,5 +1,6 @@
 #include "../Vm/NumericBinary.hpp"
 #include "RuntimeBridge.h"
+#include "../Value/StringMembers.h"
 #ifdef FEATHER_ENABLE_FFI
 #include "../ForeignRuntime.h"
 #endif
@@ -38,6 +39,7 @@ static uint64_t* FeatherStateBuffer(FeatherNativeActivation* A, uint64_t* Buffer
 const FeatherRuntimeAbi* FeatherGetRuntimeAbi(void) {
     static constexpr FeatherRuntimeAbi Abi{FeatherRuntimeAbiVersion,
                                            sizeof(FeatherRuntimeAbi),
+                                           Feather::StringMembers::QueryBits,
                                            [](uint64_t Left, uint64_t Right) -> uint32_t {
                                                auto* L = Feather::VmValue{Left}.StringBox();
                                                auto* R = Feather::VmValue{Right}.StringBox();

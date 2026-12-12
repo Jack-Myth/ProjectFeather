@@ -132,7 +132,6 @@ struct FunctionRuntime {
 #if FEATHER_ENABLE_JIT
     mutable unsigned Heat = 0;
     mutable bool CompileAttempted = false;
-    mutable const Jit::NativeFunction* Native = nullptr;
 #endif
     FunctionRuntime(const FunctionObject* Function, const Module& Owner, const FunctionPrototype& Body, bool Writes, bool Rooted)
         : Function(Function), Body(&Body), Code(Body.Code.data()), RegisterCount(Body.MaxRegisters),
@@ -160,7 +159,6 @@ struct FunctionRuntime {
     mutable std::vector<Codegen::ShapeSite> ShapeCache;
     Codegen::TypeGuard* TypeGuards = nullptr;
     std::vector<Codegen::TypeGuard*> ParameterGuards;
-    std::optional<TypeId> EntrySignature;
     void BindParameterGuards();
     mutable std::vector<Codegen::MethodSite> MethodCache;
     mutable std::vector<VmValue*> GlobalCache;

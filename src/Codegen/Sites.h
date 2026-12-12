@@ -9,6 +9,7 @@ struct TypeDescriptor;
 struct TypeBindings;
 class Module;
 class Vm;
+namespace Jit { struct NativeFunction; }
 
 namespace Codegen {
 // Native code probes the VM-owned method cache in most-recent-first order.
@@ -69,6 +70,7 @@ struct SiteView {
     TypeGuard* Types = nullptr;
     const void* ArrayReceiver = nullptr;
     const VmValue* StringDefaults = nullptr;
+    const Jit::NativeFunction* Native = nullptr; // Published when the JIT finishes compiling this target.
 };
 static_assert(offsetof(MethodEntry, Receiver) == 0 && offsetof(MethodEntry, Target) == 8);
 static_assert(offsetof(MethodSite, Entries) == 0 && sizeof(MethodSite) == 16 * PicEntries);

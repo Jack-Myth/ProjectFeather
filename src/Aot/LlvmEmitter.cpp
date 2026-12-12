@@ -202,6 +202,7 @@ struct FunctionEmitter {
         auto Callee = Load(Addr(Arg(0), Offset), B.getPtrTy(), ImmutableTag);
         auto Call = B.CreateCall(llvm::FunctionType::get(Result, Types, false), Callee, Inputs);
         switch (Offset) {
+        case offsetof(FeatherRuntimeAbi, StringQuery):
         case offsetof(FeatherRuntimeAbi, EqualStringBytes):
         case offsetof(FeatherRuntimeAbi, CanStoreBufferByte):
         case offsetof(FeatherRuntimeAbi, LookupStringSlot):
@@ -1247,6 +1248,12 @@ struct FunctionEmitter {
             Guard(B.CreateIsNotNull(Helper(offsetof(FeatherRuntimeAbi, CanStoreBufferByte), B.getInt32Ty(), {L})));
             Store(B.CreateTrunc(Values[N.Inputs[2]], B.getInt8Ty()), Address, BufferBytesTag);
             return nullptr;
+        }
+        case K::StringQuery: {
+            auto Start = N.Inputs.size() == 3 ? Values[N.Inputs[2]] : B.getInt64(UINT64_MAX);
+            auto Bits = Helper(offsetof(FeatherRuntimeAbi, StringQuery), U64, {B.getInt32(Key), L, R, Start});
+            Guard(B.CreateICmpNE(Bits, B.getInt64(UINT64_MAX)));
+            return Bits;
         }
         case K::StringSubstring: {
             bool HasLength = N.Inputs.size() == 3;

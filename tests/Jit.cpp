@@ -134,8 +134,8 @@ void CheckNumbers(const CompiledProgram& Program) {
     Slots[0] = VmValue::FromNumber(INFINITY);
     Slots[1] = VmValue::FromNumber(0);
     FeatherNativeActivation Activation{nullptr, 0};
-    Require(Fn.Native != nullptr, "numeric join was not compiled");
-    auto Pc = Fn.Native->Entry(Slots.data(), &Activation, 0);
+    Require(Fn.Sites.Native != nullptr, "numeric join was not compiled");
+    auto Pc = Fn.Sites.Native->Entry(Slots.data(), &Activation, 0);
     auto Fault = Fn.Body->Code.at(Pc);
     Require((Fault.Code == Op::Div || (Fault.Code == Op::NumBin && Fault.Flags == unsigned(Op::Div))) &&
             Slots[2].Bits == UINT64_C(0x7ff8000000000000), "numeric phi cold PC or canonical NaN bits");
@@ -149,7 +149,7 @@ void CheckLeafCalls(const CompiledProgram& Program) {
         return Machine.Run(Program.Functions.at(Name), Args);
     };
     auto MayCollect = [&](const char* Name) {
-        auto* Fn = FunctionObject::FromObject(Machine.GetGlobal(Name).AsObject())->Runtime.Native;
+        auto* Fn = FunctionObject::FromObject(Machine.GetGlobal(Name).AsObject())->Runtime.Sites.Native;
         Require(Fn && Fn->DirectEntry, "missing direct entry");
         return Fn->MayCollect;
     };
@@ -165,6 +165,26 @@ void CheckLeafCalls(const CompiledProgram& Program) {
         Require(Run("ApplyField", {Pair}).AsNumber() == 27, "callable field omits self");
         Require(Run("ApplyMethod", {}).AsNumber() == 32, "method prepends self");
     }
+    auto First = Machine.AddToRoot(Run("NewPicker", {}));
+    auto Second = Machine.AddToRoot(Run("NewOtherPicker", {}));
+    auto Choose = [&](const Value& Receiver) { return Run("ChooseValue", {Receiver, Value::Number(5)}).AsNumber(); };
+    Require(Choose(First.Get()) == 11 && Choose(Second.Get()) == 21, "generic virtual call warmup");
+    auto& Caller = FunctionObject::FromObject(Machine.GetGlobal("ChooseValue").AsObject())->Runtime;
+    auto Site = std::ranges::find(Caller.Body->Code, Op::CallVirtual, &Instruction::Code);
+    Require(Site != Caller.Body->Code.end() && !(Site->Flags & Instruction::ArgumentsProven),
+            "generic virtual fixture must require target-specific parameter checks");
+    auto& Cache = Caller.MethodCache.at(Site - Caller.Body->Code.begin());
+    auto& Worker = Cache.Entries[0].Target.NativeBox()->Script->Sites.Native;
+    Require(Worker && Worker->DirectEntry, "generic override did not compile");
+    auto* Original = Worker;
+    Jit::NativeFunction Override = *Original;
+    Override.DirectEntry = reinterpret_cast<const void*>(+[](FeatherDirectContext*, uint32_t, uint64_t, uint64_t) {
+        return VmValue::FromNumber(30).Bits;
+    });
+    Worker = &Override;
+    auto Chosen = Choose(Second.Get());
+    Worker = Original;
+    Require(Chosen == 31 && Choose(First.Get()) == 11, "virtual call missed the checked direct entry");
     auto Closure = Machine.AddToRoot(Run("Capture", {Value::Number(7), Value::Number(11)}));
     auto Zero = Machine.AddToRoot(Run("CaptureZero", {Value::Number(42)}));
     Machine.CollectGarbage();
@@ -173,18 +193,21 @@ void CheckLeafCalls(const CompiledProgram& Program) {
     Require(std::isinf(Run("Invoke", {Closure.Get(), Value::Number(0)}).AsNumber()), "closure division exit");
     Require(Run("Invoke", {Closure.Get(), Value::Number(-1)}).IsError(), "throw from captured worker");
     auto& Target = CallablePrototype(Closure.Get().AsObject())->Runtime;
-    Require(Target.Native && Target.Native->DirectEntry, "missing captured worker");
+    Require(Target.Sites.Native && Target.Sites.Native->DirectEntry, "missing captured worker");
     // Distinguish direct dispatch from an equivalent result through the VM.
-    auto* Saved = Target.Native;
+    auto* Saved = Target.Sites.Native;
     Jit::NativeFunction Probe = *Saved;
     Probe.DirectEntry = reinterpret_cast<const void*>(+[](FeatherDirectContext*, uint32_t,
             uint64_t, uint64_t, uint64_t, uint64_t Callable) {
         return VmValue::FromNumber(VmValue{Callable}.IsNativeObject() ? 123 : 0).Bits;
     });
-    Target.Native = &Probe;
+    Target.Sites.Native = &Probe;
     auto Probed = Run("Invoke", {Closure.Get(), Value::Number(2)});
-    Target.Native = Saved;
+    Probe.Constants = nullptr; // Same signature id in a different module must not authorize a direct call.
+    auto Mismatch = Run("Invoke", {Closure.Get(), Value::Number(2)});
+    Target.Sites.Native = Saved;
     Require(Probed.AsNumber() == 123, "dynamic invocation missed its direct worker");
+    Require(Mismatch.AsNumber() == 43, "indirect call ignored the worker's module binding");
     Machine.SetGlobal("pairTarget", Machine.GetGlobal("WithDefault"));
     Require(Run("ApplyMutable", {}).AsNumber() == 34 && Run("ApplyGlobal", {}).AsNumber() == 27, "rebound target and default argument");
     Vm Reference(Program.Program);
@@ -436,6 +459,11 @@ int RunJitTests(int Count, char** Args) {
                 return Walk(c,n-1) + c.n;
             }
             def ApplyMethod() { var target = Offset(); return target.Pair(2,7); }
+            class Picker<T> { def Choose(x:T):number { return 10; } }
+            class OtherPicker<T> extend Picker<T> { override def Choose(x:T):number { return 20; } }
+            def NewPicker():Picker<number> { return Picker<number>(); }
+            def NewOtherPicker():Picker<number> { return OtherPicker<number>(); }
+            def ChooseValue(p:Picker<number>, x:number):number { return p.Choose(x) + 1; }
             def Recover(divisor: number) {
                 var n = 0;
                 var sum = 0;
@@ -503,18 +531,18 @@ int RunJitTests(int Count, char** Args) {
         GuardVm.SetJitMode(JitMode::Eager);
         Require(!Guards.Initialize(GuardVm).IsError(), "guard fixture initializer");
         auto RunNative = [](const FunctionRuntime& F, uint32_t Pc, VmValue* Slots, VmValue& Result, bool Pending = false) {
-            Require(F.Native != nullptr, "missing compiled JIT function");
+            Require(F.Sites.Native != nullptr, "missing compiled JIT function");
             FeatherNativeActivation State{nullptr, 0};
             auto Backend = Pending ? Jit::CreateX64Backend() : nullptr;
             auto Polled = Backend ? Backend->Compile(F, &Pending, SIZE_MAX) : nullptr;
             Require(!Pending || Polled, "compile with a pending GC poll");
-            auto Exit = (Pending ? Polled.get() : F.Native)->Entry(Slots, &State, Pc);
+            auto Exit = (Pending ? Polled.get() : F.Sites.Native)->Entry(Slots, &State, Pc);
             if (F.Code[Exit].Code == Op::Return) Result = Slots[F.Code[Exit].A];
             return Exit;
         };
         TestFastNative(GuardVm, [](const FunctionRuntime& F, VmValue* Slots) {
             FeatherNativeActivation Activation{nullptr, 8};
-            return F.Native->Entry(Slots, &Activation, 0);
+            return F.Sites.Native->Entry(Slots, &Activation, 0);
         });
         TestLayoutGuards(GuardVm, RunNative);
         CheckRegisterAllocation(FunctionObject::FromObject(GuardVm.GetGlobal("WideExit").AsObject())->Runtime);
@@ -528,7 +556,7 @@ int RunJitTests(int Count, char** Args) {
         TestScalarCalls(GuardVm, Interpreter);
         auto Observe = [](const FunctionRuntime& F, uint32_t Pc, auto Test) {
             static Jit::NativeEntry Original;
-            auto* Saved = F.Native;
+            auto* Saved = F.Sites.Native;
             Jit::NativeFunction Instrumented = *Saved;
             static uint32_t Observed;
             Observed = Pc;
@@ -537,9 +565,9 @@ int RunJitTests(int Count, char** Args) {
                 auto Enter = [&] { return Original(R, A, At); };
                 return At == Observed ? NativeFrameProbe::Run(A, Enter) : Enter();
             };
-            F.Native = &Instrumented;
+            F.Sites.Native = &Instrumented;
             Test();
-            F.Native = Saved;
+            F.Sites.Native = Saved;
         };
         {
             Vm Generational(Guards.Program);

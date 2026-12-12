@@ -12,6 +12,22 @@ bool InRange(double N, size_t Size) {
     return N >= 0 && N <= static_cast<double>(Size) && std::trunc(N) == N;
 }
 
+VmValue Query(Op Action, std::string_view Text, std::string_view Needle, std::optional<double> Start) noexcept {
+    if (Start && !InRange(*Start, Text.size())) return {};
+    switch (Action) {
+    case Op::Equals: return VmValue::FromBool(Text == Needle);
+    case Op::Contains: return VmValue::FromBool(Text.find(Needle) != Text.npos);
+    case Op::StartsWith: return VmValue::FromBool(Text.starts_with(Needle));
+    case Op::EndsWith: return VmValue::FromBool(Text.ends_with(Needle));
+    case Op::IndexOf: case Op::LastIndexOf: {
+        auto Pos = Action == Op::IndexOf ? Text.find(Needle, Start ? size_t(*Start) : 0)
+                                        : Text.rfind(Needle, Start ? size_t(*Start) : Text.size());
+        return VmValue::FromNumber(Pos == Text.npos ? -1 : static_cast<double>(Pos));
+    }
+    default: return {};
+    }
+}
+
 class BoundMethod final : public TypedNativeCallable {
 public:
     BoundMethod(Vm& Machine, std::weak_ptr<void> Lifetime, Value Receiver, const Method& M)
@@ -47,6 +63,18 @@ std::variant<std::string_view, const char*> Substring(std::string_view Text, dou
     return Text.substr(Start, Length);
 }
 
+uint64_t QueryBits(uint32_t Method, uint64_t Receiver, uint64_t Needle, uint64_t Start) noexcept {
+    VmValue Text{Receiver}, Part{Needle};
+    if (!Text.IsString() || !Part.IsString()) return UINT64_MAX;
+    std::optional<double> Index;
+    if (Start != UINT64_MAX) {
+        if (!VmValue{Start}.IsNumber()) return UINT64_MAX;
+        Index = VmValue{Start}.AsNumber();
+    }
+    auto Result = Query(Op(Method), Text.AsString(), Part.AsString(), Index);
+    return Result.IsNull() ? UINT64_MAX : Result.Bits;
+}
+
 Value Invoke(Vm& Machine, const Value& Receiver, const Method& M, std::span<const Value> Args) {
     auto Error = [&](const char* Message) { return Value::Error("string." + std::string(M.Name) + Message); };
     if (!M.AcceptsCount(Args.size())) return Error(" received the wrong number of arguments");
@@ -66,30 +94,20 @@ Value Invoke(Vm& Machine, const Value& Receiver, const Method& M, std::span<cons
         if (auto* Slice = std::get_if<std::string_view>(&Result)) return Value::String(std::string(*Slice));
         return Value::Error(std::get<const char*>(Result));
     }
-    std::array<size_t, 2> Numbers{};
-    for (size_t I = 0; I < Args.size(); ++I) {
-        if (std::string_view(M.Parameters[I]) == "string") {
-            if (Args[I].GetType() != ValueType::String) return Error(" expects a string argument");
-        } else {
-            if (Args[I].GetType() != ValueType::Number) return Error(" expects a number argument");
-            const double N = Args[I].AsNumber();
-            if (!InRange(N, Text.size()))
-                return Error(" byte range out of bounds");
-            Numbers[I] = static_cast<size_t>(N);
+    if (M.IsQuery()) {
+        if (Args[0].GetType() != ValueType::String) return Error(" expects a string argument");
+        std::optional<double> Start;
+        if (Args.size() == 2) {
+            if (Args[1].GetType() != ValueType::Number) return Error(" expects a number argument");
+            Start = Args[1].AsNumber();
         }
+        auto Result = Query(M.Action, Text, Args[0].AsString(), Start);
+        if (Result.IsNull()) return Error(" byte range out of bounds");
+        return Vm::ExportValue(Result);
     }
+    for (const auto& Arg : Args)
+        if (Arg.GetType() != ValueType::String) return Error(" expects a string argument");
     switch (M.Action) {
-    case Op::Equals: return Value::Bool(Receiver.Equals(Args[0]));
-    case Op::Contains: return Value::Bool(Text.find(Args[0].AsString()) != Text.npos);
-    case Op::StartsWith: return Value::Bool(Text.starts_with(Args[0].AsString()));
-    case Op::EndsWith: return Value::Bool(Text.ends_with(Args[0].AsString()));
-    case Op::IndexOf: case Op::LastIndexOf: {
-        const auto& Needle = Args[0].AsString();
-        auto Pos = M.Action == Op::IndexOf ? Text.find(Needle, Numbers[1])
-            : Text.rfind(Needle, Args.size() == 2 ? Numbers[1] : Text.size());
-        return Value::Number(Pos == Text.npos ? -1 : static_cast<double>(Pos));
-    }
-    case Op::Substring: case Op::ByteAt: break; // Handled above.
     case Op::Split: {
         const auto& Separator = Args[0].AsString();
         if (Separator.empty()) return Error(" requires a nonempty separator");
@@ -131,8 +149,8 @@ Value Invoke(Vm& Machine, const Value& Receiver, const Method& M, std::span<cons
         Result.append(Text.substr(Start));
         return Value::String(std::move(Result));
     }
+    default: throw std::logic_error("invalid string method");
     }
-    throw std::logic_error("invalid string method");
 }
 
 Value Get(Vm& Machine, std::weak_ptr<void> Lifetime, Value Receiver, std::string_view Name) {

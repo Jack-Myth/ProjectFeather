@@ -987,7 +987,6 @@ void Vm::BindConstants(const std::shared_ptr<const Module>& Owner, bool Rooted, 
 void FunctionRuntime::BindParameterGuards() {
     if (!Body->DeclaredType) return;
     const auto& Owner = *Function->GetOwner();
-    EntrySignature = Feather::EntrySignature(Owner, *Body);
     for (unsigned I = 0; I < Body->ParameterCount; ++I) {
         auto Id = ParameterContract(Owner, *Body, I);
         if (!Id) continue;
@@ -2163,6 +2162,7 @@ void FunctionRuntime::BindSsaSites() const {
         default: break;
         }
     }
+    Sites.ParameterCount = Body->ParameterCount;
     Sites.Foreign = ForeignSites;
 #ifdef FEATHER_TYPE_CONTRACTS
     Sites.CheckReturn = Body->ReturnType != "dynamic";
@@ -2826,6 +2826,16 @@ FEATHER_NOINLINE void Vm::Dispatch::CallBuiltin(const Instruction& I) {
     if (String ? !Self.IsString() : !(Self.IsNativeObject() && Self.NativeBox()->Memory == VmNativeBox::MemoryKind::Buffer))
         Raise(Value::Error("value has no members"), DebugErrorOrigin::Operation);
     const auto* Method = String ? &StringMembers::Methods[I.BC.C] : nullptr;
+    if (Method && Method->IsQuery()) {
+        auto Needle = Checked(R[I.BC.B + 1]);
+        auto Start = I.Flags == 2 ? Checked(R[I.BC.B + 2]).Bits : UINT64_MAX;
+        auto Bits = StringMembers::QueryBits(I.BC.C, Self.Bits, Needle.Bits, Start);
+        if (Bits != UINT64_MAX) {
+            R[I.A] = VmValue{Bits};
+            return;
+        }
+        // Use Invoke below for the same diagnostics as a bound method.
+    }
     if (Method && Method->Action == StringMembers::Op::Substring) {
         auto First = Checked(R[I.BC.B + 1]);
         auto Count = I.Flags == 2 ? Checked(R[I.BC.B + 2]) : VmValue{};
@@ -3162,7 +3172,7 @@ bool Vm::Dispatch::HasNative(const FunctionRuntime& Function) const {
     if (Function.AotEntry) return true;
 #endif
 #if FEATHER_ENABLE_JIT
-    return Function.Native && Machine.Lifetime->Jit.Mode != JitMode::Off;
+    return Function.Sites.Native && Machine.Lifetime->Jit.Mode != JitMode::Off;
 #else
     return false;
 #endif
@@ -3180,7 +3190,7 @@ uint32_t Vm::Dispatch::RunNative(FeatherNativeActivation& Activation, uint32_t P
     else
 #endif
 #if FEATHER_ENABLE_JIT
-        Exit = Context->Native->Entry(R, &Activation, Pc);
+        Exit = Context->Sites.Native->Entry(R, &Activation, Pc);
 #else
         throw std::logic_error("missing native entry");
 #endif
@@ -3914,20 +3924,20 @@ static bool NativeArgument(Vm& Machine, const FunctionRuntime& Fn, unsigned Inde
 
 #if FEATHER_ENABLE_JIT
 const void* Jit::ResolveCall(FeatherNativeActivation* A, const VmValue* Constants,
-                             const VmValue* Window, unsigned Count, unsigned Signature) noexcept {
+                             const VmValue* Window, unsigned Count) noexcept {
     if (!A || !A->Context || !Window->IsNativeObject()) return nullptr;
     auto* Box = Window->NativeBox();
     auto* Function = CallablePrototype(Box->Object.get());
     if (!Function) return nullptr;
     const auto& Target = Function->Runtime;
-    if (Target.Constants != Constants || !Target.Native || !Target.Native->DirectEntry ||
+    auto* Native = Target.Sites.Native;
+    if (Target.Constants != Constants || !Native || !Native->DirectEntry ||
         Target.Body->ParameterCount != Count || (!Target.Body->CaptureCount && Box->ClosureEnvironment) ||
         (Target.Body->CaptureCount && !Box->Captures)) return nullptr;
-    if (Target.EntrySignature == Signature) return Target.Native->DirectEntry;
     try {
         for (unsigned J = 0; J < Count; ++J)
             if (!NativeArgument(A->Context->Machine, Target, J, Window[J + 1], Window[1], Box)) return nullptr;
-        return Target.Native->DirectEntry;
+        return Native->DirectEntry;
     } catch (...) { return nullptr; }
 }
 #endif

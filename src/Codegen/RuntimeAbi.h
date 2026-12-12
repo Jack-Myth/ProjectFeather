@@ -17,7 +17,7 @@ typedef struct FeatherNativeContext FeatherNativeContext;
 typedef struct FeatherFrame FeatherFrame;
 #endif
 
-enum { FeatherRuntimeAbiVersion = 35 };
+enum { FeatherRuntimeAbiVersion = 36 };
 #define FEATHER_NATIVE_TRANSFER UINT32_MAX
 // Nested native calls consume DepthBudget. On transfer, the host resumes the active VM frame.
 typedef struct FeatherRootSpan {
@@ -53,6 +53,7 @@ typedef struct FeatherRuntimeAbi {
     uint32_t Version;
     uint32_t StructSize;
     // Allocation-free leaves.
+    uint64_t (*StringQuery)(uint32_t Method, uint64_t Receiver, uint64_t Needle, uint64_t Start);
     uint32_t (*EqualStringBytes)(uint64_t Left, uint64_t Right); // Checked string tags and equal lengths.
     uint64_t (*TryConcat)(FeatherNativeActivation*, uint64_t Left, uint64_t Right); // UINT64_MAX on miss.
     // Interior pointer expires on any structural change. Never publish it in a VM frame.

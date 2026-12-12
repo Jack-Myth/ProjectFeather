@@ -426,6 +426,8 @@ class ClassAnalysis {
                 Default = F->Children.front()->Literal;
             }
             if (F->Children.empty()) {
+                if (!Decl.NativeModule && BaseName(F->Type) == "Array")
+                    Fail(F->At, "array field requires an empty array initializer (= [])");
                 if (Enums.contains(F->Type)) Default = Value::Number(Enums.at(F->Type)->Entries.front().Value);
                 if (F->Type == "number") Default = Value::Number(0);
                 if (F->Type == "bool") Default = Value::Bool(false);
