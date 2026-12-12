@@ -28,9 +28,4 @@ inline ArrayLayout ArrayStorageFor(const Module& Owner, Bytecode::Fact Receiver)
     if (E.Kind == TypeKind::TypeParam || E.Kind == TypeKind::Dynamic) return ArrayLayout::Runtime;
     return E.Kind == TypeKind::Primitive ? PrimitiveStorage(E.Name) : ArrayLayout::Boxed;
 }
-inline const FunctionPrototype& BodyOf(const FunctionIR& IR, unsigned F) {
-    const auto& C = IR.Owner->Constants.at(F);
-    if (!C.Function) throw std::invalid_argument("SSA source is not a function");
-    return *C.Function;
-}
 } // namespace Feather::Codegen

@@ -61,11 +61,11 @@ struct Emitter {
     uint32_t NonvolatileGp() const { return (Places.GpMask & PreservedGp) | (Fast ? 0 : 0xc000); }
     unsigned CallGp(unsigned I) { return CallSave + Before(Places.GpMask & ~PreservedGp, I) * 8; }
     unsigned CallXmm(unsigned I) { return CallGp(16) + Before(Places.XmmMask & ~PreservedXmm, I) * 8; }
-    bool Capturing() const { return F.Owner->Constants[F.Function].Function->CaptureCount != 0; }
+    bool Capturing() const { return BodyOf(F, F.Function).CaptureCount != 0; }
     bool Indirect(const IrNode& N) const {
         if (N.Op == K::CallVirtual) return true;
         if (N.Op != K::CallDynamic) return false;
-        auto OpCode = F.Owner->Constants[N.Function].Function->Code[N.Pc].Code;
+        auto OpCode = InstructionOf(F, N).Code;
         return OpCode == Op::Call || OpCode == Op::CallGlobal;
     }
     Emitter(CodeHolder& Code, const FunctionIR& F, const std::vector<const FunctionRuntime*>& Functions,
@@ -438,7 +438,7 @@ struct Emitter {
         // The spill destination or saved direct-frame buffer can reside in r11.
         A.mov(Word(ClosureBase + ClosureBytes), r11);
         ActivationArg();
-        ImmArg(1, Inst(F.Nodes[LiteralDefinition(F, Source)]).BC.B);
+        ImmArg(1, InstructionOf(F, F.Nodes[LiteralDefinition(F, Source)]).BC.B);
         AddrArg(2, Slot + 16);
         A.mov(rax, Word(Slot + 8));
         Arg(3, rax);
@@ -468,10 +468,7 @@ struct Emitter {
             }
     }
     unsigned Publish(StateId Id) {
-        std::vector<const FrameState*> Chain;
-        for (auto S = Id; S != NoId; S = F.States[S].Caller)
-            Chain.push_back(&F.States[S]);
-        std::ranges::reverse(Chain);
+        auto Chain = FrameChain(F, Id);
         Spill(*Chain.front(), r14);
         for (unsigned J = 1; J < Chain.size(); ++J) {
             auto& Child = *Chain[J];
@@ -517,7 +514,7 @@ struct Emitter {
         Call(Abi->StepState, 6);
         A.test(rax, rax);
         A.jz(Transfer);
-        auto& I = F.Owner->Constants[N.Function].Function->Code[N.Pc];
+        auto& I = InstructionOf(F, N);
         if (!Poll && N.Type != Repr::Void) {
             auto It = Outputs.lower_bound({V, 0});
             for (; It != Outputs.end() && It->first.first == V; ++It) {
@@ -596,7 +593,6 @@ struct Emitter {
         else A.xor_(eax, eax);
     }
     const FunctionRuntime& Fn(unsigned Id) { return *Functions.at(Id); }
-    const Instruction& Inst(const IrNode& N) { return Fn(N.Function).Code[N.Pc]; }
     void ReturnCheck(unsigned Id, ValueId Input, Label Miss) {
         if (ProvenReturn(F, Id, Input)) return;
         GuardRange(0, VmValue::RaisedTag, Miss);
@@ -640,8 +636,7 @@ struct Emitter {
     void SaveFrames(StateId Id) {
         for (auto S = Id; S != NoId; S = F.States[S].Caller) {
             const auto& State = F.States[S];
-            const auto& Body = *Fn(State.Function).Body;
-            const unsigned Count = State.Caller == NoId ? Body.ParameterCount : unsigned(State.Arguments.size());
+            const unsigned Count = BodyOf(F, State.Function).ParameterCount;
             ActivationArg();
             ImmArg(1, State.Function);
             ImmArg(2, State.Pc);
@@ -709,13 +704,11 @@ struct Emitter {
         A.cmp(rax, qword_ptr(r11, offsetof(Codegen::TypeGuard, Expected)));
         A.je(Hit);
     }
-    void CheckCallArguments(const IrNode& N, unsigned Id) {
-        const auto& Target = *Fn(Id).Body;
-        if ((Inst(N).Flags & Instruction::ArgumentsProven) || !Target.NeedsParameterCheck()) return;
+    void CheckCallArguments(const IrNode& N) {
+        const auto& Target = BodyOf(F, N.Target);
         auto Args = CallArguments(F, N);
-        auto Miss = ExitAt(N.State);
-        for (unsigned J = 0; J < Target.ParameterTypes.size(); ++J) {
-            if (CallArgumentProven(F, N, Id, J)) continue;
+        for (unsigned J : ArgumentChecks(F, N)) {
+            auto Miss = ExitAt(N.State);
             const auto& Type = Target.ParameterTypes[J];
             if (IsOpenObjectContract(*F.Owner, Type)) {
                 Read(rax, Loc(Args[J]));
@@ -728,7 +721,7 @@ struct Emitter {
                 GuardRange(Range.First, Range.Limit, Miss);
             } else {
                 auto Hit = A.new_label();
-                const auto& Guards = Fn(Id).ParameterGuards;
+                const auto& Guards = Fn(N.Target).ParameterGuards;
                 if (J < Guards.size() && Guards[J]) {
                     auto Slow = A.new_label();
                     if (Guards[J]->Open) {
@@ -743,7 +736,7 @@ struct Emitter {
                     A.bind(Slow);
                 }
                 ActivationArg();
-                ImmArg(1, Id);
+                ImmArg(1, N.Target);
                 ImmArg(2, J);
                 Read(rax, Loc(Args[J]));
                 Arg(3, rax);
@@ -841,13 +834,7 @@ struct Emitter {
     }
     void Direct(ValueId V) {
         const auto& N = F.Nodes[V];
-#ifndef FEATHER_TYPE_CONTRACTS
-        const auto& I = Inst(N);
-        if (I.Code == Op::CallDirect && I.Flags & Instruction::Tail && N.Target == F.Function &&
-            F.States[N.State].Caller == NoId && HasDirectEntry(*F.Owner, N.Target) &&
-            std::ranges::none_of((*Fn(F.Function).Body).Defaults, [](const auto& D) { return D.has_value(); }) &&
-            N.Inputs.size() == Fn(F.Function).Body->ParameterCount && Fn(F.Function).Sites.SimpleArity &&
-            (!Fn(F.Function).CheckParameters || (I.Flags & Instruction::ArgumentsProven))) {
+        if (CanReuseTailFrame(F, N) && Fn(F.Function).Sites.SimpleArity) {
             auto Miss = ExitAt(N.State);
             CheckFlag(Miss);
             if (!Fast) {
@@ -866,10 +853,9 @@ struct Emitter {
             A.jmp(Blocks[0]);
             return;
         }
-#endif
         const bool Virtual = N.Op == K::CallVirtual;
         const bool Dynamic = Indirect(N);
-        if ((Virtual && (Inst(N).Flags & Instruction::Tail)) || (!Dynamic && !CanCallDirect(F, N))) {
+        if ((Virtual && (InstructionOf(F, N).Flags & Instruction::Tail)) || (!Dynamic && !CanCallDirect(F, N))) {
             Step(V);
             return;
         }
@@ -877,7 +863,7 @@ struct Emitter {
         bool Self = !Dynamic && N.Target == F.Function;
         const bool Import = IsBoundImport(F, N);
         if (Dynamic) ResolveIndirect(N, Slow);
-        else CheckCallArguments(N, N.Target);
+        else CheckCallArguments(N);
         CheckFlag(ExitAt(N.State));
         if (Fast)
             A.mov(eax, dword_ptr(rsp, Depth));
@@ -1197,7 +1183,7 @@ struct Emitter {
 void Emitter::ForeignCall(ValueId V) {
     using namespace Foreign;
     const auto& N = F.Nodes[V];
-    const auto& I = Inst(N);
+    const auto& I = InstructionOf(F, N);
     auto S = ParseSignature(F.Owner->Constants[N.Key].Text);
     if (!S.Direct(I.Flags)) { Step(V); return; }
     const auto& Site = Fn(N.Function).ForeignSites[N.Key];
@@ -1360,7 +1346,7 @@ void Emitter::Emit(ValueId V) {
     const auto& N = F.Nodes[V];
     if (N.Type != Repr::Void && Loc(V).Kind == Bank::Literal) return;
     if (N.Op == K::Parameter && !B && Pos <= 2 * ParameterPrefix) return;
-    const auto& I = Inst(N);
+    const auto& I = InstructionOf(F, N);
     auto Input = [&](unsigned J) { return Loc(N.Inputs.at(J)); };
     auto Left = [&] { Read(rax, Input(0)); };
     auto Miss = [&] { return ExitAt(N.State); };
@@ -1370,7 +1356,6 @@ void Emitter::Emit(ValueId V) {
         Float(xmm0, Input(0));
         Float(xmm1, Input(1));
     };
-    auto Tag = [](const IrNode& Node) { return Node.Fact.Tag; };
     unsigned Key = unsigned(N.Key);
     switch (N.Op) {
     case K::EntryAt:
@@ -1941,15 +1926,8 @@ void Emitter::Emit(ValueId V) {
             A.jmp(Accepted);
             A.bind(Primitive);
         }
-        auto Fact = Tag(F.Nodes[N.Inputs[1]]);
-        if (Fact == Bytecode::Kind::Number || Fact == Bytecode::Kind::Byte || Fact == Bytecode::Kind::Bool ||
-            Fact == Bytecode::Kind::String || Fact == Bytecode::Kind::Null) {
-            auto Type = Fact == Bytecode::Kind::Number   ? ValueType::Number
-                        : Fact == Bytecode::Kind::Byte   ? ValueType::Byte
-                        : Fact == Bytecode::Kind::Bool   ? ValueType::Bool
-                        : Fact == Bytecode::Kind::String ? ValueType::String
-                                                         : ValueType::Null;
-            A.test(r10d, TypeBit(Type));
+        if (auto Type = Bytecode::PrimitiveValueType(F.Nodes[N.Inputs[1]].Fact.Tag)) {
+            A.test(r10d, TypeBit(*Type));
             A.jz(Miss());
             A.bind(Accepted);
             return;
@@ -2050,10 +2028,7 @@ void Emitter::Emit(ValueId V) {
         break;
     }
     case K::WriteBarrier: {
-        auto T = Tag(F.Nodes[N.Inputs[1]]);
-        if (T == Bytecode::Kind::Number || T == Bytecode::Kind::Bool || T == Bytecode::Kind::Null ||
-            T == Bytecode::Kind::Byte || T == Bytecode::Kind::String)
-            return;
+        if (Bytecode::PrimitiveValueType(F.Nodes[N.Inputs[1]].Fact.Tag)) return;
         auto Skip = A.new_label();
         Read(rax, Input(1));
         A.shr(rax, 48);
@@ -2133,7 +2108,7 @@ void Emitter::Emit(ValueId V) {
             A.cmp(dword_ptr(r15, offsetof(FeatherNativeActivation, DepthBudget)), Depth);
             A.jb(Miss());
         }
-        CheckCallArguments(N, N.Target);
+        CheckCallArguments(N);
         return;
     }
     case K::CallVirtual:
@@ -2173,14 +2148,17 @@ void Emitter::Emit(ValueId V) {
             A.je(Miss());
             break;
         }
-        if (I.Code == Op::LocalRef || I.Code == Op::ReadRef || I.Code == Op::WriteRef || I.Code == Op::CallArrayMethod) {
+        if (N.VirtualClosure == NoId && Codegen::UsesWorkerOp(I.Code)) {
             RootSpan(N, true);
             const auto Offset = unsigned(N.Roots.size()) * 8;
             Pack(N.Inputs, false, Offset);
             ActivationArg();
             ImmArg(1, N.Function);
             ImmArg(2, N.Pc);
-            ImmArg(3, 0);
+            if (I.Code == Op::BindFactory && !F.Owner->IsClosedType(I.Bx)) {
+                ReadEnvironment(N);
+                Arg(3, rax);
+            } else ImmArg(3, 0);
             AddrArg(4, Scratch + Offset);
             ImmArg(5, 0);
             Call(Abi->WorkerOp, 6);
@@ -2215,7 +2193,7 @@ void Emitter::Emit(ValueId V) {
                     A.mov(Word(Slot + 16 + 8 * J), rax);
                 }
                 ActivationArg();
-                ImmArg(1, N.Function); ImmArg(2, N.Pc); ImmArg(3, Inst(Literal).BC.B);
+                ImmArg(1, N.Function); ImmArg(2, N.Pc); ImmArg(3, InstructionOf(F, Literal).BC.B);
                 ReadEnvironment(N); Arg(4, rax);
                 if (N.Inputs.size() == 2) { Read(rax, Input(1)); Arg(5, rax); }
                 else ImmArg(5, VmValue::NullTag);
@@ -2476,8 +2454,10 @@ class X64Backend final : public Backend {
                     else if (Fn->Code[Pc].Code != Op::CallVirtual)
                         continue;
                     auto Key = std::pair{J, CallPc};
-                    // An observed foreign or polymorphic target also supersedes
-                    // a static prediction, even when it has no local IR body.
+                    // The virtual fast path already dispatches through the live
+                    // method cache. A single warmup target must not freeze an
+                    // ambiguous call site for the lifetime of the compiled code.
+                    if (Fn->Code[Pc].Code == Op::CallVirtual && !Profile.contains(Key)) continue;
                     Profile.erase(Key);
                     if (Entries[1].Receiver) continue;
                     auto Target = Entries[0].Target;

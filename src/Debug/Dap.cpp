@@ -255,7 +255,7 @@ struct DapAdapter::Impl final {
             DapOutput.push_back(Response(Sequence, Command, true, {{"scopes", Json(std::move(Scopes))}}));
             return;
         }
-        if (Command == "variables") {
+        if (Command == "variables" || Command == "setVariable") {
             auto Ref = IntegerField(Arguments, "variablesReference");
             auto Found = References.find(Ref);
             if (Found == References.end()) {
@@ -264,7 +264,16 @@ struct DapAdapter::Impl final {
             }
             std::pair<std::uint64_t, std::string> Out;
             PendingKind Kind;
-            if (Found->second.Type == Reference::Kind::Scope) {
+            if (Command == "setVariable") {
+                Kind = PendingKind::SetVariable;
+                Json::Object Params{{"name", Json(StringField(Arguments, "name"))},
+                                    {"expression", Json(StringField(Arguments, "value"))},
+                                    {"frameId", Json(Found->second.FrameId)}};
+                if (Found->second.Type == Reference::Kind::Scope)
+                    Params.emplace("scope", Json(Found->second.Scope));
+                else Params.emplace("objectId", Json(Found->second.FrameOrObject));
+                Out = TargetRequest("Debugger.setVariable", std::move(Params));
+            } else if (Found->second.Type == Reference::Kind::Scope) {
                 Kind = PendingKind::Variables;
                 Out = TargetRequest("Debugger.getVariables", {{"frameId", Json(Found->second.FrameOrObject)},
                                                                {"scope", Json(Found->second.Scope)}});
@@ -283,25 +292,6 @@ struct DapAdapter::Impl final {
             auto [Id, Out] = TargetRequest("Debugger.evaluate",
                 {{"frameId", Json(Frame)}, {"expression", Json(std::move(Expression))}});
             PendingRequests.emplace(Id, Pending{PendingKind::Evaluate, Sequence, Command, 0, 0, Frame});
-            TargetOutput.push_back(std::move(Out));
-            return;
-        }
-        if (Command == "setVariable") {
-            auto Ref = IntegerField(Arguments, "variablesReference");
-            auto Found = References.find(Ref);
-            if (Found == References.end()) {
-                DapOutput.push_back(Response(Sequence, Command, false, {}, "stale variablesReference"));
-                return;
-            }
-            Json::Object Params{{"name", Json(StringField(Arguments, "name"))},
-                                {"expression", Json(StringField(Arguments, "value"))},
-                                {"frameId", Json(Found->second.FrameId)}};
-            if (Found->second.Type == Reference::Kind::Scope)
-                Params.emplace("scope", Json(Found->second.Scope));
-            else Params.emplace("objectId", Json(Found->second.FrameOrObject));
-            auto [Id, Out] = TargetRequest("Debugger.setVariable", std::move(Params));
-            PendingRequests.emplace(Id, Pending{PendingKind::SetVariable, Sequence, Command,
-                                                0, 0, Found->second.FrameId});
             TargetOutput.push_back(std::move(Out));
             return;
         }

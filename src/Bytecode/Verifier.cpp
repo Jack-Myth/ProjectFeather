@@ -215,6 +215,16 @@ static void VerifyStructure(const Module& Program, const FunctionPrototype& Func
 
 bool Implies(const Module& M, Fact A, Fact Expected) {
     if (Expected.Tag == Kind::Dynamic || Expected.Tag == Kind::Uninit || A == Expected) return true;
+    if (A.Tag == Kind::Number && A.Id) {
+        if (Expected == A.TypeOnly()) return true;
+        if (Expected.Tag == Kind::Contract) {
+            const auto& T = M.Types.at(Expected.Id);
+            if (T.Kind != TypeKind::DeclRef) return false;
+            auto E = std::ranges::find(M.Enums, T.Name, &EnumLayout::Name);
+            return E != M.Enums.end() && E->ImportAlias.empty() &&
+                   std::ranges::find(E->Entries, M.Constants.at(A.Id - 1).Numeric, &EnumEntry::Value) != E->Entries.end();
+        }
+    }
     if (Expected.Tag == Kind::Class || Expected.Tag == Kind::NonNullClass) {
         if (A.Tag == Kind::Null) return Expected.Tag == Kind::Class;
         if (A.Tag != Kind::NonNullClass && (Expected.Tag == Kind::NonNullClass || A.Tag != Kind::Class)) return false;
@@ -277,6 +287,7 @@ void Put(RegisterState& S, unsigned N, Fact V) { Assign(S,N,N+1,V); }
 
 Fact Join(const Module& M, Fact A, Fact B) {
     if (A == B) return A;
+    if (A.Tag == Kind::Number && B.Tag == Kind::Number) return {Kind::Number};
     if (A.Tag == Kind::Uninit || B.Tag == Kind::Uninit) return {};
     auto Nominal = [](Fact F) { return F.Tag == Kind::Class || F.Tag == Kind::NonNullClass; };
     if (Nominal(A) && B.Tag == Kind::Null) return {Kind::Class, A.Id, A.Application};
@@ -794,11 +805,11 @@ struct Analysis {
                         Fits = Actual.Id == Expected.Id || std::ranges::find(Supers, Name) != Supers.end();
                     }
                     Require(Fits);
-                } else if (Expected.Tag != Kind::Dynamic) Require(Expected == Actual);
+                } else if (Expected.Tag != Kind::Dynamic) Require(Expected == Actual.TypeOnly());
                 else if (!Name.empty() && Name != "dynamic") {
                     if (O == Op::CallDirect) {
                         if (auto Signature = ClosedSignatureParameter(*Target, N)) {
-                            Proven &= Actual == Contract(M, *Signature);
+                            Proven &= ProvesStore(*Signature, Actual);
                             continue;
                         }
                     }
@@ -827,7 +838,7 @@ struct Analysis {
                     for (unsigned J = 0; Proven && J < C; ++J) {
                         auto Expected = Contract(M, Sig[J]);
                         Proven = M.Types[Sig[J]].Kind == TypeKind::Primitive && PlainValue(Expected.Tag) &&
-                                 Read(S,B+1+J) == Expected;
+                                 Read(S,B+1+J).TypeOnly() == Expected;
                     }
                     if (Ref.ProvenResult) Out = Contract(M, Sig.back());
                 }
@@ -858,7 +869,7 @@ struct Analysis {
         }
         case Op::LoadConst:
             switch (M.Constants[I.Bx].Type) {
-            case Constant::Kind::Number: Out = {Kind::Number}; break;
+            case Constant::Kind::Number: Out = {Kind::Number, M.Enums.empty() ? 0u : I.Bx + 1u}; break;
             case Constant::Kind::String: Out = {Kind::String}; break;
             case Constant::Kind::Byte: Out = {Kind::Byte}; break;
             case Constant::Kind::Function: Out = Callable(*M.Constants[I.Bx].Function); break;
@@ -933,7 +944,9 @@ struct Analysis {
         case Op::ResolveNative: case Op::ResolveMethod: Put(S,A+1,Out); Put(S,A,Out); return;
         default: break;
         }
-        if (Describe(O).A == Role::Destination) Put(S,A,Out);
+        // Locals can be changed by reference or by the debugger. A numeric
+        // type check on such a write cannot preserve a particular enum value.
+        if (Describe(O).A == Role::Destination) Put(S, A, A < F.LocalCount ? Out.TypeOnly() : Out);
     }
 
     // Aliases can mutate the value at any instruction. Retain only scalar facts

@@ -1,6 +1,7 @@
 #include <Feather/Compiler.h>
 #include "../src/Jit/X64/LinearScan.h"
 #include "../src/Jit/Backend.h"
+#include "../src/Jit/JitConfig.h"
 #include "NativeGuards.hpp"
 #include "NativeGuardFixture.hpp"
 #include <fstream>
@@ -182,6 +183,14 @@ void CheckLeafCalls(const CompiledProgram& Program) {
     auto Second = Machine.AddToRoot(Run("NewOtherPicker", {}));
     auto CheckVirtual = [&](const char* Name, bool Proven) {
         auto Choose = [&](const Value& Receiver) { return Run(Name, {Receiver, Value::Number(5)}).AsNumber(); };
+        // Let auto JIT see only the base implementation before the override
+        // appears. Both receivers must still reach the native direct entry.
+        if (Proven) {
+            Machine.SetJitMode(JitMode::Auto);
+            for (unsigned I = 0; I < Jit::HotThreshold; ++I)
+                Require(Choose(First.Get()) == 11, "single-target virtual warmup");
+            Machine.SetJitMode(JitMode::Eager);
+        }
         Require(Choose(First.Get()) == 11 && Choose(Second.Get()) == 21, "virtual call warmup");
         auto& Caller = FunctionObject::FromObject(Machine.GetGlobal(Name).AsObject())->Runtime;
         auto Site = std::ranges::find(Caller.Body->Code, Op::CallVirtual, &Instruction::Code);
@@ -204,7 +213,9 @@ void CheckLeafCalls(const CompiledProgram& Program) {
     CheckVirtual("ScoreValue", true);
     auto Closure = Machine.AddToRoot(Run("Capture", {Value::Number(7), Value::Number(11)}));
     auto Zero = Machine.AddToRoot(Run("CaptureZero", {Value::Number(42)}));
+    auto Nested = Machine.AddToRoot(Run("CaptureNested", {Value::Number(41)}));
     Machine.CollectGarbage();
+    Require(Run("InvokeZero", {Nested.Get()}).AsNumber() == 42, "escaping closure lost a nested capture");
     Require(Run("InvokeZero", {Zero.Get()}).AsNumber() == 42, "capture without arguments");
     Require(Run("Invoke", {Closure.Get(), Value::Number(2)}).AsNumber() == 43, "captures and stack arguments");
     Require(std::isinf(Run("Invoke", {Closure.Get(), Value::Number(0)}).AsNumber()), "closure division exit");
@@ -469,6 +480,11 @@ int RunJitTests(int Count, char** Args) {
                 };
             }
             def CaptureZero(a:number) { return @[a]():number { return a; }; }
+            def CaptureNested(n:number) {
+                var a = [n];
+                var inner = @[a]():number { return a[0]; };
+                return @[inner]():number { return inner() + 1; };
+            }
             def InvokeZero(f:()->number):number { return f(); }
             def Invoke(f:(number,number,number)->number,z:number):number { return f(2,2,z); }
             def ApplyGlobal() { return Pair(2,7); }

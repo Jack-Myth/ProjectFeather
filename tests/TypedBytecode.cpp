@@ -142,6 +142,34 @@ void CallProofs() {
     Forward.ParameterTypes[0] = "dynamic";
     Reject([&] { Wrong.Validate(); });
 }
+void EnumProofs() {
+    auto P = DeserializeProgram(SerializeProgram(Compile(R"(
+        enum Mode { Off = 3, On = 7, Alias = 7 }
+        class Box { var mode:Mode; }
+        def put(b:Box) { b.mode = Mode.Alias; }
+        def get():Mode { return Mode.On; }
+        def push(a:Array<Mode>) { a.Add(Mode.Off); }
+        def read(n:number):Mode { return n as Mode; }
+        def change(byref n:number) { n = 5; }
+        def changed():Mode { var n=7; change(byref n); return n as Mode; }
+    )")));
+    auto HasProof = [&](const char* Name, Op Code) {
+        return std::ranges::any_of(Function(P,Name).Code, [&](auto I) {
+            return I.Code == Code && (I.Flags & Instruction::Proven);
+        });
+    };
+    Check(HasProof("put", Op::StoreSlot) && HasProof("push", Op::ArrayAppend) &&
+          Function(P,"get").ProvenResult, "enum constant lost its membership proof");
+    auto Wrong = *P.Program;
+    auto& Body = Wrong.Constants[P.Functions.at("put")].EditFunction();
+    auto& Load = Site(Body, Op::LoadConst);
+    Load.Bx = Wrong.AddNumber(5);
+    Reject([&] { Wrong.Validate(); });
+    Vm M(P.Program);
+    Check(!P.Initialize(M).IsError(), "enum proof initialization");
+    Check(M.Run(P.Functions.at("read"), {Value::Number(5)}).IsError() &&
+          M.Run(P.Functions.at("changed")).IsError(), "unchecked enum conversion");
+}
 void FlowProofs() {
     auto P = Compile(R"(
         class Link<T> {
@@ -670,7 +698,7 @@ void CastConversions() {
 }
 }
 int RunTypedBytecodeTests(int, char**) {
-    try { LiveTemporaries(); ReusedWindows(); CopyPropagation(); CallProofs(); FlowProofs(); InvalidPrograms(); Execution(); Imports(); DiamondImports(); CastConversions(); }
+    try { LiveTemporaries(); ReusedWindows(); CopyPropagation(); CallProofs(); EnumProofs(); FlowProofs(); InvalidPrograms(); Execution(); Imports(); DiamondImports(); CastConversions(); }
     catch (const std::exception& E) { std::cerr << E.what() << '\n'; return 1; }
     return 0;
 }

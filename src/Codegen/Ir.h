@@ -1,5 +1,6 @@
 #pragma once
 #include "../Bytecode/Verifier.h"
+#include <ranges>
 
 namespace Feather::Codegen {
 using BlockId = uint32_t;
@@ -143,6 +144,12 @@ struct IrNode {
                !(Effects & MayGC);
     }
 };
+// These helpers take the node's boxed inputs in order and return a single
+// result without publishing a physical interpreter frame.
+inline bool UsesWorkerOp(Op Code) {
+    return Code == Op::MakeClosure || Code == Op::BindFactory || Code == Op::NewObject ||
+           Code == Op::LocalRef || Code == Op::ReadRef || Code == Op::WriteRef || Code == Op::CallArrayMethod;
+}
 struct Edge {
     BlockId To;
     std::vector<ValueId> Args;
@@ -175,6 +182,16 @@ struct FunctionIR {
     std::vector<IrNode> Nodes;
     std::vector<FrameState> States;
 };
+inline const FunctionPrototype& BodyOf(const FunctionIR& IR, unsigned F) {
+    const auto& C = IR.Owner->Constants.at(F);
+    if (!C.Function) throw std::invalid_argument("SSA source is not a function");
+    return *C.Function;
+}
+// Nodes and recovery states keep the bytecode location of their own
+// function, which can differ from the outer function after inlining.
+inline const Instruction& InstructionOf(const FunctionIR& IR, const auto& Site) {
+    return BodyOf(IR, Site.Function).Code.at(Site.Pc);
+}
 // Site identities belong to the consumer's immutable IC snapshot. GuardShape
 // tests the shape, slot binding and read/write contract. GuardCallable tests
 // the effective target, binding convention and receiver (including overrides).
@@ -202,18 +219,30 @@ FEATHER_API bool ReplayableCallback(const FunctionIR&);
 FEATHER_API bool MayCollectOnDirectPath(const FunctionIR&);
 FEATHER_API ValueId LiteralDefinition(const FunctionIR&, ValueId);
 FEATHER_API ValueId InlineClosure(const FunctionIR&, StateId);
+FEATHER_API std::vector<const FrameState*> FrameChain(const FunctionIR&, StateId);
 FEATHER_API bool HasInlineTailCaller(const FunctionIR&, StateId);
 FEATHER_API unsigned CallDepth(const FunctionIR&, StateId);
 FEATHER_API bool HasDirectEntry(const Module&, unsigned Function);
 FEATHER_API std::span<const ValueId> CallArguments(const FunctionIR&, const IrNode&);
-FEATHER_API bool CallArgumentProven(const FunctionIR&, const IrNode&, unsigned Target, unsigned Index);
+FEATHER_API bool CanReuseTailFrame(const FunctionIR&, const IrNode&);
+FEATHER_API bool CallArgumentProven(const FunctionIR&, const IrNode&, unsigned Index);
+inline bool NeedsArgumentChecks(const FunctionIR& F, const IrNode& N) {
+    return !(InstructionOf(F, N).Flags & Instruction::ArgumentsProven) && BodyOf(F, N.Target).NeedsParameterCheck();
+}
+// Only resolved, exact-arity calls and inline entries have a complete window.
+inline auto ArgumentChecks(const FunctionIR& F, const IrNode& N) {
+    unsigned Count = NeedsArgumentChecks(F, N) ? BodyOf(F, N.Target).ParameterCount : 0;
+    return std::views::iota(0u, Count) | std::views::filter([&F, &N](unsigned J) {
+        return !CallArgumentProven(F, N, J);
+    });
+}
 // Outside the 16-bit type id range. Valid for a verified argument window
 // whose contract is stable across every legal import binding or override.
 inline constexpr unsigned BoundArguments = NoId - 1;
 inline bool IsBoundImport(const FunctionIR& F, const IrNode& N) {
     return N.Op == IrOp::CallDynamic && !N.Inputs.empty() &&
            F.Nodes[N.Inputs.front()].Fact.Tag == Bytecode::Kind::Import &&
-           F.Owner->Constants[N.Function].Function->Code[N.Pc].Code == Op::Call;
+           InstructionOf(F, N).Code == Op::Call;
 }
 FEATHER_API unsigned ProvenCallSignature(const FunctionIR&, const IrNode&);
 FEATHER_API bool CanCallDirect(const FunctionIR&, const IrNode&);

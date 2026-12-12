@@ -1,4 +1,5 @@
 #include "../FunctionType.hpp"
+#include "../Identifier.hpp"
 #include "../TypeParameters.hpp"
 #include "../Bytecode/Verifier.h"
 #include <Feather/Config.h>
@@ -623,15 +624,6 @@ std::optional<SourceLocation> LocationAt(const FunctionPrototype& Body, std::siz
     return Found ? std::optional<SourceLocation>(Found->Source) : std::nullopt;
 }
 
-bool IsIdentifier(std::string_view Name) {
-    if (Name.empty()) return false;
-    auto Alpha = [](char C) { return (C >= 'A' && C <= 'Z') ||
-                                      (C >= 'a' && C <= 'z') || C == '_'; };
-    if (!Alpha(Name[0])) return false;
-    for (char C : Name.substr(1))
-        if (!Alpha(C) && (C < '0' || C > '9')) return false;
-    return true;
-}
 } // namespace
 
 ScriptMemberInvoker::ScriptMemberInvoker(NativeObjectType& Type, std::shared_ptr<const Module> Owner,
@@ -1464,13 +1456,9 @@ void VmDebugContext::SetLocal(std::size_t FrameId, std::size_t Slot, Value Input
             Owner.Verification(Body).UsesOpenTypes &&
             Env != (Input.IsScriptObject() ? Input.AsScriptObject()->GetTypeDescriptor() : nullptr))
             throw std::invalid_argument("debug assignment changes the frame type environment");
-        switch (Fact.Tag) {
+        if (auto Type = Bytecode::PrimitiveValueType(Fact.Tag)) Accept = Input.GetType() == *Type;
+        else switch (Fact.Tag) {
         case Kind::Import: Accept = false; break; // Fixed callable identity, not just a function type.
-        case Kind::Null: Accept = Input.GetType() == ValueType::Null; break;
-        case Kind::Number: Accept = Input.GetType() == ValueType::Number; break;
-        case Kind::Byte: Accept = Input.GetType() == ValueType::Byte; break;
-        case Kind::String: Accept = Input.GetType() == ValueType::String; break;
-        case Kind::Bool: Accept = Input.GetType() == ValueType::Bool; break;
         case Kind::Class: case Kind::NonNullClass:
             Accept = Owner.Accepts(Owner.Classes[Fact.Id].Name, Input) &&
                      (Fact.Tag == Kind::Class || Input.IsScriptObject());

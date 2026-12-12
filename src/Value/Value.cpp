@@ -1,8 +1,9 @@
 #include <Feather/Runtime.h>
 #include <Feather/Utf8.hpp>
 
-#include <new>
+#include <memory>
 #include <cmath>
+#include <type_traits>
 #include <utility>
 
 namespace Feather {
@@ -15,25 +16,27 @@ Value Value::Error(std::string Message) {
 
 Value::Value() = default;
 Value::Value(ValueType NewType) : Type(NewType) {}
-Value::Value(const Value& Other) { CopyFrom(Other); }
-Value::Value(Value&& Other) noexcept { MoveFrom(Other); }
+Value::Value(const Value& Other) { InitFrom(Other); }
+Value::Value(Value&& Other) noexcept { InitFrom(std::move(Other)); }
 Value& Value::operator=(const Value& Other) {
     if (this != &Other) { Value Copy(Other); *this = std::move(Copy); }
     return *this;
 }
 Value& Value::operator=(Value&& Other) noexcept {
-    if (this != &Other) { Destroy(); MoveFrom(Other); }
+    if (this != &Other) { Destroy(); InitFrom(std::move(Other)); }
     return *this;
 }
 Value::~Value() { Destroy(); }
 
-void Value::Destroy() {
-    if (Type == ValueType::String) Data.Text.~shared_ptr();
-    if (Type == ValueType::Object && !ScriptReference) Data.Reference.~shared_ptr();
+void Value::Destroy() noexcept {
+    if (Type == ValueType::String) std::destroy_at(&Data.Text);
+    if (Type == ValueType::Object && !ScriptReference) std::destroy_at(&Data.Reference);
     Type = ValueType::Null;
     ScriptReference = false;
+    Raised = false;
 }
-void Value::CopyFrom(const Value& Other) {
+template<class T>
+void Value::InitFrom(T&& Other) noexcept {
     Type = Other.Type;
     ScriptReference = Other.ScriptReference;
     Raised = Other.Raised;
@@ -42,37 +45,13 @@ void Value::CopyFrom(const Value& Other) {
     case ValueType::Bool: Data.Boolean = Other.Data.Boolean; break;
     case ValueType::Number: Data.Numeric = Other.Data.Numeric; break;
     case ValueType::Byte: Data.ByteValue = Other.Data.ByteValue; break;
-    case ValueType::String: new (&Data.Text) std::shared_ptr<const std::string>(Other.Data.Text); break;
+    case ValueType::String: std::construct_at(&Data.Text, std::forward<T>(Other).Data.Text); break;
     case ValueType::Object:
         if (ScriptReference) Data.Script = Other.Data.Script;
-        else new (&Data.Reference) std::shared_ptr<NativeObject>(Other.Data.Reference);
+        else std::construct_at(&Data.Reference, std::forward<T>(Other).Data.Reference);
         break;
     }
-}
-void Value::MoveFrom(Value& Other) noexcept {
-    Type = Other.Type;
-    ScriptReference = Other.ScriptReference;
-    Raised = Other.Raised;
-    switch (Type) {
-    case ValueType::Null: break;
-    case ValueType::Bool: Data.Boolean = Other.Data.Boolean; break;
-    case ValueType::Number: Data.Numeric = Other.Data.Numeric; break;
-    case ValueType::Byte: Data.ByteValue = Other.Data.ByteValue; break;
-    case ValueType::String:
-        new (&Data.Text) std::shared_ptr<const std::string>(std::move(Other.Data.Text));
-        Other.Data.Text.~shared_ptr();
-        break;
-    case ValueType::Object:
-        if (ScriptReference) Data.Script = Other.Data.Script;
-        else {
-            new (&Data.Reference) std::shared_ptr<NativeObject>(std::move(Other.Data.Reference));
-            Other.Data.Reference.~shared_ptr();
-        }
-        break;
-    }
-    Other.Raised = false;
-    Other.Type = ValueType::Null;
-    Other.ScriptReference = false;
+    if constexpr (std::is_rvalue_reference_v<T&&>) Other.Destroy();
 }
 Value Value::Bool(bool Input) { Value Result(ValueType::Bool); Result.Data.Boolean = Input; return Result; }
 Value Value::Number(double Input) { Value Result(ValueType::Number); Result.Data.Numeric = Input; return Result; }
@@ -91,7 +70,7 @@ Value Value::String(std::string Input) {
     ValidateUtf8(Input);
     auto Text = std::make_shared<const std::string>(std::move(Input));
     Value Result(ValueType::String);
-    new (&Result.Data.Text) std::shared_ptr<const std::string>(std::move(Text));
+    std::construct_at(&Result.Data.Text, std::move(Text));
     return Result;
 }
 Value Value::FromObject(std::shared_ptr<NativeObject> Input) {
@@ -99,7 +78,7 @@ Value Value::FromObject(std::shared_ptr<NativeObject> Input) {
     if (Input->GetObjectType() == ObjectType::Script)
         throw std::invalid_argument("ScriptObject must come from a VM heap");
     Value Result(ValueType::Object);
-    new (&Result.Data.Reference) std::shared_ptr<NativeObject>(std::move(Input));
+    std::construct_at(&Result.Data.Reference, std::move(Input));
     return Result;
 }
 Value Value::FromScript(ScriptObject* Input) {

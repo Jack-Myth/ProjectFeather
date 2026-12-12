@@ -1,4 +1,5 @@
 #include "../Bytecode/Verifier.h"
+#include "../Identifier.hpp"
 #include "../Bytecode/Instruction.h"
 #include <Feather/Config.h>
 #include "../FunctionType.hpp"
@@ -61,8 +62,6 @@ public:
 private:
     std::size_t& Depth;
 };
-bool Alpha(char C) { return (C >= 'a' && C <= 'z') || (C >= 'A' && C <= 'Z') || C == '_'; }
-bool Digit(char C) { return C >= '0' && C <= '9'; }
 
 class Lexer {
 public:
@@ -116,9 +115,9 @@ public:
                 AtLineStart = false;
                 continue;
             }
-            if (Alpha(C)) {
+            if (IsIdentifierStart(C)) {
                 std::size_t Begin = Position;
-                do { Advance(); } while (Position < Input.size() && (Alpha(Input[Position]) || Digit(Input[Position])));
+                do { Advance(); } while (Position < Input.size() && IsIdentifierPart(Input[Position]));
                 Start.Text = std::string(Input.substr(Begin, Position - Begin));
                 static const std::unordered_map<std::string, TokenKind> Keywords{
                     {"class", TokenKind::Class}, {"interface", TokenKind::Interface}, {"this", TokenKind::This}, {"dynamic", TokenKind::Dynamic},
@@ -136,20 +135,20 @@ public:
                     {"object", TokenKind::Object}, {"byte", TokenKind::Byte}};
                 auto Found = Keywords.find(Start.Text);
                 Start.Kind = Found == Keywords.end() ? TokenKind::Name : Found->second;
-            } else if (Digit(C)) {
+            } else if (IsDecimalDigit(C)) {
                 std::size_t Begin = Position;
-                do { Advance(); } while (Position < Input.size() && Digit(Input[Position]));
+                do { Advance(); } while (Position < Input.size() && IsDecimalDigit(Input[Position]));
                 if (Position < Input.size() && Input[Position] == '.') {
-                    if (Position + 1 < Input.size() && Digit(Input[Position + 1])) {
+                    if (Position + 1 < Input.size() && IsDecimalDigit(Input[Position + 1])) {
                         Advance();
-                        do { Advance(); } while (Position < Input.size() && Digit(Input[Position]));
+                        do { Advance(); } while (Position < Input.size() && IsDecimalDigit(Input[Position]));
                     }
                 }
                 if (Position < Input.size() && (Input[Position] == 'e' || Input[Position] == 'E')) {
                     Advance();
                     if (Position < Input.size() && (Input[Position] == '+' || Input[Position] == '-')) Advance();
-                    if (Position == Input.size() || !Digit(Input[Position])) Fail(Start, "invalid number exponent");
-                    do { Advance(); } while (Position < Input.size() && Digit(Input[Position]));
+                    if (Position == Input.size() || !IsDecimalDigit(Input[Position])) Fail(Start, "invalid number exponent");
+                    do { Advance(); } while (Position < Input.size() && IsDecimalDigit(Input[Position]));
                 }
                 Start.Kind = TokenKind::Number;
                 Start.Text = std::string(Input.substr(Begin, Position - Begin));

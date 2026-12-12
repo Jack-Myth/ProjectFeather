@@ -6,13 +6,26 @@ inline constexpr unsigned MaxConcatParts = 32;
 enum class Kind { Uninit, Null, Bool, Byte, Number, String, Class, NonNullClass, Contract, Ref, Import, Dynamic };
 struct Fact {
     Kind Tag = Kind::Uninit;
+    // Number temporaries can carry a one-based constant index. Only the
+    // verifier uses it. SSA represents literals as separate nodes.
     unsigned Id = 0;
     unsigned Application = UINT32_MAX;
+    Fact TypeOnly() const { return Tag == Kind::Number ? Fact{Kind::Number} : *this; }
     bool operator==(const Fact&) const = default;
 };
+// A nullable class or a symbolic contract has no single primitive tag.
+inline std::optional<ValueType> PrimitiveValueType(Kind Tag) {
+    switch (Tag) {
+    case Kind::Null: return ValueType::Null;
+    case Kind::Bool: return ValueType::Bool;
+    case Kind::Byte: return ValueType::Byte;
+    case Kind::Number: return ValueType::Number;
+    case Kind::String: return ValueType::String;
+    default: return {};
+    }
+}
 inline bool PlainValue(Kind Tag) {
-    return Tag == Kind::Null || Tag == Kind::Bool || Tag == Kind::Number || Tag == Kind::Byte ||
-           Tag == Kind::String || Tag == Kind::Class || Tag == Kind::NonNullClass;
+    return PrimitiveValueType(Tag).has_value() || Tag == Kind::Class || Tag == Kind::NonNullClass;
 }
 
 // Which operand is non-null, and on which edge (fallthrough or jump).

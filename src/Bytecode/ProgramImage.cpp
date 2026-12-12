@@ -1,4 +1,5 @@
 #include "Instruction.h"
+#include "../Identifier.hpp"
 #include <Feather/Program.h>
 #include <Feather/Utf8.hpp>
 
@@ -123,15 +124,6 @@ std::optional<Value> ReadDefault(Reader& Input) {
     }
 }
 
-bool IsIdentifier(std::string_view Name) {
-    if (Name.empty()) return false;
-    auto Alpha = [](char C) { return (C >= 'A' && C <= 'Z') ||
-                                      (C >= 'a' && C <= 'z') || C == '_'; };
-    auto Digit = [](char C) { return C >= '0' && C <= '9'; };
-    if (!Alpha(Name[0])) return false;
-    for (char C : Name.substr(1)) if (!Alpha(C) && !Digit(C)) return false;
-    return true;
-}
 
 void ValidateProgram(const CompiledProgram& Input) {
     if (!Input.Program) Invalid("missing bytecode module");

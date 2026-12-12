@@ -96,7 +96,7 @@ bool SimpleConstruction(const FunctionIR& IR, const IrNode& N) {
     const auto& M = *IR.Owner;
     const auto& C = M.Classes[N.Fact.Id];
     if (C.Interface || C.NativeModule || !C.ImportAlias.empty() || C.PartialImport) return false;
-    if (BodyOf(IR, N.Function).Code[N.Pc].Code == Op::NewTypedInstance &&
+    if (InstructionOf(IR, N).Code == Op::NewTypedInstance &&
         (!M.IsClosedType(TypeId(N.Key)) || !IsLocalContract(M, TypeId(N.Key)))) return false;
     for (const auto& Super : C.Supertypes) {
         auto It = std::ranges::find(M.Classes, Super, &ClassLayout::Name);
@@ -224,9 +224,9 @@ struct FieldValues {
 };
 
 bool PlainEntry(const FunctionIR& IR, const IrNode& N) {
-    const auto& I = BodyOf(IR, N.Function).Code[N.Pc];
+    const auto& I = InstructionOf(IR, N);
     return !N.Guarded && (I.Code == Op::CallDirect || I.Code == Op::CallVirtual) &&
-        ((I.Flags & Instruction::ArgumentsProven) || !BodyOf(IR, N.Target).NeedsParameterCheck());
+        !NeedsArgumentChecks(IR, N);
 }
 
 // GuardAllocation checks the owner-thread GC flag and maximum required frame
@@ -299,7 +299,7 @@ bool ReplaceArray(FunctionIR& IR, const ObjectUses& Uses, ValueId Object) {
         case K::LoadArrayLen: Lengths.emplace(V, Elements.size()); break;
         case K::ArrayAppend: case K::StoreArrayElem: case K::LoadArrayElem: {
             if (N.Op != K::LoadArrayElem) {
-                const auto& I = BodyOf(IR, N.Function).Code[N.Pc];
+                const auto& I = InstructionOf(IR, N);
                 if (!(I.Flags & Instruction::Proven) || IR.Nodes[N.Inputs.back()].Type == Repr::Boxed) return false;
             }
             if (N.Op == K::ArrayAppend) {
@@ -342,7 +342,7 @@ bool Replace(FunctionIR& IR, const ObjectUses& Uses, ValueId Object) {
     for (auto V : Users) {
         const auto& N = IR.Nodes[V];
         const auto [B, Pos] = Uses.Position[V];
-        const auto& I = BodyOf(IR, N.Function).Code[N.Pc];
+        const auto& I = InstructionOf(IR, N);
         const auto IsObject = [&](ValueId A) { return Uses.Origin[A] == Object; };
         const bool Receiver = !N.Inputs.empty() && IsObject(N.Inputs.front());
         if (std::ranges::any_of(IR.Blocks[B].Exceptions, [&](auto& E) { return E.Site == V; })) return false;

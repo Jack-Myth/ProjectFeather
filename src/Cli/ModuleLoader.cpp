@@ -1,4 +1,5 @@
 #include "ModuleLoader.h"
+#include "../Identifier.hpp"
 #include <Feather/FileModulePath.hpp>
 
 #include <Feather/Import.h>
@@ -16,16 +17,6 @@ const char* ExtensionFor(ModuleFileKind Kind) {
     return Kind == ModuleFileKind::Source ? ".fe" : ".fbc";
 }
 
-bool BareName(std::string_view Name) {
-    if (Name.empty()) return false;
-    for (std::size_t I = 0; I < Name.size(); ++I) {
-        char C = Name[I];
-        bool Letter = (C >= 'a' && C <= 'z') || (C >= 'A' && C <= 'Z');
-        bool Digit = C >= '0' && C <= '9';
-        if (!Letter && C != '_' && !(I != 0 && Digit)) return false;
-    }
-    return true;
-}
 }
 
 ModuleLoader::ModuleLoader(Vm& Machine, const std::filesystem::path& EntryPath,
@@ -148,7 +139,7 @@ Value ModuleLoader::Resolve(std::string_view Caller, std::string_view Specifier)
     }
 #endif
     if (!Specifier.starts_with("./") && !Specifier.starts_with("../")) {
-        if (!BareName(Specifier)) return Value::Error("invalid module name: " + std::string(Specifier));
+        if (!IsIdentifier(Specifier)) return Value::Error("invalid module name: " + std::string(Specifier));
         std::vector<std::filesystem::path> Paths;
         for (const auto& Directory : Machine.GetModulePaths()) Paths.push_back(FileModulePath::FromUtf8(Directory));
         if (auto Result = Native.Resolve(Machine, Specifier, Paths, this)) return *Result;
@@ -207,11 +198,14 @@ Value ModuleLoader::LoadFile(const std::filesystem::path& Candidate, bool Initia
 #endif
     if (Path == RootPath)
         throw std::invalid_argument("entry file cannot import itself as a module");
-    if (auto Found = Cache.find(Id); Found != Cache.end()) {
-        if (!Initialize) return Machine.GetModuleNamespace(Id);
-        auto Result = Machine.InitializeModule(Id, Found->second.Initializer);
-        return Result.IsError() ? Result : Machine.GetModuleNamespace(Id);
-    }
+    auto Namespace = [&](const CompiledProgram& Module) {
+        if (Initialize) {
+            auto Result = Machine.InitializeModule(Id, Module.Initializer);
+            if (Result.IsError()) return Result;
+        }
+        return Machine.GetModuleNamespace(Id);
+    };
+    if (auto Found = Cache.find(Id); Found != Cache.end()) return Namespace(Found->second);
 
     CompiledProgram Program;
     try {
@@ -240,9 +234,7 @@ Value ModuleLoader::LoadFile(const std::filesystem::path& Candidate, bool Initia
     auto [Found, Inserted] = Cache.emplace(Id, std::move(Program));
     (void)Inserted;
     PathsById.emplace(Id, Path);
-    if (!Initialize) return Machine.GetModuleNamespace(Id);
-    auto Result = Machine.InitializeModule(Id, Found->second.Initializer);
-    return Result.IsError() ? Result : Machine.GetModuleNamespace(Id);
+    return Namespace(Found->second);
 }
 
 } // namespace Feather::Cli

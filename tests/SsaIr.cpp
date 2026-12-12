@@ -339,9 +339,10 @@ void ClassCalls() {
         OptimizeIr(IR, Profile);
         auto Call = std::ranges::find(IR.Nodes, K::CallDirect, &IrNode::Op);
         Check(Call != IR.Nodes.end() && Call->Guarded && CanCallDirect(IR, *Call), "guarded direct entry");
-        Check(CallArgumentProven(IR, *Call, Call->Target, 0), "inherited receiver contract after callable guard");
-        Check(CallArgumentProven(IR, *Call, Call->Target, 1), "known scalar argument after callable guard");
-        auto& I = M->Constants[Id].Function->Code[Call->Pc];
+        Check(CallArgumentProven(IR, *Call, 0), "inherited receiver contract after callable guard");
+        Check(CallArgumentProven(IR, *Call, 1), "known scalar argument after callable guard");
+        Check(ArgumentChecks(IR, *Call).empty(), "guarded method rechecked proven arguments");
+        auto& I = InstructionOf(IR, *Call);
         auto Args = CallArguments(IR, *Call);
         Check(Args.size() == 2 && Args.front() == Call->Inputs[I.Code == Op::CallMethod], "method argument window");
         Check(I.Code == Op::CallMethod || (I.Flags & Instruction::ArgumentsProven), "missing virtual proof");
@@ -351,6 +352,41 @@ void ClassCalls() {
     const auto Stats = OptimizeIr(IR);
     Check(Stats.CallsInlined == 3 && Stats.ObjectsReplaced == 1 && !Count(IR, K::CallVirtual) &&
           !Count(IR, K::GuardCallable) && !Count(IR, K::StoreSlot), "factory, constructor and method lowering");
+}
+
+void CallFrames() {
+    auto P = Compile(R"(
+        def loop(n:number):number { if (n<1) { return n; } return loop(n-1); }
+        def defaults(n:number=3):number { if (n<1) { return n; } return defaults(n-1); }
+        def inner(n:number):number { return 10/n; }
+        def middle(n:number):number { return 1+inner(n); }
+        def outer(n:number):number { return 1+middle(n); }
+    )");
+    auto M = P.Program->FreezeModule();
+    auto Build = [&](const char* Name) {
+        auto Id = P.Functions.at(Name);
+        return BuildIr(M, Id, M->Verification(*M->Constants[Id].Function));
+    };
+    for (auto Name : {"loop", "defaults"}) {
+        auto IR = Build(Name);
+        auto Call = std::ranges::find(IR.Nodes, K::CallDirect, &IrNode::Op);
+        Check(Call != IR.Nodes.end() && (InstructionOf(IR, *Call).Flags & Instruction::Tail), "missing tail site");
+        bool Reuse = false;
+#ifndef FEATHER_TYPE_CONTRACTS
+        Reuse = IR.Function == P.Functions.at("loop");
+#endif
+        Check(CanReuseTailFrame(IR, *Call) == Reuse, "tail frame eligibility");
+    }
+    auto IR = Build("outer");
+    OptimizeIr(IR);
+    auto Fault = std::ranges::find_if(IR.Nodes, [&](const auto& N) {
+        return N.Function == P.Functions.at("inner") && N.State != NoId;
+    });
+    Check(Fault != IR.Nodes.end(), "missing inlined operation");
+    auto Chain = FrameChain(IR, Fault->State);
+    Check(Chain.size() == 3 && Chain.front()->Function == IR.Function &&
+          Chain[1]->Function == P.Functions.at("middle") && Chain.back()->Function == Fault->Function &&
+          Chain.back()->Pc == Fault->Pc, "inline recovery order");
 }
 
 void ObjectEscapes() {
@@ -965,6 +1001,7 @@ int RunSsaIrTests(int argc, char** argv) {
         }
         TypedContainers();
         ClassCalls();
+        CallFrames();
         ObjectEscapes();
         ImportedMethodPredictions();
 #if FEATHER_ENABLE_FFI

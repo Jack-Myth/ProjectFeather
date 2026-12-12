@@ -21,7 +21,7 @@ ValueId InlineClosure(const FunctionIR& F, StateId Id) {
     auto Parent = F.States[Id].Caller;
     if (Parent == NoId || !BodyOf(F, F.States[Id].Function).CaptureCount) return NoId;
     auto& S = F.States[Parent];
-    const auto& I = BodyOf(F, S.Function).Code[S.Pc];
+    const auto& I = InstructionOf(F, S);
     if (I.Code == Op::Call)
         for (auto Slot : S.Slots)
             if (Slot.Register == I.BC.B && !Slot.Home) return Slot.Value;
@@ -214,18 +214,15 @@ bool Invalidates(const FunctionIR& IR, const IrNode& Write, const IrNode& Read) 
         }
     };
     if (Write.Op == K::StringSubstring || (Write.Op == K::RuntimeOp && Write.Key == unsigned(Op::CallArrayMethod))) {
-        auto W = Bytecode::DescribeBuiltin(BodyOf(IR, Write.Function).Code.at(Write.Pc)).Writes;
+        auto W = Bytecode::DescribeBuiltin(InstructionOf(IR, Write)).Writes;
         return Clobbers(W, Write.Inputs.front());
     }
     if (Write.Op == K::CallDirect) {
-        auto& I = BodyOf(IR, Write.Function).Code.at(Write.Pc);
+        auto& I = InstructionOf(IR, Write);
         bool Bound = Write.Guarded || (I.Code == Op::CallDirect && I.BC.B == Write.Target);
         const auto& Target = BodyOf(IR, Write.Target);
         if (Bound && Target.ParameterCount == CallArguments(IR, Write).size()) {
-            if (!(I.Flags & Instruction::ArgumentsProven) && Target.NeedsParameterCheck()) {
-                for (unsigned J = 0; J < Target.ParameterCount; ++J)
-                    if (!CallArgumentProven(IR, Write, Write.Target, J)) return true;
-            }
+            if (!ArgumentChecks(IR, Write).empty()) return true;
             const auto& W = IR.Owner->Verification(Target).Writes;
             return Clobbers(W, W.Parameter ? CallArguments(IR, Write)[*W.Parameter] : NoId);
         }
@@ -495,8 +492,8 @@ void Signature(const FunctionIR& IR, const IrNode& N) {
                                         std::to_string(N.Pc) + " from " + IrName(IR.Nodes.at(N.Inputs[0]).Op));
         break;
     case K::IsType:
-        Require(BodyOf(IR, N.Function).Code[N.Pc].Code == Op::IsType &&
-                BodyOf(IR, N.Function).Code[N.Pc].Bx == N.Key && N.Key < IR.Owner->Types.size() &&
+        Require(InstructionOf(IR, N).Code == Op::IsType &&
+                InstructionOf(IR, N).Bx == N.Key && N.Key < IR.Owner->Types.size() &&
                 ((IR.Owner->Types[N.Key].Kind == TypeKind::Primitive && PrimitiveRange(IR.Owner->Types[N.Key].Name).Limit) ||
                  ArrayContractMask(*IR.Owner, IR.Owner->Types[N.Key])), "native type test");
         Match(R::Bool, {R::Boxed});
@@ -549,7 +546,7 @@ void Signature(const FunctionIR& IR, const IrNode& N) {
         Match(R::Void, {R::Boxed});
         break;
     case K::LoadSlot:
-        Match(StorageRepr(IR.Owner->FieldStorage(BodyOf(IR, N.Function).Code[N.Pc].BC.C).Kind), {R::Boxed});
+        Match(StorageRepr(IR.Owner->FieldStorage(InstructionOf(IR, N).BC.C).Kind), {R::Boxed});
         break;
     case K::LoadDynField:
         Require(N.Type == R::Boxed || (N.Guarded && N.Type == R::F64), "named field load representation");
@@ -557,7 +554,7 @@ void Signature(const FunctionIR& IR, const IrNode& N) {
         break;
     case K::StoreSlot: {
         auto Input = IR.Nodes.at(N.Inputs.back()).Type;
-        Require(Input == R::Boxed || Input == StorageRepr(IR.Owner->FieldStorage(BodyOf(IR, N.Function).Code[N.Pc].BC.C).Kind), "primitive store representation");
+        Require(Input == R::Boxed || Input == StorageRepr(IR.Owner->FieldStorage(InstructionOf(IR, N).BC.C).Kind), "primitive store representation");
         Match(R::Void, {R::Boxed, Input});
         break;
     }
@@ -578,8 +575,8 @@ void Signature(const FunctionIR& IR, const IrNode& N) {
         break;
     }
     case K::ConcatStrings:
-        Require(BodyOf(IR, N.Function).Code[N.Pc].Code == Op::ConcatStrings && N.Type == R::Boxed &&
-                N.Inputs.size() == BodyOf(IR, N.Function).Code[N.Pc].BC.C &&
+        Require(InstructionOf(IR, N).Code == Op::ConcatStrings && N.Type == R::Boxed &&
+                N.Inputs.size() == InstructionOf(IR, N).BC.C &&
                 std::ranges::all_of(N.Inputs, [&](auto V) { return IR.Nodes.at(V).Type == R::Boxed; }),
                 "string concatenation signature");
         break;
@@ -590,7 +587,7 @@ void Signature(const FunctionIR& IR, const IrNode& N) {
         break;
     case K::StringQuery:
     case K::StringSubstring: {
-        const auto& I = BodyOf(IR, N.Function).Code[N.Pc];
+        const auto& I = InstructionOf(IR, N);
         Require(I.Code == Op::CallStringMethod && N.Key == I.BC.C && N.Key < std::size(StringMembers::Methods),
                 "string method identity");
         const auto& M = StringMembers::Methods[N.Key];
@@ -624,7 +621,7 @@ void Signature(const FunctionIR& IR, const IrNode& N) {
     }
     case K::NewArray:
     case K::NewInstance: {
-        auto OpCode = BodyOf(IR, N.Function).Code[N.Pc].Code;
+        auto OpCode = InstructionOf(IR, N).Code;
         Require(N.Op == K::NewArray ? OpCode == Op::NewArray :
                 (OpCode == Op::NewInstance || OpCode == Op::NewTypedInstance), "allocation site opcode");
         if (N.Op == K::NewArray && N.Elements != StorageKind::Runtime)
@@ -636,9 +633,9 @@ void Signature(const FunctionIR& IR, const IrNode& N) {
         break;
     }
     case K::GuardAllocation:
-        Require(N.Key <= MaxInlineDepth && (BodyOf(IR,N.Function).Code[N.Pc].Code == Op::NewInstance ||
-                BodyOf(IR,N.Function).Code[N.Pc].Code == Op::NewTypedInstance ||
-                BodyOf(IR,N.Function).Code[N.Pc].Code == Op::NewArray), "scalar allocation guard");
+        Require(N.Key <= MaxInlineDepth && (InstructionOf(IR, N).Code == Op::NewInstance ||
+                InstructionOf(IR, N).Code == Op::NewTypedInstance ||
+                InstructionOf(IR, N).Code == Op::NewArray), "scalar allocation guard");
         Match(R::Void, {});
         break;
     case K::InlineLeave:
@@ -649,7 +646,7 @@ void Signature(const FunctionIR& IR, const IrNode& N) {
         Require(N.Inputs.size() == 1 && (IR.Nodes.at(N.Inputs[0]).Op == K::RuntimeOp || IR.Nodes.at(N.Inputs[0]).Op == K::CallForeign), "projection");
         break;
     case K::CallScalar: {
-        const auto& I = BodyOf(IR, N.Function).Code.at(N.Pc);
+        const auto& I = InstructionOf(IR, N);
         Require(I.Code == Op::CallScalar && N.Key == I.BC.B && N.Inputs.size() == 2u + I.BC.C, "native scalar signature");
         auto Scalar = [&](unsigned J) { return NativeScalarAbi::IsBool(I.BC.B, J) ? R::Bool : R::F64; };
         Require(N.Type == Scalar(0) && IR.Nodes.at(N.Inputs[0]).Type == R::Boxed &&
@@ -663,7 +660,7 @@ void Signature(const FunctionIR& IR, const IrNode& N) {
         break;
     case K::CallForeign: {
         auto Sig = Foreign::ParseSignature(IR.Owner->Constants.at(N.Key).Text);
-        const auto& I = BodyOf(IR, N.Function).Code.at(N.Pc);
+        const auto& I = InstructionOf(IR, N);
         bool Direct = Sig.Direct(I.Flags);
         Require(N.Type == R::Boxed && N.Inputs.size() == Sig.Params.size() + Direct, "foreign call ABI");
         if (Direct) {
@@ -909,7 +906,7 @@ void VerifyIr(const FunctionIR& IR) {
                     Require(S.Function == IR.Function, "inline chain root");
                 else {
                     auto& Parent = IR.States.at(S.Caller);
-                    auto& Call = BodyOf(IR, Parent.Function).Code.at(Parent.Pc);
+                    auto& Call = InstructionOf(IR, Parent);
                     Require(Parent.Stage == Phase::BeforeOp && Parent.ReturnDest == Call.A &&
                                 Parent.Discard == bool(Call.Flags & Instruction::Discard) &&
                                 (Bytecode::Describe(Call.Code).A == Bytecode::Role::Window ||
@@ -932,7 +929,7 @@ void VerifyIr(const FunctionIR& IR) {
         for (auto V : Block.Code) {
             ++P;
             auto& N = IR.Nodes[V];
-            auto& I = BodyOf(IR, N.Function).Code.at(N.Pc);
+            auto& I = InstructionOf(IR, N);
             Require(N.Effects == RequiredEffects(N, I) && N.Memory == AddressOf(N.Op), "effect signature");
             for (auto A : N.Inputs)
                 Use(A, P);
@@ -1084,7 +1081,7 @@ void VerifyIr(const FunctionIR& IR) {
                         Implies(*IR.Owner, Input, Nullable), "phi semantic type");
                 const auto& Test = IR.Nodes[T.Input];
                 Require(Test.Op == K::RuntimeOp && Test.Inputs.size() == 2, "missing null test");
-                auto Proof = Bytecode::TestNull(BodyOf(IR, Test.Function).Code[Test.Pc],
+                auto Proof = Bytecode::TestNull(InstructionOf(IR, Test),
                     IR.Nodes[Test.Inputs[0]].Fact.Tag, IR.Nodes[Test.Inputs[1]].Fact.Tag);
                 // Inlining can also make both operands null, leaving the
                 // unequal edge unreachable even before dead code removal.

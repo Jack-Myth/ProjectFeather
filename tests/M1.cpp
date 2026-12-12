@@ -29,6 +29,22 @@ std::uint32_t Function(std::shared_ptr<Module> Program, Builder Code,
     if (Body->Defaults.empty()) Body->Defaults.resize(Parameters);
     return Program->AddFunction(Body);
 }
+void ValueOwnership() {
+    Vm Machine(std::make_shared<Module>());
+    auto Script = Value::FromScript(Machine.CreateScriptObject());
+    for (const auto& Original : {Value{}, Value::Number(4), Value::Bool(true), Value::Byte(5),
+                                 Value::String("sample"), Script, Value::Error("raised")}) {
+        Value Copy = Original;
+        Value Moved = std::move(Copy);
+        Check(Copy.GetType() == ValueType::Null && !Copy.IsError(), "move construction left a live source");
+        Copy = Value::String("replace");
+        Copy = std::move(Moved);
+        Check(Moved.GetType() == ValueType::Null && !Moved.IsError(), "move assignment left a live source");
+        Check(Copy.Equals(Original) && Copy.IsError() == Original.IsError() &&
+              Copy.IsScriptObject() == Original.IsScriptObject(), "copy or move changed value ownership");
+    }
+}
+
 void ArithmeticAndErrors() {
     auto Program = std::make_shared<Module>();
     auto Two = Program->AddNumber(2);
@@ -223,7 +239,7 @@ void InvalidBytecode() {
 
 int RunM1Tests(int, char**) {
     try {
-        ArithmeticAndErrors(); CallsAndDefaults(); BranchLoopAndGlobals(); InvalidBytecode();
+        ValueOwnership(); ArithmeticAndErrors(); CallsAndDefaults(); BranchLoopAndGlobals(); InvalidBytecode();
         GlobalCallWindow(); JumpIntoCompareBranch();
         std::cout << "M1 tests passed\n";
         return 0;

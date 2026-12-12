@@ -14,12 +14,12 @@ using K = IrOp;
 
 Fact At(const RegisterState& S, unsigned R) {
     auto I = S.upper_bound(R);
-    return I == S.begin() ? Fact{} : std::prev(I)->second;
+    return I == S.begin() ? Fact{} : std::prev(I)->second.TypeOnly();
 }
 
 Fact At(const RegisterSnapshot& S, unsigned R) {
     auto I = std::ranges::upper_bound(S, R, {}, &RegisterSnapshot::value_type::first);
-    return I == S.begin() ? Fact{} : std::prev(I)->second;
+    return I == S.begin() ? Fact{} : std::prev(I)->second.TypeOnly();
 }
 
 struct Builder {
@@ -741,10 +741,18 @@ bool MayCollectOnDirectPath(const FunctionIR& F) {
         return N.Op != IrOp::InlineEnter && N.Op != IrOp::SafepointPoll && N.Op != IrOp::CallDirect;
     });
 }
+// Publishing to the VM rebuilds callers before their inlined children.
+// A direct exit, in contrast, pushes frames from the innermost out.
+std::vector<const FrameState*> FrameChain(const FunctionIR& F, StateId Id) {
+    std::vector<const FrameState*> Frames;
+    for (auto S = Id; S != NoId; S = F.States[S].Caller) Frames.push_back(&F.States.at(S));
+    std::ranges::reverse(Frames);
+    return Frames;
+}
 bool HasInlineTailCaller(const FunctionIR& F, StateId S) {
     for (auto Parent = F.States[S].Caller; Parent != NoId; Parent = F.States[Parent].Caller) {
         const auto& Frame = F.States[Parent];
-        if (BodyOf(F, Frame.Function).Code[Frame.Pc].Flags & Instruction::Tail) return true;
+        if (InstructionOf(F, Frame).Flags & Instruction::Tail) return true;
     }
     return false;
 }
@@ -764,13 +772,13 @@ bool HasDirectEntry(const Module& Owner, unsigned Id) {
            Owner.Verification(Body).AddressTaken.empty();
 }
 std::span<const ValueId> CallArguments(const FunctionIR& F, const IrNode& N) {
-    const auto& I = BodyOf(F, N.Function).Code[N.Pc];
+    const auto& I = InstructionOf(F, N);
     const auto O = I.Code;
     // The callable identity guard excludes the [null, field] method convention.
     return std::span(N.Inputs).subspan(O == Op::Call || O == Op::CallMethod || O == Op::CallGlobal);
 }
 static bool CallReceiverProven(const FunctionIR& F, const IrNode& N) {
-    const auto& I = F.Owner->Constants[N.Function].Function->Code[N.Pc];
+    const auto& I = InstructionOf(F, N);
     if (N.Guarded && I.Code == Op::CallVirtual) return true;
     if (!N.Guarded || I.Code != Op::CallMethod || N.Inputs.size() < 2) return false;
     const auto& Self = F.Nodes[N.Inputs[1]];
@@ -791,15 +799,15 @@ static bool ArgumentFits(const Module& M, const IrNode& Arg, TypeId Id) {
 }
 // The bytecode flag covers a whole window. A resolved target or an inline
 // caller can supply stronger facts for individual arguments, independently.
-bool CallArgumentProven(const FunctionIR& F, const IrNode& N, unsigned Target, unsigned Index) {
+bool CallArgumentProven(const FunctionIR& F, const IrNode& N, unsigned Index) {
     if (!Index && (N.Op == IrOp::CallVirtual || CallReceiverProven(F, N))) return true;
     const auto& M = *F.Owner;
-    auto Id = ParameterContract(M, BodyOf(F, Target), Index);
+    auto Id = ParameterContract(M, BodyOf(F, N.Target), Index);
     return Id && IsLocalContract(M, *Id) && ArgumentFits(M, F.Nodes[CallArguments(F, N)[Index]], *Id);
 }
 unsigned ProvenCallSignature(const FunctionIR& F, const IrNode& N) {
     if (N.Op != IrOp::CallDynamic && N.Op != IrOp::CallVirtual) return NoId;
-    auto& I = BodyOf(F, N.Function).Code[N.Pc];
+    auto& I = InstructionOf(F, N);
     if (N.Op == IrOp::CallVirtual || IsBoundImport(F, N))
         return I.Flags & Instruction::ArgumentsProven ? BoundArguments : NoId;
     if (I.Code != Op::Call) return NoId;
@@ -814,9 +822,22 @@ unsigned ProvenCallSignature(const FunctionIR& F, const IrNode& N) {
         if (!ArgumentFits(M, F.Nodes[N.Inputs[I]], T.Children[I - 1])) return NoId;
     return Id;
 }
+bool CanReuseTailFrame(const FunctionIR& F, const IrNode& N) {
+#ifdef FEATHER_TYPE_CONTRACTS
+    return false;
+#else
+    const auto& I = InstructionOf(F, N);
+    if (I.Code != Op::CallDirect || !(I.Flags & Instruction::Tail) || N.Target != F.Function ||
+        F.States[N.State].Caller != NoId || !HasDirectEntry(*F.Owner, N.Target)) return false;
+    const auto& Body = BodyOf(F, N.Target);
+    // The backend must also check the live frame's reuse flag and simple arity.
+    return Body.ParameterCount == N.Inputs.size() && !NeedsArgumentChecks(F, N) &&
+           std::ranges::none_of(Body.Defaults, [](const auto& D) { return D.has_value(); });
+#endif
+}
 bool CanCallDirect(const FunctionIR& F, const IrNode& N) {
     if (N.Op != IrOp::CallDirect || !HasDirectEntry(*F.Owner, N.Target)) return false;
-    auto& I = F.Owner->Constants[N.Function].Function->Code[N.Pc];
+    auto& I = InstructionOf(F, N);
     auto& Target = *F.Owner->Constants[N.Target].Function;
     const bool FunctionCall = I.Code == Op::CallDirect || I.Code == Op::Call || I.Code == Op::CallGlobal;
     if (Target.CaptureCount && (N.Guarded || I.Code != Op::Call)) return false;

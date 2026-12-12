@@ -106,9 +106,8 @@ public:
 private:
     friend class Vm;
     explicit Value(ValueType NewType);
-    void Destroy();
-    void CopyFrom(const Value& Other);
-    void MoveFrom(Value& Other) noexcept;
+    void Destroy() noexcept;
+    template<class T> void InitFrom(T&& Other) noexcept;
     ValueType Type = ValueType::Null;
     bool ScriptReference = false;
     bool Raised = false;

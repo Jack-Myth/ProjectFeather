@@ -121,7 +121,7 @@ void InlineAt(FunctionIR& IR, BlockId B, unsigned Offset, FunctionIR Child, Valu
     auto CallId = IR.Blocks[B].Code[Offset];
     auto Call = IR.Nodes[CallId];
     auto Outer = IR.States[Call.State];
-    const auto& Inst = BodyOf(IR, Call.Function).Code[Call.Pc];
+    const auto& Inst = InstructionOf(IR, Call);
     auto Base = Bytecode::Describe(Inst.Code).A == Bytecode::Role::Window ? Inst.A : Inst.BC.B;
     std::erase_if(Outer.Slots, [&](auto& S) { return S.Register >= Base; });
     if (Inst.Code == Op::Call && BodyOf(IR, Call.Target).CaptureCount)
@@ -231,7 +231,7 @@ void InlineAt(FunctionIR& IR, BlockId B, unsigned Offset, FunctionIR Child, Valu
 // contract on a parameter still admits subclasses. In particular it cannot
 // establish the target, even when this module contains only one override.
 unsigned ExactMethod(const FunctionIR& IR, const IrNode& Call, const std::vector<Values>& Incoming) {
-    const auto& I = BodyOf(IR, Call.Function).Code[Call.Pc];
+    const auto& I = InstructionOf(IR, Call);
     if (I.Code != Op::CallVirtual) return NoId;
     auto V = Call.Inputs.front();
     for (unsigned Steps = 0; Steps < 64; ++Steps) {
@@ -248,7 +248,7 @@ unsigned ExactMethod(const FunctionIR& IR, const IrNode& Call, const std::vector
         if (N.Op == K::Phi && V < Incoming.size() && Incoming[V].size() == 1)
             V = Incoming[V].front();
         else if (N.Op == K::InlineArgument || N.Op == K::GuardNonNull || N.Op == K::CheckValue ||
-                 N.Op == K::CheckReturn || (N.Op == K::GuardType && BodyOf(IR,N.Function).Code[N.Pc].Code == Op::CheckType))
+                 N.Op == K::CheckReturn || (N.Op == K::GuardType && InstructionOf(IR, N).Code == Op::CheckType))
             V = N.Inputs.front();
         else break;
     }
@@ -260,7 +260,7 @@ ValueId CallableSource(const FunctionIR& IR, ValueId V) {
     for (;;) {
         const auto& N = IR.Nodes[V];
         if (N.Op != K::InlineArgument && N.Op != K::CheckValue &&
-            !(N.Op == K::GuardType && BodyOf(IR, N.Function).Code[N.Pc].Code == Op::CheckType)) return V;
+            !(N.Op == K::GuardType && InstructionOf(IR, N).Code == Op::CheckType)) return V;
         V = N.Inputs.front();
     }
 }
@@ -278,7 +278,7 @@ unsigned ResumeClosureTarget(const FunctionIR& IR, const std::vector<Values>& In
         const auto& N = IR.Nodes[V];
         if (N.Op == K::EntrySlot) Resumed = true;
         else if (LiteralClosure(N)) {
-            auto Id = BodyOf(IR, N.Function).Code[N.Pc].BC.B;
+            auto Id = InstructionOf(IR, N).BC.B;
             if (Target != NoId && Target != Id) return NoId;
             Target = Id;
         } else if (N.Op == K::Phi && V < Incoming.size() && !Incoming[V].empty())
@@ -291,7 +291,7 @@ void SpecializeCallable(FunctionIR& IR, BlockId B, unsigned& P, const std::vecto
     auto& Code = IR.Blocks[B].Code;
     auto& Call = IR.Nodes[Code[P]];
     if (Call.Op != K::CallDynamic) return;
-    const auto& I = BodyOf(IR, Call.Function).Code[Call.Pc];
+    const auto& I = InstructionOf(IR, Call);
     if (I.Code != Op::Call && I.Code != Op::CallGlobal) return;
     auto Head = CallableSource(IR, Call.Inputs.front());
     const auto& Value = IR.Nodes[Head];
@@ -300,7 +300,7 @@ void SpecializeCallable(FunctionIR& IR, BlockId B, unsigned& P, const std::vecto
         Call.Target = unsigned(Value.Key);
     } else if (auto Def = LiteralDefinition(IR, Head); Def != NoId) {
         const auto& Literal = IR.Nodes[Def];
-        Call.Target = BodyOf(IR, Literal.Function).Code[Literal.Pc].BC.B;
+        Call.Target = InstructionOf(IR, Literal).BC.B;
     } else if (Value.Op == K::Phi && I.Code == Op::Call) {
         auto Target = ResumeClosureTarget(IR, Incoming, Head);
         if (Target == NoId || !BodyOf(IR, Target).CaptureCount) return;
@@ -397,7 +397,7 @@ void Inline(FunctionIR& IR, const IrProfile& Profile, IrOptimizationStats& Stats
             if (Kind != K::CallDirect && Kind != K::CallVirtual) continue;
             auto N = IR.Nodes[CallId];
             auto Exact = ExactMethod(IR, N, Incoming);
-            const auto CallOp = BodyOf(IR, N.Function).Code[N.Pc].Code;
+            const auto CallOp = InstructionOf(IR, N).Code;
             if ((CallOp == Op::CallVirtual || CallOp == Op::CallMethod) && Exact == NoId) continue;
             if (Exact != NoId) {
                 N.Op = K::CallDirect;
@@ -639,7 +639,7 @@ void SpecializeScriptReads(FunctionIR& IR) {
         for (auto V : B.Code) {
             auto& N = IR.Nodes[V];
             if (N.Op == K::LoadDynField && !N.Guarded && Receivers.contains(Identity(IR, N.Inputs[0]))) {
-                const auto& I = BodyOf(IR, N.Function).Code[N.Pc];
+                const auto& I = InstructionOf(IR, N);
                 auto Key = (uint64_t(N.Function) << 32) | (uint64_t(I.BC.C) << 1);
                 IrNode Guard{K::GuardShape, Repr::Boxed, N.Function, N.Pc, N.Inputs, Key};
                 Guard.State = N.State;
@@ -742,9 +742,7 @@ void NumberValues(FunctionIR& IR, bool Guards) {
                     (N.Op == K::GuardBool && Tag == Bytecode::Kind::Bool) ||
                     (N.Op == K::GuardString && Tag == Bytecode::Kind::String) ||
                     (N.Op == K::GuardNonNull && Tag == Bytecode::Kind::NonNullClass) ||
-                    (N.Op == K::CheckValue && (Tag == Bytecode::Kind::Number || Tag == Bytecode::Kind::Byte ||
-                                               Tag == Bytecode::Kind::Bool || Tag == Bytecode::Kind::String ||
-                                               Tag == Bytecode::Kind::Null))) {
+                    (N.Op == K::CheckValue && Bytecode::PrimitiveValueType(Tag))) {
                     R.Map[V] = Input;
                     Drop[V] = true;
                     continue;
@@ -767,7 +765,7 @@ void NumberValues(FunctionIR& IR, bool Guards) {
                 continue;
             auto Binding = N.Key;
             if (N.Op == K::GuardShape) {
-                const auto& Site = BodyOf(IR, N.Function).Code[N.Pc];
+                const auto& Site = InstructionOf(IR, N);
                 if (Site.Code == Feather::Op::GetField || Site.Code == Feather::Op::SetField) Binding = Site.BC.C;
             }
             Key Signature{Op,
@@ -784,8 +782,8 @@ void NumberValues(FunctionIR& IR, bool Guards) {
                     auto D = *It;
                     if (N.Op == K::GuardShape) {
                         const auto& Prior = IR.Nodes[D];
-                        const auto& PreviousSite = BodyOf(IR, Prior.Function).Code[Prior.Pc];
-                        const auto& Site = BodyOf(IR, N.Function).Code[N.Pc];
+                        const auto& PreviousSite = InstructionOf(IR, Prior);
+                        const auto& Site = InstructionOf(IR, N);
                         // A read cache supplies the same byte offset and primitive contract
                         // as a write cache. Class-value writes need the write site's shape PIC.
                         auto FieldSite = [](Feather::Op O) { return O == Op::GetField || O == Op::SetField; };
