@@ -1,4 +1,7 @@
 import combat from "./oop-base";
+class ImportedDefaults {
+    var target: combat.Enemy = combat.Enemy();
+}
 export class Boss extend combat.Enemy {
     override def Hit(n: number): number {
         this.hp = this.hp - n - n;
@@ -44,6 +47,7 @@ def CheckImports() {
 
 def main(): dynamic {
     CheckImports();
+    if (ImportedDefaults().target.Remaining() != 20) { throw Error("imported field constructor"); }
     var local = combat.PublicChild();
     for (var i = 0; i < 12; i += 1) {
         if (combat.ThroughPrivateBase(local) != 12) { throw Error("inherited method"); }

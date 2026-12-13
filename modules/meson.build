@@ -45,14 +45,18 @@ if IsWindows
 endif
 
 if RenderModuleAvailable
-  RenderNativeModule = shared_module('render.felib',
+  ShaderDependencies = []
+  if IsWindows
+    ShaderDependencies += meson.get_compiler('cpp').find_library('d3dcompiler', required : true)
+  endif
+  RenderNativeModule = shared_module('render.felib', 'render/Hlsl.cpp',
     'render/Module.cpp', 'render/Device.cpp', 'render/Draw.cpp', 'render/Buffers.cpp',
     'render/Pipeline.cpp', 'render/Textures.cpp', 'render/Image.cpp', 'render/Font.cpp', 'render/Text.cpp',
-    'render/Canvas2D.cpp', 'render/Mesh.cpp', 'render/Gltf.cpp',
+    'render/Canvas2D.cpp', 'render/Mesh.cpp', 'render/Gltf.cpp', 'render/Meshopt.cpp',
     include_directories : RenderModuleIncludes,
     cpp_args : RenderModuleCppArgs,
     name_prefix : '', name_suffix : NativeModuleSuffix,
-    dependencies : [FeatherDependency, BgfxDependency, NativeLoaderSystemDependency],
+    dependencies : [FeatherDependency, BgfxDependency, NativeLoaderSystemDependency] + ShaderDependencies,
     install : true, install_dir : get_option('bindir') / 'modules')
 endif
 

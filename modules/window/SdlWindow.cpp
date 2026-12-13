@@ -198,6 +198,8 @@ public:
         if (C.Resizable) Flags |= SDL_WINDOW_RESIZABLE;
         if (C.Fullscreen) Flags |= SDL_WINDOW_FULLSCREEN;
         if (C.HighDpi) Flags |= SDL_WINDOW_HIGH_PIXEL_DENSITY;
+        // Hide at creation so a background render never flashes or takes focus.
+        if (C.Hidden) Flags |= SDL_WINDOW_HIDDEN;
         Handle.reset(SDL_CreateWindow(C.Title.c_str(), C.Width, C.Height, Flags));
         Check(Handle != nullptr);
         Windows.emplace(Handle.get(), this);

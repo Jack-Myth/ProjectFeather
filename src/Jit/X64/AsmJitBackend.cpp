@@ -558,9 +558,13 @@ struct Emitter {
         A.and_(r10, rax);
     }
     void GuardOpenObject(Label Miss) {
+        auto Done = A.new_label();
+        A.cmp(rax, LiteralWord(VmValue::NullTag));
+        A.je(Done);
         ScriptObject(Miss);
         A.cmp(qword_ptr(r10, Layout::InstanceType), 0);
         A.jne(Miss);
+        A.bind(Done);
     }
     void GuardArray(uint8_t Mask, Label Miss) {
         ScriptObject(Miss);

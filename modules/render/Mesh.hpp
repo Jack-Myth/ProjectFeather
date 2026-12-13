@@ -5,10 +5,12 @@ namespace Feather::Render {
 using Vec3 = std::array<float, 3>;
 struct Vertex {
     Vec3 Position{}, Normal{};
-    std::array<float, 2> UV{};
-    std::array<float, 4> Color{1, 1, 1, 1};
 };
-static_assert(sizeof(Vertex) == 48);
+using Attribute = bgfx::Attrib;
+using Channel = std::vector<std::array<float, 4>>;
+struct MorphDelta {
+    Vec3 Position{}, Normal{}, Tangent{};
+};
 struct SubMesh {
     std::string Name;
     size_t First, Count;
@@ -23,11 +25,23 @@ struct Material {
 struct Mesh {
     static constexpr auto Name = "Mesh";
     std::vector<Vertex> Vertices;
+    std::map<Attribute::Enum, Channel> Channels;
+    std::vector<std::vector<MorphDelta>> Targets;
+    Channel ExtraJoints, ExtraWeights;
+    uint32_t RequiredJoints = 0;
+    Channel& Stream(Attribute::Enum Semantic) {
+        auto& C = Channels[Semantic];
+        std::array<float, 4> Default{};
+        if (Semantic >= Attribute::Color0 && Semantic <= Attribute::Color3) Default.fill(1);
+        C.resize(Vertices.size(), Default);
+        return C;
+    }
     std::vector<uint32_t> Indices;
     std::vector<SubMesh> Parts;
-    std::vector<Material> Materials;
+    Ptr<const std::vector<Material>> Materials;
 };
 Vec3 FaceVector(const Vec3&, const Vec3&, const Vec3&);
 Vec3 Unit(Vec3);
+void ExportGltf(NativeRegistry&);
 Ptr<Mesh> ParseGltf(const std::string&, const std::filesystem::path&);
 } // namespace Feather::Render

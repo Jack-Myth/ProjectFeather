@@ -63,29 +63,40 @@ void CheckMeshes(const Value& R, Vm& M) {
     auto Obj =
         Checked(StaticCall(R, "Mesh", "ParseObj",
                            {Value::String("o quad\nv 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nf -4 -3 -2 -1\n")}));
-    auto Packed = Method(M, Obj, "GetVertices");
+    auto* Attributes = M.CreateArray();
+    auto Add = [&](const char* Name, int Count) {
+        auto* Attr = M.CreateScriptObject();
+        Attr->SetRawString("Semantic", Value::String(Name));
+        Attr->SetRawString("Type", Value::String("Float"));
+        Attr->SetRawString("Count", Value::Number(Count));
+        Attributes->AppendArray(Value::FromScript(Attr));
+    };
+    Add("Position", 3);
+    Add("Normal", 3);
+    Add("Color0", 4);
+    auto Layout = Checked(Factory(R, "VertexLayout", {Value::FromScript(Attributes)}));
+    auto Packed = Method(M, Obj, "PackVertices", {Layout});
     const auto& Data = *ByteBufferData(Packed);
-    Check(Data.size() == 4 * 48, "OBJ interleaved quad");
-    std::array<float, 12> First{};
+    std::array<float, 10> First{};
+    Check(Data.size() == 4 * sizeof(First), "OBJ interleaved quad");
     std::memcpy(First.data(), Data.data(), sizeof(First));
-    Check(First[5] == 1 && First[6] == 0 && First[7] == 0 && First[11] == 1, "OBJ face normal and defaults");
+    Check(First[5] == 1 && First[6] == 1 && First[7] == 1 && First[9] == 1, "OBJ face normal and defaults");
     auto Indices = Method(M, Obj, "GetIndices");
     Check(ByteBufferData(Indices)->size() == 12, "OBJ quad triangulation");
-    auto CpuLayout = Method(M, Obj, "CreateVertexLayout");
     auto Concave =
         Checked(StaticCall(R, "Mesh", "ParseObj",
                            {Value::String("v 0 0 0\nv 2 0 0\nv 2 2 0\nv 1 0.5 0\nv 0 2 0\nf 1 2 3 4 5")}));
     auto PolygonIndices = Method(M, Concave, "GetIndices");
     const auto& Triangles = *ByteBufferData(PolygonIndices);
     Check(Triangles.size() == 18, "concave OBJ triangle count");
-    auto PolygonVertices = Method(M, Concave, "GetVertices");
+    auto PolygonVertices = Method(M, Concave, "PackVertices", {Layout});
     for (size_t Offset = 0; Offset < Triangles.size(); Offset += 6) {
         uint16_t Corners[3];
         std::memcpy(Corners, Triangles.data() + Offset, 6);
         float XY[3][2];
         for (unsigned I = 0; I < 3; ++I) {
             Check(Corners[I] < 5, "concave OBJ index");
-            std::memcpy(XY[I], ByteBufferData(PolygonVertices)->data() + Corners[I] * 48, 8);
+            std::memcpy(XY[I], ByteBufferData(PolygonVertices)->data() + Corners[I] * sizeof(First), 8);
         }
         Check((XY[1][0] - XY[0][0]) * (XY[2][1] - XY[0][1]) > (XY[1][1] - XY[0][1]) * (XY[2][0] - XY[0][0]),
               "concave OBJ winding");
@@ -94,9 +105,9 @@ void CheckMeshes(const Value& R, Vm& M) {
     const std::string Embedded =
         R"({"asset":{"version":"2.0"},"buffers":[{"byteLength":36,"uri":"data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA"}],"bufferViews":[{"buffer":0,"byteLength":36}],"accessors":[{"bufferView":0,"count":3,"type":"VEC3","componentType":5126,"min":[0,0,0],"max":[1,1,0]}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}]})";
     auto Gltf = Checked(StaticCall(R, "Mesh", "ParseGltf", {Value::String(Embedded)}));
-    auto GltfVertices = Method(M, Gltf, "GetVertices");
-    Check(ByteBufferData(GltfVertices)->size() == 3 * 48, "embedded glTF");
-    std::memcpy(First.data(), ByteBufferData(GltfVertices)->data() + 48, sizeof(First));
+    auto GltfVertices = Method(M, Gltf, "PackVertices", {Layout});
+    Check(ByteBufferData(GltfVertices)->size() == 3 * sizeof(First), "embedded glTF");
+    std::memcpy(First.data(), ByteBufferData(GltfVertices)->data() + sizeof(First), sizeof(First));
     Check(First[0] == 1 && First[5] == 1, "embedded glTF generated normal");
     for (int Mode : {5, 6}) {
         auto Surface = Embedded;
@@ -177,7 +188,7 @@ int main(int Count, char** Args) {
         auto AnotherView = Method(M, Target, "GetColorTexture");
         Method(M, AnotherView, "Dispose");
         Check(!Method(M, Color, "IsDisposed").AsBool(), "attachment views dispose independently");
-        for (const char* Name : {"RGBA8", "BGRA8", "R8", "RG8", "RGBA16F", "D24S8", "D32F"}) {
+        for (const char* Name : {"RGBA8", "BGRA8", "R8", "RG8", "RGBA16F", "RGBA32F", "D24S8", "D32F"}) {
             auto Tex =
                 Checked(Factory(R, "Texture", {D, Value::Number(3), Value::Number(5), Value::String(Name)}));
             Method(M, Tex, "Dispose");

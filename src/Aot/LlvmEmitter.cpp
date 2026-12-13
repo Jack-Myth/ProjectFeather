@@ -555,8 +555,12 @@ struct FunctionEmitter {
         return B.CreateAnd(Ok, B.CreateOr(B.CreateIsNull(Check), Fits));
     }
     void GuardOpenObject(V* Bits, Block* Miss) {
+        auto Done = NewBlock(), Check = NewBlock();
+        B.CreateCondBr(B.CreateICmpEQ(Bits, B.getInt64(VmValue::NullTag)), Done, Check);
+        B.SetInsertPoint(Check);
         Continue(Tagged(Bits, VmValue::ScriptTag), Miss);
-        Continue(B.CreateIsNull(Field(Bits, Layout::InstanceType, B.getPtrTy())), Miss);
+        B.CreateCondBr(B.CreateIsNull(Field(Bits, Layout::InstanceType, B.getPtrTy())), Done, Miss);
+        B.SetInsertPoint(Done);
     }
     void CheckCallArguments(const IrNode& N) {
         const auto& Target = BodyOf(F, N.Target);

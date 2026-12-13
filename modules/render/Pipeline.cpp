@@ -52,11 +52,8 @@ void ReadShader(Device& D, Shader& Program, const std::string& B, const char* St
     std::memcpy(&Length, B.data() + At, 4);
     Check(Length && Length < B.size() - At - 4, "truncated shader payload");
 }
-Value CreateShader(Frame& F) {
-    auto D = DeviceArg(F);
+Value CreateProgram(Frame& F, const Ptr<Device>& D, const std::string& Vertex, const std::string& Fragment) {
     auto S = std::make_shared<Shader>();
-    auto& Vertex = Bytes(F.Argument(1));
-    auto& Fragment = Bytes(F.Argument(2));
     ReadShader(*D, *S, Vertex, "VSH");
     ReadShader(*D, *S, Fragment, "FSH");
     Check(Vertex.compare(8, 4, Fragment, 4, 4) == 0, "shader interfaces do not match");
@@ -65,6 +62,18 @@ Value CreateShader(Frame& F) {
     FS.Adopt(*D, bgfx::createShader(Copy(Fragment)));
     S->Adopt(*D, bgfx::createProgram(bgfx::ShaderHandle{VS.Id}, bgfx::ShaderHandle{FS.Id}, false));
     return Wrap(F, S);
+}
+Value CreateShader(Frame& F) {
+    return CreateProgram(F, DeviceArg(F), Bytes(F.Argument(1)), Bytes(F.Argument(2)));
+}
+Value CreateHlsl(Frame& F) {
+#ifdef _WIN32
+    auto D = DeviceArg(F);
+    auto [VS, PS] = CompileHlsl(F.Argument(1).AsString(), F.Argument(2).AsString());
+    return CreateProgram(F, D, VS, PS);
+#else
+    throw std::invalid_argument("HLSL requires Windows and Direct3D");
+#endif
 }
 Value CreatePipeline(Frame& F) {
     auto D = DeviceArg(F);
@@ -127,6 +136,9 @@ void ExportPipeline(NativeRegistry& R) {
         "Create",
         {S.Key.Id, {{"device", Key<Device>().Id}, {"vertexBytes", T::Buffer}, {"fragmentBytes", T::Buffer}}},
         CreateShader);
+    S.StaticMethod("CreateHlsl",
+                   {S.Key.Id, {{"device", Key<Device>().Id}, {"vertex", T::String}, {"fragment", T::String}}},
+                   CreateHlsl);
     Lifetime(S);
     auto P = R.Class<Ptr<Pipeline>>(Pipeline::Name);
     P.StaticMethod("Create", {P.Key.Id, {{"device", Key<Device>().Id}, {"config", T::Dynamic}}},

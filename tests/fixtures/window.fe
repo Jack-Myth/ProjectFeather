@@ -36,6 +36,7 @@ def Exercise() {
     c.Fullscreen = true;
     c.Resizable = false;
     c.HighDpi = false;
+    c.Hidden = true;
     var w = window.Create(c);
     Check(w.IsOpen(), "created window");
     window.ShowMessageBox("Title", "Message");

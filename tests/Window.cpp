@@ -101,10 +101,10 @@ public:
     std::unique_ptr<HostWindow> Create(const WindowConfig& C) override {
         if (Calls.Created++ != 1) {
             Check(C.Title == "Feather" && C.Width == 1280 && C.Height == 720 && C.Resizable &&
-                  !C.Fullscreen && C.HighDpi, "default options");
+                  !C.Fullscreen && C.HighDpi && !C.Hidden, "default options");
         } else {
             Check(C.Title == "Example" && C.Width == 80 && C.Height == 60 && !C.Resizable &&
-                  C.Fullscreen && !C.HighDpi, "config options");
+                  C.Fullscreen && !C.HighDpi && C.Hidden, "config options");
         }
         return std::make_unique<MockWindow>(Calls, C);
     }

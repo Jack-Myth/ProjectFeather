@@ -1,5 +1,6 @@
 #include "Mesh.hpp"
 #include <charconv>
+#include <cstring>
 #include <sstream>
 
 namespace Feather::Render {
@@ -115,6 +116,7 @@ Ptr<Mesh> ParseObj(const std::string& Text) {
                 std::string_view Rest(Token);
                 auto Split = Rest.find('/');
                 Vertex V;
+                std::optional<std::array<float, 2>> TexCoord;
                 V.Position = Positions.at(ObjIndex(Rest.substr(0, Split), Positions.size()));
                 bool HasNormal = false;
                 if (Split != Rest.npos) {
@@ -122,7 +124,7 @@ Ptr<Mesh> ParseObj(const std::string& Text) {
                     Split = Rest.find('/');
                     auto UV = Rest.substr(0, Split);
                     if (!UV.empty())
-                        V.UV = UVs.at(ObjIndex(UV, UVs.size()));
+                        TexCoord = UVs.at(ObjIndex(UV, UVs.size()));
                     if (Split != Rest.npos && Split + 1 < Rest.size()) {
                         V.Normal = Normals.at(ObjIndex(Rest.substr(Split + 1), Normals.size()));
                         HasNormal = true;
@@ -131,6 +133,11 @@ Ptr<Mesh> ParseObj(const std::string& Text) {
                 if (!HasNormal)
                     Missing.push_back(P->Vertices.size());
                 P->Vertices.push_back(V);
+                if (TexCoord) {
+                    auto& UV = P->Stream(Attribute::TexCoord0).back();
+                    UV[0] = (*TexCoord)[0];
+                    UV[1] = (*TexCoord)[1];
+                }
             }
             Check(P->Vertices.size() - Base >= 3 && P->Vertices.size() <= UINT32_MAX / sizeof(Vertex),
                   "invalid OBJ face size");
@@ -155,12 +162,34 @@ Ptr<Mesh> ParseObj(const std::string& Text) {
     Check(!P->Indices.empty(), "OBJ contains no faces");
     return P;
 }
-Value Attributes(Frame& F) {
-    auto A = F.Machine().CreateArray();
-    for (auto [Name, Count] : {std::pair{"Position", 3}, {"Normal", 3}, {"TexCoord0", 2}, {"Color0", 4}})
-        A->AppendArray(Record(
-            F, {{"Semantic", Value::String(Name)}, {"Type", Value::String("Float")}, {"Count", N(Count)}}));
-    return Value::FromScript(A);
+// Mesh storage is independent of the GPU layout. Missing channels are zero,
+// except colors (white). The supplied layout determines order, encoding and stride.
+std::string Pack(const Mesh& M, const bgfx::VertexLayout& L, bool Skin) {
+    auto Stride = L.getStride();
+    Check(Stride && M.Vertices.size() <= UINT32_MAX / Stride, "packed mesh too large");
+    std::string Data(M.Vertices.size() * Stride, '\0');
+    for (unsigned K = 0; K < Attribute::Count; ++K) {
+        auto Id = Attribute::Enum(K);
+        if (!L.has(Id)) continue;
+        auto It = M.Channels.find(Id);
+        for (size_t I = 0; I < M.Vertices.size(); ++I) {
+            std::array<float, 4> V{};
+            if (Id == Attribute::Position || Id == Attribute::Normal) {
+                auto& XYZ = Id == Attribute::Position ? M.Vertices[I].Position : M.Vertices[I].Normal;
+                std::copy(XYZ.begin(), XYZ.end(), V.begin());
+                if (Id == Attribute::Position) V[3] = 1;
+            } else if (Skin && (Id == Attribute::TexCoord6 || Id == Attribute::TexCoord7)) {
+                const auto& Extra = Id == Attribute::TexCoord6 ? M.ExtraJoints : M.ExtraWeights;
+                if (I < Extra.size()) V = Extra[I];
+            } else if (It != M.Channels.end() && I < It->second.size()) {
+                V = It->second[I];
+            } else if (Id >= Attribute::Color0 && Id <= Attribute::Color3) {
+                V.fill(1);
+            }
+            bgfx::vertexPack(V.data(), Id != Attribute::Indices, Id, L, Data.data(), uint32_t(I));
+        }
+    }
+    return Data;
 }
 template <size_t K> Value Numbers(Frame& F, const std::array<float, K>& V) {
     auto A = F.Machine().CreateArray(F.Machine().PrimitiveDescriptor(ValueType::Number));
@@ -187,6 +216,7 @@ void ExportMesh(NativeRegistry& R) {
     Box.Property("Min", Box.Type("Array<number>"), [](const Bounds& B) { return B.Min; });
     Box.Property("Max", Box.Type("Array<number>"), [](const Bounds& B) { return B.Max; });
     auto C = R.Class<Ptr<Mesh>>(Mesh::Name);
+    ExportGltf(R);
     C.StaticMethod("ParseObj", {C.Key.Id, {{"text", T::String}}},
                    [](Frame& F) { return Wrap(F, ParseObj(F.Argument(0).AsString())); });
     C.StaticMethod("ParseGltf",
@@ -209,14 +239,35 @@ void ExportMesh(NativeRegistry& R) {
     });
     C.Property("VertexCount", T::Number, [](auto& P) { return N(P->Vertices.size()); });
     C.Property("IndexCount", T::Number, [](auto& P) { return N(P->Indices.size()); });
-    C.Property("VertexStride", T::Number, [](auto&) { return N(sizeof(Vertex)); });
     C.Property("Is32BitIndex", T::Bool, [](auto& P) { return Value::Bool(P->Vertices.size() > 65536); });
-    Method(C, "GetLayoutAttributes", {T::Array, {}}, [](Mesh&, Frame& F) { return Attributes(F); });
-    Method(C, "CreateVertexLayout", {Key<Layout>().Id, {}},
-           [](Mesh&, Frame& F) { return MakeLayout(F, Attributes(F)); });
-    Method(C, "GetVertices", {T::Buffer, {}}, [](Mesh& P, Frame& F) {
-        return ByteBufferLibrary(F.Machine())
-            .Create({reinterpret_cast<const char*>(P.Vertices.data()), P.Vertices.size() * sizeof(Vertex)});
+    C.Property("MorphCount", T::Number, [](auto& P) { return N(P->Targets.size()); });
+    C.Property("RequiredJoints", T::Number, [](auto& P) { return N(P->RequiredJoints); });
+    Method(C, "HasAttribute", {T::Bool, {{"semantic", T::String}}}, [](Mesh& P, Frame& F) {
+        auto Id = VertexSemantic(F.Argument(0).AsString());
+        return Value::Bool(Id == Attribute::Position || Id == Attribute::Normal || P.Channels.contains(Id));
+    });
+    Method(C, "PackVertices",
+           {T::Buffer, {{"layout", Key<Layout>().Id}, {"skinExtras", T::Bool, Value::Bool(false)}}},
+           [](Mesh& P, Frame& F) {
+               auto L = Get<Layout>(F, F.Argument(0));
+               return ByteBufferLibrary(F.Machine()).Create(Pack(P, L->Data, F.ArgumentOrDefault(1).AsBool()));
+           });
+    Method(C, "PackMorphTargets", {T::Buffer, {{"rowWidth", T::Number}}}, [](Mesh& P, Frame& F) {
+        auto Width = UInt(F.Argument(0), 1, UINT16_MAX);
+        uint64_t Texels = uint64_t(P.Vertices.size()) * P.Targets.size() * 3;
+        auto Length = (Texels + Width - 1) / Width * Width * 16;
+        Check(Length <= UINT32_MAX, "morph texture too large");
+        std::string Bytes(size_t(Length), '\0');
+        size_t Offset = 0;
+        for (auto& Target : P.Targets) {
+            for (auto& V : Target) {
+                for (auto* Delta : {&V.Position, &V.Normal, &V.Tangent}) {
+                    std::memcpy(Bytes.data() + Offset, Delta->data(), sizeof(Vec3));
+                    Offset += 16;
+                }
+            }
+        }
+        return ByteBufferLibrary(F.Machine()).Create(Bytes);
     });
     Method(C, "GetIndices", {T::Buffer, {}}, [](Mesh& P, Frame& F) {
         std::string Data;
@@ -240,7 +291,8 @@ void ExportMesh(NativeRegistry& R) {
     });
     Method(C, "GetMaterials", {C.Type("Array<MaterialInfo>"), {}}, [Key = Info.Key](Mesh& P, Frame& F) {
         auto A = F.Machine().CreateArray(F.Machine().NativeDescriptor(Key.Id));
-        for (auto& M : P.Materials) {
+        if (!P.Materials) return Value::FromScript(A);
+        for (auto& M : *P.Materials) {
             auto Color = Numbers(F, M.Color);
             auto Item = Key.In(F.Machine()).New(MaterialInfo{M, Color});
             Item.AsNativeObject()->SetGcVisibleMember("BaseColor", Color);

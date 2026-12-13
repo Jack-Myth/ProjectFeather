@@ -214,22 +214,27 @@ int main() try {
 
 ## 底层渲染
 
-`import render;` 提供 bgfx 绘制接口和可离线使用的资源加载器。下表列出全部 12 个类。参数、返回字段和布局约定见[模块规范](SPEC-modules.md#render)。
+`import render;` 提供 bgfx 绘制接口和可离线使用的资源加载器。下表列出主要类型。参数、返回字段和布局约定见[模块规范](SPEC-modules.md#render)。
 
 | 类 | 用途 |
 |---|---|
-| `Device`、`RenderTarget` | 打开窗口或 noop 设备，按帧和 pass 绘制到后备缓冲区或离屏颜色、深度附件。 |
+| `Device`、`RenderTarget` | 打开窗口或 noop 设备，按帧和 pass 绘制到后备缓冲区、离屏颜色附件、纯深度目标或立方体纹理的指定面，支持深度比较采样。 |
 | `VertexLayout`、`VertexBuffer`、`IndexBuffer` | 描述顶点语义，创建静态或动态的顶点、索引缓冲区。 |
-| `Shader`、`Pipeline`、`Uniform` | 加载匹配后端的着色器二进制，设置绘制状态、常量和采样器。 |
+| `Shader`、`Pipeline`、`Uniform` | 加载匹配后端的着色器二进制，或在 Windows Direct3D 上用 `Shader.CreateHlsl` 编译源码。设置绘制状态、常量和采样器。 |
 | `Image`、`Texture` | 解码或创建 CPU 像素，通过 `Texture.CreateFromImage(device, image)` 上传纹理。 |
 | `Font` | 读取 TTF/OTF，测量 UTF-8 文本并生成 R8 字形或图集。 |
+| `GltfDocument`、`GltfLoad` | 同步或异步加载 glTF、GLB，支持 Meshopt 与可选的 Draco 解码，读取场景节点、相机、材质描述、动画关键帧、指定网格及内嵌或外部图像。 |
 | `Mesh` | 读取 OBJ、glTF 或 GLB，生成顶点、索引、布局、子网格、材质和包围盒。 |
 
 ```feather
 import render;
 
 def DrawMesh(d: render.Device, pipe: render.Pipeline, mesh: render.Mesh) {
-    var vb = render.VertexBuffer.Create(d, mesh.CreateVertexLayout(), mesh.GetVertices());
+    var attrs = array();
+    attrs.Add({Semantic:"Position",Type:"Float",Count:3});
+    attrs.Add({Semantic:"Normal",Type:"Float",Count:3});
+    var layout = render.VertexLayout.Create(attrs);
+    var vb = render.VertexBuffer.Create(d, layout, mesh.PackVertices(layout));
     var ib = render.IndexBuffer.Create(d, mesh.GetIndices(), mesh.Is32BitIndex);
     d.BeginFrame();
     d.BeginPass();

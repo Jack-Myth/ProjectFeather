@@ -346,6 +346,67 @@ class ClassAnalysis {
         Wrappers.push_back({Index, std::move(Wrapper), &Method, Dispatch});
         return Index;
     }
+    // Keep the expressions for cycle checks after calls have resolved to constructors.
+    std::map<std::string, std::vector<const Node*>> FieldExpressions;
+    void CheckFieldCycles() {
+        std::map<std::string, bool> Complete;
+        auto Visit = [&](auto&& Visit, const std::string& Name, const Token& At) -> void {
+            DepthGuard Guard(Depth, At);
+            auto [It, New] = Complete.emplace(Name, false);
+            if (!New) {
+                if (!It->second) Fail(At, "recursive field construction of " + Name);
+                return;
+            }
+            const auto& C = *Types.at(Name).Ast;
+            if (!C.Parent.empty()) Visit(Visit, BaseName(C.Parent), C.At);
+            // Only follow unconditional allocations, including constructor arguments
+            // and literal members. Leave conditional code and function bodies alone.
+            auto Walk = [&](auto&& Walk, const Node& N) -> void {
+                if (N.Kind == NodeKind::Construct) Visit(Visit, Program.Classes[N.Index].Name, N.At);
+                else if (N.Kind != NodeKind::Object && N.Kind != NodeKind::ArrayLiteral) return;
+                for (const auto& Child : N.Children) Walk(Walk, *Child);
+            };
+            if (auto F = FieldExpressions.find(Name); F != FieldExpressions.end())
+                for (auto* Expr : F->second) Walk(Walk, *Expr);
+            It->second = true;
+        };
+        for (const auto& [Name, Exprs] : FieldExpressions) Visit(Visit, Name, Exprs.front()->At);
+    }
+    // Lower per-instance expressions to this.field assignments, reusing normal
+    // constructor checks, generic binding and exception handling.
+    void PrepareFieldInitializer(ClassAst& C, Node& Field) {
+        if (C.NativeModule || Field.Children.empty()) return;
+        auto& Init = *Field.Children.front();
+        if (Init.Kind == NodeKind::Object) {
+            if (Field.Type.empty()) Field.Type = "object";
+        } else if (Init.Kind == NodeKind::Call) {
+            auto& Target = *Init.Children.front();
+            if (Target.Kind != NodeKind::Name && Target.Kind != NodeKind::Member)
+                Fail(Init.At, "field initializer requires a class constructor");
+            auto Type = Analyze(Target);
+            if (!Type.starts_with("#") || !Types.contains(BaseName(Type.substr(1))))
+                Fail(Init.At, "field initializer requires a class constructor");
+            if (Field.Type.empty()) Field.Type = Type.substr(1);
+        } else return;
+
+        FieldExpressions[C.At.Text].push_back(&Init);
+        auto Self = Make(NodeKind::Name, Field.At);
+        Self->Name = "this";
+        auto Key = Make(NodeKind::Literal, Field.At);
+        Key->Literal = Value::String(Field.Name);
+        auto Member = Make(NodeKind::Member, Field.At);
+        Member->At.Kind = TokenKind::Dot;
+        Member->Children.push_back(std::move(Self));
+        Member->Children.push_back(std::move(Key));
+        auto Store = Make(NodeKind::Assign, Field.At);
+        Store->Operator = TokenKind::Assign;
+        Store->Children.push_back(std::move(Member));
+        Store->Children.push_back(std::move(Field.Children.front()));
+        Field.Children.clear();
+        auto Statement = Make(NodeKind::Expression, Field.At);
+        Statement->Children.push_back(std::move(Store));
+        C.FieldInitializers.push_back(std::move(Statement));
+    }
     void Build(Type& T) {
         if (T.State == Type::Ready) return;
         Allocate(T);
@@ -368,6 +429,7 @@ class ClassAnalysis {
         Layout.DefinitionPath = Decl.DefinitionPath; Layout.DefinitionName = Decl.DefinitionName;
         Layout.DefinitionFingerprint = Decl.DefinitionFingerprint;
         Layout.ImportAlias = Decl.Alias; Layout.ImportName = Decl.ImportedName; Layout.ImportFingerprint = Decl.Fingerprint;
+        bool NeedsConstructor = !Decl.FieldInitializers.empty();
         if (!Decl.Parent.empty()) {
             auto It = Types.find(BaseName(Decl.Parent));
             if (It == Types.end() || It->second.Ast->Interface || It->second.Ast->NativeModule != Decl.NativeModule) Fail(Decl.At, "expected parent class");
@@ -388,13 +450,13 @@ class ClassAnalysis {
             T.Supertypes.push_back(Decl.Parent);
             T.Methods = Parent.Methods;
             T.Methods.erase("#ctor");
-            if (Parent.Methods.contains("#ctor") && !std::ranges::any_of(Decl.Methods,
-                    [](const auto& M) { return M.Name == "#ctor"; })) {
-                auto& M = Decl.Methods.emplace_back();
-                M.Name = "#ctor"; M.At = Decl.At; M.ReturnType = "void";
-                M.Body = Make(NodeKind::Block, M.At);
-            }
+            NeedsConstructor |= Parent.Methods.contains("#ctor");
             T.Fields = Parent.Fields;
+        }
+        if (NeedsConstructor && !std::ranges::any_of(Decl.Methods, [](const auto& M) { return M.Name == "#ctor"; })) {
+            auto& M = Decl.Methods.emplace_back();
+            M.Name = "#ctor"; M.At = Decl.At; M.ReturnType = "void";
+            M.Body = Make(NodeKind::Block, M.At);
         }
         for (const auto& [Name, Access] : Decl.Access) Layout.Access[Name] = Access;
         Layout.Fields.insert(Layout.Fields.end(), Decl.ImportedFields.begin(), Decl.ImportedFields.end());
@@ -445,7 +507,7 @@ class ClassAnalysis {
                 InitialType = Name;
             }
             if (!F->Children.empty() && Name != "dynamic" && !SameType(Name, InitialType) &&
-                !(Default.GetType() == ValueType::Null && (Types.contains(BaseName(Name)) || Name == "ByteBuffer"))) {
+                !(InitialType == "null" && Assignable(Name, InitialType))) {
                 Fail(F->At, "field initializer type mismatch");
             }
             T.Fields.emplace(F->Name, Name);
@@ -580,7 +642,7 @@ class ClassAnalysis {
             }
         }
         if (Expected == "descriptor:Descriptor" && Actual.starts_with("descriptor:")) return true;
-        if ((Expected == "pointer" || Expected == "ByteBuffer") && Actual == "null") return true;
+        if ((Expected == "pointer" || Expected == "ByteBuffer" || Expected == "object") && Actual == "null") return true;
         if (Expected != Actual && Expected == BaseName(Actual) && !TypeParametersOf(Program, Expected).empty()) return true;
         if ((Actual == "null" && Types.contains(BaseName(Expected))) || SameType(Expected, Actual) || Expected == "dynamic") return true;
         auto It = Types.find(BaseName(Actual));
@@ -895,7 +957,7 @@ class ClassAnalysis {
                 else if (N.Type == "number") Init->Literal = Value::Number(0);
                 else if (N.Type == "byte") Init->Literal = Value::Byte(0);
                 else if (N.Type == "string") Init->Literal = Value::String("");
-                else if (N.Type != "pointer" && N.Type != "ByteBuffer") Fail(N.At, "initializer required for " + N.Type);
+                else if (!Assignable(N.Type, "null")) Fail(N.At, "initializer required for " + N.Type);
                 Actual = N.Type;
                 N.Children.push_back(std::move(Init));
             }
@@ -1918,7 +1980,10 @@ public:
                     Fail(C.At, "reserved type parameter " + P);
             if (!C.Parent.empty()) ValidateType(C.At, C.Parent);
             for (auto& I : C.Interfaces) ValidateType(C.At, I);
-            for (auto& F : C.Fields) if (!F->Type.empty()) ValidateType(F->At, F->Type);
+            for (auto& F : C.Fields) {
+                PrepareFieldInitializer(C, *F);
+                if (!F->Type.empty()) ValidateType(F->At, F->Type);
+            }
             for (auto& M : C.Methods) {
                 for (size_t I = 0; I < M.ParameterTypes.size(); ++I) {
                     if (M.ParameterTypes[I].empty()) Fail(M.At, "parameter " + M.Parameters[I] + " requires a type");
@@ -2003,12 +2068,18 @@ public:
                         Statements.insert(Statements.begin(), std::move(S));
                     }
                 }
+                if (M.Name == "#ctor" && !C.FieldInitializers.empty()) {
+                    auto& Statements = M.Body->Children;
+                    Statements.insert(Statements.begin() + (BaseInitializer ? 1 : 0),
+                        std::make_move_iterator(C.FieldInitializers.begin()), std::make_move_iterator(C.FieldInitializers.end()));
+                }
                 if (AnalyzedFunctions.insert(&M).second) Body(M);
                 BaseInitializer = nullptr;
                 Scopes.pop_back();
             }
         }
         Parameters.clear();
+        CheckFieldCycles();
         for (auto& [Base, Override] : Overrides) {
             ResolveMethodResult(Base);
             if (!SameSignature(*Base.Ast, *Override)) Fail(Override->At, "override signature mismatch");

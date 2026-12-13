@@ -37,6 +37,8 @@ void ValidateDraw(Device& D) {
 }
 void Submit(Device& D) {
     auto& B = D.Bound;
+    if (B.Model)
+        bgfx::setTransform(B.Model->data());
     bgfx::setState(B.Pipe->State);
     if (B.Vertices->Dynamic)
         bgfx::setVertexBuffer(0, bgfx::DynamicVertexBufferHandle{B.Vertices->Id}, B.StartVertex, B.VertexCount);
@@ -101,6 +103,12 @@ int16_t ViewOffset(const Value& V) {
 }
 } // namespace
 void ExportDraw(Class<Device>& C) {
+    Method(C, "SetTransform", {T::Void, {{"model", T::Dynamic, Value{}}}}, [](Device& D, Frame& F) {
+        D.Pass();
+        auto Model = ReadMatrix(F, F.ArgumentOrDefault(0));
+        D.Pass(); // A script ToArray() may have closed the pass or device.
+        D.Bound.Model = Model;
+    });
     Method(C, "SetViewTransform",
            {T::Void, {{"view", T::Dynamic, Value{}}, {"projection", T::Dynamic, Value{}}}},
            [](Device& D, Frame& F) {

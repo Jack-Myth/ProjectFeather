@@ -145,6 +145,8 @@ struct Texture {
     uint16_t Width{}, Height{};
     std::string Format;
     unsigned PixelSize{};
+    bool Cube{}, Immutable{};
+    unsigned MipCount = 1;
     Ptr<TextureStorage> Storage;
     TextureStorage& Handle() const {
         Check(Storage && Storage->Owner, "texture is disposed");
@@ -155,6 +157,7 @@ struct Target : Resource {
     static constexpr auto Name = "RenderTarget";
     Ptr<Texture> Color, Depth;
     uint16_t Width{}, Height{};
+    uint16_t Face{};
     Value Window;
     GetWindowSurfaceV1 Query{};
     void Dispose() {
@@ -166,6 +169,7 @@ struct Target : Resource {
     }
 };
 struct Bindings {
+    std::optional<std::array<float, 16>> Model;
     Ptr<Pipeline> Pipe;
     Ptr<VertexBuffer> Vertices;
     Ptr<IndexBuffer> Indices;
@@ -242,10 +246,14 @@ void PruneText(Device&);
 void ExportCanvas2D(NativeRegistry&);
 void ExportDraw(Class<Device>&);
 void ExportBuffers(NativeRegistry&);
+#ifdef _WIN32
+std::pair<std::string, std::string> CompileHlsl(const std::string& Vertex, const std::string& Fragment);
+#endif
 void ExportPipeline(NativeRegistry&);
 void ExportImage(NativeRegistry&);
 void ExportFont(NativeRegistry&);
 void ExportMesh(NativeRegistry&);
+bgfx::Attrib::Enum VertexSemantic(const std::string&);
 Value MakeLayout(Frame&, const Value&);
 void ExportTextures(NativeRegistry&);
 } // namespace Feather::Render

@@ -120,6 +120,7 @@ if FfiEnabled
 endif
 if BuildModules
   LicenseTexts += Fs.read('modules/audio/THIRD-PARTY.txt')
+  LicenseTexts += Fs.read('modules/render/THIRD-PARTY.txt')
 endif
 configure_file(input : 'scripts/license.txt.in', output : 'license.txt',
   configuration : {'LICENSE_TEXT': '\n\n'.join(LicenseTexts)},

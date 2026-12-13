@@ -133,7 +133,8 @@ bool Module::Accepts(std::string_view Type, const Value& Input, bool ResolveImpo
         }
     }
     // Arrays and class instances both carry an instance descriptor. Open objects never do.
-    if (Type == "object") return Input.IsScriptObject() && !Input.AsScriptObject()->GetTypeDescriptor();
+    if (Type == "object")
+        return Input.GetType() == ValueType::Null || (Input.IsScriptObject() && !Input.AsScriptObject()->GetTypeDescriptor());
     if (Type == "Array") {
         return Input.IsScriptObject() && Input.AsScriptObject()->IsArray();
     }

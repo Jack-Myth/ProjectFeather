@@ -54,6 +54,7 @@ WindowConfig ParseConfig(const Value& V) {
     if (auto X = Field("Resizable")) C.Resizable = X->AsBool();
     if (auto X = Field("Fullscreen")) C.Fullscreen = X->AsBool();
     if (auto X = Field("HighDpi")) C.HighDpi = X->AsBool();
+    if (auto X = Field("Hidden")) C.Hidden = X->AsBool();
     return C;
 }
 

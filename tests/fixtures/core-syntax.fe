@@ -68,6 +68,51 @@ def ArrayMask(a: Array<number>, mask: number): number {
     return a[0];
 }
 def Width(options: object) { return options.Width as number; }
+class FieldDefaults {
+    var unset: object;
+    var explicitNull: object = null;
+    var empty: object = {};
+    var fresh: object = object();
+    var options = { A: 123, B: 123, nested: { ok: true } };
+    var child: FieldChild = FieldChild(7);
+    var inferred = FieldChild();
+}
+class FieldChild {
+    var n: number;
+    def FieldChild(n: number = 3) { this.n = n; }
+}
+class DerivedDefaults<T> : FieldDefaults {
+    var item: Box<T> = Box<T>();
+    var copy: FieldChild = FieldChild(this.child.n);
+    def DerivedDefaults() {
+        super();
+        Check(this.copy.n == 7 && this.item != null, "field order before constructor body");
+    }
+}
+def PassObject(value: object = null): object { return value; }
+def ObjectFields() {
+    var first = DerivedDefaults<number>();
+    var second = DerivedDefaults<number>();
+    Check(first.unset == null && first.explicitNull == null, "nullable object fields");
+    Check(first.empty is object && first.fresh is object && first.empty != first.fresh, "empty object defaults");
+    first.empty.x = 1;
+    first.options.A = 5;
+    first.child.n = 9;
+    first.item.Value = 6;
+    vm.GC.Collect();
+    Check(first.empty != second.empty && first.fresh != second.fresh && (second.options.A as number) == 123 &&
+          (first.options.nested as object) != (second.options.nested as object), "independent object defaults");
+    Check(second.child.n == 7 && second.inferred.n == 3 && second.item.Value == 0, "independent class defaults");
+    var local: object;
+    first.unset = first.empty;
+    first.unset = null;
+    var values: Array<object> = [null, PassObject(), local];
+    values.SetLength(4);
+    Check(first.unset == null && PassObject(null) == null && values[3] == null &&
+          (null as object) == null && !(null is object), "nullable object contracts");
+    var reflected = type.From(FieldDefaults).CreateInstance() as FieldDefaults;
+    Check(reflected.child.n == 7 && (reflected.options.B as number) == 123, "reflected field defaults");
+}
 def ArrayMarker(): number { return 42; }
 def CallArrayParameter(array: () -> number): number { return array(); }
 enum Initial { First = 7, Last }
@@ -287,6 +332,7 @@ def main() {
     mutate();
     Check(read is () -> number && read() == 41, "captured generic receiver");
     Containers();
+    ObjectFields();
     FieldChecks(null);
     ArraySizes();
     trace = "";

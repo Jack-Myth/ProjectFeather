@@ -331,6 +331,7 @@ struct ClassAst {
     std::vector<std::string> Interfaces, TypeParameters, ColonBases;
     std::vector<FunctionAst> Methods;
     std::vector<NodePtr> Fields;
+    std::vector<NodePtr> FieldInitializers;
 };
 struct ProgramAst {
     std::vector<std::pair<Token, std::string>> Aliases;

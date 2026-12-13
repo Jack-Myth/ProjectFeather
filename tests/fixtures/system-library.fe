@@ -82,6 +82,14 @@ def main() {
     Check(usage.Stderr.Length > 0, "captured usage message");
     Check(json.Stringify(json.Parse("[]")) == "[]", "empty array");
     Check(json.Stringify(json.Parse("{}")) == "{}", "empty object");
+    Check(json.Stringify([1000000,1073640,-9007199254740991]) == "[1000000,1073640,-9007199254740991]",
+          "safe integers must stay integer tokens");
+    Check((json.Parse(json.Stringify(1000000.125)) as number) == 1000000.125, "fractional JSON roundtrip");
+    var jsonOptions = json.Parse("{\"empty\":null,\"flag\":false}") as object;
+    Check(json.GetOrDefault(jsonOptions,"empty",42) is null, "explicit JSON null");
+    Check(json.GetOrDefault(jsonOptions,"missing") is null, "implicit JSON default");
+    Check((json.GetOrDefault(jsonOptions,"missing",42) as number) == 42, "JSON fallback");
+    Check(!(json.GetOrDefault(jsonOptions,"flag",true) as bool), "JSON false value");
     var shared: dynamic = json.Parse("[null,true,42,\"\\ud83d\\ude00\"]");
     var repeated = array();
     repeated.Add(shared);

@@ -703,7 +703,8 @@ void TestOpenObjectGuard(Vm& Machine, WithProbe Observe) {
     Check(Machine.Call(Machine.GetGlobal("MakeBase"), {}), false);
     Check(Cast, false);
     Check(ByteBufferLibrary(Machine).Create("abc"), false);
-    for (auto Bad : {Value{}, Value::Number(1), Value::Byte(1), Value::Bool(false), Value::String("x")})
+    Check(Value{}, true);
+    for (auto Bad : {Value::Number(1), Value::Byte(1), Value::Bool(false), Value::String("x")})
         Check(Bad, false);
 }
 

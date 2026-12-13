@@ -1,5 +1,4 @@
-#include <Feather/NativeModule.h>
-#include <Feather/Protocol/Json.h>
+#include "../ScriptJson.hpp"
 #include <cmath>
 #include <limits>
 #include <unordered_set>
@@ -8,22 +7,6 @@ namespace {
 using namespace Feather;
 using T = NativeValueType;
 using Protocol::Json;
-
-Value Decode(Vm& Machine, const Json& Input) {
-    if (Input.IsNull()) return {};
-    if (Input.IsBool()) return Value::Bool(Input.Bool());
-    if (Input.IsNumber()) return Value::Number(Input.Number());
-    if (Input.IsString()) return Value::String(Input.String());
-    if (Input.IsArray()) {
-        auto* Array = Machine.CreateArray();
-        for (const auto& Item : Input.Items()) Array->AppendArray(Decode(Machine, Item));
-        return Value::FromScript(Array);
-    }
-    auto* Object = Machine.CreateScriptObject();
-    for (const auto& [Name, Item] : Input.Members())
-        Object->SetRawString(Name, Decode(Machine, Item));
-    return Value::FromScript(Object);
-}
 
 Json Encode(const Value& Input, std::unordered_set<const ScriptObject*>& Active) {
     if (Active.size() >= 64) throw std::invalid_argument("JSON nesting limit exceeded");
@@ -60,7 +43,16 @@ Json Encode(const Value& Input, std::unordered_set<const ScriptObject*>& Active)
 
 void Export(NativeRegistry& Module) {
     Module.Function("Parse", {T::Dynamic, {{"text", T::String}}}, [](NativeCallFrame& Frame) {
-        return Decode(Frame.Machine(), Protocol::ParseJson(Frame.Argument(0).AsString()));
+        return ScriptJson::Decode(Frame.Machine(), Protocol::ParseJson(Frame.Argument(0).AsString()));
+    });
+    Module.Function("GetOrDefault",
+                    {T::Dynamic, {{"value", T::Dynamic}, {"key", T::String}, {"fallback", T::Dynamic, Value{}}}},
+                    [](NativeCallFrame& Frame) {
+        const auto& V = Frame.Argument(0);
+        if (!V.IsScriptObject() || V.AsScriptObject()->IsArray() || V.AsScriptObject()->GetClassModule())
+            return Value::Error("expected JSON object");
+        auto Field = V.AsScriptObject()->GetRaw(Frame.Argument(1));
+        return Field ? *Field : Frame.ArgumentOrDefault(2);
     });
     Module.Function("Stringify", {T::String, {{"value", T::Dynamic}, {"indent", T::Number, Value::Number(0)}}}, [](NativeCallFrame& Frame) {
         double Indent = Frame.ArgumentOrDefault(1).AsNumber();

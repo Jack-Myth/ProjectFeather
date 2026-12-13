@@ -196,8 +196,10 @@ void WriteJson(std::string& Output, const Json& Input, unsigned Indent, std::siz
     if (auto Value = std::get_if<bool>(&Data)) { Output += *Value ? "true" : "false"; return; }
     if (auto Value = std::get_if<double>(&Data)) {
         char Buffer[64];
+        // Preserve integer tokens for schema-aware readers (e.g. glTF buffer offsets).
+        const bool Integer = std::abs(*Value) <= 9007199254740991.0 && std::trunc(*Value) == *Value;
         auto Result = std::to_chars(Buffer, Buffer + sizeof(Buffer), *Value,
-                                    std::chars_format::general);
+                                    Integer ? std::chars_format::fixed : std::chars_format::general);
         if (Result.ec != std::errc{}) throw std::runtime_error("cannot encode JSON number");
         Output.append(Buffer, Result.ptr);
         return;

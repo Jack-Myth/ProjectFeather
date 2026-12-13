@@ -3,6 +3,7 @@ import math;
 import window;
 import stdio;
 import os;
+import text;
 
 class ScriptMatrix {
     def ToArray() { return math.Mat4.Ortho(0, 1280, 720, 0, 0, 1).ToArray(); }
@@ -43,19 +44,83 @@ def Reject(which: number, d: render.Device, r: object) {
         if (which == 27) { d.SetViewTransform(null, ByteBuffer(60)); }
         if (which == 28) { d.SetViewTransform(array()); }
         if (which == 29) { d.DrawText(r.Font as render.Font, "x", 0, 0, 24, array()); }
+        if (which == 30) { d.SetTransform(ByteBuffer(60)); }
+        if (which == 31) { d.SetTransform(array()); }
+        if (which == 32) { d.SetTransform(); }
+        if (which == 33) { d.GetCapabilities(); }
         if (which == 20) { render.Texture.Create(d, 1, 1); }
     } catch (err) { return; }
     throw Error("invalid render operation succeeded");
 }
 
+def CheckHdr(d: render.Device) {
+    var header = "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X ";
+    var flat = text.Encode(header + "1\nrgba", text.UTF8);
+    flat.Set(flat.Length-1, 132);
+    var image = render.Texture.DecodeHdr(d, flat);
+    Check(image.Width == 1 && image.Height == 1 && image.Format == "RGBA16F", "HDR upload");
+    image.Dispose();
+    var rle = text.Encode(header+"8\n0123456789ab", text.UTF8);
+    var start = rle.Length - 12;
+    rle.Set(start,2); rle.Set(start+1,2); rle.Set(start+2,0); rle.Set(start+3,8);
+    for (var i = 4; i < 12; i += 2) { rle.Set(start+i,136); }
+    var strip = render.Texture.DecodeHdr(d,rle);
+    Check(strip.Width == 8, "RLE HDR");
+    strip.Dispose();
+    rle.Set(start+4,137);
+    var rejected = false;
+    try { render.Texture.DecodeHdr(d,rle); } catch (e) { rejected = true; }
+    Check(rejected, "overlong HDR run");
+    rejected = false;
+    try { render.Texture.DecodeHdr(d,flat.Slice(0,flat.Length-1)); } catch (e) { rejected = true; }
+    Check(rejected, "truncated HDR scanline");
+}
+
+def CheckHlsl(d: render.Device) {
+    var vs = "float4x4 u_modelViewProj; float4 main(float3 p : POSITION) : SV_POSITION " +
+        "{ return mul(u_modelViewProj, float4(p,1)); }";
+    var ps = "float4 u_ink; float4 main() : SV_TARGET { return u_ink; }";
+    var rejected = false;
+    try { render.Shader.CreateHlsl(d, vs, "invalid fragment"); }
+    catch (err) {
+        if (os.Platform() == "windows") { rejected = err.message.Contains("fragment.hlsl"); }
+        else { rejected = err.message.Contains("Windows"); }
+    }
+    Check(rejected, "HLSL compile diagnostic");
+    if (os.Platform() != "windows") { return; }
+
+    rejected = false;
+    try { render.Shader.CreateHlsl(d, "invalid vertex", ps); }
+    catch (err) { rejected = err.message.Contains("vertex.hlsl"); }
+    Check(rejected, "HLSL vertex diagnostic");
+    rejected = false;
+    try { render.Shader.CreateHlsl(d, vs, "float4 main(float4 color:COLOR0):SV_TARGET {return color;}"); }
+    catch (err) { rejected = err.message.Contains("interface mismatch"); }
+    Check(rejected, "HLSL varying mismatch");
+    rejected = false;
+    try { render.Shader.CreateHlsl(d, vs, "float time; float4 main():SV_TARGET {return time.xxxx;}"); }
+    catch (err) { rejected = err.message.Contains("float4"); }
+    Check(rejected, "HLSL unsupported scalar uniform");
+    var shader = render.Shader.CreateHlsl(d, vs, ps);
+    rejected = false;
+    try { render.Uniform.Create(d,"u_ink","Mat4"); } catch (err) { rejected = true; }
+    Check(rejected, "HLSL reflected uniform type");
+    shader.Dispose();
+}
+
 def CheckGltf(m: render.Mesh) {
     Check(m.VertexCount == 6, "two primitives");
-    Check(m.VertexStride == 48, "mesh stride");
-    var packed = m.GetVertices();
-    Check(packed.Get(34) == 128, "red component float32");
-    Check(packed.Get(35) == 63, "red component equals one");
-    Check(packed.Get(38) == 0, "normalized green component mantissa");
-    Check(packed.Get(39) == 63, "normalized green exponent");
+    Check(m.HasAttribute("Color0") && !m.HasAttribute("Weight"), "mesh channels");
+    var attrs = array();
+    attrs.Add({Semantic:"Color0",Type:"Float",Count:4});
+    attrs.Add({Semantic:"Position",Type:"Float",Count:3});
+    var layout = render.VertexLayout.Create(attrs);
+    var packed = m.PackVertices(layout);
+    Check(layout.Stride == 28 && packed.Length == m.VertexCount*28,"requested mesh layout");
+    Check(packed.Get(2) == 128, "red component float32");
+    Check(packed.Get(3) == 63, "red component equals one");
+    Check(packed.Get(6) == 0, "normalized green component mantissa");
+    Check(packed.Get(7) == 63, "normalized green exponent");
     Check(m.GetIndices().Length == 12, "packed indices");
     Check(m.GetIndices().Get(6) == 3, "rebased second primitive");
     var parts: Array<render.SubMesh> = m.GetSubMeshes();
@@ -176,12 +241,39 @@ def CheckAssets(d: render.Device, fontPath: string, dir: string) {
     var quad = render.Mesh.ParseObj("v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nf -4 -3 -2 -1");
     Check(quad.IndexCount == 6, "OBJ negative quad");
     Check(quad.VertexCount == 4, "OBJ shared face corners");
-    Check(quad.GetVertices().Get(23) == 63, "OBJ generated normal");
+    var normals = array();
+    normals.Add({Semantic:"Normal",Type:"Float",Count:3});
+    Check(quad.PackVertices(render.VertexLayout.Create(normals)).Get(11) == 63, "OBJ generated normal");
     CheckGltf(render.Mesh.ParseGltf(stdio.IO.ReadAllText(dir + "/triangle.gltf"), dir));
     CheckGltf(render.Mesh.Load(dir + "/triangle.gltf"));
+    var doc = render.GltfDocument.Load(dir + "/triangle.gltf");
+    var metadata = doc.GetRoot() as object;
+    Check(((metadata.asset as object).version as string) == "2.0", "glTF metadata");
+    metadata.asset = null;
+    Check(!((doc.GetRoot() as object).asset is null), "glTF metadata snapshot");
+    CheckGltf(doc.GetMesh(0));
+    // Two sparse VEC2 overrides over an implicit zero base. Swap indices to test ordering.
+    var prefix = "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":6,\"uri\":\"data:application/octet-stream;base64,";
+    var suffix = "\"}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":2},{\"buffer\":0,\"byteOffset\":2,\"byteLength\":4}]," +
+        "\"accessors\":[{\"type\":\"VEC2\",\"count\":4,\"componentType\":5121,\"normalized\":true," +
+        "\"sparse\":{\"count\":2,\"indices\":{\"bufferView\":0,\"componentType\":5121},\"values\":{\"bufferView\":1}}}]}";
+    var sparse = render.GltfDocument.Parse(prefix+"AQMA//9/"+suffix);
+    var values = sparse.GetAccessor(0);
+    Check(values.Length == 8 && values[0] == 0 && values[3] == 1 && values[5] == 0 &&
+          values[6] == 1 && math.Abs(values[7]-127/255)<0.00001,"sparse normalized accessor");
+    var invalid = render.GltfDocument.Parse(prefix+"AwEA//9/"+suffix);
+    var rejected = false;
+    try { invalid.GetAccessor(0); } catch (err) { rejected = err.message.Contains("sparse index"); }
+    Check(rejected,"unordered sparse indices");
+    Check(render.Image.Decode(doc.GetImageBytes(0)).Width > 0, "glTF external image");
+    Check(doc.GetImage(0).Width>0, "glTF decoded image");
+    var badIndex = false;
+    try { doc.GetMesh(1); } catch (e) { badIndex = true; }
+    Check(badIndex, "glTF mesh bounds");
+    var binary = render.GltfDocument.Parse(stdio.IO.ReadAllBytes(dir + "/triangle.glb"));
+    CheckGltf(binary.GetMesh(0));
     var mesh = render.Mesh.ParseGltf(stdio.IO.ReadAllBytes(dir + "/triangle.glb"));
     CheckGltf(mesh);
-    Check(render.VertexLayout.Create(mesh.GetLayoutAttributes()).Stride == mesh.VertexStride, "attribute compatibility");
     return mesh;
 }
 
@@ -192,6 +284,8 @@ def main() {
     config.Height = 32;
     var d = render.Device.Create(null, config);
     Check(d.IsOpen(), "device open");
+    var stats: render.RenderStats = d.GetStats();
+    Check(stats.Textures >= 0 && stats.VertexBuffers >= 0 && stats.DrawCalls >= 0, "device statistics");
     Check(d.GetBackend() == "noop", "backend");
     Check(d.GetSize().Width == 64, "initial width");
     d.Resize(80, 40);
@@ -226,7 +320,7 @@ def main() {
     Check(ib.Count == 3, "index count");
     var args = os.Args();
     var mesh = CheckAssets(d, args[2], args[3]) as render.Mesh;
-    var meshVB = render.VertexBuffer.Create(d, mesh.CreateVertexLayout(), mesh.GetVertices());
+    var meshVB = render.VertexBuffer.Create(d, layout, mesh.PackVertices(layout));
     var meshIB = render.IndexBuffer.Create(d, mesh.GetIndices(), mesh.Is32BitIndex);
     var shader = render.Shader.Create(d, stdio.IO.ReadAllBytes(args[0]), stdio.IO.ReadAllBytes(args[1]));
     var state = object();
@@ -259,6 +353,34 @@ def main() {
     Check(flat.GetColorTexture().Width == 5, "attachment width");
     var i = 0;
     while (i < 8) { Reject(i, d, r); i = i + 1; }
+    Reject(32, d, r);
+    var caps: render.Capabilities = d.GetCapabilities();
+    Check(caps.HomogeneousDepth is bool && caps.OriginBottomLeft is bool, "backend conventions");
+    CheckHlsl(d);
+    CheckHdr(d);
+    var depthOnly = render.RenderTarget.CreateDepth(d, 8, 4, true);
+    Check(depthOnly.GetColorTexture() == null && depthOnly.GetDepthTexture().Height == 4, "depth only");
+    var cube = render.Texture.CreateCube(d, 4, "D24S8", true);
+    var side = render.RenderTarget.CreateCubeFace(d, cube, 5);
+    var invalidFace = false;
+    try { render.RenderTarget.CreateCubeFace(d, cube, 6); } catch (e) { invalidFace = true; }
+    Check(invalidFace, "cube face bounds");
+    cube.Dispose();
+    Check(side.GetDepthTexture().IsCube && side.GetColorTexture() == null, "retained face");
+    d.BeginFrame();
+    d.BeginPass(depthOnly, {Depth:1});
+    d.EndPass();
+    d.BeginPass(side, {Depth:1});
+    d.EndPass();
+    d.EndFrame();
+    var retained = depthOnly.GetDepthTexture();
+    depthOnly.Dispose();
+    side.Dispose();
+    Check(!retained.IsDisposed() && side.IsDisposed(), "depth storage lifetime");
+    retained.Dispose();
+    var noRead = false;
+    try { target.ReadImage(); } catch (err) { noRead = true; }
+    Check(noRead, "no GPU readback on noop");
     var color = array();
     color.Add(0); color.Add(0.25); color.Add(0.5); color.Add(1);
     var clear = object();
@@ -281,7 +403,7 @@ def main() {
     d.SetViewTransform(null, math.Mat4.Ortho(0, 1280, 720, 0, 0, 1).ToArray());
     d.DrawText(face, "中文 AV", 4, 4, 23.5);
     i = 21;
-    while (i < 30) { Reject(i, d, r); i = i + 1; }
+    while (i < 32) { Reject(i, d, r); i = i + 1; }
     d.SetTexture(0, sampler, image);
     d.SetUniform(vec, ByteBuffer(32));
     d.SetUniform(mat4, ByteBuffer(64));
@@ -293,6 +415,11 @@ def main() {
     i = 8;
     while (i < 16) { Reject(i, d, r); i = i + 1; }
     d.Draw();
+    d.SetTransform(ScriptMatrix());
+    d.SetTransform(ByteBuffer(64));
+    d.SetTransform(math.Mat4.Identity().ToArray());
+    d.SetTransform();
+    d.SetTransform(math.Mat4.Translate(math.Vec3.One()));
     d.SetVertexBuffer(meshVB);
     d.SetIndexBuffer(meshIB);
     d.Draw();
@@ -325,6 +452,7 @@ def main() {
     Check(vb.IsDisposed(), "buffer invalidation");
     Reject(19, d, r);
     Reject(20, d, r);
+    Reject(33, d, r);
 
     var w = window.Create();
     var windowConfig = object();

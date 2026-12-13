@@ -150,7 +150,38 @@ void ExportDevice(NativeRegistry& R) {
     auto Dimensions = R.Class<Size>("Size");
     Dimensions.Property("Width", T::Number, [](const auto& V) { return Value::Number(V.Width); });
     Dimensions.Property("Height", T::Number, [](const auto& V) { return Value::Number(V.Height); });
+    struct Capabilities { bool HomogeneousDepth, OriginBottomLeft; };
+    auto Caps = R.Class<Capabilities>("Capabilities");
+    Caps.Property("HomogeneousDepth", T::Bool, [](const auto& V) { return Value::Bool(V.HomogeneousDepth); });
+    Caps.Property("OriginBottomLeft", T::Bool, [](const auto& V) { return Value::Bool(V.OriginBottomLeft); });
+    struct RenderStats {
+        uint32_t DrawCalls;
+        uint16_t VertexBuffers, IndexBuffers, Textures, FrameBuffers;
+        int64_t TextureBytes, TargetBytes, GpuBytes, GpuBudget;
+    };
+    auto Stats = R.Class<RenderStats>("RenderStats");
+    Stats.Property("DrawCalls", T::Number, [](const auto& V) { return Value::Number(double(V.DrawCalls)); });
+    Stats.Property("VertexBuffers", T::Number, [](const auto& V) { return Value::Number(double(V.VertexBuffers)); });
+    Stats.Property("IndexBuffers", T::Number, [](const auto& V) { return Value::Number(double(V.IndexBuffers)); });
+    Stats.Property("Textures", T::Number, [](const auto& V) { return Value::Number(double(V.Textures)); });
+    Stats.Property("FrameBuffers", T::Number, [](const auto& V) { return Value::Number(double(V.FrameBuffers)); });
+    Stats.Property("TextureBytes", T::Number, [](const auto& V) { return Value::Number(double(V.TextureBytes)); });
+    Stats.Property("TargetBytes", T::Number, [](const auto& V) { return Value::Number(double(V.TargetBytes)); });
+    Stats.Property("GpuBytes", T::Number, [](const auto& V) { return Value::Number(double(V.GpuBytes)); });
+    Stats.Property("GpuBudget", T::Number, [](const auto& V) { return Value::Number(double(V.GpuBudget)); });
     auto C = R.Class<Ptr<Device>>(Device::Name);
+    Method(C, "GetStats", {Stats.Key.Id, {}}, [Key = Stats.Key](Device& D, Frame& F) {
+        D.Require();
+        const auto* S = bgfx::getStats();
+        return Key.In(F.Machine()).New(RenderStats{
+            S->numDraw, S->numVertexBuffers, S->numIndexBuffers, S->numTextures, S->numFrameBuffers,
+            S->textureMemoryUsed, S->rtMemoryUsed, S->gpuMemoryUsed, S->gpuMemoryMax});
+    });
+    Method(C, "GetCapabilities", {Caps.Key.Id, {}}, [Key = Caps.Key](Device& D, Frame& F) {
+        D.Require();
+        const auto* Info = bgfx::getCaps();
+        return Key.In(F.Machine()).New(Capabilities{Info->homogeneousDepth, Info->originBottomLeft});
+    });
     C.StaticMethod("Create", {C.Key.Id, {{"win", T::Dynamic, Value{}}, {"config", T::Dynamic, Value{}}}},
                    Create);
     Method(C, "IsOpen", {T::Bool, {}}, [](Device& D, Frame&) { return Value::Bool(D.Open); });

@@ -298,6 +298,8 @@ byte 控制台输出为十进制 0～255，不作为字符打印。IO 的整数�
 
 `json.Parse(text)` 返回 null、bool、number、UTF-8 string、Array 或普通 object。数组和对象保留各自类型，包括空容器。解析器支持 Unicode 代理对转义，拒绝非法 JSON、重复对象键和超出有限 number 范围的数值。
 
+`json.GetOrDefault(value,key,fallback = null)` 读取普通 JSON 对象的字符串键。只在键不存在时返回 fallback，显式 null、false 和 0 保持原值。数组、脚本类和原生类型不能作为对象传入。
+
 `json.Stringify(value, indent = 0)` 返回 UTF-8 JSON 文本。零缩进采用紧凑格式，正整数指定每层空格数。byte 编码为整数。对象仅编码自身存储的字符串键，数组按索引顺序编码。循环引用、非有限数、非字符串对象键、函数和原生对象产生 Error。重复引用同一非循环对象会分别编码。解析和编码采用协议库的 64 层嵌套限制。
 
 ## os
@@ -514,7 +516,7 @@ def main() {
 
 ## window
 
-`window.Create(config = null) -> window.Window` 在视频主线程创建窗口。配置对象中各字段均可省略。默认值为 `Title = "Feather"`、`Width = 1280`、`Height = 720`、`Resizable = true`、`Fullscreen = false`、`HighDpi = true`。尺寸单位为逻辑窗口坐标，取正整数。
+`window.Create(config = null) -> window.Window` 在视频主线程创建窗口。配置对象中各字段均可省略。默认值为 `Title = "Feather"`、`Width = 1280`、`Height = 720`、`Resizable = true`、`Fullscreen = false`、`HighDpi = true`、`Hidden = false`。设置 `Hidden = true` 会在创建时隐藏窗口，可用于后台 GPU 测试和离屏截图。尺寸单位为逻辑窗口坐标，取正整数。
 
 | Window 实例方法 | 行为 |
 |---|---|
@@ -560,25 +562,62 @@ def main() {
 
 | 类 | 工厂、方法与属性 |
 |---|---|
-| `Device` | `Create(win=null, config=null)`、`IsOpen()`、`Close()`、`GetBackend()`、`GetSize() → render.Size`（只读数值 Width、Height）、`Resize(width, height)`。帧内依序调用 `BeginFrame()`、一组或多组 `BeginPass(target=null, clear=null)` / `EndPass()`、`EndFrame()`。 |
-| `Device` 的 pass 方法 | `SetViewport(x,y,width,height)`、`SetViewTransform(view=null,projection=null)`、`SetScissor(x,y=null,width=null,height=null)`（传 null 清除）、`SetPipeline(pipeline)`、`SetVertexBuffer(vb,startVertex=0,vertexCount=-1)`、`SetIndexBuffer(ib,firstIndex=0,indexCount=-1)`、`SetTexture(stage,uniform,texture)`、`SetUniform(uniform,data)`、`Draw()`、`DrawText(font,text,x,y,size,color=null)`、`DrawInstanced(instanceCount,stride,instanceBytes)`。 |
+| `Device` | `Create(win=null, config=null)`、`IsOpen()`、`Close()`、`GetBackend()`、`GetCapabilities() → render.Capabilities`、`GetStats() → render.RenderStats`、`GetSize() → render.Size`（只读数值 Width、Height）、`Resize(width, height)`。帧内依序调用 `BeginFrame()`、一组或多组 `BeginPass(target=null, clear=null)` / `EndPass()`、`EndFrame()`。 |
+| `Device` 的 pass 方法 | `SetViewport(x,y,width,height)`、`SetViewTransform(view=null,projection=null)`、`SetTransform(model=null)`、`SetScissor(x,y=null,width=null,height=null)`（传 null 清除）、`SetPipeline(pipeline)`、`SetVertexBuffer(vb,startVertex=0,vertexCount=-1)`、`SetIndexBuffer(ib,firstIndex=0,indexCount=-1)`、`SetTexture(stage,uniform,texture)`、`SetUniform(uniform,data)`、`Draw()`、`DrawText(font,text,x,y,size,color=null)`、`DrawInstanced(instanceCount,stride,instanceBytes)`。 |
 | `VertexLayout` | `Create(attributes)`，属性为 `Stride` 和 `AttributeCount`。每项指定 `Semantic`、`Type`、`Count`（1–4），可加 `Normalized`、`AsInt`。类型支持 Float、Uint8、Int16、Half。语义支持 Position、Normal、Tangent、Bitangent、Color0–3、Indices、Weight 和 TexCoord0–7。 |
 | `VertexBuffer` | `Create(device,layout,data,isDynamic=false)`、`Update(startVertex,data,srcOffset=0,byteLength=-1)`。传入 ByteBuffer，动态缓冲区也可传入字节长度。 |
 | `IndexBuffer` | `Create(device,data,is32Bit=false,isDynamic=false)`、`Update(startIndex,data,srcOffset=0,byteLength=-1)`。无符号索引默认为 16 位。两个缓冲区类都有 `Count`、`ByteLength`、`IsDynamic`，只有动态缓冲区可更新。源偏移和长度以字节计，均须按顶点步长或索引宽度对齐。-1 表示读到源末尾。源与目标都须在界内，长度为零可用于空更新。 |
-| `Shader` | `Create(device,vertexBytes,fragmentBytes)`，两个 ByteBuffer 分别包含匹配后端的 bgfx 顶点和片元着色器二进制。 |
+| `Shader` | `Create(device,vertexBytes,fragmentBytes)`，两个 ByteBuffer 分别包含匹配后端的 bgfx 顶点和片元着色器二进制。`CreateHlsl(device,vertex,fragment)` 直接编译两个 HLSL 源码字符串，返回同一种 Shader。 |
 | `Pipeline` | `Create(device,config)`。必填 `Shader`。可选 `Blend`（none、alpha、additive、premultiplied）、`DepthTest`（none、less、lequal、greater、gequal、equal、notequal、always）、`Cull`（none、cw、ccw）、`Topology`（triangles、triangle_strip、lines、line_strip、points）、`ColorWrite`、`DepthWrite`、`AlphaWrite`。 |
 | `Uniform` | `Create(device,name,type,count=1)`，属性为 `Name`、`Type`、`Count`。Vec4、Mat3、Mat4 分别需要每项 4、9、16 个浮点分量，可传数组或 float32 ByteBuffer。Sampler 通过 `SetTexture` 绑定。 |
-| `Texture` | `Create(device,width,height,format="RGBA8",pixels=null,flags=null)`、`CreateFromImage(device,image,flags=null)`、`Update(x,y,width,height,pixels)`。属性为 `Width`、`Height`、`Format`。支持后端可用的 R8、RG8、RGB8、RGBA8、BGRA8、RGBA16F、D24S8、D32F。可指定 `Mipmaps`、`MinFilter` / `MagFilter`（linear、point）、`WrapU` / `WrapV`（repeat、clamp、mirror）。 |
-| `RenderTarget` | `Create(device,width,height,colorFormat="RGBA8",hasDepth=true)`、`CreateForWindow(device,win)`、`Resize(width,height)`（仅窗口目标）、`GetColorTexture()`、`GetDepthTexture()`，属性为 `Width`、`Height`。关闭深度附件或使用窗口目标时对应纹理返回 null。获取的纹理视图各自持有附件。 |
+| `Texture` | `Create(device,width,height,format="RGBA8",pixels=null,flags=null)`、`CreateFromImage(device,image,flags=null)`、`CreateCube(device,size,format="RGBA8",compare=false)`、`Update(x,y,width,height,pixels)`。属性为 `Width`、`Height`、`Format`、`IsCube`、`MipCount`。支持后端可用的 R8、RG8、RGB8、RGBA8、BGRA8、RGBA16F、RGBA32F、D24S8、D32F。可指定 `Mipmaps`、`MinFilter` / `MagFilter`（linear、point）、`WrapU` / `WrapV`（repeat、clamp、mirror）。 |
+| `RenderTarget` | `Create(device,width,height,colorFormat="RGBA8",hasDepth=true)`、`CreateDepth(device,width,height,compare=false)`、`CreateCubeFace(device,cube,face,hasDepth=true)`、`CreateForWindow(device,win)`、`Resize(width,height)`（仅窗口目标）、`GetColorTexture()`、`GetDepthTexture()`、`ReadImage() → Image`，属性为 `Width`、`Height`。缺少附件或使用窗口目标时对应纹理返回 null。获取的纹理视图各自持有附件。 |
 | `Canvas2D` | `Create(device)`、`Dispose()`、`IsDisposed()`。复用内置 2D 着色器在当前 pass 内绘制 2D 图元与嵌套裁切：`PushClip(x,y,width,height)`、`PopClip()`、`ClearClip()`、`FillRect(x,y,width,height,color)`、`StrokeRect(x,y,width,height,color,thickness=1)`、`FillRoundedRect(x,y,width,height,radius,color)`、`StrokeRoundedRect(x,y,width,height,radius,color,thickness=1)`、`FillCircle(cx,cy,radius,color)`、`StrokeCircle(cx,cy,radius,color,thickness=1)`、`DrawLine(x1,y1,x2,y2,color,thickness=1)`、`DrawTexture(texture,x,y,width,height,color=null,srcX=0,srcY=0,srcWidth=-1,srcHeight=-1)`、`DrawText(font,text,x,y,size,color=null)`。 |
 
 `SetViewTransform` 设置整个 pass 的 bgfx view/projection，建议在首次绘制前调用。两个参数分别接受 null（单位矩阵）、列主序的 16 个有限数值、64 字节 float32 ByteBuffer 或具有 ToArray 方法的对象（例如 math.Mat4）。也可显式传入 `ortho.ToArray()`。
+
+纯深度目标 `CreateDepth` 使用 D24S8，清除时传入 `{Depth:1}`。立方体纹理通过 `CreateCubeFace` 逐面渲染，面编号 0 至 5 对应 +X、−X、+Y、−Y、+Z、−Z。颜色立方体可为每个面附加独立深度缓冲区，RGBA8 面可在帧外调用 ReadImage。深度立方体每面只有深度附件。对任一面渲染时禁止采样同一立方体，Update 仅支持二维纹理。
+
+`CreateDepth` 和深度格式的 `CreateCube` 传入 compare=true 时启用小于等于比较。在 HLSL 中配合 `Texture2D<float>` 或 `TextureCube<float>` 及 `SamplerComparisonState` 使用 `SampleCmpLevelZero`。普通采样保持 compare=false。颜色格式不支持比较。
+
+`SetTransform` 设置后续 `Draw` 和 `DrawInstanced` 的模型矩阵，格式与 `SetViewTransform` 相同。省略参数或传 null 恢复单位矩阵，pass 结束自动重置。文本和 Canvas2D 独立管理模型矩阵。
+
+`GetStats()` 返回 bgfx 最近一次统计的只读快照，可能比提交滞后数帧。DrawCalls 是绘制次数，VertexBuffers、IndexBuffers、Textures 和 FrameBuffers 是资源数量。TextureBytes 与 TargetBytes 分别估算纹理和渲染目标占用。GpuBytes 和 GpuBudget 来自后端报告的 GPU 使用量和预算，可能包含其他进程的分配，非正值表示缺少有效读数。所有内存数值均用字节表示。
+
+`GetCapabilities()` 返回只读快照。HomogeneousDepth 为 true 时 NDC 深度范围为 −1 到 1，否则为 0 到 1。OriginBottomLeft 表示后端纹理坐标原点是否在左下角。
 
 `DrawText` 在当前 viewport 和 scissor 内绘制 UTF-8 文本，左上角为 (x,y)，第一行基线为 y + Ascent，换行增加 LineHeight。显式设置视图矩阵后使用当前 pass 的坐标系，否则使用 viewport 左上角为原点的像素坐标。color 默认白色，可传 [r,g,b,a] 或具有 R/G/B/A 字段的对象，分量范围为 0..1。文本使用 Alpha 混合并保留已有绘制绑定。设备按字体和 1/64 像素字号增量缓存分页字形纹理，同页连续字形合批提交。
 
 一个进程同时打开一个设备。可传入 `window.Window`，设备借用窗口。配置接受 `Width`、`Height`、`VSync`、`Backend`（auto、noop、d3d11、d3d12、vulkan、opengl、metal）。省略窗口默认使用 noop。帧间可调整尺寸。默认 pass 指向后备缓冲区；`clear` 可含 `Color`（四分量数组或 R/G/B/A 对象，范围 0–1）、`Depth`、`Stencil`。
 
 绘制前至少绑定管线与顶点缓冲区。绑定范围以元素计，数量 -1 表示从起点到结尾。实例数据步长是 16 字节的正整数倍，数据长度等于实例数乘步长。每个 pass 结束时清除绑定。VertexBuffer、IndexBuffer、Shader、Uniform、Texture、RenderTarget 提供 `Dispose()`、`IsDisposed()`。关闭设备会使其 GPU 资源失效；跨设备绘制或采样本 pass 的附件产生 Error。
+
+### 运行时 HLSL 和离屏读回
+
+Windows 上使用 D3D11 或 D3D12 设备时，`Shader.CreateHlsl` 在内存中调用系统 D3DCompiler 编译 Shader Model 5.0 的顶点和像素着色器。两个入口均为 `main`。Windows noop 可用于检查编译和反射。其他平台或后端抛出 Error，跨后端发布可用 `Shader.Create` 加载预编译资源。建议在加载或更新材质时编译，逐帧复用管线。
+
+```feather
+import render;
+
+def MakeShader(d: render.Device) {
+    var vs = "float4x4 u_modelViewProj; float4 main(float3 p:POSITION):SV_POSITION " +
+             "{ return mul(u_modelViewProj,float4(p,1)); }";
+    var ps = "float4 u_color; float4 main():SV_TARGET { return u_color; }";
+    return render.Shader.CreateHlsl(d,vs,ps);
+}
+```
+
+- `DrawInstanced` 的实例流按连续 float4 存储，每 16 字节一个属性。在当前 bgfx 配置下，HLSL 实例输入从 TEXCOORD31 递减至 TEXCOORD16，独立于 VertexLayout。声明的语义应与 stride 覆盖的范围匹配。
+- 顶点语义与 VertexLayout 对齐，例如 POSITION、NORMAL、TEXCOORD0、COLOR0。两个阶段的插值参数采用相同的结构体和寄存器顺序。顶点阶段须输出 float4 SV_POSITION。
+- 每个阶段可用一个 b0 常量缓冲区，或直接声明全局常量。支持 float4、列主序 float3x3 和 float4x4 及其数组（至多 255 项）。使用同名 Uniform 传值，将单个标量打包到 float4.x。bgfx 内置矩阵如 u_modelViewProj 由设备填入。Texture2D 或 TextureCube 与采样器使用成对的 tN 和 sN，SetTexture 的 stage 为 N，Uniform 使用采样器的名称。
+- 源码不解析外部 include。编译错误的 `err.message` 包含 vertex.hlsl 或 fragment.hlsl 和编译器诊断。接口不匹配、常量布局或资源种类不受支持时也抛出 Error。
+- `target.ReadImage()` 在 EndFrame 后、下一次 BeginFrame 前同步读回 RGBA8 离屏目标，返回原点在左上角的独立 Image。窗口目标和 noop 不支持。该操作会等待 GPU 并推进内部帧，适合截图和测试。
+
+### HDR 环境纹理
+
+`Texture.LoadKtx2(device,path,flags=null)` 和 `Texture.DecodeKtx2(device,bytes,flags=null)` 创建不可 Update 的二维纹理。输入为 Basis Universal ETC1S、UASTC 或 RGBA8 KTX2，允许单级或完整 mip 链。Basis 在设备支持时转为 BC7，其他设备使用 RGBA8。采样返回编码值，颜色空间由材质决定。需要下文说明的 ktx.dll。
+
+`Texture.LoadHdr(device,path)` 和 `Texture.DecodeHdr(device,bytes)` 分别从文件和 ByteBuffer 加载 Radiance RGBE，返回线性 RGBA16F 纹理。支持 -Y +X 排列、未压缩扫描行和按通道 RLE。RGB 保留大于 1 的值，上限 65504，Alpha 固定为 1。U 循环、V 钳制，适合经纬度全景。需要支持 RGBA16F 的设备。普通 Image 接口仍使用 8 位通道。
 
 ### CPU 图像与字体
 
@@ -600,19 +639,40 @@ def main() {
 | `Font.RasterizeGlyph(codepoint,size)` | 返回只读的 `render.RasterizedGlyph`，字段为 `{Image, Width, Height, Advance, BearingX, BearingY}`。Image 是 R8 覆盖率。以屏幕 Y 向下为例，位图左上角为 (penX + BearingX, baselineY − BearingY)。空格返回 0×0 图像、空 ByteBuffer，并保留 Advance。 |
 | `Font.BakeAtlas(textOrCodepoints,size,atlasWidth=512,atlasHeight=512,padding=1,format="R8")` | 返回只读的 `render.GlyphAtlas`，字段为 `{Image, Width, Height, LineHeight, Ascent, Descent, Glyphs}`。接受 UTF-8 文本或 Unicode 标量值数组，保留首次出现顺序并去重，按行打包。R8 保存覆盖率，RGBA8 的 RGB 恒为 255，Alpha 等于 R8 的覆盖率。Glyphs 为 `Array<render.AtlasGlyph>`，每项含 `Codepoint, X, Y, Width, Height, U0, V0, U1, V1, Advance, BearingX, BearingY`。XY 从左上起算，UV 为矩形边界除以图集尺寸。空格不占像素，空间不足产生 Error。 |
 
+### glTF 场景文档
+
+`render.GltfDocument` 读取 glTF 2.0 的结构和二进制资源，无需创建设备。场景选择、节点变换和材质绑定由上层场景库完成。只取全部局部几何时可直接使用 `Mesh.Load`。
+
+| 签名 | 结果 |
+|---|---|
+| `GltfDocument.Load(path)`、`GltfDocument.Parse(bytesOrText,baseDir="")` | 从文件、ByteBuffer 或 JSON 字符串读取文档。加载时解析 JSON 和 buffers，外部文件相对于模型所在目录或 baseDir。 |
+| `GltfDocument.LoadAsync(path) → GltfLoad` | 后台读取文件、构建网格、读取图像并解码 PNG/JPEG。用 `Progress` 查看 0 到 1 的阶段进度。`IsReady()` 为真时调用一次 `Take()` 取得文档或接收错误。`Cancel()` 在工作项之间生效，已取消的请求不可再取结果。销毁任务会等待后台线程退出。 |
+| `GetImage(index) → Image` | 取得独立的可修改 RGBA8 图像。异步预解码的像素可直接交给 Texture.CreateFromImage。KTX2 使用 GetImageBytes 配合 Texture.DecodeKtx2。 |
+| `GetRoot()` | 返回根对象的独立快照。可用 `as object`、`json.GetOrDefault` 读取可选字段。修改快照不影响后续读取。 |
+| `GetAccessor(index) → Array<number>` | 读取 SCALAR、VEC2、VEC3、VEC4 或 float32 MAT4，按元素顺序展开为独立的一维数组。处理步长、偏移、归一化与 sparse 覆盖，未提供基础 bufferView 时从零开始。可用于动画采样器的 input 和 output。 |
+| `GetMesh(index) → Mesh` | 读取 meshes 中指定项的局部几何，保留各 primitive 的索引范围和文档级材质索引，不应用节点变换。 |
+| `GetImageBytes(index) → ByteBuffer` | 按 images 索引读取编码后的图像，支持 bufferView、base64 data URI 和相对文件路径。交给 `Image.Decode` 解码。textures 中的 source 才是图像索引。 |
+
+EXT_meshopt_compression、KHR_meshopt_compression 由内置 meshoptimizer 解码。KHR_draco_mesh_compression 支持带索引的三角形。解压结果供 GetMesh、GetAccessor 和 Mesh.Load 共用，GetRoot 保留原始扩展信息。
+
+Windows 可设置环境变量 `FEATHER_RENDER_CODECS` 指向可信的绝对目录。Draco 使用 Blender 5.3 的 `bf_intern_draco_bridge.dll` 与 `draco.dll`，KTX2 使用 `ktx.dll`。库仅在首次解码对应格式时加载，不从模型目录搜索。发行包不包含这些 DLL。
+
 ### CPU 网格
 
 | 签名或属性 | 结果 |
 |---|---|
 | `Mesh.Load(path)`、`Mesh.ParseObj(text)`、`Mesh.ParseGltf(bytesOrText,baseDir="")` | 返回 Mesh。Load 自动识别 OBJ、glTF JSON 或 GLB。读取文件时，相对 buffer URI 以模型所在目录为基准；直接解析时使用 baseDir。 |
-| `VertexCount`、`IndexCount`、`VertexStride`、`Is32BitIndex` | 步长固定 48 字节。顶点数最多 65536 时使用 uint16 索引，更多时使用 uint32。 |
-| `GetVertices() → ByteBuffer`、`GetIndices() → ByteBuffer` | 返回独立拷贝。顶点按 float32 交错打包，Position.xyz、Normal.xyz、TexCoord0.uv、Color0.rgba 分别从字节 0、12、24、32 开始。缺省 UV 为零，缺省颜色为白。 |
-| `GetLayoutAttributes()`、`CreateVertexLayout() → VertexLayout` | 前者返回可直接传给 VertexLayout.Create 的属性数组。后者一步创建相同布局。 |
+| `VertexCount`、`IndexCount`、`Is32BitIndex` | 顶点数最多 65536 时使用 uint16 索引，更多时使用 uint32。顶点步长取决于调用方的 VertexLayout。 |
+| `HasAttribute(semantic) → bool` | 查询源网格的属性，如 Position、Normal、Tangent、TexCoord0、TexCoord1、Color0、Indices、Weight。缺省生成的法线也计入。 |
+| `PackVertices(layout,skinExtras=false) → ByteBuffer` | 按 VertexLayout 的顺序、分量数和格式打包顶点，可只取部分属性。缺省颜色为白，其他缺省通道为零。将同一份 layout 传给 VertexBuffer.Create。skinExtras 为 true 时，TexCoord6、TexCoord7 改为第二组关节索引和权重，各用四个 Float 分量。 |
+| `GetIndices() → ByteBuffer` | 返回三角形索引的独立拷贝。 |
+| `RequiredJoints`、`MorphCount` | 分别表示有效权重所引用的最大关节索引加一，以及形变目标数。无蒙皮或无目标时对应值为零。 |
+| `PackMorphTargets(rowWidth) → ByteBuffer` | 按目标、顶点的顺序打包，每个顶点使用三个 RGBA32F 纹素，依次保存位置、法线和切线增量。行宽以纹素为单位，末行补零。 |
 | `GetSubMeshes()` | 按输入顺序返回 `Array<render.SubMesh>`，元素的只读字段为 `{Name, FirstIndex, IndexCount, MaterialIndex}`。索引已重定位到共用顶点缓冲区。MaterialIndex 缺省为 -1。 |
 | `GetMaterials()` | 返回 `Array<render.MaterialInfo>`，元素的只读字段为 `{Name, BaseColor, Metallic, Roughness, BaseColorTexture}`。BaseColor 为 `Array<number>`，表示线性 RGBA 四分量；BaseColorTexture 是 glTF textures 数组下标，缺省为 -1。 |
 | `GetBounds()` | 返回只读的 `render.Bounds`；Min 和 Max 是包含局部坐标 x、y、z 的 `Array<number>`。 |
 
-OBJ 读取 v、vt、vn、f，支持正负索引、简单平面多边形三角化以及 o/g 分组。缺省法线按面计算。glTF 2.0 使用 Feather 的 JSON 解析器，接受 GLB BIN、base64 data URI 和相对路径 buffer。支持紧密或交错的 POSITION、NORMAL、TEXCOORD_0、COLOR_0，颜色支持归一化整数和浮点分量。三角形列表、条带和扇形均输出三角形列表，可使用显式索引或顶点顺序。每个 primitive 对应一个子网格；读取 mesh 局部几何和基础 PBR 参数。稀疏 accessor、压缩几何和点线拓扑超出此加载器的范围。
+OBJ 读取 v、vt、vn、f，支持正负索引、简单平面多边形三角化以及 o/g 分组。缺省法线按面计算。glTF 2.0 使用 Feather 的 JSON 解析器，接受 GLB BIN、base64 data URI 和相对路径 buffer。支持紧密或交错的 POSITION、NORMAL、TANGENT、TEXCOORD_0–7、COLOR_0–3、JOINTS_0/WEIGHTS_0 和 JOINTS_1/WEIGHTS_1。颜色支持归一化整数和浮点分量。每顶点最多八个关节影响，两组权重合并归一化。形变目标支持 POSITION、NORMAL 和 TANGENT 增量。同一 Mesh 的各 primitive 需有相同数量的目标。多网格场景应使用 GltfDocument.GetMesh 逐个读取。三角形列表、条带和扇形均输出三角形列表，可使用显式索引或顶点顺序。每个 primitive 对应一个子网格；读取 mesh 局部几何和基础 PBR 参数。稀疏 accessor 的覆盖索引必须严格递增且不越界。不支持点线拓扑。
 
 
 ## 外部函数声明（Windows x64）

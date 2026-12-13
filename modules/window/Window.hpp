@@ -10,7 +10,7 @@ inline constexpr NativeModuleGuid WindowModuleGuid{{
 struct WindowConfig {
     std::string Title = "Feather";
     int Width = 1280, Height = 720;
-    bool Resizable = true, Fullscreen = false, HighDpi = true;
+    bool Resizable = true, Fullscreen = false, HighDpi = true, Hidden = false;
 };
 
 enum class MessageBoxKind { Info, Warning, Error };

@@ -1,6 +1,27 @@
 #include "Render.hpp"
 
 namespace Feather::Render {
+bgfx::Attrib::Enum VertexSemantic(const std::string& Name) {
+    using A = bgfx::Attrib;
+    return Choice<A::Enum>(Name, {{"Position", A::Position},
+                                 {"Normal", A::Normal},
+                                 {"Tangent", A::Tangent},
+                                 {"Bitangent", A::Bitangent},
+                                 {"Color0", A::Color0},
+                                 {"Color1", A::Color1},
+                                 {"Color2", A::Color2},
+                                 {"Color3", A::Color3},
+                                 {"Indices", A::Indices},
+                                 {"Weight", A::Weight},
+                                 {"TexCoord0", A::TexCoord0},
+                                 {"TexCoord1", A::TexCoord1},
+                                 {"TexCoord2", A::TexCoord2},
+                                 {"TexCoord3", A::TexCoord3},
+                                 {"TexCoord4", A::TexCoord4},
+                                 {"TexCoord5", A::TexCoord5},
+                                 {"TexCoord6", A::TexCoord6},
+                                 {"TexCoord7", A::TexCoord7}});
+}
 Value MakeLayout(Frame& F, const Value& Attributes) {
     auto& Items = Array(Attributes);
     auto L = std::make_shared<Layout>();
@@ -10,24 +31,7 @@ Value MakeLayout(Frame& F, const Value& Attributes) {
     L->Data.begin();
     for (size_t I = 0; I < Items.GetArrayLength(); ++I) {
         auto Item = Items.GetArrayElement(I);
-        auto Semantic = Choice<A::Enum>(Required(Item, "Semantic").AsString(), {{"Position", A::Position},
-                                                                                {"Normal", A::Normal},
-                                                                                {"Tangent", A::Tangent},
-                                                                                {"Bitangent", A::Bitangent},
-                                                                                {"Color0", A::Color0},
-                                                                                {"Color1", A::Color1},
-                                                                                {"Color2", A::Color2},
-                                                                                {"Color3", A::Color3},
-                                                                                {"Indices", A::Indices},
-                                                                                {"Weight", A::Weight},
-                                                                                {"TexCoord0", A::TexCoord0},
-                                                                                {"TexCoord1", A::TexCoord1},
-                                                                                {"TexCoord2", A::TexCoord2},
-                                                                                {"TexCoord3", A::TexCoord3},
-                                                                                {"TexCoord4", A::TexCoord4},
-                                                                                {"TexCoord5", A::TexCoord5},
-                                                                                {"TexCoord6", A::TexCoord6},
-                                                                                {"TexCoord7", A::TexCoord7}});
+        auto Semantic = VertexSemantic(Required(Item, "Semantic").AsString());
         auto Type =
             Choice<B::Enum>(Required(Item, "Type").AsString(),
                             {{"Float", B::Float}, {"Uint8", B::Uint8}, {"Int16", B::Int16}, {"Half", B::Half}});

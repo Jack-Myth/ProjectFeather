@@ -18,7 +18,12 @@ int ChannelCount(const Value& V, bool Keep) {
     return C;
 }
 Value Decode(Frame& F, const std::string& Data) {
-    int W, H, C, Desired = ChannelCount(F.ArgumentOrDefault(1), true);
+    return Wrap(F, DecodeImage(Data, ChannelCount(F.ArgumentOrDefault(1), true)));
+}
+} // namespace
+
+Ptr<Image> DecodeImage(const std::string& Data, int Desired) {
+    int W, H, C;
     Check(Data.size() <= INT_MAX, "encoded image too large");
     std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> Pixels(
         stbi_load_from_memory(reinterpret_cast<const stbi_uc*>(Data.data()), int(Data.size()), &W, &H, &C,
@@ -26,10 +31,11 @@ Value Decode(Frame& F, const std::string& Data) {
         stbi_image_free);
     Check(bool(Pixels), "unable to decode image");
     C = Desired ? Desired : C;
-    return Wrap(
-        F, std::make_shared<Image>(
-               Image{W, H, C, std::string(reinterpret_cast<const char*>(Pixels.get()), size_t(W) * H * C)}));
+    return std::make_shared<Image>(
+        Image{W, H, C, std::string(reinterpret_cast<const char*>(Pixels.get()), size_t(W) * H * C)});
 }
+
+namespace {
 using Color = std::array<unsigned char, 4>;
 Color PixelColor(Frame& F, size_t Start) {
     Color Bytes;
