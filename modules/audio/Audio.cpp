@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -80,7 +81,8 @@ Clip LoadClip(const std::string& Path) {
 
 class Device {
 public:
-    explicit Device(const SDL_AudioSpec& Spec) {
+    explicit Device(const Clip& Input) : Source(Input) {
+        const auto& Spec = Source.Spec;
         if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) throw SdlError("could not initialize audio");
         Stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &Spec, nullptr, nullptr);
         if (!Stream) {
@@ -95,7 +97,52 @@ public:
     }
     Device(const Device&) = delete;
     Device& operator=(const Device&) = delete;
+    // First pass, including a possible seek offset. Do not flush between
+    // passes: the resampler must see one continuous sequence of frames.
+    void Queue(std::size_t Frame, bool Repeat) {
+        PutTail(Frame * Source.FrameBytes());
+        SetLoop(Repeat);
+    }
+    void SetLoop(bool Repeat) {
+        // SDL synchronizes registration with the running callback. Once
+        // detached, the VM thread can safely finish the current iteration.
+        if (!SDL_SetAudioStreamGetCallback(Stream, Repeat ? Refill : nullptr, Repeat ? this : nullptr))
+            throw SdlError("could not configure audio loop");
+        if (!Repeat) {
+            if (Cursor != 0) PutTail(Cursor);
+            Cursor = 0;
+            if (!SDL_FlushAudioStream(Stream)) throw SdlError("could not flush audio");
+        }
+    }
     SDL_AudioStream* Stream = nullptr;
+    std::atomic<bool> Failed{false};
+
+private:
+    const Clip& Source;
+    std::size_t Cursor = 0;
+    void PutTail(std::size_t Start) {
+        const auto Count = static_cast<int>(Source.Samples.size() - Start);
+        if (Count && !SDL_PutAudioStreamData(Stream, Source.Samples.data() + Start, Count))
+            throw SdlError("could not queue audio");
+    }
+    // Runs under the stream lock on SDL's audio thread, never in the VM.
+    static void SDLCALL Refill(void* Context, SDL_AudioStream* Stream, int Additional, int) noexcept {
+        auto& D = *static_cast<Device*>(Context);
+        if (Additional <= 0 || D.Failed.load()) return;
+        const auto& Bytes = D.Source.Samples;
+        const auto Frame = D.Source.FrameBytes();
+        auto Need = (static_cast<std::size_t>(Additional) + Frame - 1) / Frame * Frame;
+        while (Need > 0) {
+            const auto Count = std::min(Need, Bytes.size() - D.Cursor);
+            if (!SDL_PutAudioStreamData(Stream, Bytes.data() + D.Cursor, static_cast<int>(Count))) {
+                D.Failed.store(true);
+                return;
+            }
+            D.Cursor += Count;
+            if (D.Cursor == Bytes.size()) D.Cursor = 0;
+            Need -= Count;
+        }
+    }
 };
 
 enum class Event { Play, Paused, Stopped, Finished };
@@ -132,6 +179,18 @@ public:
         return Input;
     }
 
+    Value Loop() const {
+        if (Closed) return Value::Error("closed audio sound");
+        return Value::Bool(Looping);
+    }
+    Value SetLoop(const Value& Input) {
+        if (Closed) return Value::Error("closed audio sound");
+        if (Input.GetType() != ValueType::Bool) return Value::Error("Loop expects a bool");
+        const bool Next = Input.AsBool();
+        if (Next != Looping && Output && !Drained) Output->SetLoop(Next);
+        Looping = Next;
+        return Input;
+    }
     Value Play() {
         if (Playing) return Value::Bool(true);
         auto Hook = Machine().RegisterIdleHook([this, Weak = Self](double) {
@@ -139,11 +198,11 @@ public:
             return Handle ? Poll() : Value::Bool(false);
         });
         if (!Output) {
-            auto New = std::make_unique<Device>(Samples.Spec);
-            Queue(New->Stream, Offset);
+            auto New = std::make_unique<Device>(Samples);
+            New->Queue(Offset, Looping);
             Output = std::move(New);
         } else if (Drained) {
-            Queue(Output->Stream, Offset);
+            Output->Queue(Offset, Looping);
         }
         if (!SDL_ResumeAudioStreamDevice(Output->Stream)) throw SdlError("could not resume audio");
         Playing = true;
@@ -164,8 +223,8 @@ public:
         const auto Frame = Seconds == Samples.Duration() ? Samples.Frames() :
             static_cast<std::size_t>(Seconds * Samples.Spec.freq);
         if (Output) {
-            auto New = std::make_unique<Device>(Samples.Spec);
-            Queue(New->Stream, Frame);
+            auto New = std::make_unique<Device>(Samples);
+            New->Queue(Frame, Looping);
             if (Playing) {
                 if (!SDL_PauseAudioStreamDevice(Output->Stream)) throw SdlError("could not pause audio for seek");
                 if (!SDL_ResumeAudioStreamDevice(New->Stream)) {
@@ -200,12 +259,6 @@ public:
 private:
     Vm& Owner;
     Vm& Machine() { return Owner; }
-    void Queue(SDL_AudioStream* Stream, std::size_t Frame) {
-        const auto Start = Frame * Samples.FrameBytes();
-        const auto Count = static_cast<int>(Samples.Samples.size() - Start);
-        if ((Count != 0 && !SDL_PutAudioStreamData(Stream, Samples.Samples.data() + Start, Count)) ||
-            !SDL_FlushAudioStream(Stream)) throw SdlError("could not queue audio");
-    }
     void Reset(std::size_t Frame) {
         Idle.reset();
         Output.reset();
@@ -223,6 +276,11 @@ private:
     }
     Value Poll() {
         if (!Playing) return Value::Bool(false);
+        if (Output->Failed.load()) {
+            Reset(0);
+            return Value::Error("audio loop refill failed");
+        }
+        if (Looping) return Value::Bool(false);
         const int Queued = SDL_GetAudioStreamQueued(Output->Stream);
         const int Available = SDL_GetAudioStreamAvailable(Output->Stream);
         if (Queued < 0 || Available < 0) {
@@ -245,6 +303,7 @@ private:
     std::shared_ptr<IdleRegistration> Idle;
     std::size_t Offset = 0;
     bool Playing = false;
+    bool Looping = false;
     bool Drained = false;
     bool Closed = false;
 };
@@ -258,6 +317,8 @@ extern "C" FEATHER_NATIVE_EXPORT void FeatherExportTypes(Feather::NativeRegistry
     auto Sounds = Module.Class<Sound>("Sound");
     auto Key = Sounds.Key;
     Sounds.Property("Duration", Type::Number, [](Sound& S) { return S.GetMember(Value::String("Duration")); });
+    Sounds.Property("Loop", Type::Bool, [](Sound& S) { return S.Loop(); },
+        [](Sound& S, const Value& V) { return S.SetLoop(V); });
     auto EventProperty = [&](const char* Name) {
         auto Key = Value::String(Name);
         Sounds.Property(Name, Type::Dynamic, [Key](Sound& S) { return S.GetMember(Key); },

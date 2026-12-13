@@ -53,6 +53,8 @@ if RenderModuleAvailable
     'render/Module.cpp', 'render/Device.cpp', 'render/Draw.cpp', 'render/Buffers.cpp',
     'render/Pipeline.cpp', 'render/Textures.cpp', 'render/Image.cpp', 'render/Font.cpp', 'render/Text.cpp',
     'render/Canvas2D.cpp', 'render/Mesh.cpp', 'render/Gltf.cpp', 'render/Meshopt.cpp',
+    'render/jxldec/jxl.c',
+    override_options : ['c_std=c11'],
     include_directories : RenderModuleIncludes,
     cpp_args : RenderModuleCppArgs,
     name_prefix : '', name_suffix : NativeModuleSuffix,

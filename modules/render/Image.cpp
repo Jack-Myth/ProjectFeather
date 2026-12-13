@@ -1,4 +1,5 @@
 #include "Assets.hpp"
+#include "jxldec/jxl.h"
 #include <cstring>
 #include <cstdlib>
 #define LODEPNG_NO_COMPILE_DECODER
@@ -20,11 +21,48 @@ int ChannelCount(const Value& V, bool Keep) {
 Value Decode(Frame& F, const std::string& Data) {
     return Wrap(F, DecodeImage(Data, ChannelCount(F.ArgumentOrDefault(1), true)));
 }
+
+Ptr<Image> DecodeJxl(const std::string& Data, int Desired) {
+    std::unique_ptr<jxl_ctx, decltype(&jxl_ctx_free)> Context(
+        jxl_ctx_new(nullptr, nullptr, nullptr, nullptr), jxl_ctx_free);
+    Check(bool(Context), "unable to initialize JPEG XL decoder");
+    std::unique_ptr<jxl_doc, decltype(&jxl_doc_close)> Doc(
+        jxl_doc_open(Context.get(), reinterpret_cast<const uint8_t*>(Data.data()), Data.size()), jxl_doc_close);
+    jxl_image_info Info{};
+    Check(Doc && jxl_doc_info(Doc.get(), &Info) == 0, "invalid JPEG XL header");
+    Check(Info.width > 0 && Info.height > 0, "invalid JPEG XL dimensions");
+    const int Channels = Desired ? Desired : Info.num_color_channels + (Info.alpha_bits > 0);
+    // jxldec's gray output selects red on RGB input. Match stb_image's luminance conversion instead.
+    const bool ToGray = Channels <= 2 && Info.num_color_channels == 3;
+    const int Output = ToGray ? 4 : Channels;
+    constexpr jxl_format Formats[] = {JXLDEC_FORMAT_NATIVE, JXLDEC_FORMAT_GRAY8, JXLDEC_FORMAT_GRAYA8,
+                                      JXLDEC_FORMAT_RGB24, JXLDEC_FORMAT_RGBA32};
+    auto Result = BlankImage(Info.width, Info.height, Output);
+    auto* Pixels = reinterpret_cast<uint8_t*>(Result->Pixels.data());
+    Check(jxl_frame_render_into(Doc.get(), 0, Formats[Output], Pixels, Info.width * Output) == 0,
+          "unable to decode JPEG XL image");
+    if (ToGray) {
+        auto* Dst = Pixels;
+        for (auto* Src = Pixels; Src < Pixels + Result->Pixels.size(); Src += 4) {
+            *Dst++ = stbi__compute_y(Src[0], Src[1], Src[2]);
+            if (Channels == 2) *Dst++ = Src[3];
+        }
+        Result->Channels = Channels;
+        Result->Pixels.resize(Dst - Pixels);
+    }
+    return Result;
+}
 } // namespace
+
+bool IsJxl(const std::string& Data) {
+    auto Signature = jxl_signature_check(reinterpret_cast<const uint8_t*>(Data.data()), Data.size());
+    return Signature == JXLDEC_SIG_CODESTREAM || Signature == JXLDEC_SIG_CONTAINER;
+}
 
 Ptr<Image> DecodeImage(const std::string& Data, int Desired) {
     int W, H, C;
     Check(Data.size() <= INT_MAX, "encoded image too large");
+    if (IsJxl(Data)) return DecodeJxl(Data, Desired);
     std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> Pixels(
         stbi_load_from_memory(reinterpret_cast<const stbi_uc*>(Data.data()), int(Data.size()), &W, &H, &C,
                               Desired),

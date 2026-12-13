@@ -37,6 +37,7 @@ struct Image {
         return Names[Channels];
     }
 };
+bool IsJxl(const std::string& Data);
 Ptr<Image> DecodeImage(const std::string& Data, int Desired);
 inline Ptr<Image> BlankImage(int W, int H, int Channels) {
     Check(uint64_t(W) * H * Channels <= INT_MAX, "image too large");

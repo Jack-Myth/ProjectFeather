@@ -487,13 +487,14 @@ Socket 和 idle 注册属于进程内资源，由模块负责关闭和释放；�
 | 接口 | 行为 |
 |---|---|
 | `audio.Open(path)` | 打开声音，返回声音对象。它的只读属性 `Duration` 以秒计。 |
+| `sound.Loop` | 读写布尔值，默认 false。开启后由 SDL 音频线程连续循环，不依赖脚本线程让出时间。关闭后播完当前一轮。暂停、定位和停止保留此设置。 |
 | `sound.Play()` | 播放或从暂停处恢复。自然播完后再次播放会从头开始。 |
 | `sound.Pause()` | 暂停并保留当前播放位置。 |
 | `sound.Seek(seconds)` | 跳到指定秒数，保留正在播放或暂停状态。 |
 | `sound.Stop()` | 停止并将位置重置为开头。 |
 | `sound.Close()` | 释放音频数据、设备和回调。 |
 
-把可调用值赋给声音对象的 `OnPlay`、`OnPaused`、`OnStoped` 或 `OnFinished`。每个回调接收声音对象作为一个实参。赋值 `null` 可清除回调。兼容拼写为 `onPlay` 和 `OnStopped`。显式播放、暂停和停止在状态改变时同步通知。自然结束通过 VM 空闲服务通知，脚本可用 `time.Sleep` 派发。保留声音对象即可保持播放和回调有效。
+把可调用值赋给声音对象的 `OnPlay`、`OnPaused`、`OnStoped` 或 `OnFinished`。每个回调接收声音对象作为一个实参。赋值 `null` 可清除回调。兼容拼写为 `onPlay` 和 `OnStopped`。显式播放、暂停和停止在状态改变时同步通知。每次循环接回开头不触发 OnFinished 或 OnPlay。自然结束通过 VM 空闲服务通知，脚本可用 `time.Sleep` 派发。保留声音对象即可保持播放和回调有效。
 
 ```feather
 import audio;
@@ -623,7 +624,7 @@ def MakeShader(d: render.Device) {
 
 | 类与签名 | 返回值与约定 |
 |---|---|
-| `Image.Load(path, desiredChannels=4)`、`Image.Decode(bytes, desiredChannels=4)` | 返回 Image。stb_image 支持 PNG、JPEG、BMP、TGA 等。1、2、4 分别请求灰度、灰度加 alpha、RGBA。0 保留解码器报告的通道数，三通道对应 RGB8。 |
+| `Image.Load(path, desiredChannels=4)`、`Image.Decode(bytes, desiredChannels=4)` | 返回每通道 8 位的 Image。按文件签名识别 JPEG XL（内置 jxldec，支持裸码流和容器，读取首帧），其余格式如 PNG、JPEG、BMP、TGA 由 stb_image 解码。1、2、4 分别请求灰度、灰度加 alpha、RGBA。0 保留解码器报告的通道数，三通道对应 RGB8。 |
 | `Image.Create(width,height,channels=4,pixels=null)` | 返回 Image。宽高为正整数，channels 为 1、2 或 4。省略像素时填零，给定 ByteBuffer 时复制恰好 width × height × channels 字节。 |
 | `Image.EncodePng() → ByteBuffer`、`Image.SavePng(path: string) → void` | 将非空图像编码为 PNG 字节或写入文件。R8、RG8 按 Blit 的通道规则扩展。写入失败抛错。 |
 | `Image.SampleRect(srcX: number, srcY: number, srcW: number, srcH: number, dstW: number, dstH: number) → Image` | 生成独立 RGBA8 图像。源矩形使用有限浮点数，宽高为正，目标宽高为正整数。按像素中心对齐，使用预乘 alpha 双线性插值，源图外按透明黑处理。整数对齐的等尺寸采样保留像素值。 |
@@ -646,7 +647,7 @@ def MakeShader(d: render.Device) {
 | 签名 | 结果 |
 |---|---|
 | `GltfDocument.Load(path)`、`GltfDocument.Parse(bytesOrText,baseDir="")` | 从文件、ByteBuffer 或 JSON 字符串读取文档。加载时解析 JSON 和 buffers，外部文件相对于模型所在目录或 baseDir。 |
-| `GltfDocument.LoadAsync(path) → GltfLoad` | 后台读取文件、构建网格、读取图像并解码 PNG/JPEG。用 `Progress` 查看 0 到 1 的阶段进度。`IsReady()` 为真时调用一次 `Take()` 取得文档或接收错误。`Cancel()` 在工作项之间生效，已取消的请求不可再取结果。销毁任务会等待后台线程退出。 |
+| `GltfDocument.LoadAsync(path) → GltfLoad` | 后台读取文件、构建网格、读取图像并解码 PNG、JPEG 和 JPEG XL。用 `Progress` 查看 0 到 1 的阶段进度。`IsReady()` 为真时调用一次 `Take()` 取得文档或接收错误。`Cancel()` 在工作项之间生效，已取消的请求不可再取结果。销毁任务会等待后台线程退出。 |
 | `GetImage(index) → Image` | 取得独立的可修改 RGBA8 图像。异步预解码的像素可直接交给 Texture.CreateFromImage。KTX2 使用 GetImageBytes 配合 Texture.DecodeKtx2。 |
 | `GetRoot()` | 返回根对象的独立快照。可用 `as object`、`json.GetOrDefault` 读取可选字段。修改快照不影响后续读取。 |
 | `GetAccessor(index) → Array<number>` | 读取 SCALAR、VEC2、VEC3、VEC4 或 float32 MAT4，按元素顺序展开为独立的一维数组。处理步长、偏移、归一化与 sparse 覆盖，未提供基础 bufferView 时从零开始。可用于动画采样器的 input 和 output。 |

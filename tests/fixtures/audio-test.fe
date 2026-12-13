@@ -36,6 +36,18 @@ def Exercise(path: string): dynamic {
     if (sound.Play() != true) { return byte(-1); }
     time.Sleep(0.4);
     if ((receiver.Events as string) != "PAPSPF") { return byte(-1); }
+    if (sound.Loop) { throw Error("Loop default"); }
+    sound.Loop = true;
+    sound.Seek(sound.Duration);
+    sound.Play();
+    time.Sleep(sound.Duration * 2 + 0.1);
+    if (!sound.Loop || (receiver.Events as string) != "PAPSPFP") { throw Error("loop callbacks"); }
+    sound.Pause();
+    sound.Seek(sound.Duration / 2);
+    sound.Play();
+    sound.Loop = false;
+    time.Sleep(sound.Duration + 0.25);
+    if ((receiver.Events as string) != "PAPSPFPAPF") { throw Error("loop release"); }
     if (sound.Close() != true) { return byte(-1); }
     {
         var caught = false;

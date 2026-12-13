@@ -135,7 +135,39 @@ def CheckGltf(m: render.Mesh) {
     Check(bounds.Max[1] == 1, "bounds");
 }
 
+def CheckJxl(dir: string) {
+    var data = stdio.IO.ReadAllBytes(dir + "/rgba.jxl");
+    var image = render.Image.Decode(data);
+    Check(image.Width == 2 && image.Height == 2 && image.Format == "RGBA8", "JXL codestream");
+    var expected = [9,19,29,255, 11,22,33,0, 32,240,67,128, 255,0,0,77];
+    var pixels = image.GetPixels();
+    for (var i = 0; i < expected.Length; i += 1) {
+        Check(pixels.Get(i) == expected[i], "lossless JXL including transparent RGB");
+    }
+    var rgb = render.Image.Load(dir + "/rgb.jxl", 0);
+    Check(rgb.Format == "RGB8" && rgb.GetPixel(0,1)[1] == 240, "JXL container native RGB");
+    var ga = render.Image.Load(dir + "/gray-alpha.jxl", 0);
+    Check(ga.Format == "RG8" && ga.GetPixel(0,1)[1] == 128, "JXL native grayscale and alpha");
+    var gray = render.Image.Decode(data, 1);
+    var pair = render.Image.Decode(data, 2);
+    Check(gray.Format == "R8" && gray.GetPixel(1,1)[0] == 76, "JXL luminance");
+    Check(pair.Format == "RG8" && pair.GetPixel(1,1)[0] == 76 && pair.GetPixel(1,1)[1] == 77,
+          "JXL luminance and alpha");
+    var rejected = false;
+    try { render.Image.Decode(data.Slice(0, data.Length/2)); }
+    catch (err) { rejected = err.message.Contains("JPEG XL"); }
+    Check(rejected, "truncated JPEG XL");
+    var job = render.GltfDocument.LoadAsync(dir + "/jxl.gltf");
+    while (!job.IsReady()) {}
+    var doc = job.Take();
+    var first = doc.GetImage(0);
+    first.Clear(0,0,0,0);
+    Check(doc.GetImage(0).GetPixel(0,0)[0] == 9, "independent glTF JXL pixels");
+    Check(doc.GetImage(1).GetPixel(0,1)[3] == 255, "async JXL RGB expansion");
+}
+
 def CheckAssets(d: render.Device, fontPath: string, dir: string) {
+    CheckJxl(dir);
     var src = render.Image.Create(3, 3, 1);
     src.Clear(8);
     src.SetPixel(1, 0, 129);

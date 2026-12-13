@@ -604,7 +604,8 @@ struct LoadJob {
                     Doc->Images.push_back(Doc->ImageBytes(I - M));
                     const auto& ImageData = Doc->Images.back();
                     // Defer KTX2 format selection and transcoding to the device thread.
-                    bool Regular = ImageData.starts_with("\x89PNG") || ImageData.starts_with("\xff\xd8");
+                    bool Regular = ImageData.starts_with("\x89PNG") || ImageData.starts_with("\xff\xd8") ||
+                                   IsJxl(ImageData);
                     Doc->Decoded.push_back(Regular ? DecodeImage(ImageData, 4) : nullptr);
                 }
                 Progress = unsigned(40 + 60 * (I + 1) / (M + N));
