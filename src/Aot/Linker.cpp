@@ -45,7 +45,9 @@ ObjectTarget ConfigureTarget(llvm::Module& M, std::string_view Cpu) {
             .p2align 4
             .globl __chkstk
         __chkstk:
-            leaq 8(%rsp), %r11
+            pushq %r10
+            pushq %r11
+            leaq 24(%rsp), %r11
             movq %rax, %r10
         .Lfeather_probe_page:
             cmpq $4096, %r10
@@ -57,6 +59,8 @@ ObjectTarget ConfigureTarget(llvm::Module& M, std::string_view Cpu) {
         .Lfeather_probe_last:
             subq %r10, %r11
             testb $0, (%r11)
+            popq %r11
+            popq %r10
             retq
         )asm");
         // MSVC's COFF backend references this marker for floating-point operations.

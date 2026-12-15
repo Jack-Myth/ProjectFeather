@@ -4124,6 +4124,23 @@ uint64_t* RuntimeBridge::BeginDirectExit(FeatherNativeActivation* A, uint32_t Fu
 
 uint32_t RuntimeBridge::ResumeDirect(FeatherNativeActivation* A, uint32_t CallPc) noexcept {
     auto& E = A->Context->Execution;
+    if (CallPc == FEATHER_NATIVE_TRANSFER) {
+        if (E.NativeException) {
+            E.DirectFrames.clear();
+            E.DirectValues.clear();
+            return FEATHER_NATIVE_TRANSFER;
+        }
+        if (E.DirectFrames.empty()) return 0;
+        auto& Top = E.DirectFrames.back();
+        auto* Buffer = E.DirectValues.data() + Top.Offset;
+        auto& D = *static_cast<Vm::Dispatch*>(A->Context);
+        std::copy(Buffer + Top.Arguments, E.DirectValues.data() + E.DirectValues.size(),
+                  reinterpret_cast<uint64_t*>(D.R));
+        E.DirectValues.resize(Top.Offset);
+        CallPc = Top.Pc;
+        E.DirectFrames.pop_back();
+        if (E.DirectFrames.empty()) return CallPc;
+    }
     for (auto J = E.DirectFrames.size(); J && !E.NativeException; --J) {
         auto& S = E.DirectFrames[J - 1];
         auto* Buffer = E.DirectValues.data() + S.Offset;

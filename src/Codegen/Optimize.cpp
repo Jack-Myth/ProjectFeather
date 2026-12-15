@@ -380,8 +380,23 @@ void CompleteDefaults(FunctionIR& IR, BlockId B, unsigned& Offset) {
     Code.insert(Code.begin() + Offset - unsigned(Guarded), Added.begin(), Added.end());
     Offset += unsigned(Added.size());
 }
-void Inline(FunctionIR& IR, const IrProfile& Profile, IrOptimizationStats& Stats) {
-    constexpr size_t MaxNodes = 600, MaxExactMethodNodes = 128, MaxGrowth = 3000;
+size_t InlineCost(const FunctionIR& Child, unsigned CallWeight) {
+    size_t Cost = 2 + std::ranges::count_if(
+        Child.Blocks, [](const auto& C) { return C.End.Kind == Exit::Return; });
+    for (const auto& N : Child.Nodes) {
+        bool Heavy = N.Op == K::CallDynamic || N.Op == K::CallVirtual;
+        if (!Heavy && N.Op == K::RuntimeOp) {
+            auto OpCode = InstructionOf(Child, N).Code;
+            Heavy = OpCode != Op::Equal && OpCode != Op::NotEqual &&
+                    OpCode != Op::BranchEqual && OpCode != Op::BranchNotEqual &&
+                    OpCode != Op::JumpIfTrue && OpCode != Op::JumpIfFalse;
+        }
+        Cost += Heavy ? CallWeight : 1;
+    }
+    return Cost;
+}
+void Inline(FunctionIR& IR, const IrProfile& Profile, const InlineOptions& Options, IrOptimizationStats& Stats) {
+    if (Options.MaxGrowth == 0 && Options.MaxCallbackGrowth == 0) return;
     size_t Growth = 0;
     std::vector<Values> Incoming(IR.Nodes.size());
     for (const auto& B : IR.Blocks)
@@ -423,8 +438,10 @@ void Inline(FunctionIR& IR, const IrProfile& Profile, IrOptimizationStats& Stats
             if (!Callback && CanCallDirect(IR, N) &&
                 std::ranges::any_of(F.Code, [](const auto& I) { return I.Code == Op::MakeClosure; }))
                 continue;
-            const auto Budget = Exact != NoId ? MaxExactMethodNodes : MaxNodes;
-            if (!HasDirectEntry(*IR.Owner, N.Target) || F.Code.size() > Budget || Growth >= MaxGrowth)
+            const auto Budget = Callback ? Options.MaxCallbackNodes
+                                         : (Exact != NoId ? Options.MaxExactMethodNodes : Options.MaxNodes);
+            const auto GrowthLimit = Callback ? Options.MaxCallbackGrowth : Options.MaxGrowth;
+            if (!HasDirectEntry(*IR.Owner, N.Target) || F.Code.size() > Budget || Growth >= GrowthLimit)
                 continue;
             unsigned Depth = 0;
             unsigned Repetitions = 0;
@@ -453,11 +470,10 @@ void Inline(FunctionIR& IR, const IrProfile& Profile, IrOptimizationStats& Stats
             auto Child = BuildIr(IR.Owner, N.Target, IR.Owner->Verification(F), Profile);
             SimplifyPhis(Child);
             PackIr(Child, false);
-            // Enter and leave, all cloned definitions and one contract check
-            // per returning path. The existing call ID becomes the return phi.
-            size_t Count = 2 + Child.Nodes.size() + std::ranges::count_if(
-                Child.Blocks, [](const auto& C) { return C.End.Kind == Exit::Return; });
-            if (Count > Budget || Growth + Count > MaxGrowth) continue;
+            // Enter and leave, all cloned definitions (weighted by native expansion cost)
+            // and one contract check per returning path. The existing call ID becomes the return phi.
+            size_t Count = InlineCost(Child, Options.CallWeight);
+            if (Count > Budget || Growth + Count > GrowthLimit) continue;
             Growth += Count;
             if (Exact != NoId && IR.Nodes[CallId].Guarded) {
                 auto& Code = IR.Blocks[B].Code;
@@ -2019,11 +2035,11 @@ void PackIr(FunctionIR& IR, bool EliminateDead) {
     IR.States = std::move(Kept);
     RebuildLinks(IR);
 }
-IrOptimizationStats OptimizeIr(FunctionIR& IR, const IrProfile& Profile) {
+IrOptimizationStats OptimizeIr(FunctionIR& IR, const IrProfile& Profile, const InlineOptions& Inlining) {
     IrOptimizationStats Stats;
     VerifyIr(IR);
     SimplifyPhis(IR);
-    Inline(IR, Profile, Stats);
+    Inline(IR, Profile, Inlining, Stats);
     PruneBlocks(IR);
     SimplifyPhis(IR);
     SpecializeLocalArrays(IR);

@@ -1994,6 +1994,97 @@ llvm::Function* BoxedAdapter(llvm::Function& Worker, IR& B, const Module& Owner,
     return Adapter;
 }
 
+struct EntryReturnSite {
+    uint32_t Pc = UINT32_MAX;
+    uint32_t Register = 0;
+    bool HasValue = false;
+};
+
+EntryReturnSite FindEntryReturnSite(const FunctionPrototype& Body) {
+    EntryReturnSite Fallback;
+    for (uint32_t Pc = 0; Pc < Body.Code.size(); ++Pc) {
+        const auto& I = Body.Code[Pc];
+        if (I.Code == Op::Return) return {Pc, I.A, true};
+        if (I.Code == Op::ReturnNull && Fallback.Pc == UINT32_MAX) Fallback = {Pc, 0, false};
+    }
+    return Fallback;
+}
+
+bool NeedsDirectEnvironment(const FunctionIR& F) {
+    for (const auto& N : F.Nodes) {
+        if (N.State == NoId || F.States[N.State].Caller != NoId) continue;
+        if (N.Op == K::GuardType && !F.Owner->IsClosedType(static_cast<TypeId>(N.Key))) return true;
+        if (N.Op == K::NewArray && !F.Owner->IsClosedType(InstructionOf(F, N).Bx)) return true;
+        if (N.Op == K::RuntimeOp && InstructionOf(F, N).Code == Op::BindFactory &&
+            !F.Owner->IsClosedType(InstructionOf(F, N).Bx)) return true;
+        if (N.Op == K::CallDirect && CanReuseTailFrame(F, N)) return true;
+    }
+    return false;
+}
+
+void EmitDirectEntryBridge(llvm::Function& Fresh, llvm::Function& Worker, IR& B,
+                           const FunctionPrototype& Body, EntryReturnSite Site) {
+    auto P = B.getPtrTy();
+    auto U32 = B.getInt32Ty();
+    auto U64 = B.getInt64Ty();
+    auto EntryBlock = Block::Create(B.getContext(), "entry", &Fresh);
+    auto Run = Block::Create(B.getContext(), "direct.entry", &Fresh);
+    auto Reject = Block::Create(B.getContext(), "direct.reject", &Fresh);
+    auto Done = Block::Create(B.getContext(), "direct.done", &Fresh);
+    auto Cold = Block::Create(B.getContext(), "direct.cold", &Fresh);
+
+    B.SetInsertPoint(EntryBlock);
+    auto DirectContext = B.CreateAlloca(U64, B.getInt32(sizeof(FeatherDirectContext) / 8));
+    B.CreateCondBr(B.CreateIsNull(Fresh.getArg(6)), Run, Reject);
+
+    B.SetInsertPoint(Reject);
+    B.CreateRet(Fresh.getArg(6));
+
+    B.SetInsertPoint(Run);
+    auto AtPtr = [&](V* Base, size_t Offset) {
+        return B.CreateGEP(B.getInt8Ty(), Base, B.getInt64(Offset));
+    };
+    auto FunctionsPtr = B.CreateLoad(P, AtPtr(Fresh.getArg(1), offsetof(SiteView, Functions)));
+    B.CreateStore(Fresh.getArg(0), AtPtr(DirectContext, offsetof(FeatherDirectContext, Abi)));
+    B.CreateStore(FunctionsPtr, AtPtr(DirectContext, offsetof(FeatherDirectContext, Functions)));
+    B.CreateStore(Fresh.getArg(3), AtPtr(DirectContext, offsetof(FeatherDirectContext, CollectFlag)));
+    B.CreateStore(Fresh.getArg(4), AtPtr(DirectContext, offsetof(FeatherDirectContext, Activation)));
+    B.CreateStore(Fresh.getArg(5), AtPtr(DirectContext, offsetof(FeatherDirectContext, Constants)));
+
+    auto Depth = B.CreateLoad(U32, AtPtr(Fresh.getArg(4), offsetof(FeatherNativeActivation, DepthBudget)));
+    std::vector<V*> Args{DirectContext, Depth};
+    Args.reserve(3 + Body.ParameterCount);
+    for (unsigned J = 0; J < Body.ParameterCount; ++J) {
+        auto Raw = B.CreateLoad(U64, B.CreateGEP(U64, Fresh.getArg(2), B.getInt64(J)));
+        Args.push_back(UnboxScalar(B, Raw, Worker.getArg(2 + J)->getType()));
+    }
+    Args.push_back(llvm::ConstantPointerNull::get(P));
+
+    auto Call = B.CreateCall(&Worker, Args);
+    Call->setCallingConv(llvm::CallingConv::Fast);
+    V* Ok = nullptr;
+    V* Bits = nullptr;
+    if (Call->getType()->isStructTy()) {
+        Ok = B.CreateExtractValue(Call, 1);
+        Bits = ScalarBits(B, B.CreateExtractValue(Call, 0));
+    } else {
+        Ok = B.CreateICmpNE(Call, B.getInt64(UINT64_MAX));
+        Bits = Call;
+    }
+    B.CreateCondBr(Ok, Done, Cold, llvm::MDBuilder(B.getContext()).createBranchWeights(1024, 1));
+
+    B.SetInsertPoint(Done);
+    if (Site.HasValue) B.CreateStore(Bits, B.CreateGEP(U64, Fresh.getArg(2), B.getInt64(Site.Register)));
+    B.CreateRet(B.getInt32(Site.Pc));
+
+    B.SetInsertPoint(Cold);
+    auto ResumeFn = B.CreateLoad(P, AtPtr(Fresh.getArg(0), offsetof(FeatherRuntimeAbi, ResumeDirect)));
+    auto ResumeCall = B.CreateCall(llvm::FunctionType::get(U32, {P, U32}, false), ResumeFn,
+                                   {Fresh.getArg(4), B.getInt32(FEATHER_NATIVE_TRANSFER)});
+    ResumeCall->addFnAttr(llvm::Attribute::Cold);
+    B.CreateRet(ResumeCall);
+}
+
 void BuildModule(llvm::Module& M, const CompiledProgram& Program, std::string_view ModuleName, const ObjectTarget& Target,
                  std::string_view DumpFunction) {
     IR B(M.getContext());
@@ -2028,7 +2119,10 @@ void BuildModule(llvm::Module& M, const CompiledProgram& Program, std::string_vi
         auto& Body = *Owner->Constants[N].Function;
         try {
             auto F = BuildIr(Owner, N, Owner->Verification(Body), Profile, Resume);
-            auto Stats = OptimizeIr(F, Profile);
+            InlineOptions Inlining = Resume
+                ? InlineOptions{64, 240, 64, 400, 1200, 4}
+                : InlineOptions{128, 360, 128, 1000, 2400, 4};
+            auto Stats = OptimizeIr(F, Profile, Inlining);
             if (!DumpFunction.empty() && (DumpFunction == "*" || DumpFunction == Name(N)))
                 llvm::errs() << "Optimized Feather IR (" << (Resume ? "resume" : "entry")
                              << " " << Name(N) << ", hoisted loads=" << Stats.LoadsHoisted << ", integer counters=" << Stats.IntegerCounters
@@ -2075,7 +2169,14 @@ void BuildModule(llvm::Module& M, const CompiledProgram& Program, std::string_vi
             Args.back() = B.getInt32(0);
             B.CreateRet(B.CreateCall(Fresh, Args));
         }
-        FunctionEmitter{*Functions[N], *Fresh, Workers, MayCollect, false, IR(M.getContext())}.Run();
+        const auto ReturnSite = Workers[N] && !Body.CaptureCount && !NeedsDirectEnvironment(*Functions[N])
+                                    ? FindEntryReturnSite(Body)
+                                    : EntryReturnSite{};
+        if (ReturnSite.Pc != UINT32_MAX) {
+            EmitDirectEntryBridge(*Fresh, *Workers[N], B, Body, ReturnSite);
+        } else {
+            FunctionEmitter{*Functions[N], *Fresh, Workers, MayCollect, false, IR(M.getContext())}.Run();
+        }
         C* Callback = llvm::ConstantPointerNull::get(P);
         C* Callable = llvm::ConstantPointerNull::get(P);
         if (Workers[N]) {

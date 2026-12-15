@@ -47,7 +47,8 @@ struct WindowEvent {
 class HostWindow {
 public:
     virtual ~HostWindow() = default;
-    virtual void ShowMessageBox(const std::string& Title, const std::string& Message, MessageBoxKind Kind) = 0;
+    virtual std::string ShowMessageBox(const std::string& Title, const std::string& Message, MessageBoxKind Kind,
+                                       const std::vector<std::string>& Buttons = {}) = 0;
     virtual WindowSurfaceV1 Surface() = 0;
     virtual std::optional<WindowEvent> NextEvent(int timeoutMs) = 0;
     virtual void SetTitle(const std::string&) = 0;
@@ -72,7 +73,8 @@ public:
 class WindowHost {
 public:
     virtual ~WindowHost() = default;
-    virtual void ShowMessageBox(const std::string& Title, const std::string& Message, MessageBoxKind Kind) = 0;
+    virtual std::string ShowMessageBox(const std::string& Title, const std::string& Message, MessageBoxKind Kind,
+                                       const std::vector<std::string>& Buttons = {}) = 0;
     virtual std::unique_ptr<HostWindow> Create(const WindowConfig&) = 0;
     virtual bool WaitEvents(int timeoutMs) { (void)timeoutMs; return false; }
     virtual void WakeAll() {}

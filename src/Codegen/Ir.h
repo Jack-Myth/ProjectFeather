@@ -250,7 +250,16 @@ struct IrOptimizationStats {
     unsigned CallsInlined = 0, LoadsHoisted = 0, GuardsHoisted = 0, IntegerCounters = 0;
     unsigned ObjectsReplaced = 0;
 };
-FEATHER_API IrOptimizationStats OptimizeIr(FunctionIR& IR, const IrProfile& Profile = {});
+struct InlineOptions {
+    size_t MaxNodes = 600;
+    size_t MaxCallbackNodes = 600;
+    size_t MaxExactMethodNodes = 128;
+    size_t MaxGrowth = 3000;
+    size_t MaxCallbackGrowth = 3000;
+    unsigned CallWeight = 1;
+};
+FEATHER_API IrOptimizationStats OptimizeIr(FunctionIR& IR, const IrProfile& Profile = {},
+                                           const InlineOptions& Inlining = {});
 FEATHER_API void VerifyIr(const FunctionIR& IR);
 FEATHER_API std::string FormatIr(const FunctionIR& IR);
 } // namespace Feather::Codegen

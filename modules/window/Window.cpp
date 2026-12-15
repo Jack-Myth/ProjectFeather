@@ -231,17 +231,38 @@ void ExportWindow(NativeRegistry& Registry, std::shared_ptr<WindowHost> Host) {
             return Body(WindowKey.In(F.Machine()).Get(F.Receiver()), F);
         });
     };
-    NativeSignature MessageBoxSignature{T::Void, {{"title", T::String}, {"message", T::String},
-                                                   {"kind", T::String, Value::String("info")}}};
-    auto ShowMessageBox = [](auto& Target, NativeCallFrame& F) {
-        auto& Name = F.ArgumentOrDefault(2).AsString();
-        MessageBoxKind Kind;
-        if (Name == "info") Kind = MessageBoxKind::Info;
-        else if (Name == "warning") Kind = MessageBoxKind::Warning;
-        else if (Name == "error") Kind = MessageBoxKind::Error;
-        else throw std::invalid_argument("expected message box kind info, warning or error");
-        Target.ShowMessageBox(F.Argument(0).AsString(), F.Argument(1).AsString(), Kind);
-        return Value{};
+    NativeSignature MessageBoxSignature{T::String,
+                                        {{"title", T::String},
+                                         {"message", T::String},
+                                         {"kind", T::String, Value::String("info")},
+                                         {"buttons", W.Type("Array<string>"), Value{}}}};
+    auto ParseMessageBoxKind = [](const std::string& Name) {
+        if (Name == "info") return MessageBoxKind::Info;
+        if (Name == "warning") return MessageBoxKind::Warning;
+        if (Name == "error") return MessageBoxKind::Error;
+        throw std::invalid_argument("expected message box kind info, warning or error");
+    };
+    auto ParseMessageBoxButtons = [](const Value& V) -> std::vector<std::string> {
+        std::vector<std::string> Out;
+        if (V.GetType() == ValueType::Null) return Out;
+        if (!V.IsScriptObject() || !V.AsScriptObject()->IsArray())
+            throw std::invalid_argument("expected array of button labels");
+        auto* Arr = V.AsScriptObject();
+        auto Len = Arr->GetArrayLength();
+        Out.reserve(Len);
+        for (std::size_t I = 0; I < Len; ++I) {
+            auto Item = Arr->GetArrayElement(I);
+            if (Item.GetType() != ValueType::String)
+                throw std::invalid_argument("expected button label string");
+            Out.push_back(Item.AsString());
+        }
+        return Out;
+    };
+    auto ShowMessageBox = [ParseMessageBoxKind, ParseMessageBoxButtons](auto& Target, NativeCallFrame& F) {
+        auto Result = Target.ShowMessageBox(F.Argument(0).AsString(), F.Argument(1).AsString(),
+                                            ParseMessageBoxKind(F.ArgumentOrDefault(2).AsString()),
+                                            ParseMessageBoxButtons(F.ArgumentOrDefault(3)));
+        return Value::String(std::move(Result));
     };
     Registry.Function("ShowMessageBox", MessageBoxSignature, [Host, ShowMessageBox](NativeCallFrame& F) {
         return ShowMessageBox(*Host, F);

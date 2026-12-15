@@ -13,11 +13,35 @@ void Check(bool Ok) {
     if (!Ok) throw std::runtime_error(SDL_GetError());
 }
 
-void ShowSdlMessageBox(SDL_Window* Parent, const std::string& Title, const std::string& Message, MessageBoxKind Kind) {
+std::string ShowSdlMessageBox(SDL_Window* Parent, const std::string& Title, const std::string& Message,
+                              MessageBoxKind Kind, const std::vector<std::string>& Buttons) {
     SDL_MessageBoxFlags Flags = SDL_MESSAGEBOX_INFORMATION;
     if (Kind == MessageBoxKind::Warning) Flags = SDL_MESSAGEBOX_WARNING;
     if (Kind == MessageBoxKind::Error) Flags = SDL_MESSAGEBOX_ERROR;
-    Check(SDL_ShowSimpleMessageBox(Flags, Title.c_str(), Message.c_str(), Parent));
+    if (Buttons.empty()) {
+        Check(SDL_ShowSimpleMessageBox(Flags, Title.c_str(), Message.c_str(), Parent));
+        return "";
+    }
+    std::vector<SDL_MessageBoxButtonData> SdlButtons;
+    SdlButtons.reserve(Buttons.size());
+    for (std::size_t I = 0; I < Buttons.size(); ++I) {
+        SDL_MessageBoxButtonFlags ButtonFlags = 0;
+        if (I == 0) ButtonFlags |= SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT;
+        if (Buttons.size() > 1 && I + 1 == Buttons.size()) ButtonFlags |= SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT;
+        SdlButtons.push_back({ButtonFlags, static_cast<int>(I + 1), Buttons[I].c_str()});
+    }
+    SDL_MessageBoxData Data{};
+    Data.flags = Flags | SDL_MESSAGEBOX_BUTTONS_LEFT_TO_RIGHT;
+    Data.window = Parent;
+    Data.title = Title.c_str();
+    Data.message = Message.c_str();
+    Data.numbuttons = static_cast<int>(SdlButtons.size());
+    Data.buttons = SdlButtons.data();
+    int ButtonId = 0;
+    Check(SDL_ShowMessageBox(&Data, &ButtonId));
+    if (ButtonId >= 1 && static_cast<std::size_t>(ButtonId) <= Buttons.size())
+        return Buttons[static_cast<std::size_t>(ButtonId - 1)];
+    return "";
 }
 
 std::atomic<Uint32> WakeEventType{0};
@@ -324,8 +348,9 @@ public:
         return E;
     }
 
-    void ShowMessageBox(const std::string& Title, const std::string& Message, MessageBoxKind Kind) override {
-        ShowSdlMessageBox(Handle.get(), Title, Message, Kind);
+    std::string ShowMessageBox(const std::string& Title, const std::string& Message, MessageBoxKind Kind,
+                               const std::vector<std::string>& Buttons) override {
+        return ShowSdlMessageBox(Handle.get(), Title, Message, Kind, Buttons);
     }
     void SetTitle(const std::string& S) override { Check(SDL_SetWindowTitle(Handle.get(), S.c_str())); }
     void SetSize(int W, int H) override { Check(SDL_SetWindowSize(Handle.get(), W, H)); }
@@ -402,8 +427,9 @@ public:
         return std::make_unique<SdlWindow>(C);
     }
     bool WaitEvents(int Timeout) override { return SdlWindow::WaitAnyEvent(Timeout); }
-    void ShowMessageBox(const std::string& Title, const std::string& Message, MessageBoxKind Kind) override {
-        ShowSdlMessageBox(nullptr, Title, Message, Kind);
+    std::string ShowMessageBox(const std::string& Title, const std::string& Message, MessageBoxKind Kind,
+                               const std::vector<std::string>& Buttons) override {
+        return ShowSdlMessageBox(nullptr, Title, Message, Kind, Buttons);
     }
     void WakeAll() override { PushWakeEvent(0); }
 };

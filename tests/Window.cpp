@@ -63,9 +63,12 @@ public:
         return Ev;
     }
     void SetSize(int W, int H) override { Width = W; Height = H; }
-    void ShowMessageBox(const std::string& Title, const std::string& Message, MessageBoxKind Kind) override {
-        Check(Title == "Title" && Message == "Message" && Kind == MessageBoxKind::Warning, "message box arguments");
+    std::string ShowMessageBox(const std::string& Title, const std::string& Message, MessageBoxKind Kind,
+                               const std::vector<std::string>& Buttons) override {
+        Check(Title == "Title" && Message == "Message" && Kind == MessageBoxKind::Warning && Buttons.empty(),
+              "message box arguments");
         ++Calls.MessageBoxes;
+        return "";
     }
     void SetTitle(const std::string& V) override { Calls.Renamed = V == "Updated"; }
     void SetFullscreen(bool V) override { Calls.FullscreenChanged = !V; }
@@ -108,9 +111,12 @@ public:
         }
         return std::make_unique<MockWindow>(Calls, C);
     }
-    void ShowMessageBox(const std::string& Title, const std::string& Message, MessageBoxKind Kind) override {
-        Check(Title == "Title" && Message == "Message" && Kind == MessageBoxKind::Info, "message box arguments");
+    std::string ShowMessageBox(const std::string& Title, const std::string& Message, MessageBoxKind Kind,
+                               const std::vector<std::string>& Buttons) override {
+        Check(Title == "Title" && Message == "Message" && Kind == MessageBoxKind::Info && Buttons.empty(),
+              "message box arguments");
         ++Calls.MessageBoxes;
+        return "";
     }
     void WakeAll() override { ++Calls.GlobalWakes; }
 };
