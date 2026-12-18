@@ -948,13 +948,13 @@ private:
     std::vector<VmValue> ConstantValues;
     std::vector<std::unique_ptr<ObjectShape>> Shapes;
     struct ClassLayout {
-        std::shared_ptr<const Module> Owner;
-        std::uint32_t Index;
         const TypeDescriptor* Type;
         std::unique_ptr<ObjectShape> Shape;
-        std::unique_ptr<FieldStorageLayout> ResolvedStorage;
         std::vector<VmValue> Defaults;
         std::vector<unsigned> ArrayDefaults;
+        std::shared_ptr<const Module> Owner;
+        std::uint32_t Index;
+        std::unique_ptr<FieldStorageLayout> ResolvedStorage;
         std::vector<const TypeDescriptor*> Fields;
         std::map<const TypeDescriptor*, std::vector<unsigned>> Interfaces;
     };
@@ -996,7 +996,17 @@ private:
     GenerationHeap YoungScriptHeap, OldScriptHeap;
     friend struct NativeObjectLayout;
     ScriptObject* RememberedHead = nullptr;
-    std::vector<std::unique_ptr<VmString>> StringHeap;
+    // Hot allocation, GC and dispatch state packed right after RememberedHead.
+    bool CollectionPending = false, MajorOnNurseryFull = false;
+    std::uint32_t GcSuppressionDepth = 0;
+    std::uint32_t ActiveRuns = 0;
+    std::uint32_t ActiveNativeCalls = 0;
+    ExecutionState* ActiveExecution = nullptr;
+    std::size_t TotalAllocatedScriptObjects = 0;
+    std::size_t NextMinorCollectionCount = 0;
+    std::size_t ScriptObjectLimit;
+    std::size_t InstructionsRemaining = 0;
+    std::vector<VmString*> StringHeap;
     // Both intern tables are weak. Single bytes need no hashing or string comparison.
     std::array<VmString*, 256> ByteStrings{};
     std::unordered_map<std::string_view, VmString*> ShortStrings;
@@ -1037,23 +1047,15 @@ private:
     std::size_t NextNativeRegistrySweep = 0;
     std::shared_ptr<VmLifetime> Lifetime;
     std::uint64_t NextRootToken = 1;
-    std::uint32_t ActiveRuns = 0;
     friend FEATHER_API void RegisterModuleImport(Vm&, ModuleImportCallback);
     std::shared_ptr<ModuleImportCallback> ImportCallback;
-    std::uint32_t ActiveNativeCalls = 0;
-    std::uint32_t GcSuppressionDepth = 0;
-    ExecutionState* ActiveExecution = nullptr;
     std::vector<std::string> ScriptArgs;
     int ExitCode = 0;
-    std::size_t ScriptObjectLimit;
     std::size_t NurseryAllowance = 1024;
-    std::size_t NextMinorCollectionCount = 0, NextMajorCollectionCount = 0;
+    std::size_t NextMajorCollectionCount = 0;
     std::size_t MinorCollectionCount = 0, MajorCollectionCount = 0;
-    std::size_t TotalAllocatedScriptObjects = 0;
     std::size_t TotalCollectedScriptObjects = 0;
-    bool CollectionPending = false, MajorOnNurseryFull = false;
     std::size_t InstructionLimit;
-    std::size_t InstructionsRemaining = 0;
     std::vector<std::weak_ptr<IdleRegistration>> IdleHooks;
     std::size_t NextIdleHook = 0;
     bool IdleDispatching = false;

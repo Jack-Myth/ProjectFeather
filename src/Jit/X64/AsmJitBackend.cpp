@@ -1233,8 +1233,10 @@ void Emitter::ForeignCall(ValueId V) {
             A.xor_(eax, eax);
             A.bind(Done);
         } else {
-            A.cmp(rax, LiteralWord(VmValue::NullTag));
-            A.jae(Miss);
+            if (Input.Fact.Tag != Bytecode::Kind::Number) {
+                A.cmp(rax, LiteralWord(VmValue::NullTag));
+                A.jae(Miss);
+            }
             if (K == Kind::F32) {
                 A.movq(xmm0, rax);
                 A.btr(rax, 63);
@@ -1538,9 +1540,13 @@ void Emitter::Emit(ValueId V) {
         auto Out = Dest.Kind == Bank::Xmm && (Dest != Right || Left == Right) ? xmm(Dest.Index) : xmm0;
         const auto OpCode = Op(Key);
         if (OpCode == Op::Div) {
-            Read(rax, Right);
-            A.shl(rax, 1);
-            A.jz(Miss());
+            const auto& Divisor = F.Nodes[N.Inputs[1]];
+            bool NonZeroConstant = Divisor.Op == K::Constant && std::bit_cast<double>(Divisor.Key) != 0.0;
+            if (!NonZeroConstant) {
+                Read(rax, Right);
+                A.shl(rax, 1);
+                A.jz(Miss());
+            }
         }
         asmjit::InstId Id;
         switch (OpCode) {
@@ -1689,11 +1695,13 @@ void Emitter::Emit(ValueId V) {
         }
         auto X = FloatOperand(Input(0), xmm0);
         A.cvttsd2si(rax, X);
-        A.test(rax, rax);
-        A.js(Miss());
+        if (N.Op != K::CounterStart) {
+            A.test(rax, rax);
+            A.js(Miss());
+        }
         A.cvtsi2sd(xmm1, rax);
         A.ucomisd(X, xmm1);
-        A.jp(Miss());
+        if (N.Op != K::CounterStart) A.jp(Miss());
         A.jne(Miss());
         break;
     }
@@ -1703,7 +1711,8 @@ void Emitter::Emit(ValueId V) {
         return;
     case K::IsType: {
         Left();
-        GuardRange(0, VmValue::RaisedTag, Miss());
+        if (!Bytecode::PlainValue(F.Nodes[N.Inputs[0]].Fact.Tag))
+            GuardRange(0, VmValue::RaisedTag, Miss());
         const auto& T = F.Owner->Types[Key];
         if (auto Mask = ArrayContractMask(*F.Owner, T)) {
             auto No = A.new_label(), Done = A.new_label();
@@ -1837,7 +1846,8 @@ void Emitter::Emit(ValueId V) {
         break;
     case K::StoreDictionaryValue:
         Read(rax, Input(1));
-        GuardRange(0, VmValue::RaisedTag, Miss());
+        if (!Bytecode::PlainValue(F.Nodes[N.Inputs[1]].Fact.Tag))
+            GuardRange(0, VmValue::RaisedTag, Miss());
         Read(r10, Input(0));
         A.mov(qword_ptr(r10), rax);
         return;
@@ -1938,8 +1948,10 @@ void Emitter::Emit(ValueId V) {
         }
         if (!Field) {
             Read(rax, Input(1));
-            A.cmp(rax, LiteralWord(VmValue::RaisedTag));
-            A.jae(Miss());
+            if (!Bytecode::PlainValue(F.Nodes[N.Inputs[1]].Fact.Tag)) {
+                A.cmp(rax, LiteralWord(VmValue::RaisedTag));
+                A.jae(Miss());
+            }
             A.cmp(r10d, UINT8_MAX);
             A.je(Accepted);
             A.shr(rax, 48);
@@ -2032,12 +2044,15 @@ void Emitter::Emit(ValueId V) {
         break;
     }
     case K::WriteBarrier: {
-        if (Bytecode::PrimitiveValueType(F.Nodes[N.Inputs[1]].Fact.Tag)) return;
+        auto ValueTag = F.Nodes[N.Inputs[1]].Fact.Tag;
+        if (Bytecode::PrimitiveValueType(ValueTag)) return;
         auto Skip = A.new_label();
-        Read(rax, Input(1));
-        A.shr(rax, 48);
-        A.cmp(eax, unsigned(VmValue::ScriptTag >> 48));
-        A.jne(Skip);
+        if (ValueTag != Bytecode::Kind::NonNullClass) {
+            Read(rax, Input(1));
+            A.shr(rax, 48);
+            A.cmp(eax, unsigned(VmValue::ScriptTag >> 48));
+            A.jne(Skip);
+        }
         ObjectPointer(N.Inputs[0]);
         A.cmp(byte_ptr(r11, Layout::Age), unsigned(ScriptAge::Old));
         A.jne(Skip);
@@ -2050,6 +2065,9 @@ void Emitter::Emit(ValueId V) {
         return;
     }
     case K::SafepointPoll:
+        // Disabled for KnownClear loops (single-threaded VM cannot set CollectionPending here).
+        // Remove this early return if async loop interruption is added later.
+        if (KnownClear) return;
         CheckFlag(Miss(), true);
         return;
     case K::GuardClosure:
@@ -2211,11 +2229,15 @@ void Emitter::Emit(ValueId V) {
         }
         if (I.Code == Op::JumpIfTrue || I.Code == Op::JumpIfFalse) {
             Left();
-            GuardRange(0, VmValue::RaisedTag, Miss());
-            A.mov(r10, rax);
-            A.shr(r10, 48);
-            A.cmp(r10d, unsigned(VmValue::StringTag >> 48));
-            A.je(Miss());
+            auto Tag = F.Nodes[N.Inputs[0]].Fact.Tag;
+            if (!Bytecode::PlainValue(Tag))
+                GuardRange(0, VmValue::RaisedTag, Miss());
+            if (Tag == Bytecode::Kind::String || !Bytecode::PlainValue(Tag)) {
+                A.mov(r10, rax);
+                A.shr(r10, 48);
+                A.cmp(r10d, unsigned(VmValue::StringTag >> 48));
+                A.je(Miss());
+            }
             auto False = A.new_label(), End = A.new_label();
             for (auto Tag : {VmValue::NullTag, VmValue::BoolTag, VmValue::ByteTag}) {
                 A.mov(r10, Tag);
@@ -2257,10 +2279,14 @@ void Emitter::Emit(ValueId V) {
             Left();
             Read(r10, Input(1));
             if (Null) {
-                auto Other = F.Nodes[N.Inputs[0]].Op == K::Null ? r10 : rax;
-                A.mov(r11, VmValue::RaisedTag);
-                A.cmp(Other, r11);
-                A.jae(Miss());
+                const bool NullL = F.Nodes[N.Inputs[0]].Op == K::Null;
+                auto OtherFact = F.Nodes[N.Inputs[NullL ? 1 : 0]].Fact.Tag;
+                if (!Bytecode::PlainValue(OtherFact)) {
+                    auto Other = NullL ? r10 : rax;
+                    A.mov(r11, VmValue::RaisedTag);
+                    A.cmp(Other, r11);
+                    A.jae(Miss());
+                }
                 A.cmp(rax, r10);
                 A.sete(al);
             } else {
@@ -2316,16 +2342,20 @@ void Emitter::Emit(ValueId V) {
                         Tag(r10, VmValue::StringTag);
                         A.jne(Miss());
                     }
-                    A.cmp(rax, LiteralWord(VmValue::RaisedTag));
-                    A.jae(Miss());
+                    if (!Bytecode::PlainValue(F.Nodes[N.Inputs[0]].Fact.Tag)) {
+                        A.cmp(rax, LiteralWord(VmValue::RaisedTag));
+                        A.jae(Miss());
+                    }
                     A.jmp(Mixed);
                 }
                 A.bind(LeftString);
                 A.cmp(rax, r10);
                 A.je(Same);
                 if (!StringR) {
-                    A.cmp(r10, LiteralWord(VmValue::RaisedTag));
-                    A.jae(Miss());
+                    if (!Bytecode::PlainValue(F.Nodes[N.Inputs[1]].Fact.Tag)) {
+                        A.cmp(r10, LiteralWord(VmValue::RaisedTag));
+                        A.jae(Miss());
+                    }
                     Tag(r10, VmValue::StringTag);
                     A.jne(Mixed);
                 }

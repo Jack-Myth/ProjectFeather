@@ -758,7 +758,7 @@ void NumberValues(FunctionIR& IR, bool Guards) {
                     (N.Op == K::GuardBool && Tag == Bytecode::Kind::Bool) ||
                     (N.Op == K::GuardString && Tag == Bytecode::Kind::String) ||
                     (N.Op == K::GuardNonNull && Tag == Bytecode::Kind::NonNullClass) ||
-                    (N.Op == K::CheckValue && Bytecode::PrimitiveValueType(Tag))) {
+                    (N.Op == K::CheckValue && Bytecode::PlainValue(Tag))) {
                     R.Map[V] = Input;
                     Drop[V] = true;
                     continue;

@@ -1058,7 +1058,7 @@ void Vm::BindConstants(const std::shared_ptr<const Module>& Owner, bool Rooted, 
     Types.Guards.reserve(Owner->Types.size());
     for (size_t I = 0; I < Owner->Types.size(); ++I) {
         auto Id = static_cast<TypeId>(I);
-        Types.Guards.push_back({this, Owner.get(), &Types, Id, !Owner->IsClosedType(Id)});
+        Types.Guards.push_back({.Id = Id, .Open = !Owner->IsClosedType(Id), .Machine = this, .Owner = Owner.get(), .Bindings = &Types});
     }
     auto& Values = Instance ? Instance->ConstantValues : ConstantValues;
     Values.reserve(Owner->Constants.size());
@@ -1171,9 +1171,12 @@ VmValue Vm::BoxString(std::string_view Text, const std::shared_ptr<const std::st
 
 VmValue Vm::NewString(std::string_view Text, const std::shared_ptr<const std::string>& Storage) {
     const auto Hash = std::hash<std::string_view>{}(Text);
-    auto Box = std::make_unique<VmString>(Storage ? Storage : std::make_shared<const std::string>(Text), Hash);
-    auto Result = VmValue::FromString(Box.get());
-    StringHeap.push_back(std::move(Box));
+    auto Stored = Storage ? Storage : std::make_shared<const std::string>(Text);
+    StringHeap.reserve(StringHeap.size() + 1);
+    void* Block = Pool.Allocate(sizeof(VmString));
+    auto* Box = ::new (Block) VmString(std::move(Stored), Hash);
+    auto Result = VmValue::FromString(Box);
+    StringHeap.push_back(Box);
     CheckWrapperPressure();
     if (Text.size() == 1)
         ByteStrings[static_cast<unsigned char>(Text.front())] = Result.StringBox();
@@ -1292,7 +1295,12 @@ void Vm::RecycleObject::operator()(ScriptObject* Object) const noexcept {
     Pool.Release(Object, Bytes);
 }
 
-Vm::~Vm() = default;
+Vm::~Vm() {
+    for (auto* Entry : StringHeap) {
+        std::destroy_at(Entry);
+        Pool.Release(Entry, sizeof(VmString));
+    }
+}
 
 #if FEATHER_ENABLE_AOT
 void Vm::ActivateAot() { Lifetime->HasAot = true; }
@@ -1507,7 +1515,7 @@ Value VmDebugContext::SetProperty(const Value& Target, const Value& Key, Value I
 
 Vm::Vm(std::shared_ptr<Module> Input, std::size_t MaxScriptObjects,
        std::size_t MaxInstructionsPerInvocation)
-    : Lifetime(std::make_shared<VmLifetime>()), ScriptObjectLimit(MaxScriptObjects), InstructionLimit(MaxInstructionsPerInvocation) {
+    : ScriptObjectLimit(MaxScriptObjects), Lifetime(std::make_shared<VmLifetime>()), InstructionLimit(MaxInstructionsPerInvocation) {
     if (!Input) throw std::invalid_argument("null module");
     if (ScriptObjectLimit == 0) throw std::invalid_argument("ScriptObject limit must be positive");
     if (InstructionLimit == 0) throw std::invalid_argument("instruction limit must be positive");
@@ -1689,7 +1697,7 @@ ScriptObject* Vm::CreateInstance(const std::shared_ptr<const Module>& Owner, std
             if (!C->ImportAlias.empty() && !Owner->LinkedTypes.contains(C->Name))
                 throw std::invalid_argument("unresolved imported parent " + C->Name);
         }
-        ClassLayout New{Owner, Index, InstanceType, std::make_unique<ObjectShape>()};
+        ClassLayout New{.Type = InstanceType, .Shape = std::make_unique<ObjectShape>(), .Owner = Owner, .Index = Index};
         const auto& Fixed = Owner->BoundClasses[Index];
         New.Shape->Layout = &Fixed;
         if (Fixed.DependsOnType) {

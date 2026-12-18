@@ -33,17 +33,17 @@ struct MethodSite {
 // One entry per expression in a frozen VM module. Expected and the positive
 // proofs below it describe a single substitution of that expression.
 struct TypeGuard {
-    Vm* Machine;
-    const Module* Owner;
-    TypeBindings* Bindings;
-    uint16_t Id;
-    bool Open;
-    const TypeDescriptor* Environment = nullptr;
     const TypeDescriptor* Expected = nullptr;
     const TypeDescriptor* AcceptedInstance = nullptr;
     BoxedTypeRange Scalars{};
+    const TypeDescriptor* Environment = nullptr;
     const ObjectShape* InstanceShape = nullptr;
     const TypeDescriptor* ArrayApplication = nullptr; // Array<Expected>, populated on first allocation.
+    uint16_t Id = 0;
+    bool Open = false;
+    Vm* Machine = nullptr;
+    const Module* Owner = nullptr;
+    TypeBindings* Bindings = nullptr;
 };
 
 struct ForeignSite {

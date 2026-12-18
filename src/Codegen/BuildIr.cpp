@@ -691,6 +691,8 @@ bool ProvenReturn(const FunctionIR& F, unsigned Function, ValueId V) {
     const auto& Body = BodyOf(F, Function);
     const auto& Type = Body.ReturnType;
     const auto& N = F.Nodes[V];
+    if ((Type.empty() || Type == "dynamic") && Bytecode::PlainValue(N.Fact.Tag)) return true;
+    if (Type == "void" && N.Fact.Tag == Bytecode::Kind::Null) return true;
     // The verifier checks every normal return. Only consume its proof when
     // the executable contract agrees and the value cannot be a raised error.
     if (Body.ProvenResult) {

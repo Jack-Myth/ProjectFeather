@@ -125,57 +125,67 @@ using NativeEntry = uint32_t (*)(VmValue* Registers, FeatherNativeActivation* St
 class FunctionObject;
 struct FunctionRuntime {
     FunctionRuntime(const FunctionObject* Function, const Module& Owner, const FunctionPrototype& Body, bool Rooted)
-        : Code(Body.Code.data()), Verified(Owner.Verification(Body)),
-          SimpleArity(Rooted && !Verified.WritesParameters && !Body.CaptureCount ? Body.ParameterCount : SIZE_MAX),
-          RegisterCount(Body.MaxRegisters), WritesParameters(Verified.WritesParameters),
-          CheckParameters(Body.NeedsParameterCheck()), Rooted(Rooted), Function(Function), Body(&Body) {}
+        : Code(Body.Code.data()),
+          SimpleArity(Rooted && !Owner.Verification(Body).WritesParameters && !Body.CaptureCount ? Body.ParameterCount : SIZE_MAX),
+          RegisterCount(Body.MaxRegisters), EntryClearEnd(Owner.Verification(Body).EntryClearEnd),
+          ClearAfterCall(Owner.Verification(Body).ClearAfterCall),
+          WritesParameters(Owner.Verification(Body).WritesParameters),
+          CheckParameters(Body.NeedsParameterCheck()), Rooted(Rooted), Body(&Body),
+          Verified(Owner.Verification(Body)), Function(Function) {}
 
-    // Keep the data for entering and leaving a frame together, independent of the native backends.
+    // Hot entry, dispatch and inline-cache fields stay in the first two cache lines.
     const Instruction* const Code;
     VmValue* Constants = nullptr;
-    const Bytecode::VerifiedFunction& Verified;
+#if FEATHER_ENABLE_CODEGEN
+    mutable const Bytecode::VerifiedFunction::EntryKind* NativeEntries = nullptr;
+#endif
+#if FEATHER_ENABLE_AOT
+    mutable FeatherAotEntry AotEntry = nullptr;
+#endif
     const std::size_t SimpleArity; // Exact arity when the callee can borrow its arguments.
     const std::uint32_t RegisterCount;
-    const unsigned EntryClearEnd = Verified.EntryClearEnd;
-    const bool ClearAfterCall = Verified.ClearAfterCall;
+    const unsigned EntryClearEnd;
+#if FEATHER_ENABLE_JIT
+    mutable unsigned Heat = 0;
+#endif
+    const bool ClearAfterCall;
     const bool WritesParameters;
     const bool CheckParameters;
     bool Rooted;
-    const FunctionObject* const Function;
-    const FunctionPrototype* const Body;
+#if FEATHER_ENABLE_JIT
+    mutable bool CompileAttempted = false;
+#endif
     const FieldLocation* Fields = nullptr;
+    Codegen::TypeGuard* TypeGuards = nullptr;
+    const FunctionPrototype* const Body;
     const VmValue* Imports = nullptr;
     std::unordered_map<std::string, VmValue>* Globals = nullptr;
     ModuleInstance* Instance = nullptr;
+    mutable std::vector<Codegen::ShapeSite> ShapeCache;
+    mutable std::vector<Codegen::MethodSite> MethodCache;
+    mutable std::vector<VmValue*> GlobalCache;
+    mutable std::vector<const Vm::ClassLayout*> Allocations;
+#if FEATHER_ENABLE_CODEGEN
+    mutable Codegen::SiteView Sites;
+    void BindSsaSites() const;
+#endif
+    // Cold metadata, reflection, FFI callback and AOT ownership fields.
+    const Bytecode::VerifiedFunction& Verified;
+    const FunctionObject* const Function;
 #if FEATHER_ENABLE_CODEGEN
     mutable const void* CallbackEntry = nullptr;
     mutable FeatherDirectContext CallbackContext{};
 #endif
 #if FEATHER_ENABLE_AOT
-    mutable FeatherAotEntry AotEntry = nullptr;
     mutable std::shared_ptr<void> AotBinding;
-#endif
-#if FEATHER_ENABLE_JIT
-    mutable unsigned Heat = 0;
-    mutable bool CompileAttempted = false;
 #endif
     std::vector<VmValue> StringDefaults;
     // Typed callable witnesses used only by native signature guards.
     std::map<const TypeDescriptor*, VmValue> ClosurePrototypes;
     mutable std::vector<Codegen::ExportSite> ExportSites;
     Codegen::ForeignSite* ForeignSites = nullptr;
-    mutable std::vector<Codegen::ShapeSite> ShapeCache;
-    Codegen::TypeGuard* TypeGuards = nullptr;
     std::vector<Codegen::TypeGuard*> ParameterGuards;
     void BindParameterGuards();
-    mutable std::vector<Codegen::MethodSite> MethodCache;
-    mutable std::vector<VmValue*> GlobalCache;
-    mutable std::vector<const Vm::ClassLayout*> Allocations;
-#if FEATHER_ENABLE_CODEGEN
-    mutable const Bytecode::VerifiedFunction::EntryKind* NativeEntries = nullptr;
-    mutable Codegen::SiteView Sites;
-    void BindSsaSites() const;
-#endif
 };
 
 class FunctionObject : public NativeObject {
@@ -396,8 +406,16 @@ struct NativeContext {
 };
 
 struct ExecutionState {
+    ExecutionState() { Values.reserve(512); }
+    std::vector<VmValue> Values;
+    FrameStack Frames;
 #if FEATHER_ENABLE_CODEGEN
     const FeatherRootSpan* NativeRoots = nullptr;
+#endif
+    // A VM-managed callback shares its caller's run and safepoints. Both register files are live.
+    ExecutionState* GcParent = nullptr;
+    std::vector<VmValue> CallArguments;
+#if FEATHER_ENABLE_CODEGEN
     std::exception_ptr AllocationException;
     struct DirectFrame {
         const FunctionRuntime* Target;
@@ -410,12 +428,6 @@ struct ExecutionState {
     std::vector<uint64_t> DirectValues;
     std::exception_ptr NativeException;
 #endif
-    ExecutionState() { Values.reserve(512); }
-    std::vector<VmValue> Values;
-    std::vector<VmValue> CallArguments;
-    FrameStack Frames;
-    // A VM-managed callback shares its caller's run and safepoints. Both register files are live.
-    ExecutionState* GcParent = nullptr;
 };
 
 } // namespace Feather

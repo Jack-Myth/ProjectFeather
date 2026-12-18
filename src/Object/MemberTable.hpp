@@ -15,14 +15,14 @@ struct ScriptObject::MemberTable {
     // The initial count comes from a bounded shape. Leave room for its triggering insertion.
     explicit MemberTable(std::size_t ShapeFields)
         : Buckets(std::max(std::size_t{8}, std::bit_ceil((ShapeFields + 1) * 2))) {}
+    std::vector<Bucket> Buckets;
+    std::size_t Count = 0;
+    std::uint64_t Generation = 1;
     // Only objects published as module namespaces have fixed exports.
     std::vector<std::string> FixedExports;
     bool Fixed(std::string_view Name) const {
         return std::ranges::find(FixedExports, Name) != FixedExports.end();
     }
-    std::vector<Bucket> Buckets;
-    std::size_t Count = 0;
-    std::uint64_t Generation = 1;
 
     template<class Matches>
     std::size_t Probe(std::size_t Hash, Matches Match) const noexcept {

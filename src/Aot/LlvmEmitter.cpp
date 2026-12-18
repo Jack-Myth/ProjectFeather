@@ -308,11 +308,36 @@ struct FunctionEmitter {
         if (StorageWidth(Kind) == 1) Input = B.CreateZExtOrTrunc(Input, B.getInt8Ty());
         Store(Input, Address, Tag);
     }
+    std::vector<int8_t> Canonical;
+    bool CanonicalFloat(ValueId V) {
+        if (Canonical.empty()) Canonical.assign(F.Nodes.size(), -1);
+        std::vector<ValueId> Path;
+        while (Canonical[V] < 0) {
+            const auto& N = F.Nodes[V];
+            if (N.Op != K::F64Bin) {
+                Canonical[V] = N.Op == K::Unbox || N.Op == K::I64ToF64 || N.Op == K::ByteToF64 ||
+                               (N.Op == K::Constant && VmValue::FromNumber(std::bit_cast<double>(N.Key)).Bits == N.Key);
+                break;
+            }
+            const auto& R = F.Nodes[N.Inputs[1]];
+            double KValue = std::bit_cast<double>(R.Key);
+            auto O = Op(N.Key);
+            if (R.Op != K::Constant || !std::isfinite(KValue) ||
+                !(O == Op::Add || O == Op::Sub || ((O == Op::Mul || O == Op::Div) && KValue != 0))) {
+                Canonical[V] = false;
+                break;
+            }
+            Path.push_back(V);
+            V = N.Inputs[0];
+        }
+        for (auto U : Path) Canonical[U] = Canonical[V];
+        return Canonical[V];
+    }
     V* Box(ValueId Id) {
         auto V = Values.at(Id);
         switch (F.Nodes[Id].Type) {
         case Repr::F64:
-            return BoxDouble(V);
+            return CanonicalFloat(Id) ? B.CreateBitCast(V, B.getInt64Ty()) : BoxDouble(V);
         case Repr::Bool:
             return B.CreateOr(B.CreateZExt(V, B.getInt64Ty()), B.getInt64(VmValue::BoolTag));
         case Repr::I64:
@@ -791,7 +816,8 @@ struct FunctionEmitter {
         // A literal null is already checked. The other operand may carry a pending error.
         const bool NullL = F.Nodes[N.Inputs[0]].Op == K::Null, NullR = F.Nodes[N.Inputs[1]].Op == K::Null;
         if (NullL || NullR) {
-            Continue(Valid(NullL ? R : L), ExitBlock(N.State));
+            if (!Bytecode::PlainValue(NullL ? Right : Left))
+                Continue(Valid(NullL ? R : L), ExitBlock(N.State));
             return B.CreateICmpEQ(L, R);
         }
 
@@ -814,8 +840,8 @@ struct FunctionEmitter {
         auto Result = llvm::PHINode::Create(B.getInt1Ty(), 3, "", Done);
         V* LS = StringL ? B.getTrue() : Tagged(L, VmValue::StringTag);
         V* RS = StringR ? B.getTrue() : Tagged(R, VmValue::StringTag);
-        if (!StringL || !StringR)
-            Continue(B.CreateAnd(Valid(L), Valid(R)), ExitBlock(N.State));
+        if (!Bytecode::PlainValue(Left)) Continue(Valid(L), ExitBlock(N.State));
+        if (!Bytecode::PlainValue(Right)) Continue(Valid(R), ExitBlock(N.State));
         auto Same = B.CreateICmpEQ(L, R);
         Result->addIncoming(Same, B.GetInsertBlock());
         B.CreateCondBr(B.CreateAnd(B.CreateAnd(LS, RS), B.CreateNot(Same)), Distinct, Done);
@@ -1225,7 +1251,8 @@ struct FunctionEmitter {
             Guard(B.CreateICmpULT(L, R));
             return nullptr;
         case K::IsType: {
-            Guard(B.CreateICmpULT(L, B.getInt64(VmValue::RaisedTag)));
+            if (!Bytecode::PlainValue(F.Nodes[N.Inputs[0]].Fact.Tag))
+                Guard(B.CreateICmpULT(L, B.getInt64(VmValue::RaisedTag)));
             const auto& T = F.Owner->Types[Key];
             if (auto Mask = ArrayContractMask(*F.Owner, T)) return MatchesArray(L, *Mask);
             auto Range = PrimitiveRange(T.Name);
@@ -1308,7 +1335,8 @@ struct FunctionEmitter {
             return Bits;
         }
         case K::StoreDictionaryValue:
-            Guard(B.CreateICmpULT(R, B.getInt64(VmValue::RaisedTag)));
+            if (!Bytecode::PlainValue(F.Nodes[N.Inputs[1]].Fact.Tag))
+                Guard(B.CreateICmpULT(R, B.getInt64(VmValue::RaisedTag)));
             Store(R, L, ValueTag);
             return nullptr;
         case K::LoadArrayData:
@@ -1366,7 +1394,7 @@ struct FunctionEmitter {
             auto Guard = [&](V* Ok) { Continue(Ok, Slow ? Slow : ExitBlock(N.State)); };
             auto Fact = F.Nodes[N.Inputs[1]].Fact.Tag;
             auto Known = Bytecode::PrimitiveValueType(Fact);
-            if (!Known && Fact != Bytecode::Kind::NonNullClass)
+            if (!Bytecode::PlainValue(Fact))
                 Guard(B.CreateICmpULT(R, B.getInt64(VmValue::RaisedTag)));
             const bool FieldStore = I.Code == Op::SetField || I.Code == Op::StoreSlot;
             if (!FieldStore && DynamicArrays.contains(L)) return nullptr;
@@ -1491,12 +1519,15 @@ struct FunctionEmitter {
             return Bits;
         }
         case K::WriteBarrier: {
-            if (Bytecode::PrimitiveValueType(F.Nodes[N.Inputs[1]].Fact.Tag)) return nullptr;
+            auto ValueTag = F.Nodes[N.Inputs[1]].Fact.Tag;
+            if (Bytecode::PrimitiveValueType(ValueTag)) return nullptr;
             auto Done = NewBlock(), Remember = NewBlock();
-            B.CreateCondBr(B.CreateAnd(Tagged(R, VmValue::ScriptTag),
-                                       B.CreateICmpEQ(Field(L, Layout::Age, B.getInt8Ty()),
-                                                      B.getInt8(unsigned(ScriptAge::Old)))),
-                           Remember, Done, ColdWeights());
+            auto OldOwner = B.CreateICmpEQ(Field(L, Layout::Age, B.getInt8Ty()),
+                                           B.getInt8(unsigned(ScriptAge::Old)));
+            auto NeedsRemember = ValueTag == Bytecode::Kind::NonNullClass
+                                     ? OldOwner
+                                     : B.CreateAnd(Tagged(R, VmValue::ScriptTag), OldOwner);
+            B.CreateCondBr(NeedsRemember, Remember, Done, ColdWeights());
             B.SetInsertPoint(Remember);
             auto Head = Addr(Field(L, Layout::OwnerVm, P), Layout::RememberedHead);
             Store(Load(Head, P, RuntimeTag), ObjectField(L, Layout::RememberedNext), RuntimeTag);
@@ -1507,6 +1538,9 @@ struct FunctionEmitter {
             return nullptr;
         }
         case K::SafepointPoll: {
+            // Disabled for KnownClear loops (single-threaded VM cannot set CollectionPending here).
+            // Remove this early return if async loop interruption is added later.
+            if (KnownClear) return nullptr;
             auto Slow = NewBlock(), Done = NewBlock();
             auto Flag = B.CreateLoad(B.getInt8Ty(), Arg(3), true);
             Flag->setMetadata(llvm::LLVMContext::MD_tbaa, RuntimeTag);
@@ -1671,8 +1705,11 @@ struct FunctionEmitter {
                 return Head;
             }
             if (I.Code == Op::JumpIfTrue || I.Code == Op::JumpIfFalse) {
-                Guard(B.CreateICmpULT(L, B.getInt64(VmValue::RaisedTag)));
-                Guard(B.CreateNot(Tagged(L, VmValue::StringTag)));
+                auto Tag = F.Nodes[N.Inputs[0]].Fact.Tag;
+                if (!Bytecode::PlainValue(Tag))
+                    Guard(B.CreateICmpULT(L, B.getInt64(VmValue::RaisedTag)));
+                if (Tag == Bytecode::Kind::String || !Bytecode::PlainValue(Tag))
+                    Guard(B.CreateNot(Tagged(L, VmValue::StringTag)));
                 auto Truth = B.CreateAnd(B.CreateICmpNE(B.CreateAnd(L, B.getInt64(INT64_MAX)), B.getInt64(0)),
                                          B.CreateAnd(B.CreateICmpNE(L, B.getInt64(VmValue::NullTag)),
                                                      B.CreateAnd(B.CreateICmpNE(L, B.getInt64(VmValue::BoolTag)),

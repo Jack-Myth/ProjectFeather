@@ -275,9 +275,13 @@ std::size_t Vm::Sweep(Collection Kind, std::size_t Promotions, std::span<ScriptO
         for (auto& Box : ByteStrings)
             if (Box && !Box->Marked) Box = nullptr;
         std::erase_if(ShortStrings, [](const auto& Entry) { return !Entry.second->Marked; });
-        std::erase_if(StringHeap, [](auto& Entry) { return !std::exchange(Entry->Marked, false); });
-        std::erase_if(NativeHeap, [](const auto& Entry) { return !Entry.second.Marked; });
-        for (auto& [_, Box] : NativeHeap) Box.Marked = false;
+        std::erase_if(StringHeap, [&](VmString* Entry) {
+            if (std::exchange(Entry->Marked, false)) return false;
+            std::destroy_at(Entry);
+            Pool.Release(Entry, sizeof(VmString));
+            return true;
+        });
+        std::erase_if(NativeHeap, [](auto& Entry) { return !std::exchange(Entry.second.Marked, false); });
         std::erase_if(NativeRegistry, [](const auto& Entry) { return Entry.expired(); });
     } else {
         for (auto* Object = RememberedHead; Object; Object = Object->RememberedNext) Object->Age = ScriptAge::Old;

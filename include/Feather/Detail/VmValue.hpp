@@ -54,8 +54,7 @@ struct FastNativeTarget {
     bool (*TryInvoke)(Pointer, const VmValue*, size_t, VmValue&) noexcept = nullptr;
 };
 struct VmNativeBox {
-    // The callable owns its immutable target for the lifetime of this box.
-    std::shared_ptr<NativeObject> Object;
+    explicit VmNativeBox(std::shared_ptr<NativeObject> Target) noexcept : Object(std::move(Target)) {}
     const struct TypeDescriptor* VerifiedSignature = nullptr;
     const FastNativeTarget* FastNative = nullptr;
     const FunctionRuntime* Script = nullptr;
@@ -81,6 +80,8 @@ struct VmNativeBox {
     MemoryKind Memory = MemoryKind::None;
     bool PreparedArrayAdd = false;
     bool Marked = false;
+    // The callable owns its immutable target for the lifetime of this box.
+    std::shared_ptr<NativeObject> Object;
 };
 
 // Private storage layout embedded in Vm and ScriptObject containers.
