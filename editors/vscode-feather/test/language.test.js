@@ -82,6 +82,14 @@ test('featherc --lsp serves semanticTokens, completion, hover, definition, and d
   });
   assert.ok(vbCompletions.some(item => item.label === 'Triple'));
 
+  // 关键字与类型补全保留 .fgrammar 原始大小写（如 Dim / Number）
+  const vbTopCompletions = await client.request('textDocument/completion', {
+    textDocument: { uri: vbUri },
+    position: { line: callLine, character: 0 }
+  });
+  assert.ok(vbTopCompletions.some(item => item.label === 'Dim'));
+  assert.ok(vbTopCompletions.some(item => item.label === 'Number'));
+
   // 跨文件跳转：从 VB 的 nativeMod.Triple 跳转到原生 mixed-native.fe
   const vbDef = await client.request('textDocument/definition', {
     textDocument: { uri: vbUri },

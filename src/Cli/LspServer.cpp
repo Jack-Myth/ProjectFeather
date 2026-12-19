@@ -612,12 +612,11 @@ private:
         return !Doc.Latest.Symbols.empty() ? Doc.Latest : Doc.LastGood;
     }
 
-    // ---- 成员解析（支持本地类/枚举、内置类型、跨文件 import 模块与原生 .fdecl）----
-    std::vector<MemberInfo> ResolveMembersForReceiver(const DocumentState& Doc, const std::string& Receiver,
-                                                      std::size_t Offset)
+    // ---- 成员解析（支持本地类/枚举、内置类型、跨文件 import 模块与原生 .fdecl/.felib）----
+    std::vector<MemberInfo> ResolveMembersForReceiver(const DocumentState& Doc, const AnalysisResult& Analysis,
+                                                      const std::string& Receiver, std::size_t Offset)
     {
         std::vector<MemberInfo> Out;
-        const auto& Analysis = EffectiveAnalysis(Doc);
 
         // 1. 先检查 Receiver 是不是当前文档里的符号（局部/参数/全局/导入/类名/枚举名）
         const SymbolEntry* RecvSym = FindVisibleSymbol(Analysis, Receiver, Offset);
@@ -649,7 +648,11 @@ private:
             // 形如 mod.Class 或 obj.field
             std::string First = Receiver.substr(0, Dot);
             std::string Rest = Receiver.substr(Dot + 1);
-            auto FirstMembers = ResolveMembersForReceiver(Doc, First, Offset);
+            if (const auto* Imp = FindVisibleSymbol(Analysis, First, Offset); Imp && Imp->Kind == "import")
+            {
+                return CollectClassMembersInModule(Doc.Path, Imp->ImportSpec, Rest);
+            }
+            auto FirstMembers = ResolveMembersForReceiver(Doc, Analysis, First, Offset);
             for (const auto& M : FirstMembers)
             {
                 if (M.Name == Rest)
@@ -761,7 +764,95 @@ private:
                 return Out;
             }
         }
+        // Fallback：直接从 .felib 动态库导出原生声明
+        if (!Spec.starts_with("./") && !Spec.starts_with("../"))
+        {
+            const auto Lib = NativeModules::LibraryPath(EffectiveModuleDir(), Spec);
+            if (std::filesystem::is_regular_file(Lib))
+            {
+                try
+                {
+                    if (auto Text = NativeModules::Export(Spec, Lib))
+                    {
+                        auto Comp = CompileNativeDeclarations(*Text);
+                        AppendCompiledModuleMembers(Comp, Lib, Out);
+                    }
+                }
+                catch (...) {}
+            }
+        }
         return Out;
+    }
+
+    static void AppendCompiledClassMembers(const CompiledProgram& Comp, const std::string& ClassName,
+                                           const std::filesystem::path& File, std::vector<MemberInfo>& Out)
+    {
+        std::unordered_set<std::string> Seen;
+        auto EmitMethodMap = [&](const std::map<std::string, std::uint32_t>& Methods, bool IsStatic)
+        {
+            for (const auto& [MName, MId] : Methods)
+            {
+                if (MName == "#ctor" || !Seen.insert(MName).second)
+                    continue;
+                std::string Detail = (IsStatic ? "static " : "") + ClassName + "." + MName + "(";
+                std::string RetType;
+                std::vector<SymbolParam> Params;
+                if (MId < Comp.Program->Constants.size() && Comp.Program->Constants[MId].Function)
+                {
+                    const auto& Fn = *Comp.Program->Constants[MId].Function;
+                    RetType = Fn.ReturnType;
+                    for (std::size_t I = 0; I < Fn.ParameterTypes.size(); ++I)
+                    {
+                        if (I > 0) Detail += ", ";
+                        Detail += Fn.ParameterTypes[I];
+                        Params.push_back(SymbolParam{"arg" + std::to_string(I), Fn.ParameterTypes[I], false, false});
+                    }
+                }
+                Detail += ")";
+                if (!RetType.empty())
+                    Detail += ": " + RetType;
+                Out.push_back(MemberInfo{MName, "method", RetType, Detail, std::move(Params), File, 1, 1});
+            }
+        };
+        for (const auto& C : Comp.Program->Classes)
+        {
+            if (C.Name != ClassName)
+                continue;
+            for (const auto& F : C.Fields)
+            {
+                if (Seen.insert(F.Name).second)
+                    Out.push_back(
+                        MemberInfo{F.Name, "field", F.Type, C.Name + "." + F.Name + ": " + F.Type, {}, File, 1, 1});
+            }
+            if (C.Signature)
+            {
+                for (const auto& [FName, FType] : C.Signature->Fields)
+                {
+                    if (Seen.insert(FName).second)
+                        Out.push_back(
+                            MemberInfo{FName, "field", FType, C.Name + "." + FName + ": " + FType, {}, File, 1, 1});
+                }
+                for (const auto& [MName, Sig] : C.Signature->Methods)
+                {
+                    if (MName == "#ctor" || !Seen.insert(MName).second)
+                        continue;
+                    std::string Detail = C.Name + "." + MName + "(";
+                    std::vector<SymbolParam> Params;
+                    for (std::size_t I = 0; I < Sig.Parameters.size(); ++I)
+                    {
+                        if (I > 0) Detail += ", ";
+                        Detail += Sig.Parameters[I];
+                        Params.push_back(SymbolParam{"arg" + std::to_string(I), Sig.Parameters[I], false, false});
+                    }
+                    Detail += ")";
+                    if (!Sig.Result.empty())
+                        Detail += ": " + Sig.Result;
+                    Out.push_back(MemberInfo{MName, "method", Sig.Result, Detail, std::move(Params), File, 1, 1});
+                }
+            }
+            EmitMethodMap(C.Methods, false);
+            EmitMethodMap(C.StaticMethods, true);
+        }
     }
 
     std::vector<MemberInfo> CollectClassMembersInModule(const std::filesystem::path& FromPath, const std::string& Spec,
@@ -769,39 +860,49 @@ private:
     {
         std::vector<MemberInfo> Out;
         auto TargetPath = ResolveImportFilePath(FromPath, Spec);
-        if (!TargetPath)
-            return Out;
-        std::string Src = ReadSource(*TargetPath);
-        if (TargetPath->extension() == ".fdecl")
+        if (TargetPath)
         {
-            try
+            std::string Src = ReadSource(*TargetPath);
+            if (TargetPath->extension() == ".fdecl")
             {
-                auto Comp = CompileNativeDeclarations(Src);
-                for (const auto& C : Comp.Program->Classes)
+                try
                 {
-                    if (C.Name != ClassName)
-                        continue;
-                    for (const auto& F : C.Fields)
-                        Out.push_back(MemberInfo{F.Name, "field", F.Type, C.Name + "." + F.Name + ": " + F.Type, {},
-                                                 *TargetPath, 1, 1});
-                    for (const auto& [MName, MId] : C.Methods)
-                        if (MName != "#ctor")
-                            Out.push_back(MemberInfo{MName, "method", "", C.Name + "." + MName + "()", {},
-                                                     *TargetPath, 1, 1});
+                    auto Comp = CompileNativeDeclarations(Src);
+                    AppendCompiledClassMembers(Comp, ClassName, *TargetPath, Out);
+                    return Out;
                 }
+                catch (...) {}
             }
-            catch (...) {}
+            else
+            {
+                std::string Gram;
+                try { Gram = LoadHeaderGrammar(*TargetPath, Src); } catch (...) {}
+                auto Active = std::make_shared<std::set<std::string>>();
+                Active->insert(NormalizeKey(*TargetPath));
+                auto Sub = AnalyzeSource(Src, Gram, MakeResolver(*TargetPath, Active));
+                for (const auto& S : Sub.Symbols)
+                    if (S.Owner == ClassName && S.Name != "#ctor")
+                        Out.push_back(
+                            MemberInfo{S.Name, S.Kind, S.Type, S.Detail, S.Params, *TargetPath, S.Line, S.Column});
+                return Out;
+            }
         }
-        else
+        // Fallback：从 .felib 动态库导出
+        if (!Spec.starts_with("./") && !Spec.starts_with("../"))
         {
-            std::string Gram;
-            try { Gram = LoadHeaderGrammar(*TargetPath, Src); } catch (...) {}
-            auto Active = std::make_shared<std::set<std::string>>();
-            Active->insert(NormalizeKey(*TargetPath));
-            auto Sub = AnalyzeSource(Src, Gram, MakeResolver(*TargetPath, Active));
-            for (const auto& S : Sub.Symbols)
-                if (S.Owner == ClassName && S.Name != "#ctor")
-                    Out.push_back(MemberInfo{S.Name, S.Kind, S.Type, S.Detail, S.Params, *TargetPath, S.Line, S.Column});
+            const auto Lib = NativeModules::LibraryPath(EffectiveModuleDir(), Spec);
+            if (std::filesystem::is_regular_file(Lib))
+            {
+                try
+                {
+                    if (auto Text = NativeModules::Export(Spec, Lib))
+                    {
+                        auto Comp = CompileNativeDeclarations(*Text);
+                        AppendCompiledClassMembers(Comp, ClassName, Lib, Out);
+                    }
+                }
+                catch (...) {}
+            }
         }
         return Out;
     }
@@ -987,6 +1088,32 @@ private:
         return Json(Json::Object{{"data", Json(std::move(Data))}});
     }
 
+    // 当当前文件因光标处的残缺语句（如刚敲完 `a.`）无法解析时，临时抹掉光标所在行做一次修复分析，
+    // 这样刚刚新声明的局部变量（如上一行的 `Dim a As math.RandomGenerator`）也能立刻被识别！
+    AnalysisResult TryRepairedAnalysis(const DocumentState& Doc, std::size_t Offset)
+    {
+        if (!Doc.Latest.Symbols.empty())
+            return Doc.Latest;
+        std::string Patched = Doc.Text;
+        std::size_t LineStart = Offset;
+        while (LineStart > 0 && Patched[LineStart - 1] != '\n')
+            --LineStart;
+        std::size_t LineEnd = Offset;
+        while (LineEnd < Patched.size() && Patched[LineEnd] != '\r' && Patched[LineEnd] != '\n')
+            ++LineEnd;
+        for (std::size_t I = LineStart; I < LineEnd; ++I)
+            Patched[I] = ' ';
+
+        std::string Grammar;
+        try { Grammar = LoadHeaderGrammar(Doc.Path, Patched); } catch (...) { return Doc.LastGood; }
+        auto Active = std::make_shared<std::set<std::string>>();
+        Active->insert(NormalizeKey(Doc.Path));
+        auto Repaired = AnalyzeSource(Patched, Grammar, MakeResolver(Doc.Path, Active));
+        if (!Repaired.Symbols.empty())
+            return Repaired;
+        return Doc.LastGood;
+    }
+
     Json HandleCompletion(const Json* ParamsV)
     {
         auto* Doc = GetDocFromParams(ParamsV);
@@ -995,14 +1122,14 @@ private:
         auto [Ln, Ch] = GetPositionFromParams(ParamsV);
         std::size_t Offset = LineColToOffset(Doc->Text, Ln, Ch);
         auto Ctx = ExtractCursorContext(Doc->Text, Offset);
-        const auto& Analysis = EffectiveAnalysis(*Doc);
+        const auto Analysis = TryRepairedAnalysis(*Doc, Offset);
 
         Json::Array Items;
         std::unordered_set<std::string> Seen;
 
         if (Ctx.AfterDot && !Ctx.Receiver.empty())
         {
-            auto Members = ResolveMembersForReceiver(*Doc, Ctx.Receiver, Offset);
+            auto Members = ResolveMembersForReceiver(*Doc, Analysis, Ctx.Receiver, Offset);
             for (const auto& M : Members)
             {
                 if (!Seen.insert(M.Name).second)
@@ -1049,16 +1176,17 @@ private:
             return Json(nullptr);
 
         std::string Detail;
+        const auto& Analysis = EffectiveAnalysis(*Doc);
         if (Ctx.AfterDot && !Ctx.Receiver.empty())
         {
-            for (const auto& M : ResolveMembersForReceiver(*Doc, Ctx.Receiver, Offset))
+            for (const auto& M : ResolveMembersForReceiver(*Doc, Analysis, Ctx.Receiver, Offset))
                 if (M.Name == Ctx.Word)
                 {
                     Detail = M.Detail;
                     break;
                 }
         }
-        else if (const auto* S = FindVisibleSymbol(EffectiveAnalysis(*Doc), Ctx.Word, Offset))
+        else if (const auto* S = FindVisibleSymbol(Analysis, Ctx.Word, Offset))
         {
             Detail = S->Detail;
         }
@@ -1088,15 +1216,16 @@ private:
                                      {"range", Json(Json::Object{{"start", Pos}, {"end", Pos}})}});
         };
 
+        const auto& Analysis = EffectiveAnalysis(*Doc);
         if (Ctx.AfterDot && !Ctx.Receiver.empty())
         {
-            for (const auto& M : ResolveMembersForReceiver(*Doc, Ctx.Receiver, Offset))
+            for (const auto& M : ResolveMembersForReceiver(*Doc, Analysis, Ctx.Receiver, Offset))
                 if (M.Name == Ctx.Word && M.TargetFile)
                     return MakeLoc(*M.TargetFile, M.TargetLine, M.TargetCol);
             return Json(nullptr);
         }
 
-        if (const auto* S = FindVisibleSymbol(EffectiveAnalysis(*Doc), Ctx.Word, Offset))
+        if (const auto* S = FindVisibleSymbol(Analysis, Ctx.Word, Offset))
         {
             if (S->Kind == "import")
             {
@@ -1121,9 +1250,10 @@ private:
 
         std::string Label;
         std::vector<SymbolParam> Params;
+        const auto& Analysis = EffectiveAnalysis(*Doc);
         if (!CallOpt->Receiver.empty())
         {
-            for (const auto& M : ResolveMembersForReceiver(*Doc, CallOpt->Receiver, Offset))
+            for (const auto& M : ResolveMembersForReceiver(*Doc, Analysis, CallOpt->Receiver, Offset))
                 if (M.Name == CallOpt->Callee)
                 {
                     Label = M.Detail;
@@ -1131,7 +1261,7 @@ private:
                     break;
                 }
         }
-        else if (const auto* S = FindVisibleSymbol(EffectiveAnalysis(*Doc), CallOpt->Callee, Offset))
+        else if (const auto* S = FindVisibleSymbol(Analysis, CallOpt->Callee, Offset))
         {
             Label = S->Detail;
             Params = S->Params;

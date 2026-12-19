@@ -2695,10 +2695,9 @@ void ScanCustomSemanticTokens(std::string_view Source, std::string_view GrammarC
                               std::vector<std::string>& OutTypes)
 {
     SyntaxConfig Cfg = LoadSyntaxConfig(GrammarConfig);
-    OutKeywords.assign(Cfg.Keywords.begin(), Cfg.Keywords.end());
+    OutKeywords = Cfg.DisplayKeywords;
     std::sort(OutKeywords.begin(), OutKeywords.end());
-    for (const auto& [K, V] : Cfg.TypeMap)
-        OutTypes.push_back(K);
+    OutTypes = Cfg.DisplayTypes;
     std::sort(OutTypes.begin(), OutTypes.end());
 
     // 先把头部 `// <!key value>` 指令标为 Comment

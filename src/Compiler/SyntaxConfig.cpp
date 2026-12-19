@@ -960,7 +960,9 @@ void RegisterLiteral(SyntaxConfig& Cfg, const std::string& Lit)
         return;
     if (IsWordLiteral(Lit))
     {
-        Cfg.Keywords.insert(Cfg.Lexer.KeywordCaseSensitive ? Lit : FoldAscii(Lit));
+        auto Key = Cfg.Lexer.KeywordCaseSensitive ? Lit : FoldAscii(Lit);
+        if (Cfg.Keywords.insert(std::move(Key)).second)
+            Cfg.DisplayKeywords.push_back(Lit);
     }
     else
     {
@@ -1073,7 +1075,8 @@ SyntaxConfig LoadSyntaxConfig(std::string_view ConfigText)
         {
             if (V.Type != TomlValue::Kind::String)
                 throw std::runtime_error("fgrammar: [types] values must be strings");
-            Cfg.TypeMap.emplace(Cfg.Lexer.KeywordCaseSensitive ? K : FoldAscii(K), V.StrVal);
+            if (Cfg.TypeMap.emplace(Cfg.Lexer.KeywordCaseSensitive ? K : FoldAscii(K), V.StrVal).second)
+                Cfg.DisplayTypes.push_back(K);
         }
     }
 

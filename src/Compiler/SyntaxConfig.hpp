@@ -131,9 +131,11 @@ struct SyntaxConfig
 
     std::unordered_map<std::string, std::vector<RuleAlternative>> Rules;
 
-    // 供 Lexer 自动提取的符号集合（按长度降序）与关键字集合
+    // 供 Lexer 自动提取的符号集合（按长度降序）与关键字集合（查表用折叠键 + 补全展示用原始大小写）
     std::vector<std::string> Symbols;
     std::unordered_set<std::string> Keywords;
+    std::vector<std::string> DisplayKeywords;
+    std::vector<std::string> DisplayTypes;
 };
 
 // 规范化关键字/类型查表键（当不区分大小写时转 ASCII 小写）

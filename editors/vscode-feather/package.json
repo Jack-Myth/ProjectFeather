@@ -2,7 +2,7 @@
   "name": "feather-debug",
   "displayName": "Feather Debug",
   "description": "Language and debugging support for Project Feather",
-  "version": "0.4.7",
+  "version": "0.5.0",
   "publisher": "project-feather",
   "license": "UNLICENSED",
   "engines": {
@@ -139,7 +139,8 @@
   },
   "scripts": {
     "test": "node --test test/*.test.js",
-    "check": "node --check extension.js && node --check src/lspClient.js && node --check src/language.js && node --check src/configuration.js && node --check src/session.js && node --check src/transport.js"
+    "check": "node --check extension.js && node --check src/lspClient.js && node --check src/language.js && node --check src/configuration.js && node --check src/session.js && node --check src/transport.js",
+    "package": "pwsh -NoProfile -File ../../scripts/package-vsix.ps1"
   },
   "devDependencies": {}
 }

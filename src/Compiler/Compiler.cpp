@@ -4251,7 +4251,7 @@ void ExtractAstSymbols(const ProgramAst& Ast, std::size_t SourceLen, std::vector
             Out.push_back(std::move(ME));
             if (M.Body)
             {
-                std::size_t EndOff = std::max(M.At.Offset + M.Name.size(), FindMaxOffset(*M.Body) + 64);
+                std::size_t EndOff = std::max(M.At.Offset + M.Name.size(), FindMaxOffset(*M.Body) + 512);
                 for (std::size_t I = 0; I < M.Parameters.size(); ++I)
                 {
                     SymbolEntry PE;
@@ -4295,7 +4295,7 @@ void ExtractAstSymbols(const ProgramAst& Ast, std::size_t SourceLen, std::vector
         Out.push_back(std::move(FE));
         if (F.Body)
         {
-            std::size_t EndOff = std::max(F.At.Offset + F.Name.size(), FindMaxOffset(*F.Body) + 64);
+            std::size_t EndOff = std::max(F.At.Offset + F.Name.size(), FindMaxOffset(*F.Body) + 512);
             for (std::size_t I = 0; I < F.Parameters.size(); ++I)
             {
                 SymbolEntry PE;
