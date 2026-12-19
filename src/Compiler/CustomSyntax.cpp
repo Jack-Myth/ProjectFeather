@@ -2690,4 +2690,214 @@ ParsedUnit ParseWithSyntaxConfig(std::string_view Source, std::string_view Gramm
     return GrammarEngine(Cfg, std::move(Tokens)).ParseProgram();
 }
 
+void ScanCustomSemanticTokens(std::string_view Source, std::string_view GrammarConfig,
+                              std::vector<SemanticToken>& OutTokens, std::vector<std::string>& OutKeywords,
+                              std::vector<std::string>& OutTypes)
+{
+    SyntaxConfig Cfg = LoadSyntaxConfig(GrammarConfig);
+    OutKeywords.assign(Cfg.Keywords.begin(), Cfg.Keywords.end());
+    std::sort(OutKeywords.begin(), OutKeywords.end());
+    for (const auto& [K, V] : Cfg.TypeMap)
+        OutTypes.push_back(K);
+    std::sort(OutTypes.begin(), OutTypes.end());
+
+    // 先把头部 `// <!key value>` 指令标为 Comment
+    auto [Dirs, Consumed] = ScanLeadingDirectives(Source);
+    std::size_t Pos = 0, Line = 1, Col = 1;
+    auto Advance = [&](std::size_t N = 1)
+    {
+        for (std::size_t I = 0; I < N && Pos < Source.size(); ++I)
+        {
+            if (Source[Pos++] == '\n')
+            {
+                ++Line;
+                Col = 1;
+            }
+            else
+                ++Col;
+        }
+    };
+    while (Pos < Consumed && Pos < Source.size())
+    {
+        std::size_t LineStart = Pos, Ln = Line, Cl = Col;
+        std::size_t End = Source.find('\n', Pos);
+        std::size_t Stop = (End == std::string_view::npos) ? std::min(Consumed, Source.size()) : std::min(Consumed, End);
+        std::size_t Len = Stop - LineStart;
+        if (Len > 0 && Source[Stop - 1] == '\r')
+            --Len;
+        if (Len > 0)
+            OutTokens.push_back(SemanticToken{Ln, Cl, Len, SemanticTokenKind::Comment});
+        Advance((End == std::string_view::npos ? Stop : (End + 1)) - Pos);
+    }
+
+    auto IsIdentStart = [&](unsigned char C)
+    { return (C >= 'A' && C <= 'Z') || (C >= 'a' && C <= 'z') || C == '_' || (Cfg.Lexer.UnicodeIdent && C >= 0x80); };
+    auto IsIdentCont = [&](unsigned char C) { return IsIdentStart(C) || (C >= '0' && C <= '9'); };
+
+    bool PrevDot = false;
+    while (Pos < Source.size())
+    {
+        char C = Source[Pos];
+        if (C == ' ' || C == '\t' || C == '\r' || C == '\n')
+        {
+            Advance();
+            continue;
+        }
+        // 行注释
+        bool MatchedComment = false;
+        for (const auto& Pfx : Cfg.Lexer.LineComments)
+        {
+            if (!Pfx.empty() && Source.substr(Pos).starts_with(Pfx))
+            {
+                std::size_t Ln = Line, Cl = Col, Start = Pos;
+                while (Pos < Source.size() && Source[Pos] != '\r' && Source[Pos] != '\n')
+                    Advance();
+                OutTokens.push_back(SemanticToken{Ln, Cl, Pos - Start, SemanticTokenKind::Comment});
+                MatchedComment = true;
+                PrevDot = false;
+                break;
+            }
+        }
+        if (MatchedComment)
+            continue;
+
+        // 块注释（逐行拆分以满足 LSP 单行 SemanticToken 约束）
+        for (const auto& [Open, Close] : Cfg.Lexer.BlockComments)
+        {
+            if (!Open.empty() && Source.substr(Pos).starts_with(Open))
+            {
+                std::size_t SegLn = Line, SegCl = Col, SegStart = Pos;
+                Advance(Open.size());
+                while (Pos < Source.size() && !Source.substr(Pos).starts_with(Close))
+                {
+                    if (Source[Pos] == '\n')
+                    {
+                        std::size_t Len = Pos - SegStart;
+                        if (Len > 0 && Source[Pos - 1] == '\r') --Len;
+                        if (Len > 0)
+                            OutTokens.push_back(SemanticToken{SegLn, SegCl, Len, SemanticTokenKind::Comment});
+                        Advance();
+                        SegLn = Line;
+                        SegCl = Col;
+                        SegStart = Pos;
+                    }
+                    else
+                        Advance();
+                }
+                if (Pos < Source.size() && Source.substr(Pos).starts_with(Close))
+                    Advance(Close.size());
+                if (Pos > SegStart)
+                    OutTokens.push_back(SemanticToken{SegLn, SegCl, Pos - SegStart, SemanticTokenKind::Comment});
+                MatchedComment = true;
+                PrevDot = false;
+                break;
+            }
+        }
+        if (MatchedComment)
+            continue;
+
+        // 字符串
+        bool MatchedStr = false;
+        for (const auto& Q : Cfg.Lexer.StringQuotes)
+        {
+            if (!Q.empty() && Source.substr(Pos).starts_with(Q))
+            {
+                std::size_t Ln = Line, Cl = Col, Start = Pos;
+                Advance(Q.size());
+                while (Pos < Source.size() && Source[Pos] != '\r' && Source[Pos] != '\n')
+                {
+                    if (Source.substr(Pos).starts_with(Q))
+                    {
+                        Advance(Q.size());
+                        if (Cfg.Lexer.DoubledStringEscape && Source.substr(Pos).starts_with(Q))
+                        {
+                            Advance(Q.size());
+                            continue;
+                        }
+                        break;
+                    }
+                    if (!Cfg.Lexer.DoubledStringEscape && Source[Pos] == '\\' && Pos + 1 < Source.size())
+                        Advance(2);
+                    else
+                        Advance();
+                }
+                OutTokens.push_back(SemanticToken{Ln, Cl, Pos - Start, SemanticTokenKind::String});
+                MatchedStr = true;
+                PrevDot = false;
+                break;
+            }
+        }
+        if (MatchedStr)
+            continue;
+
+        // 数字
+        if (C >= '0' && C <= '9')
+        {
+            std::size_t Ln = Line, Cl = Col, Start = Pos;
+            while (Pos < Source.size() && Source[Pos] >= '0' && Source[Pos] <= '9')
+                Advance();
+            if (Pos + 1 < Source.size() && Source[Pos] == '.' && Source[Pos + 1] >= '0' && Source[Pos + 1] <= '9')
+            {
+                Advance();
+                while (Pos < Source.size() && Source[Pos] >= '0' && Source[Pos] <= '9')
+                    Advance();
+            }
+            OutTokens.push_back(SemanticToken{Ln, Cl, Pos - Start, SemanticTokenKind::Number});
+            PrevDot = false;
+            continue;
+        }
+
+        // 标识符 / 关键字 / 类型
+        if (IsIdentStart(static_cast<unsigned char>(C)))
+        {
+            std::size_t Ln = Line, Cl = Col, Start = Pos;
+            while (Pos < Source.size() && IsIdentCont(static_cast<unsigned char>(Source[Pos])))
+                Advance();
+            std::string Text(Source.substr(Start, Pos - Start));
+            std::string Key = Cfg.Lexer.KeywordCaseSensitive ? Text : FoldAscii(Text);
+            SemanticTokenKind Kind = SemanticTokenKind::Variable;
+            if (PrevDot)
+                Kind = SemanticTokenKind::Property;
+            else if (Cfg.TypeMap.contains(Key) || Cfg.FfiTypeMap.contains(Key))
+                Kind = SemanticTokenKind::Type;
+            else if (Cfg.Keywords.contains(Key))
+                Kind = SemanticTokenKind::Keyword;
+            else
+            {
+                // 若紧跟 '(' 则着色为函数调用/声明
+                std::size_t Look = Pos;
+                while (Look < Source.size() && (Source[Look] == ' ' || Source[Look] == '\t'))
+                    ++Look;
+                if (Look < Source.size() && Source[Look] == '(')
+                    Kind = SemanticTokenKind::Function;
+            }
+            OutTokens.push_back(SemanticToken{Ln, Cl, Pos - Start, Kind});
+            PrevDot = false;
+            continue;
+        }
+
+        // 符号
+        bool MatchedSym = false;
+        for (const auto& Sym : Cfg.Symbols)
+        {
+            if (Source.substr(Pos).starts_with(Sym))
+            {
+                std::size_t Ln = Line, Cl = Col;
+                Advance(Sym.size());
+                PrevDot = (Sym == ".");
+                if (Sym != "(" && Sym != ")" && Sym != "[" && Sym != "]" && Sym != "{" && Sym != "}" && Sym != "," &&
+                    Sym != ".")
+                    OutTokens.push_back(SemanticToken{Ln, Cl, Sym.size(), SemanticTokenKind::Operator});
+                MatchedSym = true;
+                break;
+            }
+        }
+        if (!MatchedSym)
+        {
+            PrevDot = (C == '.');
+            Advance();
+        }
+    }
+}
+
 } // namespace Feather::CompilerDetail

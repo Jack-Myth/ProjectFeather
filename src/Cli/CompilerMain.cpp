@@ -1,5 +1,6 @@
 // `featherc` 编译器命令行入口：将 .fe 源码编译为 .fbc 字节码（可选输出 .fbs 符号表），并支持 --aot 生成 .fnc 原生镜像。
 #include "Support.h"
+#include "LspServer.h"
 #if FEATHER_ENABLE_AOT
 #include "../Aot/Compiler.h"
 #endif
@@ -99,6 +100,19 @@ int wmain(int ArgCount, wchar_t** Arguments)
 int main(int ArgCount, char** Arguments)
 {
 #endif
+    if (ArgCount > 1 && std::filesystem::path(Arguments[1]) == "--lsp")
+    {
+        std::optional<std::filesystem::path> ModulePath;
+        for (int I = 2; I < ArgCount; ++I)
+        {
+            auto Text = Feather::Cli::PathText(Arguments[I]);
+            if (Text == "--module-path" && I + 1 < ArgCount)
+                ModulePath = std::filesystem::path(Arguments[++I]);
+            else if (Text.starts_with("--module-path="))
+                ModulePath = std::filesystem::path(Text.substr(14));
+        }
+        return Feather::Cli::RunLspServer(std::move(ModulePath));
+    }
 #if FEATHER_ENABLE_AOT
     if (ArgCount > 1 && std::filesystem::path(Arguments[1]) == "--aot")
     {

@@ -212,7 +212,8 @@ if get_option('build_cli')
       AotCompilerDependencies += LlvmDependency
     endif
     FeatherCompilerCli = executable('featherc', 'src/Cli/CompilerMain.cpp',
-      'src/Cli/File.cpp', 'src/Cli/NativeModules.cpp', AotCompilerSources, cpp_args : '-DFEATHER_CLI_SOURCE_LOADER=1',
+      'src/Cli/File.cpp', 'src/Cli/LspServer.cpp', 'src/Cli/NativeModules.cpp', AotCompilerSources,
+      cpp_args : '-DFEATHER_CLI_SOURCE_LOADER=1',
       implicit_include_directories : false, link_args : PgoLinkArgs,
       dependencies : [FeatherDependency, NativeLoaderSystemDependency] + AotCompilerDependencies, install : true)
   endif

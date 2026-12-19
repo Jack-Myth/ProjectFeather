@@ -3936,4 +3936,503 @@ CompiledProgram CompileNativeDeclarations(std::string_view Source)
     }
     return CompileUnit(Source, {}, Guid, {});
 }
+
+namespace
+{
+
+DiagnosticItem ParseDiagnosticMessage(const std::string& Raw)
+{
+    DiagnosticItem Item;
+    Item.Message = Raw;
+    constexpr std::string_view Prefix = "source byte ";
+    if (!Raw.starts_with(Prefix))
+        return Item;
+    std::size_t P = Prefix.size();
+    std::size_t Off = 0;
+    auto R1 = std::from_chars(Raw.data() + P, Raw.data() + Raw.size(), Off);
+    if (R1.ec != std::errc{})
+        return Item;
+    Item.Offset = Off;
+    P = static_cast<std::size_t>(R1.ptr - Raw.data());
+    if (P + 2 < Raw.size() && Raw[P] == ' ' && Raw[P + 1] == '(')
+    {
+        P += 2;
+        std::size_t Ln = 1, Col = 1;
+        auto R2 = std::from_chars(Raw.data() + P, Raw.data() + Raw.size(), Ln);
+        if (R2.ec == std::errc{} && R2.ptr < Raw.data() + Raw.size() && *R2.ptr == ':')
+        {
+            auto R3 = std::from_chars(R2.ptr + 1, Raw.data() + Raw.size(), Col);
+            if (R3.ec == std::errc{})
+            {
+                Item.Line = Ln;
+                Item.Column = Col;
+                std::size_t Close = Raw.find("): ", static_cast<std::size_t>(R3.ptr - Raw.data()));
+                if (Close != std::string::npos)
+                    Item.Message = Raw.substr(Close + 3);
+            }
+        }
+    }
+    return Item;
+}
+
+void ScanNativeSemanticTokens(std::string_view Source, std::vector<SemanticToken>& OutTokens,
+                              std::vector<std::string>& OutKeywords, std::vector<std::string>& OutTypes)
+{
+    static const std::unordered_set<std::string_view> Keywords = {
+        "def",      "var",       "export",   "return",   "if",       "else",     "while",  "for",
+        "select",   "out",       "case",     "default",  "break",    "continue", "null",   "true",
+        "false",    "class",     "interface","extend",   "implement","this",     "super",  "public",
+        "protected","private",   "override", "static",   "as",       "is",       "import", "from",
+        "try",      "catch",     "finally",  "throw",    "declare",  "byref",    "enum",   "typedef"
+    };
+    static const std::unordered_set<std::string_view> BuiltinTypes = {
+        "number", "string", "bool", "byte", "void", "dynamic", "object", "Array", "ByteBuffer", "Error"
+    };
+    for (auto K : Keywords) OutKeywords.emplace_back(K);
+    std::sort(OutKeywords.begin(), OutKeywords.end());
+    for (auto T : BuiltinTypes) OutTypes.emplace_back(T);
+    std::sort(OutTypes.begin(), OutTypes.end());
+
+    std::size_t Pos = 0, Line = 1, Col = 1;
+    auto Advance = [&](std::size_t N = 1)
+    {
+        for (std::size_t I = 0; I < N && Pos < Source.size(); ++I)
+        {
+            if (Source[Pos++] == '\n') { ++Line; Col = 1; }
+            else ++Col;
+        }
+    };
+    bool PrevDot = false;
+    while (Pos < Source.size())
+    {
+        char C = Source[Pos];
+        if (C == ' ' || C == '\t' || C == '\r' || C == '\n')
+        {
+            Advance();
+            continue;
+        }
+        if (Source.substr(Pos).starts_with("//"))
+        {
+            std::size_t Ln = Line, Cl = Col, Start = Pos;
+            while (Pos < Source.size() && Source[Pos] != '\r' && Source[Pos] != '\n')
+                Advance();
+            OutTokens.push_back(SemanticToken{Ln, Cl, Pos - Start, SemanticTokenKind::Comment});
+            PrevDot = false;
+            continue;
+        }
+        if (Source.substr(Pos).starts_with("/*"))
+        {
+            std::size_t SegLn = Line, SegCl = Col, SegStart = Pos;
+            Advance(2);
+            while (Pos < Source.size() && !Source.substr(Pos).starts_with("*/"))
+            {
+                if (Source[Pos] == '\n')
+                {
+                    std::size_t Len = Pos - SegStart;
+                    if (Len > 0 && Source[Pos - 1] == '\r') --Len;
+                    if (Len > 0)
+                        OutTokens.push_back(SemanticToken{SegLn, SegCl, Len, SemanticTokenKind::Comment});
+                    Advance();
+                    SegLn = Line; SegCl = Col; SegStart = Pos;
+                }
+                else Advance();
+            }
+            if (Source.substr(Pos).starts_with("*/")) Advance(2);
+            if (Pos > SegStart)
+                OutTokens.push_back(SemanticToken{SegLn, SegCl, Pos - SegStart, SemanticTokenKind::Comment});
+            PrevDot = false;
+            continue;
+        }
+        if (C == '"')
+        {
+            std::size_t Ln = Line, Cl = Col, Start = Pos;
+            Advance();
+            while (Pos < Source.size() && Source[Pos] != '\r' && Source[Pos] != '\n')
+            {
+                if (Source[Pos] == '"') { Advance(); break; }
+                if (Source[Pos] == '\\' && Pos + 1 < Source.size()) Advance(2);
+                else Advance();
+            }
+            OutTokens.push_back(SemanticToken{Ln, Cl, Pos - Start, SemanticTokenKind::String});
+            PrevDot = false;
+            continue;
+        }
+        if (C >= '0' && C <= '9')
+        {
+            std::size_t Ln = Line, Cl = Col, Start = Pos;
+            while (Pos < Source.size() && ((Source[Pos] >= '0' && Source[Pos] <= '9') || Source[Pos] == '.'))
+                Advance();
+            OutTokens.push_back(SemanticToken{Ln, Cl, Pos - Start, SemanticTokenKind::Number});
+            PrevDot = false;
+            continue;
+        }
+        unsigned char UC = static_cast<unsigned char>(C);
+        if ((UC >= 'A' && UC <= 'Z') || (UC >= 'a' && UC <= 'z') || UC == '_')
+        {
+            std::size_t Ln = Line, Cl = Col, Start = Pos;
+            while (Pos < Source.size())
+            {
+                unsigned char U = static_cast<unsigned char>(Source[Pos]);
+                if ((U >= 'A' && U <= 'Z') || (U >= 'a' && U <= 'z') || (U >= '0' && U <= '9') || U == '_')
+                    Advance();
+                else break;
+            }
+            std::string_view Text = Source.substr(Start, Pos - Start);
+            SemanticTokenKind Kind = SemanticTokenKind::Variable;
+            if (PrevDot) Kind = SemanticTokenKind::Property;
+            else if (BuiltinTypes.contains(Text)) Kind = SemanticTokenKind::Type;
+            else if (Keywords.contains(Text)) Kind = SemanticTokenKind::Keyword;
+            else
+            {
+                std::size_t Look = Pos;
+                while (Look < Source.size() && (Source[Look] == ' ' || Source[Look] == '\t')) ++Look;
+                if (Look < Source.size() && Source[Look] == '(') Kind = SemanticTokenKind::Function;
+            }
+            OutTokens.push_back(SemanticToken{Ln, Cl, Pos - Start, Kind});
+            PrevDot = false;
+            continue;
+        }
+        PrevDot = (C == '.');
+        Advance();
+    }
+}
+
+std::string FormatFunctionSignature(const FunctionAst& F)
+{
+    std::string Sig = F.Name + "(";
+    for (std::size_t I = 0; I < F.Parameters.size(); ++I)
+    {
+        if (I > 0) Sig += ", ";
+        if (F.ReferenceParameters.contains(F.Parameters[I])) Sig += "byref ";
+        Sig += F.Parameters[I];
+        if (I < F.ParameterTypes.size() && !F.ParameterTypes[I].empty())
+            Sig += ": " + F.ParameterTypes[I];
+        if (I < F.Defaults.size() && F.Defaults[I].has_value())
+            Sig += " = ...";
+    }
+    Sig += ")";
+    if (!F.ReturnType.empty())
+        Sig += ": " + F.ReturnType;
+    return Sig;
+}
+
+void CollectLocalVars(const Node& N, std::size_t ScopeStart, std::size_t ScopeEnd, std::vector<SymbolEntry>& Out)
+{
+    if (N.Kind == NodeKind::Var)
+    {
+        SymbolEntry S;
+        S.Name = N.Name;
+        S.Kind = "variable";
+        S.Type = N.Type;
+        S.ExplicitType = !N.Type.empty();
+        S.Detail = "var " + N.Name + (N.Type.empty() ? "" : (": " + N.Type));
+        S.Offset = N.At.Offset;
+        S.Line = N.At.Line;
+        S.Column = N.At.Column;
+        S.Length = N.Name.size();
+        S.ScopeStart = ScopeStart;
+        S.ScopeEnd = ScopeEnd;
+        S.IsLocal = true;
+        Out.push_back(std::move(S));
+    }
+    for (const auto& Child : N.Children)
+        if (Child)
+            CollectLocalVars(*Child, ScopeStart, ScopeEnd, Out);
+}
+
+std::size_t FindMaxOffset(const Node& N)
+{
+    std::size_t Max = N.At.Offset + N.At.Text.size();
+    for (const auto& C : N.Children)
+        if (C) Max = std::max(Max, FindMaxOffset(*C));
+    return Max;
+}
+
+void ExtractAstSymbols(const ProgramAst& Ast, std::size_t SourceLen, std::vector<SymbolEntry>& Out)
+{
+    for (const auto& [Tok, Target] : Ast.Aliases)
+    {
+        SymbolEntry S;
+        S.Name = Tok.Text;
+        S.Kind = "typealias";
+        S.Type = Target;
+        S.Detail = "typedef " + Tok.Text + " = " + Target;
+        S.Offset = Tok.Offset;
+        S.Line = Tok.Line;
+        S.Column = Tok.Column;
+        S.Length = Tok.Text.size();
+        Out.push_back(std::move(S));
+    }
+    for (const auto& [Tok, Layout] : Ast.Enums)
+    {
+        SymbolEntry S;
+        S.Name = Layout.Name;
+        S.Kind = "enum";
+        S.Type = Layout.Name;
+        S.Detail = "enum " + Layout.Name;
+        S.Offset = Tok.Offset;
+        S.Line = Tok.Line;
+        S.Column = Tok.Column;
+        S.Length = Tok.Text.size();
+        Out.push_back(std::move(S));
+        for (const auto& E : Layout.Entries)
+        {
+            SymbolEntry M;
+            M.Name = E.Name;
+            M.Kind = "field";
+            M.Owner = Layout.Name;
+            M.Type = Layout.Name;
+            M.Detail = Layout.Name + "." + E.Name + " = " + std::to_string(E.Value);
+            M.Offset = Tok.Offset;
+            M.Line = Tok.Line;
+            M.Column = Tok.Column;
+            M.Length = E.Name.size();
+            M.Static = true;
+            Out.push_back(std::move(M));
+        }
+    }
+    for (const auto& C : Ast.Classes)
+    {
+        SymbolEntry S;
+        S.Name = C.At.Text;
+        S.Kind = C.Interface ? "interface" : "class";
+        S.Type = C.At.Text;
+        S.Detail = (C.Interface ? "interface " : "class ") + C.At.Text;
+        if (!C.TypeParameters.empty())
+        {
+            S.Detail += "<";
+            for (std::size_t I = 0; I < C.TypeParameters.size(); ++I)
+                S.Detail += (I ? ", " : "") + C.TypeParameters[I];
+            S.Detail += ">";
+        }
+        S.Offset = C.At.Offset;
+        S.Line = C.At.Line;
+        S.Column = C.At.Column;
+        S.Length = C.At.Text.size();
+        Out.push_back(std::move(S));
+
+        for (const auto& F : C.Fields)
+        {
+            if (!F) continue;
+            SymbolEntry FE;
+            FE.Name = F->Name;
+            FE.Kind = "field";
+            FE.Owner = C.At.Text;
+            FE.Type = F->Type;
+            FE.Detail = C.At.Text + "." + F->Name + (F->Type.empty() ? "" : (": " + F->Type));
+            FE.Offset = F->At.Offset;
+            FE.Line = F->At.Line;
+            FE.Column = F->At.Column;
+            FE.Length = F->Name.size();
+            Out.push_back(std::move(FE));
+        }
+        for (const auto& M : C.Methods)
+        {
+            SymbolEntry ME;
+            ME.Name = M.Name;
+            ME.Kind = "method";
+            ME.Owner = C.At.Text;
+            ME.Type = M.ReturnType;
+            ME.Detail = FormatFunctionSignature(M);
+            ME.Offset = M.At.Offset;
+            ME.Line = M.At.Line;
+            ME.Column = M.At.Column;
+            ME.Length = M.Name.size();
+            ME.Static = M.Static;
+            for (std::size_t I = 0; I < M.Parameters.size(); ++I)
+            {
+                SymbolParam P;
+                P.Name = M.Parameters[I];
+                if (I < M.ParameterTypes.size()) P.Type = M.ParameterTypes[I];
+                P.ByRef = M.ReferenceParameters.contains(P.Name);
+                P.HasDefault = (I < M.Defaults.size() && M.Defaults[I].has_value());
+                ME.Params.push_back(std::move(P));
+            }
+            Out.push_back(std::move(ME));
+            if (M.Body)
+            {
+                std::size_t EndOff = std::max(M.At.Offset + M.Name.size(), FindMaxOffset(*M.Body) + 64);
+                for (std::size_t I = 0; I < M.Parameters.size(); ++I)
+                {
+                    SymbolEntry PE;
+                    PE.Name = M.Parameters[I];
+                    PE.Kind = "parameter";
+                    PE.Type = (I < M.ParameterTypes.size()) ? M.ParameterTypes[I] : "";
+                    PE.Detail = "param " + PE.Name + (PE.Type.empty() ? "" : (": " + PE.Type));
+                    PE.Offset = M.At.Offset;
+                    PE.Line = M.At.Line;
+                    PE.Column = M.At.Column;
+                    PE.Length = PE.Name.size();
+                    PE.ScopeStart = M.At.Offset;
+                    PE.ScopeEnd = std::min(SourceLen, EndOff);
+                    PE.IsLocal = true;
+                    Out.push_back(std::move(PE));
+                }
+                CollectLocalVars(*M.Body, M.At.Offset, std::min(SourceLen, EndOff), Out);
+            }
+        }
+    }
+    for (const auto& F : Ast.Functions)
+    {
+        SymbolEntry FE;
+        FE.Name = F.Name;
+        FE.Kind = "function";
+        FE.Type = F.ReturnType;
+        FE.Detail = FormatFunctionSignature(F);
+        FE.Offset = F.At.Offset;
+        FE.Line = F.At.Line;
+        FE.Column = F.At.Column;
+        FE.Length = F.Name.size();
+        for (std::size_t I = 0; I < F.Parameters.size(); ++I)
+        {
+            SymbolParam P;
+            P.Name = F.Parameters[I];
+            if (I < F.ParameterTypes.size()) P.Type = F.ParameterTypes[I];
+            P.ByRef = F.ReferenceParameters.contains(P.Name);
+            P.HasDefault = (I < F.Defaults.size() && F.Defaults[I].has_value());
+            FE.Params.push_back(std::move(P));
+        }
+        Out.push_back(std::move(FE));
+        if (F.Body)
+        {
+            std::size_t EndOff = std::max(F.At.Offset + F.Name.size(), FindMaxOffset(*F.Body) + 64);
+            for (std::size_t I = 0; I < F.Parameters.size(); ++I)
+            {
+                SymbolEntry PE;
+                PE.Name = F.Parameters[I];
+                PE.Kind = "parameter";
+                PE.Type = (I < F.ParameterTypes.size()) ? F.ParameterTypes[I] : "";
+                PE.Detail = "param " + PE.Name + (PE.Type.empty() ? "" : (": " + PE.Type));
+                PE.Offset = F.At.Offset;
+                PE.Line = F.At.Line;
+                PE.Column = F.At.Column;
+                PE.Length = PE.Name.size();
+                PE.ScopeStart = F.At.Offset;
+                PE.ScopeEnd = std::min(SourceLen, EndOff);
+                PE.IsLocal = true;
+                Out.push_back(std::move(PE));
+            }
+            CollectLocalVars(*F.Body, F.At.Offset, std::min(SourceLen, EndOff), Out);
+        }
+    }
+    for (const auto& Stmt : Ast.Statements)
+    {
+        if (!Stmt || Stmt->Kind != NodeKind::Var)
+            continue;
+        SymbolEntry VE;
+        VE.Name = Stmt->Name;
+        VE.Offset = Stmt->At.Offset;
+        VE.Line = Stmt->At.Line;
+        VE.Column = Stmt->At.Column;
+        VE.Length = Stmt->Name.size();
+        if (!Stmt->Children.empty() && Stmt->Children[0] && Stmt->Children[0]->Kind == NodeKind::Import)
+        {
+            VE.Kind = "import";
+            VE.ImportSpec = Stmt->Children[0]->Name;
+            VE.Type = "module:" + VE.ImportSpec;
+            VE.Detail = "import " + VE.Name + " from \"" + VE.ImportSpec + "\"";
+        }
+        else
+        {
+            VE.Kind = "variable";
+            VE.Type = Stmt->Type;
+            VE.ExplicitType = !Stmt->Type.empty();
+            VE.Detail = "var " + VE.Name + (VE.Type.empty() ? "" : (": " + VE.Type));
+        }
+        Out.push_back(std::move(VE));
+    }
+}
+
+} // namespace
+
+AnalysisResult AnalyzeSource(std::string_view Source, std::string_view GrammarConfig,
+                             const DeclarationResolver& Resolve, const GlobalDeclarations& HostGlobals)
+{
+    AnalysisResult Result;
+    // 1. 无论源码是否完整，先产出语义高亮 Token 与方言关键字/类型表
+    try
+    {
+        if (GrammarConfig.empty())
+        {
+            ScanNativeSemanticTokens(Source, Result.Tokens, Result.Keywords, Result.Types);
+        }
+        else
+        {
+#if FEATHER_ENABLE_CUSTOM_SYNTAX
+            ScanCustomSemanticTokens(Source, GrammarConfig, Result.Tokens, Result.Keywords, Result.Types);
+#endif
+        }
+    }
+    catch (const std::exception& E)
+    {
+        Result.Diagnostics.push_back(ParseDiagnosticMessage(E.what()));
+        return Result;
+    }
+
+    // 2. 解析 AST 并提取基础符号表
+    ParsedUnit Unit;
+    try
+    {
+        if (GrammarConfig.empty())
+        {
+            auto Tokens = Lexer(Source).Scan();
+            for (const auto& T : Tokens)
+            {
+                switch (T.Kind)
+                {
+                case TokenKind::QuickHash: Unit.QuickHandlers.emplace_back("__quick_operator_hash"); break;
+                case TokenKind::QuickDollar: Unit.QuickHandlers.emplace_back("__quick_operator_dollar"); break;
+                case TokenKind::QuickAmpersand: Unit.QuickHandlers.emplace_back("__quick_operator_ampersand"); break;
+                case TokenKind::QuickRightAngle: Unit.QuickHandlers.emplace_back("__quick_operator_right_angle_bucket"); break;
+                default: break;
+                }
+            }
+            Unit.Ast = Parser(std::move(Tokens), false).Parse();
+        }
+        else
+        {
+#if FEATHER_ENABLE_CUSTOM_SYNTAX
+            Unit = ParseWithSyntaxConfig(Source, GrammarConfig);
+#else
+            throw std::runtime_error("custom syntax frontend is disabled in this build");
+#endif
+        }
+    }
+    catch (const std::exception& E)
+    {
+        Result.Diagnostics.push_back(ParseDiagnosticMessage(E.what()));
+        return Result;
+    }
+
+    ExtractAstSymbols(Unit.Ast, Source.size(), Result.Symbols);
+
+    // 3. 运行语义分析与类型推导，并回填推导出的函数返回类型/字段类型
+    try
+    {
+        auto Compiled = CompileParsedUnit(std::move(Unit), Resolve, {}, HostGlobals);
+        for (auto& S : Result.Symbols)
+        {
+            if (S.Kind == "function")
+            {
+                if (auto It = Compiled.Functions.find(S.Name); It != Compiled.Functions.end())
+                {
+                    const auto& Proto = *Compiled.Program->Constants[It->second].Function;
+                    if (S.Type.empty() && !Proto.ReturnType.empty())
+                    {
+                        S.Type = Proto.ReturnType;
+                        S.Detail += ": " + Proto.ReturnType;
+                    }
+                }
+            }
+        }
+        Result.Program = std::move(Compiled);
+        Result.Ok = true;
+    }
+    catch (const std::exception& E)
+    {
+        Result.Diagnostics.push_back(ParseDiagnosticMessage(E.what()));
+    }
+    return Result;
+}
+
 } // namespace Feather
