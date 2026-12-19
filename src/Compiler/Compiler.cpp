@@ -1,5 +1,9 @@
 // Feather 源码编译器主实现：串联词法分析（Lexer）、递归下降语法分析（Parser）、
 // 类与类型语义分析（ClassAnalysis.inc）、寄存器字节码生成（Emitter）以及验证/特化管线。
+#include "Ast.hpp"
+#if FEATHER_ENABLE_CUSTOM_SYNTAX
+#include "CustomSyntax.h"
+#endif
 #include "../Bytecode/Verifier.h"
 #include "../Identifier.hpp"
 #include "../Bytecode/Instruction.h"
@@ -32,131 +36,123 @@
 
 namespace Feather
 {
+namespace CompilerDetail
+{
+
+std::pair<std::vector<std::pair<std::string, std::string>>, std::size_t> ScanLeadingDirectives(std::string_view Source)
+{
+    std::vector<std::pair<std::string, std::string>> Directives;
+    std::size_t Pos = 0;
+    // 跳过可选 UTF-8 BOM
+    if (Source.size() >= 3 && static_cast<unsigned char>(Source[0]) == 0xEF &&
+        static_cast<unsigned char>(Source[1]) == 0xBB && static_cast<unsigned char>(Source[2]) == 0xBF)
+    {
+        Pos = 3;
+    }
+
+    auto IsHws = [](char C) { return C == ' ' || C == '\t'; };
+    auto IsKeyStart = [](unsigned char C) { return (C >= 'A' && C <= 'Z') || (C >= 'a' && C <= 'z') || C == '_'; };
+    auto IsKeyChar = [](unsigned char C)
+    { return (C >= 'A' && C <= 'Z') || (C >= 'a' && C <= 'z') || (C >= '0' && C <= '9') || C == '_' || C == '-'; };
+
+    std::size_t Consumed = Pos;
+    while (Pos < Source.size())
+    {
+        std::size_t LineStart = Pos;
+        std::size_t LineEnd = Source.find('\n', LineStart);
+        std::size_t NextPos = (LineEnd == std::string_view::npos) ? Source.size() : (LineEnd + 1);
+        std::string_view Line = Source.substr(LineStart, (LineEnd == std::string_view::npos ? Source.size() : LineEnd) - LineStart);
+        if (!Line.empty() && Line.back() == '\r')
+            Line.remove_suffix(1);
+
+        std::size_t I = 0;
+        while (I < Line.size() && IsHws(Line[I]))
+            ++I;
+        if (I + 2 > Line.size() || Line[I] != '/' || Line[I + 1] != '/')
+            break;
+        I += 2;
+        while (I < Line.size() && IsHws(Line[I]))
+            ++I;
+        if (I + 2 > Line.size() || Line[I] != '<' || Line[I + 1] != '!')
+            break;
+        I += 2;
+
+        // '!' 后必须紧跟属性名，不允许空白
+        if (I >= Line.size() || !IsKeyStart(static_cast<unsigned char>(Line[I])))
+            break;
+        std::size_t KeyStart = I;
+        while (I < Line.size() && IsKeyChar(static_cast<unsigned char>(Line[I])))
+            ++I;
+        std::string_view Key = Line.substr(KeyStart, I - KeyStart);
+
+        // 属性名与属性值之间至少一个水平空白
+        if (I >= Line.size() || !IsHws(Line[I]))
+            break;
+        while (I < Line.size() && IsHws(Line[I]))
+            ++I;
+
+        std::size_t Close = Line.find('>', I);
+        if (Close == std::string_view::npos)
+            break;
+
+        // '>' 之后只允许水平空白，出现任何非空白文本则视为不合法行并立即停止扫描
+        bool TrailingNonWs = false;
+        for (std::size_t J = Close + 1; J < Line.size(); ++J)
+        {
+            if (!IsHws(Line[J]))
+            {
+                TrailingNonWs = true;
+                break;
+            }
+        }
+        if (TrailingNonWs)
+            break;
+
+        std::string_view Value = Line.substr(I, Close - I);
+        while (!Value.empty() && IsHws(Value.back()))
+            Value.remove_suffix(1);
+        if (Value.empty())
+            break;
+
+        Directives.emplace_back(std::string(Key), std::string(Value));
+        Pos = NextPos;
+        Consumed = Pos;
+    }
+
+    return {std::move(Directives), Consumed};
+}
+
+std::string StripLeadingDirectives(std::string_view Source)
+{
+    auto [Directives, Consumed] = ScanLeadingDirectives(Source);
+    if (Directives.empty())
+        return std::string(Source);
+    std::string Out(Source);
+    for (std::size_t I = 0; I < Consumed && I < Out.size(); ++I)
+    {
+        if (Out[I] != '\r' && Out[I] != '\n')
+            Out[I] = ' ';
+    }
+    return Out;
+}
+
+} // namespace CompilerDetail
+
+std::vector<SourceDirective> ParseSourceDirectives(std::string_view Source)
+{
+    auto [Raw, Consumed] = CompilerDetail::ScanLeadingDirectives(Source);
+    (void)Consumed;
+    std::vector<SourceDirective> Out;
+    Out.reserve(Raw.size());
+    for (auto& [K, V] : Raw)
+        Out.push_back(SourceDirective{std::move(K), std::move(V)});
+    return Out;
+}
+
 namespace
 {
 
-enum class TokenKind
-{
-    End,
-    Name,
-    Number,
-    String,
-    Def,
-    Var,
-    Export,
-    Return,
-    If,
-    Else,
-    While,
-    For,
-    Select,
-    Out,
-    Case,
-    Default,
-    Break,
-    Class,
-    Interface,
-    Extend,
-    Implement,
-    Static,
-    Override,
-    Super,
-    Public,
-    Protected,
-    Private,
-    Colon,
-    As,
-    Dynamic,
-    This,
-    Import,
-    Try,
-    Catch,
-    Finally,
-    Throw,
-    Declare,
-    ByRef,
-    Continue,
-    Null,
-    True,
-    False,
-    Byte,
-    Object,
-    LeftParen,
-    RightParen,
-    LeftBrace,
-    RightBrace,
-    LeftBracket,
-    RightBracket,
-    Comma,
-    Dot,
-    Semicolon,
-    Assign,
-    Equal,
-    NotEqual,
-    And,
-    Or,
-    Not,
-    Mod,
-    BitAnd,
-    BitXor,
-    BitOr,
-    BitNot,
-    ShiftLeft,
-    ShiftRight,
-    Compound,
-    Arrow,
-    Is,
-    Enum,
-    TypeAlias,
-    Less,
-    LessEqual,
-    Greater,
-    GreaterEqual,
-    Plus,
-    Minus,
-    Star,
-    Slash,
-    QuickHash,
-    QuickDollar,
-    QuickAmpersand,
-    QuickRightAngle,
-    At
-};
-
-struct Token
-{
-    TokenKind Kind;
-    std::string Text;
-    std::size_t Offset;
-    std::size_t Line;
-    std::size_t Column;
-    TokenKind CompoundOperator = TokenKind::End;
-};
-
-[[noreturn]] void Fail(const Token& At, const std::string& Message)
-{
-    throw std::runtime_error("source byte " + std::to_string(At.Offset) + " (" + std::to_string(At.Line) + ":" +
-                             std::to_string(At.Column) + "): " + Message);
-}
-
-// 递归深度保护守卫：限制语法与表达式嵌套不超过 256 层，防止栈溢出。
-class DepthGuard
-{
-public:
-    DepthGuard(std::size_t& Depth, const Token& At) : Depth(Depth)
-    {
-        if (++Depth > 256)
-            Fail(At, "source nesting limit exceeded");
-    }
-
-    ~DepthGuard()
-    {
-        --Depth;
-    }
-
-private:
-    std::size_t& Depth;
-};
+using namespace CompilerDetail;
 
 // 词法分析器：校验源文本 UTF-8 合法性，扫描关键字、字面量、运算符及行首快捷指令（#/$&/>）。
 class Lexer
@@ -545,144 +541,6 @@ private:
 
     std::string_view Input;
     std::size_t Position = 0, Line = 1, Column = 1;
-};
-
-// 函数/方法/匿名闭包的 AST 表示（含参数、捕获列表、默认参数与 FFI 外部签名）。
-struct FunctionAst;
-// AST 节点种类（涵盖声明、语句、控制流与各类表达式）。
-enum class NodeKind
-{
-    Import,
-    AnonymousFunction,
-    Literal,
-    Name,
-    Byte,
-    Object,
-    ArrayLiteral,
-    Member,
-    Call,
-    Construct,
-    VirtualCall,
-    Cast,
-    FunctionRef,
-    MethodRef,
-    Unary,
-    Binary,
-    Assign,
-    Try,
-    Throw,
-    MakeError,
-    Var,
-    Return,
-    If,
-    While,
-    For,
-    Select,
-    SelectValue,
-    Out,
-    Case,
-    Break,
-    Continue,
-    Block,
-    QuickLine,
-    Expression
-};
-
-// 通用 AST 节点：同时承载语法树结构以及 ClassAnalysis 阶段回填的类型契约与目标绑定元数据。
-struct Node
-{
-    NodeKind Kind;
-    Token At;
-    std::string Name;
-    std::unique_ptr<FunctionAst> Function;
-    Value Literal;
-    const Node* Target = nullptr;
-    std::optional<Op> Builtin;
-    uint16_t BuiltinMethod = 0;
-    uint16_t ScalarAbi = 0;
-    bool PromoteLeft = false, PromoteRight = false;
-    bool HasFinally = false;
-    bool BareCapture = false;
-    std::vector<std::string> Keys;
-    bool Exhaustive = false;
-    bool ByRef = false, CheckedRef = false;
-    std::optional<TypeId> AppliedType, FactoryType, CallContract, RefContract, ArrayReceiver, ReadContract;
-    std::optional<std::uint16_t> FixedOwner, DirectTarget, ImportRef;
-    std::optional<TypeId> ReceiverApplication;
-    bool StringAddition = false;
-    std::string Type, CallbackType, TypeArguments;
-    std::uint32_t Index = 0;
-    TokenKind Operator = TokenKind::End;
-    std::vector<std::unique_ptr<Node>> Children;
-};
-
-using NodePtr = std::unique_ptr<Node>;
-
-NodePtr Make(NodeKind Kind, const Token& At)
-{
-    auto Result = std::make_unique<Node>();
-    Result->Kind = Kind;
-    Result->At = At;
-    return Result;
-}
-
-// 函数/方法/匿名闭包的 AST 表示（含参数、捕获列表、默认参数与 FFI 外部签名）。
-struct FunctionAst
-{
-    std::optional<TypeId> DeclaredType, DeclaredRest;
-    Token At;
-    std::string Name;
-    std::vector<std::string> Parameters;
-    std::vector<std::string> Captures;
-    std::vector<std::optional<Value>> Defaults;
-    NodePtr Body;
-    std::vector<std::string> ParameterTypes;
-    std::string ReturnType;
-    std::string RestType;
-    std::string ForeignSignature;
-    std::vector<std::string> AbiParameters;
-    std::unordered_set<std::string> ReferenceParameters;
-    bool NativeParameters = false;
-    bool Static = false, Override = false;
-};
-
-// 类与接口声明的 AST 表示（含继承关系、泛型参数、成员访问控制与跨模块导入元数据）。
-struct ClassAst
-{
-    ClassAst() = default;
-    ClassAst(ClassAst&&) = default;
-    ClassAst& operator=(ClassAst&&) = default;
-    ClassAst(const ClassAst&) = delete;
-    Token At;
-    bool Interface = false;
-    std::optional<NativeModuleGuid> NativeModule;
-    std::string Alias, ImportedName;
-    std::string DefinitionPath, DefinitionName;
-    std::uint64_t Fingerprint = 0;
-    std::uint64_t DefinitionFingerprint = 0;
-    std::vector<std::string> ImportedSupers;
-    std::vector<ClassField> ImportedFields;
-    std::string ImportedParent;
-    unsigned ImportedPrefix = 0;
-    std::vector<MethodDeclaration> ImportedMethodOrder;
-    std::map<std::string, MemberAccess> Access;
-    std::string Parent;
-    std::vector<std::string> Interfaces, TypeParameters, ColonBases;
-    std::vector<FunctionAst> Methods;
-    std::vector<NodePtr> Fields;
-    std::vector<NodePtr> FieldInitializers;
-};
-
-// 单个编译单元的顶层 AST 根节点。
-struct ProgramAst
-{
-    std::vector<std::pair<Token, std::string>> Aliases;
-    std::vector<Token> QualifiedTypeReferences;
-    std::vector<std::pair<Token, EnumLayout>> Enums;
-    std::vector<ClassAst> Classes;
-    std::vector<FunctionAst> Functions;
-    std::vector<NodePtr> Statements;
-    std::vector<std::string> Exports;
 };
 
 // 递归下降语法分析器：将 Token 流解析为 ProgramAst（Declarations 为真时仅解析原生声明头）。
@@ -3891,33 +3749,11 @@ private:
 
 // 完整编译单元管线：词法扫描 -> 语法解析 -> 类/类型语义分析 -> 函数与初始化器字节码生成
 // -> 延迟泛型特化 -> 字节码特化/校验 -> 生成模块源码指纹。
-static CompiledProgram CompileUnit(std::string_view Source, const DeclarationResolver& Resolve,
-                                   std::optional<NativeModuleGuid> Native, const GlobalDeclarations& HostGlobals)
+static CompiledProgram CompileParsedUnit(ParsedUnit Unit, const DeclarationResolver& Resolve,
+                                         std::optional<NativeModuleGuid> Native, const GlobalDeclarations& HostGlobals)
 {
-    auto Tokens = Lexer(Source).Scan();
-    // 脚本可自定义快捷运算符处理器；仅当源码未定义对应函数时才标记为需要宿主注入。
-    std::vector<std::string> QuickHandlers;
-    for (const auto& Token : Tokens)
-    {
-        switch (Token.Kind)
-        {
-        case TokenKind::QuickHash:
-            QuickHandlers.emplace_back("__quick_operator_hash");
-            break;
-        case TokenKind::QuickDollar:
-            QuickHandlers.emplace_back("__quick_operator_dollar");
-            break;
-        case TokenKind::QuickAmpersand:
-            QuickHandlers.emplace_back("__quick_operator_ampersand");
-            break;
-        case TokenKind::QuickRightAngle:
-            QuickHandlers.emplace_back("__quick_operator_right_angle_bucket");
-            break;
-        default:
-            break;
-        }
-    }
-    auto Ast = Parser(std::move(Tokens), Native.has_value()).Parse();
+    auto Ast = std::move(Unit.Ast);
+    auto QuickHandlers = std::move(Unit.QuickHandlers);
     if (Native)
     {
         auto RequireResult = [](const FunctionAst& F)
@@ -4029,10 +3865,56 @@ static CompiledProgram CompileUnit(std::string_view Source, const DeclarationRes
     return Result;
 }
 
+static CompiledProgram CompileUnit(std::string_view Source, const DeclarationResolver& Resolve,
+                                   std::optional<NativeModuleGuid> Native, const GlobalDeclarations& HostGlobals)
+{
+    auto Tokens = Lexer(Source).Scan();
+    // 脚本可自定义快捷运算符处理器；仅当源码未定义对应函数时才标记为需要宿主注入。
+    ParsedUnit Unit;
+    for (const auto& Token : Tokens)
+    {
+        switch (Token.Kind)
+        {
+        case TokenKind::QuickHash:
+            Unit.QuickHandlers.emplace_back("__quick_operator_hash");
+            break;
+        case TokenKind::QuickDollar:
+            Unit.QuickHandlers.emplace_back("__quick_operator_dollar");
+            break;
+        case TokenKind::QuickAmpersand:
+            Unit.QuickHandlers.emplace_back("__quick_operator_ampersand");
+            break;
+        case TokenKind::QuickRightAngle:
+            Unit.QuickHandlers.emplace_back("__quick_operator_right_angle_bucket");
+            break;
+        default:
+            break;
+        }
+    }
+    Unit.Ast = Parser(std::move(Tokens), Native.has_value()).Parse();
+    return CompileParsedUnit(std::move(Unit), Resolve, Native, HostGlobals);
+}
+
 CompiledProgram Compile(std::string_view Source, const DeclarationResolver& Resolve,
                         const GlobalDeclarations& HostGlobals)
 {
     return CompileUnit(Source, Resolve, {}, HostGlobals);
+}
+
+CompiledProgram CompileWithSyntax(std::string_view Source, std::string_view GrammarConfig,
+                                  const DeclarationResolver& Resolve, const GlobalDeclarations& HostGlobals)
+{
+    if (GrammarConfig.empty())
+        return CompileUnit(Source, Resolve, {}, HostGlobals);
+#if FEATHER_ENABLE_CUSTOM_SYNTAX
+    auto Unit = ParseWithSyntaxConfig(Source, GrammarConfig);
+    return CompileParsedUnit(std::move(Unit), Resolve, {}, HostGlobals);
+#else
+    (void)Source;
+    (void)Resolve;
+    (void)HostGlobals;
+    throw std::runtime_error("custom syntax frontend is disabled in this build");
+#endif
 }
 
 // 编译原生模块声明文件：校验首行 `// Feather native <32位十六进制GUID>` 头并按声明模式编译。

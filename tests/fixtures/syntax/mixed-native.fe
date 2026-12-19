@@ -1,0 +1,4 @@
+// 原生 Feather 模块（无 <!syntax> 头）
+export def Triple(n: number): number {
+    return n * 3;
+}

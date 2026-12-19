@@ -1,5 +1,6 @@
 Features = configuration_data()
 Features.set10('FEATHER_ENABLE_COMPILER', CompilerEnabled)
+Features.set10('FEATHER_ENABLE_CUSTOM_SYNTAX', CustomSyntaxEnabled)
 Features.set10('FEATHER_ENABLE_DEBUGGER', get_option('debugger'))
 Features.set10('FEATHER_ENABLE_AOT', AotEnabled)
 Features.set10('FEATHER_ENABLE_JIT', JitEnabled)

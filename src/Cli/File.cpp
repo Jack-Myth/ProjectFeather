@@ -55,6 +55,42 @@ std::filesystem::path DefaultModulePath()
     return ExecutablePath().parent_path() / "modules";
 }
 
+// 返回默认语法配置搜索目录（与可执行文件同级的 syntaxes 目录）
+static std::filesystem::path DefaultSyntaxPath()
+{
+    return ExecutablePath().parent_path() / "syntaxes";
+}
+
+// 按源码文件目录及默认 syntaxes 目录解析 `// <!syntax ...>` 指定的 .fgrammar 路径
+static std::filesystem::path ResolveSyntaxConfigPath(const std::filesystem::path& SourceDir, std::string_view Spec)
+{
+    if (Spec.size() >= 2 && ((Spec.front() == '"' && Spec.back() == '"') || (Spec.front() == '\'' && Spec.back() == '\'')))
+        Spec = Spec.substr(1, Spec.size() - 2);
+    if (Spec.empty() || Spec.find('\0') != std::string_view::npos)
+        throw std::runtime_error("invalid syntax config specifier");
+    auto TryCandidate = [](std::filesystem::path Candidate) -> std::optional<std::filesystem::path>
+    {
+        if (std::filesystem::is_regular_file(Candidate))
+            return Candidate;
+        if (Candidate.extension().empty())
+        {
+            Candidate += ".fgrammar";
+            if (std::filesystem::is_regular_file(Candidate))
+                return Candidate;
+        }
+        return {};
+    };
+    auto Rel = FileModulePath::FromUtf8(Spec);
+    if (auto Found = TryCandidate(Rel.is_absolute() ? Rel : (SourceDir / Rel)))
+        return *Found;
+    if (!Rel.is_absolute() && !Spec.starts_with("./") && !Spec.starts_with("../"))
+    {
+        if (auto Found = TryCandidate(DefaultSyntaxPath() / Rel))
+            return *Found;
+    }
+    throw std::runtime_error("cannot find syntax config: " + std::string(Spec));
+}
+
 std::string PathText(const std::filesystem::path& Path)
 {
     return FileModulePath::ToUtf8(Path);
@@ -98,7 +134,8 @@ void WriteFile(const std::filesystem::path& Path, std::span<const std::uint8_t> 
 #ifdef FEATHER_CLI_SOURCE_LOADER
 // 递归编译入口 .fe 源码及其依赖模块；支持原生声明(.fdecl/.felib)、.fnc/.fbc/.fe 解析，并通过 Active
 // 集合防止循环依赖与过深嵌套
-CompiledProgram CompileSourceFile(const std::filesystem::path& SourcePath, std::optional<std::string_view> Source)
+CompiledProgram CompileSourceFile(const std::filesystem::path& SourcePath, std::optional<std::string_view> Source,
+                                  std::optional<std::string_view> GrammarConfig)
 {
     std::map<std::filesystem::path, CompiledProgram> Cache;
     std::set<std::filesystem::path> Active;
@@ -109,66 +146,83 @@ CompiledProgram CompileSourceFile(const std::filesystem::path& SourcePath, std::
             return It->second;
         if (Active.size() >= 256)
             throw std::runtime_error("module declaration nesting limit exceeded");
+        const bool IsEntry = Active.empty();
         Active.insert(Canonical);
         std::string Bytes;
         std::string_view Text;
-        if (Active.size() == 1 && Source)
+        if (IsEntry && Source)
             Text = *Source;
         else
         {
             Bytes = ReadSource(Canonical);
             Text = Bytes;
         }
-        auto P =
-            Compile(Text,
-                    [&](std::string_view Spec) -> std::optional<CompiledProgram>
-                    {
-                        auto Candidate = Canonical.parent_path() / FileModulePath::FromUtf8(Spec);
-                        // 非相对路径导入：按模块名依次查找默认目录下的 .fdecl 声明、原生库导出声明或普通模块文件
-                        if (!Spec.starts_with("./") && !Spec.starts_with("../"))
-                        {
-                            if (Spec.empty() ||
-                                Spec.find_first_not_of(
-                                    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789") != Spec.npos)
-                                return {};
-                            auto Decl = DefaultModulePath() / (std::string(Spec) + ".fdecl");
-                            if (std::filesystem::is_regular_file(Decl))
-                                return CompileNativeDeclarations(ReadSource(Decl));
-                            const auto Library = NativeModules::LibraryPath(DefaultModulePath(), Spec);
-                            if (std::filesystem::is_regular_file(Library))
-                            {
-                                auto Text = NativeModules::Export(Spec, Library);
-                                if (Text)
-                                    return CompileNativeDeclarations(*Text);
-                            }
-                            Candidate = DefaultModulePath() / std::string(Spec);
-                        }
-                        if (Candidate.extension().empty())
-                            Candidate += ".fe";
+        auto Resolve = [&](std::string_view Spec) -> std::optional<CompiledProgram>
+        {
+            auto Candidate = Canonical.parent_path() / FileModulePath::FromUtf8(Spec);
+            // 非相对路径导入：按模块名依次查找默认目录下的 .fdecl 声明、原生库导出声明或普通模块文件
+            if (!Spec.starts_with("./") && !Spec.starts_with("../"))
+            {
+                if (Spec.empty() ||
+                    Spec.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789") !=
+                        Spec.npos)
+                    return {};
+                auto Decl = DefaultModulePath() / (std::string(Spec) + ".fdecl");
+                if (std::filesystem::is_regular_file(Decl))
+                    return CompileNativeDeclarations(ReadSource(Decl));
+                const auto Library = NativeModules::LibraryPath(DefaultModulePath(), Spec);
+                if (std::filesystem::is_regular_file(Library))
+                {
+                    auto Text = NativeModules::Export(Spec, Library);
+                    if (Text)
+                        return CompileNativeDeclarations(*Text);
+                }
+                Candidate = DefaultModulePath() / std::string(Spec);
+            }
+            if (Candidate.extension().empty())
+                Candidate += ".fe";
 #if FEATHER_ENABLE_AOT
-                        if (Candidate.extension() == ".fnc" && std::filesystem::is_regular_file(Candidate))
-                            return Aot::NativeImage::Load(Candidate)->Program;
+            if (Candidate.extension() == ".fnc" && std::filesystem::is_regular_file(Candidate))
+                return Aot::NativeImage::Load(Candidate)->Program;
 #endif
-                        if (Candidate.extension() == ".fbc" && std::filesystem::is_regular_file(Candidate))
-                            return DeserializeProgram(ReadFile(Candidate));
-                        if (Candidate.extension() != ".fe")
-                            return {};
-                        if (!std::filesystem::is_regular_file(Candidate))
-                        {
-                            Candidate.replace_extension(".fbc");
-                            if (std::filesystem::is_regular_file(Candidate))
-                                return DeserializeProgram(ReadFile(Candidate));
+            if (Candidate.extension() == ".fbc" && std::filesystem::is_regular_file(Candidate))
+                return DeserializeProgram(ReadFile(Candidate));
+            if (Candidate.extension() != ".fe")
+                return {};
+            if (!std::filesystem::is_regular_file(Candidate))
+            {
+                Candidate.replace_extension(".fbc");
+                if (std::filesystem::is_regular_file(Candidate))
+                    return DeserializeProgram(ReadFile(Candidate));
 #if FEATHER_ENABLE_AOT
-                            Candidate.replace_extension(".fnc");
-                            if (std::filesystem::is_regular_file(Candidate))
-                                return Aot::NativeImage::Load(Candidate)->Program;
+                Candidate.replace_extension(".fnc");
+                if (std::filesystem::is_regular_file(Candidate))
+                    return Aot::NativeImage::Load(Candidate)->Program;
 #endif
-                            return {};
-                        }
-                        if (Active.contains(std::filesystem::canonical(Candidate)))
-                            return {};
-                        return Self(Self, Candidate);
-                    });
+                return {};
+            }
+            if (Active.contains(std::filesystem::canonical(Candidate)))
+                return {};
+            return Self(Self, Candidate);
+        };
+        auto P = [&]() -> CompiledProgram
+        {
+            if (IsEntry && GrammarConfig && !GrammarConfig->empty())
+                return CompileWithSyntax(Text, *GrammarConfig, Resolve);
+            std::optional<std::string> HeaderSyntax;
+            for (const auto& D : ParseSourceDirectives(Text))
+            {
+                if (D.Key == "syntax")
+                    HeaderSyntax = D.Value;
+            }
+            if (HeaderSyntax)
+            {
+                auto GrammarPath = ResolveSyntaxConfigPath(Canonical.parent_path(), *HeaderSyntax);
+                auto LoadedGrammar = ReadSource(GrammarPath);
+                return CompileWithSyntax(Text, LoadedGrammar, Resolve);
+            }
+            return Compile(Text, Resolve);
+        }();
         Active.erase(Canonical);
         Cache.emplace(Canonical, P);
         return P;

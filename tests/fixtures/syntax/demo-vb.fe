@@ -1,0 +1,23 @@
+// <!syntax vb-like.fgrammar>
+' VB-like Feather CLI fixture
+Sub FunctionA(Param1 as Number)
+    Exit Sub
+End Sub
+
+Function Compute(n as Number) as Number
+    Dim acc as Number = 0
+    Dim i as Number = 1
+    While i <= n
+        acc = acc + i
+        i = i + 1
+    End While
+    Return acc
+End Function
+
+Sub main()
+    FunctionA(1)
+    Dim total = Compute(10)
+    If total <> 55 Then
+        Throw Error("unexpected VB sum")
+    End If
+End Sub

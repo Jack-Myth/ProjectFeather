@@ -16,6 +16,9 @@ if CompilerEnabled
     'Import', 'M3', 'M4', 'Multimodule', 'Quick', 'StdIo', 'Time', 'TypedBytecode', 'VmGc',
   ]
   TestSources += files('../modules/stdio/StdIo.cpp', '../modules/time/Time.cpp', '../modules/time/Calendar.cpp')
+  if CustomSyntaxEnabled
+    TestCases += 'CustomSyntax'
+  endif
   if get_option('debugger')
     TestCases += ['Budget', 'Debug']
   endif
@@ -95,6 +98,17 @@ endif
 test('embed', FeatherTests, args : ['Embed'])
 test('source-compiler', FeatherTests, args : ['M4'])
 test('quick', FeatherTests, args : ['Quick'])
+if CustomSyntaxEnabled
+  VbGrammar = files('fixtures/syntax/vb-like.fgrammar')
+  PyGrammar = files('fixtures/syntax/python-like.fgrammar')
+  test('custom-syntax', FeatherTests, args : ['CustomSyntax'] + VbGrammar + PyGrammar)
+  test('custom-syntax-cli-vb', FeatherCli,
+    args : ['run', files('fixtures/syntax/demo-vb.fe')])
+  test('custom-syntax-cli-py', FeatherCli,
+    args : ['run', files('fixtures/syntax/demo-py.fe')])
+  test('custom-syntax-mixed-cli', FeatherCli,
+    args : ['run', files('fixtures/syntax/mixed-py.fe')])
+endif
 
 test('cli-main-error', FeatherCli,
   args : ['run', meson.current_source_dir() / 'fixtures/cli-main-error.fe'],

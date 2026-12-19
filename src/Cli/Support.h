@@ -27,7 +27,8 @@ void WriteFile(const std::filesystem::path& Path, std::span<const std::uint8_t> 
 #ifdef FEATHER_CLI_SOURCE_LOADER
 // 优先复用经过校验的同目录 .fbc 缓存（需匹配源码字节数且修改时间不早于 SourcePath）；
 // 若缓存缺失、过期、不可读或校验失败，则回退到直接编译源码。
-CompiledProgram CompileSourceFile(const std::filesystem::path& SourcePath, std::optional<std::string_view> Source = {});
+CompiledProgram CompileSourceFile(const std::filesystem::path& SourcePath, std::optional<std::string_view> Source = {},
+                                  std::optional<std::string_view> GrammarConfig = {});
 CompiledProgram LoadSourceProgram(const std::filesystem::path& SourcePath);
 #endif
 // CLI 可执行的模块文件类型（源码 .fe、字节码 .fbc、AOT 原生镜像 .fnc）
@@ -63,6 +64,7 @@ inline JitMode ParseJitMode(const std::filesystem::path& Option)
 struct RunOptions
 {
     std::optional<JitMode> Mode;
+    std::optional<std::filesystem::path> SyntaxPath;
     std::vector<std::string> Arguments;
 #if FEATHER_ENABLE_DEBUGGER
     std::shared_ptr<VmDebugController> Debugger;
@@ -75,8 +77,30 @@ struct RunOptions
 // 解析运行参数：可选 --jit 选项、入口程序路径，以及可选 "--" 分隔后的脚本参数（未分隔时禁止以 -- 开头的脚本选项）
 template <class Char> std::filesystem::path ParseRunArguments(int Count, Char** Args, int Index, RunOptions& Options)
 {
-    if (Index < Count && PathText(Args[Index]).starts_with("--jit="))
-        Options.Mode = ParseJitMode(Args[Index++]);
+    while (Index < Count)
+    {
+        auto Current = PathText(Args[Index]);
+        if (Current.starts_with("--jit="))
+        {
+            Options.Mode = ParseJitMode(Args[Index++]);
+        }
+        else if (Current == "--syntax")
+        {
+            if (Index + 1 >= Count)
+                throw std::invalid_argument("missing syntax config path after --syntax");
+            Options.SyntaxPath = std::filesystem::path(Args[Index + 1]);
+            Index += 2;
+        }
+        else if (Current.starts_with("--syntax="))
+        {
+            Options.SyntaxPath = std::filesystem::path(Current.substr(9));
+            ++Index;
+        }
+        else
+        {
+            break;
+        }
+    }
     if (Index == Count)
         throw std::invalid_argument("missing program path");
     std::filesystem::path Program(Args[Index++]);

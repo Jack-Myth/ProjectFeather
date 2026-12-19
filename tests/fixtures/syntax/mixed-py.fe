@@ -1,0 +1,7 @@
+// <!syntax python-like.fgrammar>
+import "./mixed-vb" as vbMod
+
+def main() -> None:
+    var result: int = vbMod.AddAndTriple(4, 6)
+    if result != 30:
+        raise Error("mixed syntax interop failed")

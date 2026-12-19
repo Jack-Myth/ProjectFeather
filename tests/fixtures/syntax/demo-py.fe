@@ -1,0 +1,12 @@
+// <!syntax python-like.fgrammar>
+# Python-like Feather CLI fixture
+def compute(n: int) -> int:
+    var total: int = 0
+    for i in range(1, n + 1):
+        total = total + i
+    return total
+
+def main() -> None:
+    var res = compute(10)
+    if res != 55:
+        raise Error("unexpected Python sum")

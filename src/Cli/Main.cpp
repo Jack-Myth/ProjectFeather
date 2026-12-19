@@ -89,15 +89,24 @@ int main(int ArgCount, char** Arguments)
 #endif
         if (DebugCommand && Extension != ".fe")
             throw std::invalid_argument("debug requires a .fe source file");
-        if (!DebugCommand && Extension != ".fe" && Extension != ".fbc")
+        if (!DebugCommand && !Options.SyntaxPath && Extension != ".fe" && Extension != ".fbc")
             throw std::invalid_argument("run requires a .fe or .fbc file");
         // 源码/字节码分支：debug 模式强制直接编译源码以保留调试信息，run 模式优先尝试 .fbc 缓存
         const auto Kind =
-            Extension == ".fbc" ? Feather::Cli::ModuleFileKind::Bytecode : Feather::Cli::ModuleFileKind::Source;
-        auto Program = Kind == Feather::Cli::ModuleFileKind::Bytecode
-                           ? Feather::DeserializeProgram(Feather::Cli::ReadFile(ProgramPath))
-                           : (DebugCommand ? Feather::Cli::CompileSourceFile(ProgramPath)
-                                           : Feather::Cli::LoadSourceProgram(ProgramPath));
+            (!Options.SyntaxPath && Extension == ".fbc") ? Feather::Cli::ModuleFileKind::Bytecode
+                                                         : Feather::Cli::ModuleFileKind::Source;
+        auto Program = [&]() -> Feather::CompiledProgram
+        {
+            if (Kind == Feather::Cli::ModuleFileKind::Bytecode)
+                return Feather::DeserializeProgram(Feather::Cli::ReadFile(ProgramPath));
+            if (Options.SyntaxPath)
+            {
+                auto Grammar = Feather::Cli::ReadSource(*Options.SyntaxPath);
+                return Feather::Cli::CompileSourceFile(ProgramPath, {}, Grammar);
+            }
+            return DebugCommand ? Feather::Cli::CompileSourceFile(ProgramPath)
+                                : Feather::Cli::LoadSourceProgram(ProgramPath);
+        }();
 #ifdef FEATHER_CLI_DEBUGGER
         if (DebugCommand)
             return Feather::Cli::RunDebugProgram(Program, ProgramPath, Feather::Cli::ModuleFileKind::Source,

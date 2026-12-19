@@ -1,5 +1,7 @@
 option('build_cli', type : 'boolean', value : true, description : 'Build the CLI tools')
 option('compiler', type : 'boolean', value : true, description : 'Build the source compiler and source tools')
+option('custom_syntax', type : 'boolean', value : true,
+  description : 'Build the configurable .fgrammar syntax frontend')
 option('msvc_pgo', type : 'combo', choices : ['off', 'generate', 'use'], value : 'off',
   description : 'MSVC profile stage for the trained CLI and benchmark executables')
 

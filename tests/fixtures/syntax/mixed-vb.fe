@@ -1,0 +1,7 @@
+// <!syntax vb-like.fgrammar>
+// <!author feather-test>
+Imports nativeMod From "./mixed-native"
+
+Export Function AddAndTriple(a as Number, b as Number) as Number
+    Return nativeMod.Triple(a + b)
+End Function

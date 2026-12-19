@@ -95,13 +95,9 @@ bool SameFile(const std::filesystem::path& A, const std::filesystem::path& B)
 #ifdef _WIN32
 int wmain(int ArgCount, wchar_t** Arguments)
 {
-    const bool HasOutput = ArgCount >= 3 && std::wstring_view(Arguments[2]) == L"-o";
-    const bool HasSymbols = ArgCount == 6 && std::wstring_view(Arguments[4]) == L"--symbols";
 #else
 int main(int ArgCount, char** Arguments)
 {
-    const bool HasOutput = ArgCount >= 3 && std::string_view(Arguments[2]) == "-o";
-    const bool HasSymbols = ArgCount == 6 && std::string_view(Arguments[4]) == "--symbols";
 #endif
 #if FEATHER_ENABLE_AOT
     if (ArgCount > 1 && std::filesystem::path(Arguments[1]) == "--aot")
@@ -117,18 +113,70 @@ int main(int ArgCount, char** Arguments)
         }
     }
 #endif
-    if ((ArgCount != 4 && !HasSymbols) || !HasOutput)
+    std::filesystem::path SourcePath, OutputPath, SymbolPath, SyntaxPath;
+    bool HasSymbols = false;
     {
-        std::cerr << "usage: featherc <source.fe> -o <program.fbc> [--symbols <program.fbs>]\n";
+        std::vector<std::filesystem::path> Args(Arguments + 1, Arguments + ArgCount);
+        for (std::size_t I = 0; I < Args.size(); ++I)
+        {
+            auto Text = Feather::Cli::PathText(Args[I]);
+            if (Text == "-o")
+            {
+                if (++I >= Args.size() || !OutputPath.empty())
+                {
+                    SourcePath.clear();
+                    break;
+                }
+                OutputPath = Args[I];
+            }
+            else if (Text == "--symbols")
+            {
+                if (++I >= Args.size() || HasSymbols)
+                {
+                    SourcePath.clear();
+                    break;
+                }
+                SymbolPath = Args[I];
+                HasSymbols = true;
+            }
+            else if (Text == "--syntax")
+            {
+                if (++I >= Args.size() || !SyntaxPath.empty())
+                {
+                    SourcePath.clear();
+                    break;
+                }
+                SyntaxPath = Args[I];
+            }
+            else if (Text.starts_with("--syntax="))
+            {
+                if (!SyntaxPath.empty())
+                {
+                    SourcePath.clear();
+                    break;
+                }
+                SyntaxPath = std::filesystem::path(Text.substr(9));
+            }
+            else if (SourcePath.empty())
+            {
+                SourcePath = Args[I];
+            }
+            else
+            {
+                SourcePath.clear();
+                break;
+            }
+        }
+    }
+    if (SourcePath.empty() || OutputPath.empty())
+    {
+        std::cerr << "usage: featherc [--syntax <config.fgrammar>] <source.fe> -o <program.fbc> [--symbols <program.fbs>]\n";
 #if FEATHER_ENABLE_AOT
         std::cerr << "       featherc --aot <entry.fe|entry.fbc> [-o output.fnc] [--dump-ir=<fn>] "
                      "[--cpu=generic|v3|native]\n";
 #endif
         return 2;
     }
-    auto SourcePath = std::filesystem::path(Arguments[1]);
-    auto OutputPath = std::filesystem::path(Arguments[3]);
-    auto SymbolPath = HasSymbols ? std::filesystem::path(Arguments[5]) : std::filesystem::path{};
     // 校验源码、字节码输出与符号表输出路径互不冲突，防止覆盖输入文件
     try
     {
@@ -150,7 +198,14 @@ int main(int ArgCount, char** Arguments)
     try
     {
         auto Source = Feather::Cli::ReadSource(SourcePath);
-        auto Program = Feather::Cli::CompileSourceFile(SourcePath, Source);
+        std::string Grammar;
+        std::optional<std::string_view> GrammarView;
+        if (!SyntaxPath.empty())
+        {
+            Grammar = Feather::Cli::ReadSource(SyntaxPath);
+            GrammarView = Grammar;
+        }
+        auto Program = Feather::Cli::CompileSourceFile(SourcePath, Source, GrammarView);
         Bytes = Feather::SerializeProgram(Program, Feather::Cli::MaxFileBytes, Source.size());
         if (HasSymbols)
             Symbols = Feather::SerializeSymbols(Program);

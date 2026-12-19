@@ -62,8 +62,12 @@ FeatherSources = files(
 )
 
 CompilerEnabled = get_option('compiler')
+CustomSyntaxEnabled = CompilerEnabled and get_option('custom_syntax')
 if CompilerEnabled
   FeatherSources += files('src/Compiler/Compiler.cpp')
+  if CustomSyntaxEnabled
+    FeatherSources += files('src/Compiler/SyntaxConfig.cpp', 'src/Compiler/CustomSyntax.cpp')
+  endif
 endif
 
 AotEnabled = get_option('aot').enabled()
