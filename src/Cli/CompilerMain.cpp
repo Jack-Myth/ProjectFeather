@@ -216,7 +216,9 @@ int main(int ArgCount, char** Arguments)
         std::optional<std::string_view> GrammarView;
         if (!SyntaxPath.empty())
         {
-            Grammar = Feather::Cli::ReadSource(SyntaxPath);
+            auto GrammarPath = Feather::Cli::ResolveSyntaxConfigPath(
+                std::filesystem::current_path(), Feather::Cli::PathText(SyntaxPath));
+            Grammar = Feather::Cli::ReadSource(GrammarPath);
             GrammarView = Grammar;
         }
         auto Program = Feather::Cli::CompileSourceFile(SourcePath, Source, GrammarView);

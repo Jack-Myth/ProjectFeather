@@ -1,0 +1,23 @@
+// <!syntax lisp>
+; Lisp-style Feather CLI fixture
+(defn fib ((n num)) num
+  (if (<= n 1)
+    (return n)
+    (return (+ (fib (- n 1)) (fib (- n 2))))))
+
+(class Box (of T)
+  (field value T)
+  (init ((v T))
+    (set! (. this value) v))
+  (method read () T
+    (return (. this value))))
+
+(defn main () void
+  (let acc : num 0)
+  (for (i 1 6)
+    (set! acc (+ acc i)))
+  (let b : (Box num) ((targs Box num) (fib 7)))
+  (let add (lambda ((a num) (b num)) (+ a b)))
+  (let total (add acc ((. b read))))
+  (if (!= total 28)
+    (throw (Error "unexpected lisp total"))))

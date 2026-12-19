@@ -217,6 +217,22 @@ function Collect-Build([string]$Build, [string]$Output, [bool]$UseVariantDirecto
             }
         }
     }
+    $Syntaxes = @()
+    if ($Options['compiler'] -and $Options.ContainsKey('custom_syntax') -and $Options['custom_syntax']) {
+        $SyntaxRoot = Join-Path $Project 'syntaxes'
+        if (Test-Path -LiteralPath $SyntaxRoot -PathType Container) {
+            foreach ($Syntax in (Get-ChildItem -LiteralPath $SyntaxRoot -Filter '*.fgrammar' -File | Sort-Object Name)) {
+                $Relative = 'syntaxes/' + $Syntax.Name
+                $Source = Join-Path $Build $Relative
+                RejectLinks $Source
+                if (-not (Test-Path -LiteralPath $Source -PathType Leaf)) {
+                    throw "Missing built syntax config: $Source. Reconfigure and build before collecting."
+                }
+                $Syntaxes += $Relative
+                $Files += [pscustomobject]@{ Source = $Source; Path = $Relative; Sha256 = (Sha256 $Source) }
+            }
+        }
+    }
     $Source = Join-Path $Build 'license.txt'
     RejectLinks $Source
     if (-not (Test-Path -LiteralPath $Source -PathType Leaf)) {
@@ -232,6 +248,7 @@ function Collect-Build([string]$Build, [string]$Output, [bool]$UseVariantDirecto
     try {
         New-Item -ItemType Directory -Path $Stage -Force | Out-Null
         if ($Modules.Count) { New-Item -ItemType Directory -Path (Join-Path $Stage 'modules') | Out-Null }
+        if ($Syntaxes.Count) { New-Item -ItemType Directory -Path (Join-Path $Stage 'syntaxes') | Out-Null }
         foreach ($File in $Files) {
             $Destination = Join-Path $Stage $File.Path
             Copy-Item -LiteralPath $File.Source -Destination $Destination

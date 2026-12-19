@@ -99,13 +99,21 @@ test('embed', FeatherTests, args : ['Embed'])
 test('source-compiler', FeatherTests, args : ['M4'])
 test('quick', FeatherTests, args : ['Quick'])
 if CustomSyntaxEnabled
-  VbGrammar = files('fixtures/syntax/vb-like.fgrammar')
-  PyGrammar = files('fixtures/syntax/python-like.fgrammar')
+  VbGrammar = files('../syntaxes/vb.fgrammar')
+  PyGrammar = files('../syntaxes/py.fgrammar')
   test('custom-syntax', FeatherTests, args : ['CustomSyntax'] + VbGrammar + PyGrammar)
   test('custom-syntax-cli-vb', FeatherCli,
     args : ['run', files('fixtures/syntax/demo-vb.fe')])
   test('custom-syntax-cli-py', FeatherCli,
     args : ['run', files('fixtures/syntax/demo-py.fe')])
+  test('custom-syntax-cli-lisp', FeatherCli,
+    args : ['run', files('fixtures/syntax/demo-lisp.fe')])
+  test('custom-syntax-cli-epl', FeatherCli,
+    args : ['run', files('fixtures/syntax/demo-epl.fe')])
+  test('custom-syntax-cli-lua', FeatherCli,
+    args : ['run', files('fixtures/syntax/demo-lua.fe')])
+  test('custom-syntax-cli-verse', FeatherCli,
+    args : ['run', files('fixtures/syntax/demo-verse.fe')])
   test('custom-syntax-mixed-cli', FeatherCli,
     args : ['run', files('fixtures/syntax/mixed-py.fe')])
 endif

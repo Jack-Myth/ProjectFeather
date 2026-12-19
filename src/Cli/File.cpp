@@ -56,13 +56,13 @@ std::filesystem::path DefaultModulePath()
 }
 
 // 返回默认语法配置搜索目录（与可执行文件同级的 syntaxes 目录）
-static std::filesystem::path DefaultSyntaxPath()
+std::filesystem::path DefaultSyntaxPath()
 {
     return ExecutablePath().parent_path() / "syntaxes";
 }
 
-// 按源码文件目录及默认 syntaxes 目录解析 `// <!syntax ...>` 指定的 .fgrammar 路径
-static std::filesystem::path ResolveSyntaxConfigPath(const std::filesystem::path& SourceDir, std::string_view Spec)
+// 按基准目录及默认 syntaxes 目录解析语法配置（`// <!syntax ...>` 或 `--syntax`）路径
+std::filesystem::path ResolveSyntaxConfigPath(const std::filesystem::path& BaseDir, std::string_view Spec)
 {
     if (Spec.size() >= 2 && ((Spec.front() == '"' && Spec.back() == '"') || (Spec.front() == '\'' && Spec.back() == '\'')))
         Spec = Spec.substr(1, Spec.size() - 2);
@@ -72,7 +72,7 @@ static std::filesystem::path ResolveSyntaxConfigPath(const std::filesystem::path
     {
         if (std::filesystem::is_regular_file(Candidate))
             return Candidate;
-        if (Candidate.extension().empty())
+        if (Candidate.extension() != ".fgrammar")
         {
             Candidate += ".fgrammar";
             if (std::filesystem::is_regular_file(Candidate))
@@ -81,7 +81,7 @@ static std::filesystem::path ResolveSyntaxConfigPath(const std::filesystem::path
         return {};
     };
     auto Rel = FileModulePath::FromUtf8(Spec);
-    if (auto Found = TryCandidate(Rel.is_absolute() ? Rel : (SourceDir / Rel)))
+    if (auto Found = TryCandidate(Rel.is_absolute() ? Rel : (BaseDir / Rel)))
         return *Found;
     if (!Rel.is_absolute() && !Spec.starts_with("./") && !Spec.starts_with("../"))
     {

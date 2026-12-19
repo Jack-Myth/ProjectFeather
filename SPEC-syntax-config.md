@@ -103,7 +103,7 @@ null  = "None"
 - **语句与控制流**：
   - `Block(stmts)`、`ExprStmt(expr)`、`Assign(target, value)`
   - `Return(value)`、`If(cond, then, elifs, else)`、`Elif(cond, body)`
-  - `While(label, cond, body)`、`For(label, init, cond, step, body)`、`ForRange(label, var, start, stop, step, body)`
+  - `While(label, cond, body)`、`For(label, init, cond, step, body)`、`ForRange(label, var, start, stop, step, body, inclusive)`
   - `Break(label)`、`Continue(label)`
   - `Try(body, catch_name, catch_body, finally_body)`、`Throw(expr)`
   - `SelectStmt(value, cases, default)`、`SelectExpr(value, cases, default)`、`CaseArm(labels, body)`、`Out(value)`
@@ -111,6 +111,7 @@ null  = "None"
   - `Literal(tok)`、`Bool(v)`、`Null()`、`Name(id)`、`This()`、`Super()`
   - `Member(target, name)`、`Index(target, index)`、`Call(callee, args)`、`Arg(value, byref)`、`TypeArgs(target, args)`、`ApplyChain(base, chain)`
   - `ArrayLiteral(items)`、`ObjectLiteral(entries)`、`ObjectEntry(key, value)`
+  - `Unary(op, value)`、`Binary(op, left, right)`、`TypeOp(op, left, type)`
   - `ByteCast(expr)`、`NewObject()`
   - `Lambda(captures, params, return_type, body)`、`Capture(name, value, is_this)`
   - `MapType(id)`、`ApplyType(base, args)`、`FuncType(params, return_type)`、`MapFfiType(id)`
@@ -153,4 +154,4 @@ End Sub
   - `feather run <source.fe>`（自动读取文件头 `// <!syntax ...>`）
   - `feather run --syntax <config.fgrammar> <source>`（显式指定/覆盖语法配置）
   - `featherc [--syntax <config.fgrammar>] <source> -o <output.fbc>`
-- **内置参考配置**：见 `tests/fixtures/syntax/vb-like.fgrammar` 与 `tests/fixtures/syntax/python-like.fgrammar`。
+- **内置参考配置**：见 `syntaxes/` 目录（`vb.fgrammar`、`py.fgrammar`、`lisp.fgrammar`、`epl.fgrammar`、`lua.fgrammar`、`verse.fgrammar`）。

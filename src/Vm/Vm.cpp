@@ -2248,7 +2248,7 @@ void Vm::LoadModule(std::string Id, std::shared_ptr<Module> Source, std::vector<
         throw std::invalid_argument("null loaded module");
     std::unordered_set<std::string> Exports;
     for (const auto& Name : ExportNames)
-        if (!IsIdentifier(Name) || !Exports.insert(Name).second)
+        if (!IsProgramIdentifier(Name) || !Exports.insert(Name).second)
             throw std::invalid_argument("invalid loaded module export");
     if (auto Found = LoadedModules.find(Id); Found != LoadedModules.end())
     {

@@ -1,0 +1,43 @@
+// <!syntax lua>
+--[[ Lua-style Feather CLI fixture ]]
+class Box<T>
+    value: T
+
+    function init(v: T)
+        self.value = v
+    end
+
+    function read(): T
+        return self.value
+    end
+
+    static function create(x: T): Box<T>
+        return Box<T>(x)
+    end
+end
+
+local function classify(n: number): string
+    match n
+        case 0 then
+            return "zero"
+        case 1, 2 then
+            return "small"
+        default
+            return "many"
+    end
+end
+
+function main(): void
+    local total: number = 0
+    for i = 1, 5 do
+        total = total + i
+    end
+    local box: Box<number> = Box<number>.create(10)
+    local adder = function(a: number, b: number): number
+        return a + b
+    end
+    total = adder(total, box.read())
+    if total ~= 25 or classify(1) ~= "small" then
+        throw Error("unexpected lua result")
+    end
+end

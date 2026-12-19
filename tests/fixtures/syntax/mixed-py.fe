@@ -1,4 +1,4 @@
-// <!syntax python-like.fgrammar>
+// <!syntax py.fgrammar>
 import "./mixed-vb" as vbMod
 
 def main() -> None:

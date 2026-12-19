@@ -1814,9 +1814,9 @@ private:
             auto Loop = Make(NodeKind::For, Anchor);
             Loop->Name = AsString(LabelV);
 
-            // cond: var < stop
+            // cond: var < stop (或 inclusive=true 时 var <= stop)
             auto Cond = Make(NodeKind::Binary, Anchor);
-            Cond->Operator = TokenKind::Less;
+            Cond->Operator = AsBool(GetArg("inclusive", 6)) ? TokenKind::LessEqual : TokenKind::Less;
             auto LhsCond = Make(NodeKind::Name, VarTok);
             LhsCond->Name = VarName;
             Cond->Children.push_back(std::move(LhsCond));
@@ -2148,6 +2148,48 @@ private:
                 TargetV->NodeV->TypeArguments = std::move(TArgs);
             }
             return TargetV;
+        }
+
+        if (Fn == "Unary")
+        {
+            auto [Op, _] = ParseOperatorKind(AsString(GetArg("op", 0)));
+            auto Val = GetArg("value", 1);
+            Token OpTok = Anchor;
+            OpTok.Kind = Op;
+            auto Un = Make(NodeKind::Unary, OpTok);
+            Un->Operator = Op;
+            if (Val && Val->Type == MatchVal::Kind::AstNode && Val->NodeV)
+                Un->Children.push_back(std::move(Val->NodeV));
+            return MatchVal::Node(std::move(Un));
+        }
+
+        if (Fn == "Binary")
+        {
+            auto [Op, _] = ParseOperatorKind(AsString(GetArg("op", 0)));
+            auto Left = GetArg("left", 1);
+            auto Right = GetArg("right", 2);
+            Token OpTok = Anchor;
+            OpTok.Kind = Op;
+            auto Bin = Make(NodeKind::Binary, OpTok);
+            Bin->Operator = Op;
+            if (Left && Left->Type == MatchVal::Kind::AstNode && Left->NodeV)
+                Bin->Children.push_back(std::move(Left->NodeV));
+            if (Right && Right->Type == MatchVal::Kind::AstNode && Right->NodeV)
+                Bin->Children.push_back(std::move(Right->NodeV));
+            return MatchVal::Node(std::move(Bin));
+        }
+
+        if (Fn == "TypeOp")
+        {
+            auto [Op, _] = ParseOperatorKind(AsString(GetArg("op", 0)));
+            auto Left = GetArg("left", 1);
+            Token OpTok = Anchor;
+            OpTok.Kind = Op;
+            auto Cast = Make(NodeKind::Cast, OpTok);
+            Cast->Type = AsString(GetArg("type", 2));
+            if (Left && Left->Type == MatchVal::Kind::AstNode && Left->NodeV)
+                Cast->Children.push_back(std::move(Left->NodeV));
+            return MatchVal::Node(std::move(Cast));
         }
 
         if (Fn == "ByteCast")

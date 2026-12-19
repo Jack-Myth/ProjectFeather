@@ -57,7 +57,8 @@ int main(int ArgCount, char** Arguments)
 #endif
     if (!RunCommand && !DebugCommand)
     {
-        std::cerr << "usage: feather run [--jit=off|auto|eager] <" << Feather::Cli::SourceInputs
+        std::cerr << "usage: feather run [--jit=off|auto|eager] [--syntax <config.fgrammar>] <"
+                  << Feather::Cli::SourceInputs
                   << "> [--] [args...]\n       feather export-native <module> <library> <output.fdecl>\n";
 #ifdef FEATHER_CLI_DEBUGGER
         std::cerr << "       feather debug --listen <host:port> [--wait-debugger] <source.fe>\n";
@@ -101,7 +102,9 @@ int main(int ArgCount, char** Arguments)
                 return Feather::DeserializeProgram(Feather::Cli::ReadFile(ProgramPath));
             if (Options.SyntaxPath)
             {
-                auto Grammar = Feather::Cli::ReadSource(*Options.SyntaxPath);
+                auto GrammarPath = Feather::Cli::ResolveSyntaxConfigPath(
+                    std::filesystem::current_path(), Feather::Cli::PathText(*Options.SyntaxPath));
+                auto Grammar = Feather::Cli::ReadSource(GrammarPath);
                 return Feather::Cli::CompileSourceFile(ProgramPath, {}, Grammar);
             }
             return DebugCommand ? Feather::Cli::CompileSourceFile(ProgramPath)

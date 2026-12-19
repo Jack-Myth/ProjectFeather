@@ -234,6 +234,9 @@ endif
 if BuildModules
   subdir('modules')
 endif
+if CustomSyntaxEnabled
+  subdir('syntaxes')
+endif
 if not get_option('build_cli')
   subdir_done()
 endif

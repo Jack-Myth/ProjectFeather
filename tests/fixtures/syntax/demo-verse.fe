@@ -1,0 +1,39 @@
+// <!syntax verse>
+<# Verse-style Feather CLI fixture #>
+Box<T><public> := class():
+    var Value<public>: T
+
+    init<public>(V: T) =
+        set Self.Value = V
+
+    GetValue<public>(): T = Self.Value
+
+    static Create<public>(X: T): Box<T> = Box<T>(X)
+
+Classify(N: int): string =
+    case (N):
+        0 =>:
+            return "zero"
+        1, 2 =>:
+            return "small"
+        _ =>:
+            return "many"
+
+main(): void =
+    var Total: int = 0
+    for (I := 1..5):
+        set Total = Total + I
+
+    var Counter: int = 0
+    loop:
+        set Counter = Counter + 1
+        if (Counter = 3):
+            break
+
+    Item := Box<int>.Create(10)
+    Adder := fn(A: int, B: int) => A + B
+    Nums := array{1, 2, 3}
+    set Total = Adder(Total, Item.GetValue()) + Counter + Nums[1]
+
+    if (Total <> 30 or Classify(2) <> "small"):
+        throw Error("unexpected verse result")

@@ -1,0 +1,271 @@
+[meta]
+name = "feather-lua"
+version = 1
+
+[lexer]
+keyword_case_sensitive = true
+identifier_case_sensitive = true
+statement_terminator = "newline"
+indentation_blocks = false
+paren_ignores_newline = true
+line_comments = ["--"]
+block_comments = [["--[[", "]]"]]
+string_quotes = ["\"", "'"]
+string_escape = "backslash"
+
+[lexer.literals]
+true  = "true"
+false = "false"
+null  = "nil"
+
+[types]
+number  = "number"
+int     = "number"
+string  = "string"
+boolean = "bool"
+bool    = "bool"
+byte    = "byte"
+any     = "dynamic"
+void    = "void"
+table   = "object"
+Array   = "Array"
+
+[ffi_types]
+i32  = "i32"
+u32  = "u32"
+i64  = "i64"
+f64  = "f64"
+ptr  = "ptr"
+cstr = "cstr"
+void = "void"
+
+[operators.prefix]
+"-"   = { op = "Minus",  prec = 70 }
+"~"   = { op = "BitNot", prec = 70 }
+"not" = { op = "Not",    prec = 35 }
+
+[operators.infix]
+"*"   = { op = "Star",         prec = 60, assoc = "left" }
+"/"   = { op = "Slash",        prec = 60, assoc = "left" }
+"%"   = { op = "Mod",          prec = 60, assoc = "left" }
+"+"   = { op = "Plus",         prec = 50, assoc = "left" }
+"-"   = { op = "Minus",        prec = 50, assoc = "left" }
+"<<"  = { op = "ShiftLeft",    prec = 48, assoc = "left" }
+">>"  = { op = "ShiftRight",   prec = 48, assoc = "left" }
+"&"   = { op = "BitAnd",       prec = 46, assoc = "left" }
+"^"   = { op = "BitXor",       prec = 45, assoc = "left" }
+"|"   = { op = "BitOr",        prec = 44, assoc = "left" }
+"=="  = { op = "Equal",        prec = 40, assoc = "left" }
+"~="  = { op = "NotEqual",     prec = 40, assoc = "left" }
+"<"   = { op = "Less",         prec = 40, assoc = "left" }
+"<="  = { op = "LessEqual",    prec = 40, assoc = "left" }
+">"   = { op = "Greater",      prec = 40, assoc = "left" }
+">="  = { op = "GreaterEqual", prec = 40, assoc = "left" }
+"and" = { op = "And",          prec = 30, assoc = "left" }
+"or"  = { op = "Or",           prec = 20, assoc = "left" }
+
+[operators.type_infix]
+"is" = { op = "Is", prec = 42 }
+"as" = { op = "As", prec = 42 }
+
+[operators.postfix]
+type_args = { pattern = "'<' $args:sep(type_ref, ',') '>' &('(' | '.')", emit = "TypeArgs(target=$lhs, args=$args)" }
+call      = { pattern = "'(' $args:sep_trail(call_arg, ',')? ')'",       emit = "Call(callee=$lhs, args=$args)" }
+member    = { pattern = "'.' $name:Ident",                               emit = "Member(target=$lhs, name=$name)" }
+index     = { pattern = "'[' $idx:expr ']'",                             emit = "Index(target=$lhs, index=$idx)" }
+
+[grammar]
+program = [
+    { pattern = "NL* $items:top_item*", emit = "Program(items=$items)" }
+]
+
+top_item = [
+    { pattern = "'local' $alias:Ident '=' 'require' '(' $path:String ')' NL", emit = "Import(alias=$alias, path=$path)" },
+    { pattern = "'local' $alias:Ident '=' 'require' '(' $mod:Ident ')' NL",   emit = "Import(alias=$alias, path=$mod)" },
+    { pattern = "'export' $d:exportable",                                     emit = "Export(decl=$d)" },
+    { pattern = "'type' $name:Ident '=' $t:type_ref NL",                      emit = "TypeAlias(name=$name, type=$t)" },
+    { pattern = "$f:ffi_decl",                                                emit = "$f" },
+    { pattern = "$d:exportable",                                              emit = "$d" },
+    { pattern = "$s:stmt",                                                    emit = "$s" }
+]
+
+exportable = [
+    { pattern = "$c:class_decl", emit = "$c" },
+    { pattern = "$e:enum_decl",  emit = "$e" },
+    { pattern = "$f:func_decl",  emit = "$f" },
+    { pattern = "$v:var_decl",   emit = "$v" }
+]
+
+func_decl = [
+    {
+        pattern = "'local'? 'function' $name:Ident '(' $params:sep_trail(param, ',')? ')' (':' $ret:type_ref)? NL $body:stmt* 'end' NL?",
+        emit    = "Function(name=$name, params=$params, return_type=$ret, body=Block($body))"
+    }
+]
+
+param = [
+    {
+        pattern = "$ref:'byref'? $name:Ident (':' $type:type_ref)? ('=' $def:literal)?",
+        emit    = "Param(name=$name, type=$type, default=$def, byref=$ref != null)"
+    }
+]
+
+ffi_decl = [
+    {
+        pattern = "'extern' $lib:String ('alias' $sym:String)? 'function' $local:Ident '(' $params:sep(ffi_param, ',')? ')' (':' $ret:ffi_type)? NL",
+        emit    = "ForeignFunction(name=$local, lib=$lib, symbol=$sym ?? $local, params=$params, return_type=$ret ?? 'void')"
+    }
+]
+
+ffi_param = [
+    { pattern = "$ref:'byref'? $name:Ident ':' $type:ffi_type", emit = "ForeignParam(name=$name, type=$type, byref=$ref != null)" }
+]
+
+ffi_type = [
+    { pattern = "$t:Ident", emit = "MapFfiType($t)" }
+]
+
+class_decl = [
+    {
+        pattern = "'class' $name:Ident ('<' $tp:sep(Ident, ',') '>')? ('extends' $base:type_ref)? ('implements' $ifaces:sep(type_ref, ','))? NL $members:class_member* 'end' NL?",
+        emit    = "Class(name=$name, type_params=$tp, parent=$base, interfaces=$ifaces, members=$members)"
+    }
+]
+
+class_member = [
+    { pattern = "'function' 'init' '(' $params:sep_trail(param, ',')? ')' NL $body:stmt* 'end' NL?",
+      emit    = "Constructor(params=$params, body=Block($body), access='public')" },
+    { pattern = "'static' 'function' $name:Ident '(' $params:sep_trail(param, ',')? ')' (':' $ret:type_ref)? NL $body:stmt* 'end' NL?",
+      emit    = "Method(name=$name, params=$params, return_type=$ret, body=Block($body), access='public', static=true, override=false)" },
+    { pattern = "$ov:'override'? 'function' $name:Ident '(' $params:sep_trail(param, ',')? ')' (':' $ret:type_ref)? NL $body:stmt* 'end' NL?",
+      emit    = "Method(name=$name, params=$params, return_type=$ret, body=Block($body), access='public', static=false, override=$ov != null)" },
+    { pattern = "$name:Ident ':' $type:type_ref ('=' $init:expr)? NL",
+      emit    = "Field(name=$name, type=$type, init=$init, access='public')" },
+    { pattern = "$c:class_decl", emit = "$c" },
+    { pattern = "$e:enum_decl",  emit = "$e" }
+]
+
+enum_decl = [
+    { pattern = "'enum' $name:Ident NL $members:enum_member+ 'end' NL?",
+      emit    = "Enum(name=$name, members=$members)" }
+]
+
+enum_member = [
+    { pattern = "$name:Ident ('=' $val:expr)? ','? NL", emit = "EnumMember(name=$name, value=$val)" }
+]
+
+type_ref = [
+    { pattern = "'function' '(' $ps:sep(type_ref, ',')? ')' ':' $ret:type_ref",
+      emit    = "FuncType(params=$ps, return_type=$ret)" },
+    { pattern = "$base:qual_ident ('<' $args:sep(type_ref, ',') '>')?",
+      emit    = "ApplyType(base=$base, args=$args)" }
+]
+
+qual_ident = [
+    { pattern = "$parts:sep(Ident, '.')", emit = "MapType($parts)" }
+]
+
+var_decl = [
+    { pattern = "'local' $name:Ident (':' $type:type_ref)? ('=' $init:expr)? NL",
+      emit    = "Var(name=$name, type=$type, init=$init)" }
+]
+
+stmt = [
+    { pattern = "$v:var_decl",                     emit = "$v" },
+    { pattern = "'return' $val:expr? NL",          emit = "Return(value=$val)" },
+    { pattern = "'break' $lbl:Ident? NL",          emit = "Break(label=$lbl)" },
+    { pattern = "'continue' $lbl:Ident? NL",       emit = "Continue(label=$lbl)" },
+    { pattern = "'throw' $e:expr NL",              emit = "Throw(expr=$e)" },
+    { pattern = "$s:if_stmt",                      emit = "$s" },
+    { pattern = "$s:while_stmt",                   emit = "$s" },
+    { pattern = "$s:for_stmt",                     emit = "$s" },
+    { pattern = "$s:try_stmt",                     emit = "$s" },
+    { pattern = "$s:match_stmt",                   emit = "$s" },
+    { pattern = "$target:lvalue '=' $val:expr NL", emit = "Assign(target=$target, value=$val)" },
+    { pattern = "$e:expr NL",                      emit = "ExprStmt($e)" }
+]
+
+if_stmt = [
+    {
+        pattern = "'if' $cond:expr 'then' NL $then:stmt* $elifs:elif_arm* ('else' NL $else:stmt*)? 'end' NL?",
+        emit    = "If(cond=$cond, then=Block($then), elifs=$elifs, else=Block($else))"
+    }
+]
+
+elif_arm = [
+    { pattern = "'elseif' $cond:expr 'then' NL $body:stmt*", emit = "Elif(cond=$cond, body=Block($body))" }
+]
+
+while_stmt = [
+    { pattern = "'while' $cond:expr 'do' NL $body:stmt* 'end' NL?",
+      emit    = "While(label=null, cond=$cond, body=Block($body))" }
+]
+
+for_stmt = [
+    { pattern = "'for' $var:Ident '=' $start:expr ',' $stop:expr (',' $step:expr)? 'do' NL $body:stmt* 'end' NL?",
+      emit    = "ForRange(label=null, var=$var, start=$start, stop=$stop, step=$step ?? 1, body=Block($body), inclusive=true)" }
+]
+
+try_stmt = [
+    {
+        pattern = "'try' NL $body:stmt* ('catch' $err:Ident NL $catch:stmt*)? ('finally' NL $fin:stmt*)? 'end' NL?",
+        emit    = "Try(body=Block($body), catch_name=$err, catch_body=Block($catch), finally_body=Block($fin))"
+    }
+]
+
+match_stmt = [
+    {
+        pattern = "'match' $val:expr NL $cases:case_arm* ('default' NL $def:stmt*)? 'end' NL?",
+        emit    = "SelectStmt(value=$val, cases=$cases, default=Block($def))"
+    }
+]
+
+case_arm = [
+    { pattern = "'case' $labels:sep(expr, ',') 'then' NL $body:stmt*", emit = "CaseArm(labels=$labels, body=Block($body))" }
+]
+
+call_arg = [
+    { pattern = "'byref' $e:expr", emit = "Arg(value=$e, byref=true)" },
+    { pattern = "$e:expr",         emit = "Arg(value=$e, byref=false)" }
+]
+
+lvalue = [
+    { pattern = "$base:atom_base $chain:lvalue_suffix*", emit = "ApplyChain($base, $chain)" }
+]
+
+atom_base = [
+    { pattern = "'self'",    emit = "This()" },
+    { pattern = "$id:Ident", emit = "Name($id)" }
+]
+
+lvalue_suffix = [
+    { pattern = "'.' $name:Ident",   emit = "Member(name=$name)" },
+    { pattern = "'[' $idx:expr ']'", emit = "Index(index=$idx)" }
+]
+
+literal = [
+    { pattern = "$n:Number", emit = "Literal($n)" },
+    { pattern = "$s:String", emit = "Literal($s)" },
+    { pattern = "'true'",    emit = "Bool(true)" },
+    { pattern = "'false'",   emit = "Bool(false)" },
+    { pattern = "'nil'",     emit = "Null()" }
+]
+
+atom = [
+    { pattern = "$lit:literal",                                                                   emit = "$lit" },
+    { pattern = "'self'",                                                                         emit = "This()" },
+    { pattern = "'super'",                                                                        emit = "Super()" },
+    { pattern = "'byte' '(' $e:expr ')'",                                                         emit = "ByteCast($e)" },
+    { pattern = "'function' '(' $params:sep_trail(param, ',')? ')' (':' $ret:type_ref)? NL? $body:stmt* 'end'",
+      emit    = "Lambda(captures=[], params=$params, return_type=$ret, body=Block($body))" },
+    { pattern = "'[' $items:sep_trail(expr, ',')? ']'",                                           emit = "ArrayLiteral($items)" },
+    { pattern = "'{' $entries:sep_trail(obj_entry, ',')? '}'",                                    emit = "ObjectLiteral($entries)" },
+    { pattern = "$id:Ident",                                                                      emit = "Name($id)" },
+    { pattern = "'(' $e:expr ')'",                                                                emit = "$e" }
+]
+
+obj_entry = [
+    { pattern = "$k:Ident '=' $v:expr",  emit = "ObjectEntry(key=$k, value=$v)" },
+    { pattern = "$k:String ':' $v:expr", emit = "ObjectEntry(key=$k, value=$v)" },
+    { pattern = "$k:Ident ':' $v:expr",  emit = "ObjectEntry(key=$k, value=$v)" }
+]

@@ -258,13 +258,13 @@ void ValidateProgram(const CompiledProgram& Input)
     if (Input.Functions.size() > MaxEntries)
         Invalid("too many named functions");
     for (const auto& [Name, Index] : Input.Functions)
-        if (!IsIdentifier(Name) || !FunctionAt(Index))
+        if (!IsProgramIdentifier(Name) || !FunctionAt(Index))
             Invalid("invalid named function");
     if (Input.Exports.size() > MaxEntries)
         Invalid("too many exports");
     std::unordered_set<std::string> SeenExports;
     for (const auto& Name : Input.Exports)
-        if (!IsIdentifier(Name) || !SeenExports.insert(Name).second)
+        if (!IsProgramIdentifier(Name) || !SeenExports.insert(Name).second)
             Invalid("invalid or duplicate export");
 }
 

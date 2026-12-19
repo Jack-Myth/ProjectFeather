@@ -457,28 +457,7 @@ private:
                 Spec = D.Value;
         if (!Spec)
             return {};
-        std::string_view S = *Spec;
-        if (S.size() >= 2 && ((S.front() == '"' && S.back() == '"') || (S.front() == '\'' && S.back() == '\'')))
-            S = S.substr(1, S.size() - 2);
-        auto TryFile = [](std::filesystem::path P) -> std::optional<std::string>
-        {
-            if (std::filesystem::is_regular_file(P))
-                return ReadSource(P);
-            if (P.extension().empty())
-            {
-                P += ".fgrammar";
-                if (std::filesystem::is_regular_file(P))
-                    return ReadSource(P);
-            }
-            return {};
-        };
-        auto Rel = FileModulePath::FromUtf8(S);
-        if (auto TextOpt = TryFile(Rel.is_absolute() ? Rel : (SourcePath.parent_path() / Rel)))
-            return *TextOpt;
-        auto DefaultSyntaxDir = DefaultModulePath().parent_path() / "syntaxes";
-        if (auto TextOpt = TryFile(DefaultSyntaxDir / Rel))
-            return *TextOpt;
-        throw std::runtime_error("cannot find syntax config: " + std::string(S));
+        return ReadSource(ResolveSyntaxConfigPath(SourcePath.parent_path(), *Spec));
     }
 
     std::optional<std::filesystem::path> ResolveImportFilePath(const std::filesystem::path& FromPath,

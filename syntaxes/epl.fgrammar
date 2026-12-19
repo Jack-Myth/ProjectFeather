@@ -1,0 +1,278 @@
+[meta]
+name = "feather-epl"
+version = 1
+
+[lexer]
+keyword_case_sensitive = true
+identifier_case_sensitive = true
+unicode_ident = true
+statement_terminator = "newline"
+indentation_blocks = false
+paren_ignores_newline = true
+line_comments = ["'", "//"]
+string_quotes = ["\""]
+string_escape = "backslash"
+
+[lexer.literals]
+true  = "真"
+false = "假"
+null  = "空"
+
+[types]
+"整数型"     = "number"
+"小数型"     = "number"
+"双精度小数型" = "number"
+"文本型"     = "string"
+"逻辑型"     = "bool"
+"字节型"     = "byte"
+"通用型"     = "dynamic"
+"无"        = "void"
+"数组"       = "Array"
+"对象"       = "object"
+
+[ffi_types]
+"整数32"   = "i32"
+"无符号32" = "u32"
+"长整数"   = "i64"
+"双精度"   = "f64"
+"指针"     = "ptr"
+"文本指针" = "cstr"
+"无"      = "void"
+
+[operators.prefix]
+"-"   = { op = "Minus",  prec = 70 }
+"~"   = { op = "BitNot", prec = 70 }
+"取反" = { op = "Not",    prec = 35 }
+
+[operators.infix]
+"*"  = { op = "Star",         prec = 60, assoc = "left" }
+"/"  = { op = "Slash",        prec = 60, assoc = "left" }
+"%"  = { op = "Mod",          prec = 60, assoc = "left" }
+"+"  = { op = "Plus",         prec = 50, assoc = "left" }
+"-"  = { op = "Minus",        prec = 50, assoc = "left" }
+"<<" = { op = "ShiftLeft",    prec = 48, assoc = "left" }
+">>" = { op = "ShiftRight",   prec = 48, assoc = "left" }
+"&"  = { op = "BitAnd",       prec = 46, assoc = "left" }
+"^"  = { op = "BitXor",       prec = 45, assoc = "left" }
+"|"  = { op = "BitOr",        prec = 44, assoc = "left" }
+"==" = { op = "Equal",        prec = 40, assoc = "left" }
+"="  = { op = "Equal",        prec = 40, assoc = "left" }
+"!=" = { op = "NotEqual",     prec = 40, assoc = "left" }
+"<>" = { op = "NotEqual",     prec = 40, assoc = "left" }
+"<"  = { op = "Less",         prec = 40, assoc = "left" }
+"<=" = { op = "LessEqual",    prec = 40, assoc = "left" }
+">"  = { op = "Greater",      prec = 40, assoc = "left" }
+">=" = { op = "GreaterEqual", prec = 40, assoc = "left" }
+"且" = { op = "And",          prec = 30, assoc = "left" }
+"或" = { op = "Or",           prec = 20, assoc = "left" }
+
+[operators.type_infix]
+"属于" = { op = "Is", prec = 42 }
+"转为" = { op = "As", prec = 42 }
+
+[operators.postfix]
+type_args = { pattern = "'<' $args:sep(type_ref, ',') '>' &('(' | '.')", emit = "TypeArgs(target=$lhs, args=$args)" }
+call      = { pattern = "'(' $args:sep_trail(call_arg, ',')? ')'",       emit = "Call(callee=$lhs, args=$args)" }
+member    = { pattern = "'.' $name:Ident",                               emit = "Member(target=$lhs, name=$name)" }
+index     = { pattern = "'[' $idx:expr ']'",                             emit = "Index(target=$lhs, index=$idx)" }
+
+[grammar]
+program = [
+    { pattern = "NL* $items:top_item*", emit = "Program(items=$items)" }
+]
+
+top_item = [
+    { pattern = "'导入' $alias:Ident ('来自' $path:String)? NL", emit = "Import(alias=$alias, path=$path ?? $alias)" },
+    { pattern = "'公开' $d:exportable",                          emit = "Export(decl=$d)" },
+    { pattern = "'类型别名' $name:Ident '=' $t:type_ref NL",     emit = "TypeAlias(name=$name, type=$t)" },
+    { pattern = "$f:ffi_decl",                                   emit = "$f" },
+    { pattern = "$d:exportable",                                 emit = "$d" },
+    { pattern = "$s:stmt",                                       emit = "$s" }
+]
+
+exportable = [
+    { pattern = "$c:class_decl", emit = "$c" },
+    { pattern = "$e:enum_decl",  emit = "$e" },
+    { pattern = "$f:func_decl",  emit = "$f" },
+    { pattern = "$v:var_decl",   emit = "$v" }
+]
+
+func_decl = [
+    {
+        pattern = "'子程序' $name:Ident '(' $params:sep_trail(param, ',')? ')' ('为' $ret:type_ref)? NL $body:stmt* '结束子程序' NL?",
+        emit    = "Function(name=$name, params=$params, return_type=$ret, body=Block($body))"
+    }
+]
+
+param = [
+    {
+        pattern = "$ref:'参考'? $name:Ident ('为' $type:type_ref)? ('=' $def:literal)?",
+        emit    = "Param(name=$name, type=$type, default=$def, byref=$ref != null)"
+    }
+]
+
+ffi_decl = [
+    {
+        pattern = "'外部子程序' $local:Ident '库' $lib:String ('别名' $sym:String)? '(' $params:sep(ffi_param, ',')? ')' ('为' $ret:ffi_type)? NL",
+        emit    = "ForeignFunction(name=$local, lib=$lib, symbol=$sym ?? $local, params=$params, return_type=$ret ?? 'void')"
+    }
+]
+
+ffi_param = [
+    { pattern = "$ref:'参考'? $name:Ident '为' $type:ffi_type", emit = "ForeignParam(name=$name, type=$type, byref=$ref != null)" }
+]
+
+ffi_type = [
+    { pattern = "$t:Ident", emit = "MapFfiType($t)" }
+]
+
+class_decl = [
+    {
+        pattern = "'类' $name:Ident ('<' $tp:sep(Ident, ',') '>')? ('继承' $base:type_ref)? ('实现' $ifaces:sep(type_ref, ','))? NL $members:class_member* '结束类' NL?",
+        emit    = "Class(name=$name, type_params=$tp, parent=$base, interfaces=$ifaces, members=$members)"
+    }
+]
+
+access_mod = [
+    { pattern = "'公开'", emit = "'public'" },
+    { pattern = "'保护'", emit = "'protected'" },
+    { pattern = "'私有'", emit = "'private'" }
+]
+
+class_member = [
+    { pattern = "$acc:access_mod? '构造方法' '(' $params:sep_trail(param, ',')? ')' NL $body:stmt* '结束方法' NL?",
+      emit    = "Constructor(params=$params, body=Block($body), access=$acc ?? 'public')" },
+    { pattern = "$acc:access_mod? $st:'静态'? $ov:'重写'? '方法' $name:Ident '(' $params:sep_trail(param, ',')? ')' ('为' $ret:type_ref)? NL $body:stmt* '结束方法' NL?",
+      emit    = "Method(name=$name, params=$params, return_type=$ret, body=Block($body), access=$acc ?? 'public', static=$st != null, override=$ov != null)" },
+    { pattern = "$acc:access_mod? '成员' $name:Ident ('为' $type:type_ref)? ('=' $init:expr)? NL",
+      emit    = "Field(name=$name, type=$type, init=$init, access=$acc ?? 'public')" },
+    { pattern = "$c:class_decl", emit = "$c" },
+    { pattern = "$e:enum_decl",  emit = "$e" }
+]
+
+enum_decl = [
+    { pattern = "'枚举' $name:Ident NL $members:enum_member+ '结束枚举' NL?",
+      emit    = "Enum(name=$name, members=$members)" }
+]
+
+enum_member = [
+    { pattern = "$name:Ident ('=' $val:expr)? NL", emit = "EnumMember(name=$name, value=$val)" }
+]
+
+type_ref = [
+    { pattern = "'子程序类型' '(' $ps:sep(type_ref, ',')? ')' '为' $ret:type_ref",
+      emit    = "FuncType(params=$ps, return_type=$ret)" },
+    { pattern = "$base:qual_ident ('<' $args:sep(type_ref, ',') '>')?",
+      emit    = "ApplyType(base=$base, args=$args)" }
+]
+
+qual_ident = [
+    { pattern = "$parts:sep(Ident, '.')", emit = "MapType($parts)" }
+]
+
+var_decl = [
+    { pattern = "('局部变量' | '变量') $name:Ident ('为' $type:type_ref)? ('=' $init:expr)? NL",
+      emit    = "Var(name=$name, type=$type, init=$init)" }
+]
+
+stmt = [
+    { pattern = "$v:var_decl",                     emit = "$v" },
+    { pattern = "'返回' '(' $val:expr? ')' NL",    emit = "Return(value=$val)" },
+    { pattern = "'返回' $val:expr? NL",            emit = "Return(value=$val)" },
+    { pattern = "'跳出循环' $lbl:Ident? NL",       emit = "Break(label=$lbl)" },
+    { pattern = "'到循环尾' $lbl:Ident? NL",       emit = "Continue(label=$lbl)" },
+    { pattern = "'抛出' '(' $e:expr ')' NL",       emit = "Throw(expr=$e)" },
+    { pattern = "'抛出' $e:expr NL",               emit = "Throw(expr=$e)" },
+    { pattern = "$s:if_stmt",                      emit = "$s" },
+    { pattern = "$s:while_stmt",                   emit = "$s" },
+    { pattern = "$s:for_stmt",                     emit = "$s" },
+    { pattern = "$s:try_stmt",                     emit = "$s" },
+    { pattern = "$s:select_stmt",                  emit = "$s" },
+    { pattern = "$target:lvalue '=' $val:expr NL", emit = "Assign(target=$target, value=$val)" },
+    { pattern = "$e:expr NL",                      emit = "ExprStmt($e)" }
+]
+
+if_stmt = [
+    {
+        pattern = "('如果' | '如果真') $cond:expr NL $then:stmt* $elifs:elif_arm* ('否则' NL $else:stmt*)? '结束如果' NL?",
+        emit    = "If(cond=$cond, then=Block($then), elifs=$elifs, else=Block($else))"
+    }
+]
+
+elif_arm = [
+    { pattern = "'否则如果' $cond:expr NL $body:stmt*", emit = "Elif(cond=$cond, body=Block($body))" }
+]
+
+while_stmt = [
+    { pattern = "'判断循环首' $cond:expr NL $body:stmt* '判断循环尾' NL?",
+      emit    = "While(label=null, cond=$cond, body=Block($body))" }
+]
+
+for_stmt = [
+    { pattern = "'计次循环首' '(' $var:Ident ',' $start:expr ',' $stop:expr (',' $step:expr)? ')' NL $body:stmt* '计次循环尾' NL?",
+      emit    = "ForRange(label=null, var=$var, start=$start, stop=$stop, step=$step ?? 1, body=Block($body), inclusive=true)" },
+    { pattern = "'计次循环首' '(' $var:Ident ',' $count:expr ')' NL $body:stmt* '计次循环尾' NL?",
+      emit    = "ForRange(label=null, var=$var, start=1, stop=$count, step=1, body=Block($body), inclusive=true)" }
+]
+
+try_stmt = [
+    {
+        pattern = "'尝试' NL $body:stmt* ('捕获' $err:Ident NL $catch:stmt*)? ('最终' NL $fin:stmt*)? '结束尝试' NL?",
+        emit    = "Try(body=Block($body), catch_name=$err, catch_body=Block($catch), finally_body=Block($fin))"
+    }
+]
+
+select_stmt = [
+    {
+        pattern = "'判断' $val:expr NL $cases:case_arm* ('默认' NL $def:stmt*)? '结束判断' NL?",
+        emit    = "SelectStmt(value=$val, cases=$cases, default=Block($def))"
+    }
+]
+
+case_arm = [
+    { pattern = "'分支' $labels:sep(expr, ',') NL $body:stmt*", emit = "CaseArm(labels=$labels, body=Block($body))" }
+]
+
+call_arg = [
+    { pattern = "'参考' $e:expr", emit = "Arg(value=$e, byref=true)" },
+    { pattern = "$e:expr",        emit = "Arg(value=$e, byref=false)" }
+]
+
+lvalue = [
+    { pattern = "$base:atom_base $chain:lvalue_suffix*", emit = "ApplyChain($base, $chain)" }
+]
+
+atom_base = [
+    { pattern = "'本对象'",   emit = "This()" },
+    { pattern = "$id:Ident", emit = "Name($id)" }
+]
+
+lvalue_suffix = [
+    { pattern = "'.' $name:Ident",   emit = "Member(name=$name)" },
+    { pattern = "'[' $idx:expr ']'", emit = "Index(index=$idx)" }
+]
+
+literal = [
+    { pattern = "$n:Number", emit = "Literal($n)" },
+    { pattern = "$s:String", emit = "Literal($s)" },
+    { pattern = "'真'",      emit = "Bool(true)" },
+    { pattern = "'假'",      emit = "Bool(false)" },
+    { pattern = "'空'",      emit = "Null()" }
+]
+
+atom = [
+    { pattern = "$lit:literal",                                emit = "$lit" },
+    { pattern = "'本对象'",                                     emit = "This()" },
+    { pattern = "'父对象'",                                     emit = "Super()" },
+    { pattern = "'字节' '(' $e:expr ')'",                       emit = "ByteCast($e)" },
+    { pattern = "'新建对象' '(' ')'",                           emit = "NewObject()" },
+    { pattern = "'[' $items:sep_trail(expr, ',')? ']'",        emit = "ArrayLiteral($items)" },
+    { pattern = "'{' $entries:sep_trail(obj_entry, ',')? '}'", emit = "ObjectLiteral($entries)" },
+    { pattern = "$id:Ident",                                   emit = "Name($id)" },
+    { pattern = "'(' $e:expr ')'",                             emit = "$e" }
+]
+
+obj_entry = [
+    { pattern = "$k:String ':' $v:expr", emit = "ObjectEntry(key=$k, value=$v)" },
+    { pattern = "$k:Ident ':' $v:expr",  emit = "ObjectEntry(key=$k, value=$v)" }
+]

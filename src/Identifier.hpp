@@ -29,4 +29,21 @@ constexpr bool IsIdentifier(std::string_view Name)
             return false;
     return true;
 }
+
+// 允许 ASCII 标识符或来自自定义语法（unicode_ident）的 UTF-8 非 ASCII 标识符（用于程序函数表与导出表校验）。
+constexpr bool IsProgramIdentifier(std::string_view Name)
+{
+    if (Name.empty())
+        return false;
+    auto First = static_cast<unsigned char>(Name.front());
+    if (!IsIdentifierStart(Name.front()) && First < 0x80)
+        return false;
+    for (char C : Name.substr(1))
+    {
+        auto U = static_cast<unsigned char>(C);
+        if (!IsIdentifierPart(C) && U < 0x80)
+            return false;
+    }
+    return true;
+}
 } // namespace Feather

@@ -20,6 +20,8 @@ namespace Feather::Cli
 constexpr std::size_t MaxFileBytes = 64 * 1024 * 1024;
 
 std::filesystem::path DefaultModulePath();
+std::filesystem::path DefaultSyntaxPath();
+std::filesystem::path ResolveSyntaxConfigPath(const std::filesystem::path& BaseDir, std::string_view Spec);
 std::string PathText(const std::filesystem::path& Path);
 std::vector<std::uint8_t> ReadFile(const std::filesystem::path& Path);
 std::string ReadSource(const std::filesystem::path& Path);

@@ -1,4 +1,4 @@
-// <!syntax python-like.fgrammar>
+// <!syntax py>
 # Python-like Feather CLI fixture
 def compute(n: int) -> int:
     var total: int = 0

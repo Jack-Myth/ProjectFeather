@@ -22,22 +22,22 @@ std::string FoldAscii(std::string_view Text)
 namespace
 {
 
-bool IsIdentStartChar(unsigned char C)
+bool IsIdentStartChar(unsigned char C, bool AllowUnicode = false)
 {
-    return (C >= 'A' && C <= 'Z') || (C >= 'a' && C <= 'z') || C == '_';
+    return (C >= 'A' && C <= 'Z') || (C >= 'a' && C <= 'z') || C == '_' || (AllowUnicode && C >= 0x80);
 }
 
-bool IsIdentChar(unsigned char C)
+bool IsIdentChar(unsigned char C, bool AllowUnicode = false)
 {
-    return IsIdentStartChar(C) || (C >= '0' && C <= '9');
+    return IsIdentStartChar(C, AllowUnicode) || (C >= '0' && C <= '9');
 }
 
-bool IsWordLiteral(std::string_view S)
+bool IsWordLiteral(std::string_view S, bool AllowUnicode = false)
 {
-    if (S.empty() || !IsIdentStartChar(static_cast<unsigned char>(S[0])))
+    if (S.empty() || !IsIdentStartChar(static_cast<unsigned char>(S[0]), AllowUnicode))
         return false;
     for (unsigned char C : S)
-        if (!IsIdentChar(C))
+        if (!IsIdentChar(C, AllowUnicode))
             return false;
     return true;
 }
@@ -894,6 +894,66 @@ private:
 // 4. 运算符名映射与符号自动收集
 // ============================================================================
 
+std::vector<std::string> SplitSpaceParts(std::string_view S)
+{
+    std::vector<std::string> Parts;
+    std::size_t I = 0;
+    while (I < S.size())
+    {
+        while (I < S.size() && std::isspace(static_cast<unsigned char>(S[I])))
+            ++I;
+        std::size_t Start = I;
+        while (I < S.size() && !std::isspace(static_cast<unsigned char>(S[I])))
+            ++I;
+        if (I > Start)
+            Parts.emplace_back(S.substr(Start, I - Start));
+    }
+    return Parts;
+}
+
+void RegisterLiteral(SyntaxConfig& Cfg, const std::string& Lit)
+{
+    if (Lit.empty())
+        return;
+    if (IsWordLiteral(Lit, Cfg.Lexer.UnicodeIdent))
+    {
+        auto Key = Cfg.Lexer.KeywordCaseSensitive ? Lit : FoldAscii(Lit);
+        if (Cfg.Keywords.insert(std::move(Key)).second)
+            Cfg.DisplayKeywords.push_back(Lit);
+    }
+    else
+    {
+        if (std::ranges::find(Cfg.Symbols, Lit) == Cfg.Symbols.end())
+            Cfg.Symbols.push_back(Lit);
+    }
+}
+
+void CollectPatternLiterals(SyntaxConfig& Cfg, const PatternNode& P)
+{
+    if (P.Kind == PatKind::Literal)
+        RegisterLiteral(Cfg, P.Text);
+    if (P.Kind == PatKind::SepList && !P.SepText.empty())
+        RegisterLiteral(Cfg, P.SepText);
+    for (const auto& Child : P.Children)
+        CollectPatternLiterals(Cfg, *Child);
+}
+
+std::vector<std::string> ReadStringArray(const TomlValue& V, const char* Field)
+{
+    if (V.Type != TomlValue::Kind::Array)
+        throw std::runtime_error(std::string("fgrammar: expected array for ") + Field);
+    std::vector<std::string> Out;
+    for (const auto& Item : V.ArrVal)
+    {
+        if (Item.Type != TomlValue::Kind::String)
+            throw std::runtime_error(std::string("fgrammar: expected string element in ") + Field);
+        Out.push_back(Item.StrVal);
+    }
+    return Out;
+}
+
+} // namespace
+
 std::pair<TokenKind, TokenKind> ParseOperatorKind(std::string_view Name)
 {
     static const std::unordered_map<std::string_view, std::pair<TokenKind, TokenKind>> Table = {
@@ -936,66 +996,6 @@ std::pair<TokenKind, TokenKind> ParseOperatorKind(std::string_view Name)
         throw std::runtime_error("fgrammar: unknown operator kind '" + std::string(Name) + "'");
     return It->second;
 }
-
-std::vector<std::string> SplitSpaceParts(std::string_view S)
-{
-    std::vector<std::string> Parts;
-    std::size_t I = 0;
-    while (I < S.size())
-    {
-        while (I < S.size() && std::isspace(static_cast<unsigned char>(S[I])))
-            ++I;
-        std::size_t Start = I;
-        while (I < S.size() && !std::isspace(static_cast<unsigned char>(S[I])))
-            ++I;
-        if (I > Start)
-            Parts.emplace_back(S.substr(Start, I - Start));
-    }
-    return Parts;
-}
-
-void RegisterLiteral(SyntaxConfig& Cfg, const std::string& Lit)
-{
-    if (Lit.empty())
-        return;
-    if (IsWordLiteral(Lit))
-    {
-        auto Key = Cfg.Lexer.KeywordCaseSensitive ? Lit : FoldAscii(Lit);
-        if (Cfg.Keywords.insert(std::move(Key)).second)
-            Cfg.DisplayKeywords.push_back(Lit);
-    }
-    else
-    {
-        if (std::ranges::find(Cfg.Symbols, Lit) == Cfg.Symbols.end())
-            Cfg.Symbols.push_back(Lit);
-    }
-}
-
-void CollectPatternLiterals(SyntaxConfig& Cfg, const PatternNode& P)
-{
-    if (P.Kind == PatKind::Literal)
-        RegisterLiteral(Cfg, P.Text);
-    if (P.Kind == PatKind::SepList && !P.SepText.empty())
-        RegisterLiteral(Cfg, P.SepText);
-    for (const auto& Child : P.Children)
-        CollectPatternLiterals(Cfg, *Child);
-}
-
-std::vector<std::string> ReadStringArray(const TomlValue& V, const char* Field)
-{
-    if (V.Type != TomlValue::Kind::Array)
-        throw std::runtime_error(std::string("fgrammar: expected array for ") + Field);
-    std::vector<std::string> Out;
-    for (const auto& Item : V.ArrVal)
-    {
-        if (Item.Type != TomlValue::Kind::String)
-            throw std::runtime_error(std::string("fgrammar: expected string element in ") + Field);
-        Out.push_back(Item.StrVal);
-    }
-    return Out;
-}
-
-} // namespace
 
 SyntaxConfig LoadSyntaxConfig(std::string_view ConfigText)
 {

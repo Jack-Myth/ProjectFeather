@@ -1,4 +1,4 @@
-// <!syntax vb-like.fgrammar>
+// <!syntax vb>
 // <!author feather-test>
 Imports nativeMod From "./mixed-native"
 

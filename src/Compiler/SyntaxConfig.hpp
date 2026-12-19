@@ -141,6 +141,9 @@ struct SyntaxConfig
 // 规范化关键字/类型查表键（当不区分大小写时转 ASCII 小写）
 std::string FoldAscii(std::string_view Text);
 
+// 将配置中的运算符名称（如 Plus / Minus / Is / As）解析为 Feather TokenKind
+std::pair<TokenKind, TokenKind> ParseOperatorKind(std::string_view Name);
+
 // 解析 .fgrammar 文本（极简 TOML 子集）并预编译全部 pattern / emit 规则。
 SyntaxConfig LoadSyntaxConfig(std::string_view ConfigText);
 

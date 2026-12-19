@@ -1,4 +1,4 @@
-// <!syntax vb-like.fgrammar>
+// <!syntax vb>
 ' VB-like Feather CLI fixture
 Sub FunctionA(Param1 as Number)
     Exit Sub
