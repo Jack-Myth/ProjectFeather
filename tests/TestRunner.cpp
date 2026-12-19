@@ -5,8 +5,10 @@
 #include "TestCases.inc"
 #undef FEATHER_TEST
 
-namespace {
-struct TestCase {
+namespace
+{
+struct TestCase
+{
     std::string_view Name;
     int (*Run)(int, char**);
 };
@@ -16,14 +18,17 @@ constexpr TestCase Cases[] = {
 #include "TestCases.inc"
 #undef FEATHER_TEST
 };
-}
+} // namespace
 
-int main(int argc, char** argv) {
-    if (argc < 2) {
+int main(int argc, char** argv)
+{
+    if (argc < 2)
+    {
         std::cerr << "Usage: feather-tests <case> [args...]\n";
         return 2;
     }
-    for (const auto& Test : Cases) {
+    for (const auto& Test : Cases)
+    {
         if (Test.Name == argv[1])
             return Test.Run(argc - 1, argv + 1);
     }

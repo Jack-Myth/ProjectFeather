@@ -7,8 +7,10 @@
 
 using namespace Feather;
 
-namespace {
-void CheckClassStores() {
+namespace
+{
+void CheckClassStores()
+{
     auto Program = Compile(R"(
         import vm;
         import type;
@@ -28,25 +30,29 @@ void CheckClassStores() {
         def Reflected(obj: dynamic, key: string, value: dynamic): dynamic { return type.From(Numeric).GetField(key).Set(obj, value); }
     )");
     Vm Machine(Program.Program);
-    RegisterModuleImport(Machine, [&](auto, auto Name) {
-        return Name == "type" ? Machine.GetTypeModule() : Machine.GetVmModule();
-    });
-    if (Program.Initialize(Machine).IsError()) throw std::runtime_error("class store initialization failed");
+    RegisterModuleImport(Machine, [&](auto, auto Name)
+                         { return Name == "type" ? Machine.GetTypeModule() : Machine.GetVmModule(); });
+    if (Program.Initialize(Machine).IsError())
+        throw std::runtime_error("class store initialization failed");
     const auto X = Value::String("x");
     const auto Num = Machine.GetGlobal("num");
     const auto OrdinaryError = Value::FromObject(std::make_shared<ErrorObject>("ordinary"));
-    for (auto Setter : {"Store", "Chain"}) {
-        auto Write = [&](const Value& Target, const Value& Input) {
+    for (auto Setter : {"Store", "Chain"})
+    {
+        auto Write = [&](const Value& Target, const Value& Input)
+        {
             return Machine.Run(Program.Functions.at(Setter), {Target, Input});
         };
-        auto Check = [&](const Value& Target, const Value& Input) {
+        auto Check = [&](const Value& Target, const Value& Input)
+        {
             auto Result = Write(Target, Input);
             auto Stored = Target.AsScriptObject()->GetRaw(X);
-            if (Result.IsError() || Result.GetType() != Input.GetType() || !Result.Equals(Input) ||
-                !Stored || Stored->GetType() != Input.GetType() || !Stored->Equals(Input))
+            if (Result.IsError() || Result.GetType() != Input.GetType() || !Result.Equals(Input) || !Stored ||
+                Stored->GetType() != Input.GetType() || !Stored->Equals(Input))
                 throw std::runtime_error("incorrect class field or assignment result");
         };
-        auto Reject = [&](const Value& Target, const Value& Input, const char* Message) {
+        auto Reject = [&](const Value& Target, const Value& Input, const char* Message)
+        {
             auto Before = Target.AsScriptObject()->GetRaw(X);
             auto Result = Write(Target, Input);
             auto After = Target.AsScriptObject()->GetRaw(X);
@@ -83,13 +89,18 @@ void CheckClassStores() {
     if (!Box->SetRaw(X, Raised).Equals(Raised) || !Box->GetRaw(X)->Equals(OrdinaryError))
         throw std::runtime_error("host stored a raised error in a dynamic class field");
     auto Missing = Value::String("missing");
-    for (auto Path : {"SetRaw", "Indexed", "Raw", "Reflected"}) {
-        auto Write = [&](const Value& Key, const Value& Input) {
-            if (std::string_view(Path) == "SetRaw") return Num.AsScriptObject()->SetRaw(Key, Input);
+    for (auto Path : {"SetRaw", "Indexed", "Raw", "Reflected"})
+    {
+        auto Write = [&](const Value& Key, const Value& Input)
+        {
+            if (std::string_view(Path) == "SetRaw")
+                return Num.AsScriptObject()->SetRaw(Key, Input);
             return Machine.Run(Program.Functions.at(Path), {Num, Key, Input});
         };
-        if (Write(X, Value::Number(17)).IsError()) throw std::runtime_error(Path);
-        for (auto Bad : {Value::Byte(17), Value{}, Value::String("bad")}) {
+        if (Write(X, Value::Number(17)).IsError())
+            throw std::runtime_error(Path);
+        for (auto Bad : {Value::Byte(17), Value{}, Value::String("bad")})
+        {
             if (!Write(X, Bad).IsError() || Num.AsScriptObject()->GetRaw(X)->AsNumber() != 17)
                 throw std::runtime_error(Path);
         }
@@ -106,7 +117,8 @@ void CheckClassStores() {
         throw std::runtime_error("computed class key reused a different field's slot");
 }
 
-void CheckFieldImages() {
+void CheckFieldImages()
+{
     auto Program = Compile("class Packet { var payload: number = 11; } def make() { return Packet(); }");
     Vm Receiver(Program.Program);
     auto& Field = Program.Program->Classes.front().Fields.front();
@@ -114,15 +126,22 @@ void CheckFieldImages() {
     auto Payload = Value::String("payload");
     auto Before = Receiver.AddToRoot(Receiver.Run(Make));
 
-    auto Reject = [](auto Action, std::string_view Diagnostic) {
-        try { Action(); }
-        catch (const std::invalid_argument& Error) {
-            if (std::string_view(Error.what()).find(Diagnostic) != std::string_view::npos) return;
+    auto Reject = [](auto Action, std::string_view Diagnostic)
+    {
+        try
+        {
+            Action();
+        }
+        catch (const std::invalid_argument& Error)
+        {
+            if (std::string_view(Error.what()).find(Diagnostic) != std::string_view::npos)
+                return;
             throw;
         }
         throw std::runtime_error("accepted invalid field image");
     };
-    for (auto Bad : {Value::Byte(1), Value{}, Value::String("wrong"), Value::Bool(true)}) {
+    for (auto Bad : {Value::Byte(1), Value{}, Value::String("wrong"), Value::Bool(true)})
+    {
         Field.Default = Bad;
         Reject([&] { Program.Program->Validate(); }, "Packet.payload");
         Reject([&] { Vm Invalid(Program.Program); }, "Packet.payload");
@@ -133,7 +152,8 @@ void CheckFieldImages() {
     auto Wire = SerializeProgram(Program);
     constexpr std::string_view OldType = "string", NewType = "number";
     auto At = std::ranges::search(Wire, OldType);
-    if (At.empty()) throw std::runtime_error("missing serialized field declaration");
+    if (At.empty())
+        throw std::runtime_error("missing serialized field declaration");
     std::ranges::copy(NewType, At.begin());
     Reject([&] { DeserializeProgram(Wire); }, "Packet.payload");
 
@@ -142,18 +162,23 @@ void CheckFieldImages() {
     Field.Contract = Program.Program->AddType(Field.Type);
     Vm Sender(Program.Program);
     auto Item = Sender.AddToRoot(Sender.Run(Make));
-    auto Archive = [&] { return Sender.SerializeArguments(std::array{Item.Get()}); };
+    auto Archive = [&]
+    {
+        return Sender.SerializeArguments(std::array{Item.Get()});
+    };
     Item.Get().AsScriptObject()->SetRaw(Payload, Value::Number(23));
     if (Receiver.DeserializeArguments(Archive()).front().AsScriptObject()->GetRaw(Payload)->AsNumber() != 23)
         throw std::runtime_error("lost valid message field");
-    for (auto Bad : {Value::Byte(23), Value{}, Value::String("bad")}) {
+    for (auto Bad : {Value::Byte(23), Value{}, Value::String("bad")})
+    {
         Item.Get().AsScriptObject()->SetRaw(Payload, Bad);
         Reject([&] { Receiver.DeserializeArguments(Archive()); }, "expected number");
     }
     Field.Name = "extra";
     Vm Renamed(Program.Program);
     auto Extra = Renamed.AddToRoot(Renamed.Run(Make));
-    Reject([&] { Receiver.DeserializeArguments(Renamed.SerializeArguments(std::array{Extra.Get()})); }, "undeclared class field");
+    Reject([&] { Receiver.DeserializeArguments(Renamed.SerializeArguments(std::array{Extra.Get()})); },
+           "undeclared class field");
     if (Before.Get().AsScriptObject()->GetRaw(Payload)->AsNumber() != 11 ||
         Receiver.Run(Make).AsScriptObject()->GetRaw(Payload)->AsNumber() != 11)
         throw std::runtime_error("builder changed the published field layout");
@@ -172,10 +197,12 @@ void CheckFieldImages() {
     Vm Unlinked(Program.Program);
     const auto Count = Unlinked.GetScriptObjectCount();
     Reject([&] { Unlinked.Run(Make); }, "Packet.extra");
-    if (Unlinked.GetScriptObjectCount() != Count) throw std::runtime_error("allocated before binding field defaults");
+    if (Unlinked.GetScriptObjectCount() != Count)
+        throw std::runtime_error("allocated before binding field defaults");
 }
 
-void CheckRestArguments() {
+void CheckRestArguments()
+{
     auto Program = Compile("def rest(n: number = 7) { return n; }");
     auto Index = Program.Functions.at("rest");
     Program.Program->Constants[Index].EditFunction().RestType = "number";
@@ -186,7 +213,8 @@ void CheckRestArguments() {
         throw std::runtime_error("default or rest argument contract");
 }
 
-void CheckMethodCache() {
+void CheckMethodCache()
+{
     auto Program = Compile(R"(
         import type;
         interface Reader { def Read(): number; }
@@ -208,15 +236,18 @@ void CheckMethodCache() {
     )");
     Vm Machine(Program.Program);
     RegisterModuleImport(Machine, [&](auto, auto) { return Machine.GetTypeModule(); });
-    if (Program.Initialize(Machine).IsError()) throw std::runtime_error("method cache initializer");
+    if (Program.Initialize(Machine).IsError())
+        throw std::runtime_error("method cache initializer");
     auto* Array = Machine.CreateArray();
     auto Root = Machine.AddToRoot(Value::FromScript(Array));
     Array->AppendArray(Value{});
-    auto Indexed = [&](const Value& Target) {
+    auto Indexed = [&](const Value& Target)
+    {
         Array->SetRaw(Value::Number(0), Target);
         return Machine.Run(Program.Functions.at("indexed"), {Value::FromScript(Array)});
     };
-    for (auto Name : {"baseItem", "baseItem", "childItem", "childItem", "baseItem"}) {
+    for (auto Name : {"baseItem", "baseItem", "childItem", "childItem", "baseItem"})
+    {
         auto Target = Machine.GetGlobal(Name);
         for (auto Cast : {"asReader", "asBase"})
             if (!Machine.Run(Program.Functions.at(Cast), {Target}).Equals(Target))
@@ -240,13 +271,13 @@ void CheckMethodCache() {
         var item = Base();
     )");
     Other.LoadInto(Machine, "other");
-    if (Other.InitializeModule(Machine, "other").IsError() ||
-        Indexed(Machine.GetGlobal("baseItem")).AsNumber() != 11 ||
+    if (Other.InitializeModule(Machine, "other").IsError() || Indexed(Machine.GetGlobal("baseItem")).AsNumber() != 11 ||
         Indexed(Machine.GetModuleGlobal("other", "item")).AsNumber() != 44 ||
         Indexed(Machine.GetModuleGlobal("other", "item")).AsNumber() != 44 ||
         Indexed(Machine.GetGlobal("baseItem")).AsNumber() != 11)
         throw std::runtime_error("method cache confused class indices across modules");
-    for (auto Cast : {"asReader", "asBase"}) {
+    for (auto Cast : {"asReader", "asBase"})
+    {
         auto Foreign = Machine.GetModuleGlobal("other", "item");
         if (!Machine.Run(Program.Functions.at(Cast), {Foreign}).IsError() ||
             !Machine.Run(Program.Functions.at(Cast), {Value::FromScript(Array)}).IsError())
@@ -254,7 +285,8 @@ void CheckMethodCache() {
     }
 }
 
-void CheckClassDefaultsAfterGc() {
+void CheckClassDefaultsAfterGc()
+{
     auto Program = Compile(R"(
         class Small { var text: string = "inline default"; }
         class Large extend Small {
@@ -266,7 +298,8 @@ void CheckClassDefaultsAfterGc() {
     )");
     Vm Machine(Program.Program);
     Program.Initialize(Machine);
-    for (auto Name : {"small", "large"}) {
+    for (auto Name : {"small", "large"})
+    {
         const auto Make = Program.Functions.at(Name);
         const bool Overflow = std::string_view(Name) == "large";
         const auto Key = Value::String(Overflow ? "last" : "text");
@@ -274,16 +307,17 @@ void CheckClassDefaultsAfterGc() {
         First.AsScriptObject()->SetRaw(Key, Value::String("changed"));
         Machine.CollectGarbage();
         auto Fresh = Machine.Run(Make);
-        if (Fresh.AsScriptObject()->GetRaw(Key)->AsString() !=
-            (Overflow ? "overflow default" : "inline default"))
+        if (Fresh.AsScriptObject()->GetRaw(Key)->AsString() != (Overflow ? "overflow default" : "inline default"))
             throw std::runtime_error("class layout lost its default across GC");
     }
 }
 
-}
+} // namespace
 
-int RunClassesTests(int, char**) {
-    try {
+int RunClassesTests(int, char**)
+{
+    try
+    {
         CheckFieldImages();
         CheckRestArguments();
         CheckClassDefaultsAfterGc();
@@ -329,11 +363,11 @@ int RunClassesTests(int, char**) {
                 return Enemy.Start();
             }
         )");
-        for (auto Program : {Source, DeserializeProgram(SerializeProgram(Source))}) {
+        for (auto Program : {Source, DeserializeProgram(SerializeProgram(Source))})
+        {
             Vm Machine(Program.Program);
             RegisterModuleImport(Machine, [&](auto, auto) { return Machine.GetVmModule(); });
-            if (Program.Initialize(Machine).IsError() ||
-                Machine.Run(Program.Functions.at("main")).AsNumber() != 42)
+            if (Program.Initialize(Machine).IsError() || Machine.Run(Program.Functions.at("main")).AsNumber() != 42)
                 throw std::runtime_error("incorrect virtual dispatch or field state");
             Vm Worker(Program.Program);
             RegisterModuleImport(Worker, [&](auto, auto) { return Worker.GetVmModule(); });
@@ -347,7 +381,8 @@ int RunClassesTests(int, char**) {
                 Copy[2].AsScriptObject()->GetRaw(Value::String("next"))->AsObject() != Copy[2].AsObject())
                 throw std::runtime_error("class or map lost identity during message transfer");
             const auto Ignore = Worker.GetGlobal("Ignore");
-            for (auto Bad : {Value::Byte(1), Value{}, Value::String("bad host argument")}) {
+            for (auto Bad : {Value::Byte(1), Value{}, Value::String("bad host argument")})
+            {
                 if (!Worker.Run(Program.Functions.at("Ignore"), {Bad}).IsError() ||
                     !Worker.Call(Ignore, {Bad}).IsError() ||
                     !Worker.Call(Worker.GetGlobal("Indirect"), {Ignore, Bad}).IsError() ||
@@ -386,7 +421,8 @@ int RunClassesTests(int, char**) {
                 return n;
             }
         )");
-        for (auto Program : {Refs, DeserializeProgram(SerializeProgram(Refs))}) {
+        for (auto Program : {Refs, DeserializeProgram(SerializeProgram(Refs))})
+        {
             Vm Machine(Program.Program);
             Program.Initialize(Machine);
             if (Machine.Run(Program.Functions.at("main")).AsNumber() != 10)
@@ -412,7 +448,8 @@ int RunClassesTests(int, char**) {
                 return (holder.fn as Transform)(n);
             }
         )");
-        for (auto Program : {Callables, DeserializeProgram(SerializeProgram(Callables))}) {
+        for (auto Program : {Callables, DeserializeProgram(SerializeProgram(Callables))})
+        {
             Vm Machine(Program.Program);
             Program.Initialize(Machine);
             if (Machine.Run(Program.Functions.at("main")).AsNumber() != 14)
@@ -439,147 +476,157 @@ int RunClassesTests(int, char**) {
         Access.Initialize(AccessVm);
         if (!AccessVm.Run(Access.Functions.at("main")).Equals(Value::Number(11)))
             throw std::runtime_error("private dispatch or lexical access mismatch");
-        for (auto Bad : {
-            "class O { class C {} enum C { A } }",
-            "class O { class C {} var C:number; }",
-            "class O { static def C(){} interface C {} }",
-            "class O { def C(){} class C {} }",
-            "class O<T> { class C { var item:T; } }",
-            "class O { class C {} } var x:O.Missing;",
-            "class O { class C {} } var x=C();",
-            "class O { enum E { A } } var v=O.E.Missing;",
-            "class O { enum E { A,B } } def F(x:O.E){ return select(x){case O.E.A: 0;}; }",
-            "def First(x:number):string { return Later(x); } def Later(x:number) { return x + x; }",
-            "def Bad():string { return Later(); } def Later() { return 12; }",
-            "def F(x=12) { return x; } def Bad(){F(true);}",
-            "var unknown = null;",
-            "class X { def X() {} def X(a) {} }",
-            "class X { def X(): void {} }",
-            "class X { static def X() {} }",
-            "class X { override def X() {} }",
-            "interface X { def X(); }",
-            "class X { def X() { return 1; } }",
-            "class X { def X(a:number) {} } var x=X();",
-            "class X<T> { def X(a:T) {} } var x=X<number>(false);",
-            "class A { def A(n:number) {} } class B:A {}",
-            "class A { def A(n:number) {} } class B:A {def B(){}}",
-            "class A {} class B:A {def B(){ var x=1; super(); }}",
-            "class A {} class B:A {def B(){ super(); super(); }}",
-            "class A { def A(){ super(); } }",
-            "def F(){ super(); }",
-            "class A {} class B:A {static def F(){super.F();}}",
-            "class A {} class B:A {def F(){super();}}",
-            "class A {def F(){}} class B:A {def G(){var f=@(){super.F();};}}",
-            "class A {private def A(){}} class B:A {def B(){super();}}",
-            "class A {private def A(){}} var x=A();",
-            "class A {protected def A(){}} var x=A();",
-            "class A {private def F(){}} class B:A {def G(){super.F();}}",
-            "class A {private def F(){}} class B:A {override def F(){}}",
-            "class A {def F(){}} class B:A {protected override def F(){}}",
-            "class A {protected def F(){}} class B:A {private override def F(){}}",
-            "interface I {protected def F();}",
-            "interface I {private def F();}",
-            "interface I {def F();} class A:I {protected def F(){}}",
-            "class A {private var x:number;} var n=A().x;",
-            "class A {protected var x:number;} def F(a:A){a.x=1;}",
-            "class A {protected static def F(){}} var n=A.F();",
-            "class A {private class X{}} var n=A.X();",
-            "class A {protected interface I{}} var n:A.I;",
-            "class A {private enum E{X}} var n=A.E.X;",
-            "class A { private def meta:call():number{return 1;} } var a=A(); var x=a();",
-            "class A { protected def meta:index(k:string):number{return 1;} } var x=A().foo;",
-            "class Unknown { var field; }",
-            "typedef F=(number)->string; var cb:F=@(x){return x;};",
-            "typedef F=number; def main(){return F;}",
+        for (auto Bad : {"class O { class C {} enum C { A } }",
+                         "class O { class C {} var C:number; }",
+                         "class O { static def C(){} interface C {} }",
+                         "class O { def C(){} class C {} }",
+                         "class O<T> { class C { var item:T; } }",
+                         "class O { class C {} } var x:O.Missing;",
+                         "class O { class C {} } var x=C();",
+                         "class O { enum E { A } } var v=O.E.Missing;",
+                         "class O { enum E { A,B } } def F(x:O.E){ return select(x){case O.E.A: 0;}; }",
+                         "def First(x:number):string { return Later(x); } def Later(x:number) { return x + x; }",
+                         "def Bad():string { return Later(); } def Later() { return 12; }",
+                         "def F(x=12) { return x; } def Bad(){F(true);}",
+                         "var unknown = null;",
+                         "class X { def X() {} def X(a) {} }",
+                         "class X { def X(): void {} }",
+                         "class X { static def X() {} }",
+                         "class X { override def X() {} }",
+                         "interface X { def X(); }",
+                         "class X { def X() { return 1; } }",
+                         "class X { def X(a:number) {} } var x=X();",
+                         "class X<T> { def X(a:T) {} } var x=X<number>(false);",
+                         "class A { def A(n:number) {} } class B:A {}",
+                         "class A { def A(n:number) {} } class B:A {def B(){}}",
+                         "class A {} class B:A {def B(){ var x=1; super(); }}",
+                         "class A {} class B:A {def B(){ super(); super(); }}",
+                         "class A { def A(){ super(); } }",
+                         "def F(){ super(); }",
+                         "class A {} class B:A {static def F(){super.F();}}",
+                         "class A {} class B:A {def F(){super();}}",
+                         "class A {def F(){}} class B:A {def G(){var f=@(){super.F();};}}",
+                         "class A {private def A(){}} class B:A {def B(){super();}}",
+                         "class A {private def A(){}} var x=A();",
+                         "class A {protected def A(){}} var x=A();",
+                         "class A {private def F(){}} class B:A {def G(){super.F();}}",
+                         "class A {private def F(){}} class B:A {override def F(){}}",
+                         "class A {def F(){}} class B:A {protected override def F(){}}",
+                         "class A {protected def F(){}} class B:A {private override def F(){}}",
+                         "interface I {protected def F();}",
+                         "interface I {private def F();}",
+                         "interface I {def F();} class A:I {protected def F(){}}",
+                         "class A {private var x:number;} var n=A().x;",
+                         "class A {protected var x:number;} def F(a:A){a.x=1;}",
+                         "class A {protected static def F(){}} var n=A.F();",
+                         "class A {private class X{}} var n=A.X();",
+                         "class A {protected interface I{}} var n:A.I;",
+                         "class A {private enum E{X}} var n=A.E.X;",
+                         "class A { private def meta:call():number{return 1;} } var a=A(); var x=a();",
+                         "class A { protected def meta:index(k:string):number{return 1;} } var x=A().foo;",
+                         "class Unknown { var field; }",
+                         "typedef F=(number)->string; var cb:F=@(x){return x;};",
+                         "typedef F=number; def main(){return F;}",
 #ifdef FEATHER_ENABLE_FFI
-            "declare def C(int32):int32; declare def Bind(C):void from \"x.dll\"; def F(n:string):number{return 0;} def main(){Bind(F);}",
-            "declare def C(byref int32):int32; def F(n:number):number{return n;} var f=F as C;",
-            "declare def A(int32):int32; declare def B(float32):float32; def F(n:number):number{return n;} var f=(F as A) as B;",
+                         "declare def C(int32):int32; declare def Bind(C):void from \"x.dll\"; def "
+                         "F(n:string):number{return 0;} def main(){Bind(F);}",
+                         "declare def C(byref int32):int32; def F(n:number):number{return n;} var f=F as C;",
+                         "declare def A(int32):int32; declare def B(float32):float32; def F(n:number):number{return "
+                         "n;} var f=(F as A) as B;",
 #endif
-            "typedef F=(unknown)->number;",
-            "typedef A=(B)->void; typedef B=A;",
-            "def Twice(x:number):number{return x+x;} def main(){var f=Twice; f(1,2);}",
-            "def Twice(x:number):number{return x+x;} def main(){var f=Twice; f(\"oops\");}",
-            "typedef F=(number)->string; def G(x:number):number{return x;} var f:F=G;",
-            "typedef F=(byref number)->void; def G(x:number):void{} var f:F=G;",
-            "def F(byref n: number) {} def G(){var n=1; F(n);}",
-            "def F(n: number) {} def G(){var n=1; F(byref n);}",
-            "def F(byref n: number) {} var n=1; def G(){F(byref n);}",
-            "def F(byref n: number=1) {}",
-            "class A {} class B extend A {} def F(byref a:A) {} def G(){var b=B(); F(byref b);}",
-            "class A {def F(byref n:number) {}} class B extend A {override def F(n:number) {}}",
-            "class A { def meta:add(x) {} }",
-            "class A { static def meta:call() {} }",
-            "class A { def meta:index() {} }",
-            "class A { def meta:index_set(key, value): number { return 1; } }",
-            "class A { def meta:index(k: string): number { return 0; } } var a=A(); a.any=1;",
-            "class A { def meta:index_set(k: string,v: number) {} } var a=A(); a.any=\"bad\";",
-            "class A { def meta:call(x: number) {} } var a=A(); a(true);",
-            "class A { def meta:index(k: string): number { return 0; } } var a=A(); var s:string=a.any;",
-            "class A { override def Missing() {} }",
-            "class A { def F() {} def F(x: number) {} }",
-            "class A { def F() {} } class B extend A { def F() {} }",
-            "class A { def F(x: number) {} } class B extend A { override def F(x: string) {} }",
-            "interface I { def F(); } class A implement I {}",
-            "class A extend B {} class B extend A {}",
-            "class A { def F() {} } var a = A(); var f = a.F;",
-            "def Bad(x: dynamic) { x.F(); }",
-            "class A { def F() {} } class B {} var f = A.F; f.Invoke(B());",
-            "class Bad { var x: number = \"wrong\"; }",
-            "class Bad { var x: number = byte(1); }",
-            "class Bad { var x: number = null; }",
-            "class Bad { var x: number = {}; }",
-            "class Bad { var x: object = 7; }",
-            "class A {} class Bad { var x: object = A(); }",
-            "class A {} class Bad { var x: A = {}; }",
-            "class A { private def A() {} } class Bad { var x: A = A(); }",
-            "class A { def A(n: number) {} } class Bad { var x: A = A(false); }",
-            "class A { var x = A(); }",
-            "class A { var x = B(); } class B { var y = A(); }",
-            "class A { var x = { child: B() }; } class B : A {}",
-            "class Bad { var x: Array; }",
-            "class Bad { var cb: (number)->number; }",
-            "def Bad(x: Map) {}",
-            "class Map {} var m = Map(); m[0] = 1;",
-            "def Bad(x: Typo) {}",
-            "typedef A=B; typedef B=C; typedef C=A;",
-            "typedef number=string;",
-            "typedef bool=number;",
-            "typedef string=number;",
-            "typedef void=number;",
-            "typedef pointer=number;",
-            "export typedef Score=number;",
-            "enum E { A=2147483648 }",
-            "enum E { A=true }",
-            "enum E { A } var e:E=byte(0);",
-            "type Score = number;",
-            "def Bad(){ return get_type(1); }",
-            "enum Empty {}",
-            "enum E : byte { A }",
-            "enum E { A, A }",
-            "enum E { A = 0.5 }",
-            "enum E { A = -2147483649 }",
-            "enum E { A = 2147483647, B }",
-            "enum E { A } var e: E = 0;",
-            "enum E { A } var n: number = E.A;",
-            "enum E { A } var b: byte = E.A;",
-            "enum E { A } enum F { A } var e: E = F.A;",
-            "enum E { A } var b = E.A == 0;",
-            "enum E { A } var b = E.A + 1;",
-            "enum E { A } class C { var e: E = 9; }",
-            "enum E { A } E.A = 2;",
-            "def F(): dynamic { return 3; } def Bad(): number { return F(); }",
-            "def F(x) { return x; } def Bad(): number { return F(3); }",
-            "def Bad(): number {}",
-            "def Bad(x: bool): number { if (x) { return 3; } }",
-            "def Bad(path) { var plugin = import(path); plugin.Go(); }",
-            "def Get(): dynamic { return 1; } def Bad() { Get()(); }"
-        }) {
-            try { Compile(Bad); } catch (const std::exception&) { continue; }
+                         "typedef F=(unknown)->number;",
+                         "typedef A=(B)->void; typedef B=A;",
+                         "def Twice(x:number):number{return x+x;} def main(){var f=Twice; f(1,2);}",
+                         "def Twice(x:number):number{return x+x;} def main(){var f=Twice; f(\"oops\");}",
+                         "typedef F=(number)->string; def G(x:number):number{return x;} var f:F=G;",
+                         "typedef F=(byref number)->void; def G(x:number):void{} var f:F=G;",
+                         "def F(byref n: number) {} def G(){var n=1; F(n);}",
+                         "def F(n: number) {} def G(){var n=1; F(byref n);}",
+                         "def F(byref n: number) {} var n=1; def G(){F(byref n);}",
+                         "def F(byref n: number=1) {}",
+                         "class A {} class B extend A {} def F(byref a:A) {} def G(){var b=B(); F(byref b);}",
+                         "class A {def F(byref n:number) {}} class B extend A {override def F(n:number) {}}",
+                         "class A { def meta:add(x) {} }",
+                         "class A { static def meta:call() {} }",
+                         "class A { def meta:index() {} }",
+                         "class A { def meta:index_set(key, value): number { return 1; } }",
+                         "class A { def meta:index(k: string): number { return 0; } } var a=A(); a.any=1;",
+                         "class A { def meta:index_set(k: string,v: number) {} } var a=A(); a.any=\"bad\";",
+                         "class A { def meta:call(x: number) {} } var a=A(); a(true);",
+                         "class A { def meta:index(k: string): number { return 0; } } var a=A(); var s:string=a.any;",
+                         "class A { override def Missing() {} }",
+                         "class A { def F() {} def F(x: number) {} }",
+                         "class A { def F() {} } class B extend A { def F() {} }",
+                         "class A { def F(x: number) {} } class B extend A { override def F(x: string) {} }",
+                         "interface I { def F(); } class A implement I {}",
+                         "class A extend B {} class B extend A {}",
+                         "class A { def F() {} } var a = A(); var f = a.F;",
+                         "def Bad(x: dynamic) { x.F(); }",
+                         "class A { def F() {} } class B {} var f = A.F; f.Invoke(B());",
+                         "class Bad { var x: number = \"wrong\"; }",
+                         "class Bad { var x: number = byte(1); }",
+                         "class Bad { var x: number = null; }",
+                         "class Bad { var x: number = {}; }",
+                         "class Bad { var x: object = 7; }",
+                         "class A {} class Bad { var x: object = A(); }",
+                         "class A {} class Bad { var x: A = {}; }",
+                         "class A { private def A() {} } class Bad { var x: A = A(); }",
+                         "class A { def A(n: number) {} } class Bad { var x: A = A(false); }",
+                         "class A { var x = A(); }",
+                         "class A { var x = B(); } class B { var y = A(); }",
+                         "class A { var x = { child: B() }; } class B : A {}",
+                         "class Bad { var x: Array; }",
+                         "class Bad { var cb: (number)->number; }",
+                         "def Bad(x: Map) {}",
+                         "class Map {} var m = Map(); m[0] = 1;",
+                         "def Bad(x: Typo) {}",
+                         "typedef A=B; typedef B=C; typedef C=A;",
+                         "typedef number=string;",
+                         "typedef bool=number;",
+                         "typedef string=number;",
+                         "typedef void=number;",
+                         "typedef pointer=number;",
+                         "export typedef Score=number;",
+                         "enum E { A=2147483648 }",
+                         "enum E { A=true }",
+                         "enum E { A } var e:E=byte(0);",
+                         "type Score = number;",
+                         "def Bad(){ return get_type(1); }",
+                         "enum Empty {}",
+                         "enum E : byte { A }",
+                         "enum E { A, A }",
+                         "enum E { A = 0.5 }",
+                         "enum E { A = -2147483649 }",
+                         "enum E { A = 2147483647, B }",
+                         "enum E { A } var e: E = 0;",
+                         "enum E { A } var n: number = E.A;",
+                         "enum E { A } var b: byte = E.A;",
+                         "enum E { A } enum F { A } var e: E = F.A;",
+                         "enum E { A } var b = E.A == 0;",
+                         "enum E { A } var b = E.A + 1;",
+                         "enum E { A } class C { var e: E = 9; }",
+                         "enum E { A } E.A = 2;",
+                         "def F(): dynamic { return 3; } def Bad(): number { return F(); }",
+                         "def F(x) { return x; } def Bad(): number { return F(3); }",
+                         "def Bad(): number {}",
+                         "def Bad(x: bool): number { if (x) { return 3; } }",
+                         "def Bad(path) { var plugin = import(path); plugin.Go(); }",
+                         "def Get(): dynamic { return 1; } def Bad() { Get()(); }"})
+        {
+            try
+            {
+                Compile(Bad);
+            }
+            catch (const std::exception&)
+            {
+                continue;
+            }
             throw std::runtime_error(std::string("accepted invalid program: ") + Bad);
         }
         return 0;
-    } catch (const std::exception& Error) {
+    }
+    catch (const std::exception& Error)
+    {
         std::cerr << Error.what() << '\n';
         return 1;
     }

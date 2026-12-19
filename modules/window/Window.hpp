@@ -1,41 +1,81 @@
+// 定义 Feather 窗口子系统的配置、事件类型、原生窗口抽象接口（HostWindow / WindowHost）
+// 以及跨模块共享窗口表面信息的导出声明。
 #pragma once
 
 #include "../WindowSurface.hpp"
 #include <Feather/NativeModule.h>
 
-namespace Feather {
-inline constexpr NativeModuleGuid WindowModuleGuid{{
-    0x97,0x62,0x4e,0xf2,0x99,0x93,0x47,0xb9,0x92,0x01,0x40,0x8d,0x8f,0xba,0x17,0x53}};
+namespace Feather
+{
+inline constexpr NativeModuleGuid WindowModuleGuid{
+    {0x97, 0x62, 0x4e, 0xf2, 0x99, 0x93, 0x47, 0xb9, 0x92, 0x01, 0x40, 0x8d, 0x8f, 0xba, 0x17, 0x53}};
 
-struct WindowConfig {
+// 窗口创建配置参数（标题、尺寸、DPI 与显示模式等）。
+struct WindowConfig
+{
     std::string Title = "Feather";
     int Width = 1280, Height = 720;
     bool Resizable = true, Fullscreen = false, HighDpi = true, Hidden = false;
 };
 
-enum class MessageBoxKind { Info, Warning, Error };
-
-enum class CursorKind {
-    Default, Text, Wait, Crosshair, Progress, Pointer, Move, NotAllowed,
-    ResizeNWSE, ResizeNESW, ResizeEW, ResizeNS
+enum class MessageBoxKind
+{
+    Info,
+    Warning,
+    Error
 };
 
-struct FileDialogFilter {
+enum class CursorKind
+{
+    Default,
+    Text,
+    Wait,
+    Crosshair,
+    Progress,
+    Pointer,
+    Move,
+    NotAllowed,
+    ResizeNWSE,
+    ResizeNESW,
+    ResizeEW,
+    ResizeNS
+};
+
+struct FileDialogFilter
+{
     std::string Name;
     std::string Pattern;
 };
 
-enum class WindowEventKind {
-    Quit, Resize, KeyDown, KeyUp, TextInput, TextEditing,
-    MouseMove, MouseDown, MouseUp, MouseWheel, FocusGained, FocusLost,
-    DropFile, FileDialog, Wake, MouseEnter, MouseLeave
+enum class WindowEventKind
+{
+    Quit,
+    Resize,
+    KeyDown,
+    KeyUp,
+    TextInput,
+    TextEditing,
+    MouseMove,
+    MouseDown,
+    MouseUp,
+    MouseWheel,
+    FocusGained,
+    FocusLost,
+    DropFile,
+    FileDialog,
+    Wake,
+    MouseEnter,
+    MouseLeave
 };
-struct WindowEvent {
+
+// 窗口系统产生的事件负载，依据 Kind 字段使用对应的有效成员。
+struct WindowEvent
+{
     WindowEventKind Kind{};
-    std::string Text; // Key name, input text, preedit text, drop path, or dialog error
+    std::string Text; // 按键名、输入文本、IME 预编辑文本、拖放路径或文件对话框错误信息
     bool Repeat{};
     bool Ctrl{}, Shift{}, Alt{}, Super{};
-    int Start{}, Length{}; // IME composition range
+    int Start{}, Length{}; // IME 组合输入区间
     float X{}, Y{}, DeltaX{}, DeltaY{};
     int Button{}, Clicks{};
     std::uint64_t RequestId{};
@@ -43,8 +83,9 @@ struct WindowEvent {
     WindowSurfaceV1 Metrics{};
 };
 
-// Destruction releases the window. All operations run on the video thread.
-class HostWindow {
+// 原生窗口后端接口；析构即释放窗口，所有操作均需在视频线程上执行。
+class HostWindow
+{
 public:
     virtual ~HostWindow() = default;
     virtual std::string ShowMessageBox(const std::string& Title, const std::string& Message, MessageBoxKind Kind,
@@ -70,18 +111,30 @@ public:
     virtual void Wake() = 0;
 };
 
-class WindowHost {
+// 窗口宿主工厂接口，负责创建窗口、全局等待事件与唤醒事件循环。
+class WindowHost
+{
 public:
     virtual ~WindowHost() = default;
     virtual std::string ShowMessageBox(const std::string& Title, const std::string& Message, MessageBoxKind Kind,
                                        const std::vector<std::string>& Buttons = {}) = 0;
     virtual std::unique_ptr<HostWindow> Create(const WindowConfig&) = 0;
-    virtual bool WaitEvents(int timeoutMs) { (void)timeoutMs; return false; }
-    virtual void WakeAll() {}
+
+    virtual bool WaitEvents(int timeoutMs)
+    {
+        (void)timeoutMs;
+        return false;
+    }
+
+    virtual void WakeAll()
+    {
+    }
 };
 
+// 创建基于 SDL3 的窗口宿主实现，并将窗口 API 导出到脚本注册表。
 std::shared_ptr<WindowHost> CreateSdlWindowHost();
 void ExportWindow(NativeRegistry&, std::shared_ptr<WindowHost>);
-extern "C" FEATHER_NATIVE_EXPORT std::uint32_t FeatherGetWindowSurfaceV1(
-    const Value*, WindowSurfaceV1*, std::uint32_t) noexcept;
-}
+// 供渲染等外部原生模块通过符号解析查询窗口原生句柄与表面度量（WindowSurfaceV1）。
+extern "C" FEATHER_NATIVE_EXPORT std::uint32_t FeatherGetWindowSurfaceV1(const Value*, WindowSurfaceV1*,
+                                                                         std::uint32_t) noexcept;
+} // namespace Feather

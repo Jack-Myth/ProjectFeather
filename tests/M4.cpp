@@ -7,21 +7,31 @@
 
 using namespace Feather;
 
-namespace {
-void Check(bool Condition, const char* Message) {
-    if (!Condition) throw std::runtime_error(Message);
+namespace
+{
+void Check(bool Condition, const char* Message)
+{
+    if (!Condition)
+        throw std::runtime_error(Message);
 }
-void Reject(std::string_view Source, const char* Message, std::string_view Diagnostic = {}) {
-    try { (void)Compile(Source); }
-    catch (const std::runtime_error& Error) {
-        Check(std::string(Error.what()).find("source byte ") != std::string::npos,
-              "source error lacks position");
+
+void Reject(std::string_view Source, const char* Message, std::string_view Diagnostic = {})
+{
+    try
+    {
+        (void)Compile(Source);
+    }
+    catch (const std::runtime_error& Error)
+    {
+        Check(std::string(Error.what()).find("source byte ") != std::string::npos, "source error lacks position");
         Check(std::string_view(Error.what()).ends_with(Diagnostic), "unexpected compiler diagnostic");
         return;
     }
     throw std::runtime_error(Message);
 }
-void CheckStringMethodLifetime() {
+
+void CheckStringMethodLifetime()
+{
     auto Program = Compile(R"(
         def Bind(s: string) { return s.Split; }
         def Slice(b: ByteBuffer) { return b.Slice; }
@@ -63,7 +73,8 @@ void CheckStringMethodLifetime() {
             auto Result = Machine.Call(Split, {Value::String(std::string(1, '\0'))});
             auto* Parts = Result.AsScriptObject();
             Check(Parts->GetArrayLength() == 2 && Parts->GetArrayElement(0).AsString() == "a" &&
-                  Parts->GetArrayElement(1).AsString() == "b", "bound Split lost its bytes across GC");
+                      Parts->GetArrayElement(1).AsString() == "b",
+                  "bound Split lost its bytes across GC");
         }
         Machine.CollectGarbage();
         Check(Machine.GetScriptObjectCount() == Live, "Split result survived without a root");
@@ -73,35 +84,70 @@ void CheckStringMethodLifetime() {
 }
 
 #if FEATHER_ENABLE_DEBUGGER
-class EditParameter final : public VmDebugController {
+class EditParameter final : public VmDebugController
+{
 public:
-    void OnSafePoint(const VmDebugContext& Context) override {
-        if (!Edited) {
+    void OnSafePoint(const VmDebugContext& Context) override
+    {
+        if (!Edited)
+        {
             Context.SetLocal(0, 0, Value::Number(99));
             Edited = true;
         }
     }
-    void OnError(const VmDebugContext&, const Value&, DebugErrorOrigin) override {}
-    void OnExecutionFinished(bool) override {}
+
+    void OnError(const VmDebugContext&, const Value&, DebugErrorOrigin) override
+    {
+    }
+
+    void OnExecutionFinished(bool) override
+    {
+    }
+
 private:
     bool Edited = false;
 };
 #endif
-class DoubleNative final : public NativeObject {
+class DoubleNative final : public NativeObject
+{
 public:
-    ObjectType GetObjectType() const override { return ObjectType::Host; }
-    bool IsCallable() const override { return true; }
-    Value Call(std::span<const Value> Arguments) override {
+    ObjectType GetObjectType() const override
+    {
+        return ObjectType::Host;
+    }
+
+    bool IsCallable() const override
+    {
+        return true;
+    }
+
+    Value Call(std::span<const Value> Arguments) override
+    {
         return Value::Number(Arguments[0].AsNumber() * 2);
     }
 };
-class UpdateArrayNative final : public NativeObject {
+
+class UpdateArrayNative final : public NativeObject
+{
 public:
-    explicit UpdateArrayNative(Vm& Machine) : Machine(Machine) {}
-    ObjectType GetObjectType() const override { return ObjectType::Host; }
-    bool IsCallable() const override { return true; }
-    Value Call(std::span<const Value> Arguments) override {
-        if (Arguments.empty()) {
+    explicit UpdateArrayNative(Vm& Machine) : Machine(Machine)
+    {
+    }
+
+    ObjectType GetObjectType() const override
+    {
+        return ObjectType::Host;
+    }
+
+    bool IsCallable() const override
+    {
+        return true;
+    }
+
+    Value Call(std::span<const Value> Arguments) override
+    {
+        if (Arguments.empty())
+        {
             auto* Array = Machine.CreateArray();
             Array->AppendArray(Value::Number(10));
             Array->AppendArray(Value::Number(20));
@@ -110,21 +156,23 @@ public:
         Check(Arguments.size() == 1 && Arguments.front().IsScriptObject(), "native array argument");
         auto* Array = Arguments.front().AsScriptObject();
         Check(Array->IsArray() && Array->GetArrayLength() == 2, "native array type and length");
-        Check(Array->GetArrayElement(0).AsNumber() == 20 &&
-              Array->GetArrayElement(1).AsNumber() == 30, "native array element order");
-        Check(!Array->RemoveArrayAt(2) && Array->GetArrayLength() == 2,
-              "native invalid removal leaves array intact");
+        Check(Array->GetArrayElement(0).AsNumber() == 20 && Array->GetArrayElement(1).AsNumber() == 30,
+              "native array element order");
+        Check(!Array->RemoveArrayAt(2) && Array->GetArrayLength() == 2, "native invalid removal leaves array intact");
         Check(Array->RemoveArrayAt(0), "native RemoveArrayAt");
         Array->AppendArray(Value::Number(40));
         return Arguments.front();
     }
+
 private:
     Vm& Machine;
 };
-}
+} // namespace
 
-int RunM4Tests(int, char**) {
-    try {
+int RunM4Tests(int, char**)
+{
+    try
+    {
         auto Inferred = Compile(R"(
             class Box<T> { def Identity(value: T) { return value; } }
             class Numbers : Box<number> {}
@@ -186,12 +234,9 @@ int RunM4Tests(int, char**) {
         Check(Machine.GetGlobal("answer").AsNumber() == 18, "initializer and calls");
         Check(Machine.Run(Compiled.Functions.at("sum"), {Value::Number(3), Value::Number(10)}).AsNumber() == 13,
               "explicit argument overrides default");
-        Check(Machine.Run(Compiled.Functions.at("choose"), {Value::Number(1)}).AsNumber() == 11,
-              "if true branch");
-        Check(Machine.Run(Compiled.Functions.at("choose"), {Value::Number(3)}).AsNumber() == 22,
-              "if false branch");
-        Check(Machine.Run(Compiled.Functions.at("implicit")).GetType() == ValueType::Null,
-              "implicit return");
+        Check(Machine.Run(Compiled.Functions.at("choose"), {Value::Number(1)}).AsNumber() == 11, "if true branch");
+        Check(Machine.Run(Compiled.Functions.at("choose"), {Value::Number(3)}).AsNumber() == 22, "if false branch");
+        Check(Machine.Run(Compiled.Functions.at("implicit")).GetType() == ValueType::Null, "implicit return");
 
         auto Arguments = Compile(R"(
             import vm;
@@ -267,11 +312,9 @@ int RunM4Tests(int, char**) {
               "script argument count, values and frame isolation");
         Check(ArgsVm.Run(Arguments.Functions.at("rebound"), {Value::Number(20), Value::Number(30)}).AsBool(),
               "slot call lost its argument snapshot or cached a rebound global");
-        Check(ArgsVm.Run(Arguments.Functions.at("probe"),
-                         {Value::Number(20), Value::Number(30)}).AsNumber() == 30,
+        Check(ArgsVm.Run(Arguments.Functions.at("probe"), {Value::Number(20), Value::Number(30)}).AsNumber() == 30,
               "host entry argument count and values");
-        const auto Argc = static_cast<NativeObject*>(VmModule.AsObject())->GetMember(
-            Value::String("GetArgumentCount"));
+        const auto Argc = static_cast<NativeObject*>(VmModule.AsObject())->GetMember(Value::String("GetArgumentCount"));
         Check(ArgsVm.Call(Argc, {}).IsError(), "argument lookup without a script frame");
 
         Check(ArgsVm.Run(Arguments.Functions.at("mutate_parameter"), {Value::Number(5)}).AsNumber() == 5,
@@ -348,7 +391,8 @@ int RunM4Tests(int, char**) {
                 if ((native[1] as number) != 40) { return false; }
                 return native.Length == 2;
             }
-        )", {}, {{"new_array", "()->Array"}, {"update_array", "(Array)->Array"}});
+        )",
+                                    {}, {{"new_array", "()->Array"}, {"update_array", "(Array)->Array"}});
         Vm ArrayVm(ArrayProgram.Program);
         RegisterModuleImport(ArrayVm, [&](auto, auto) { return ArrayVm.GetVmModule(); });
         ArrayVm.RegisterNativeFunction("new_array", std::make_shared<UpdateArrayNative>(ArrayVm));
@@ -407,7 +451,8 @@ int RunM4Tests(int, char**) {
                 }
                 return forward(80) == 42;
             }
-        )", {}, {{"double", "(number)->number"}});
+        )",
+                                     {}, {{"double", "(number)->number"}});
         Vm InvokeVm(InvokeProgram.Program);
         RegisterModuleImport(InvokeVm, [&](std::string_view, std::string_view) { return InvokeVm.GetVmModule(); });
         InvokeVm.RegisterNativeFunction("double", std::make_shared<DoubleNative>());
@@ -416,8 +461,8 @@ int RunM4Tests(int, char**) {
               "Invoke forwards arguments with normal call frames");
         auto* NativeArgs = InvokeVm.CreateArray();
         NativeArgs->AppendArray(Value::Number(21));
-        Check(InvokeVm.Call(InvokeVm.GetGlobal("invoke"),
-                            {InvokeVm.GetGlobal("double"), Value::FromScript(NativeArgs)}).AsNumber() == 42,
+        Check(InvokeVm.Call(InvokeVm.GetGlobal("invoke"), {InvokeVm.GetGlobal("double"), Value::FromScript(NativeArgs)})
+                      .AsNumber() == 42,
               "Invoke called from the host");
 
         auto Item = Machine.Run(Compiled.Functions.at("make"), {Value::Number(41)}).AsScriptObject();
@@ -427,8 +472,7 @@ int RunM4Tests(int, char**) {
         auto Recursion = Compile("def fact(n: number): number { if (n < 2) { return 1; } return n * fact(n - 1); }");
         Vm Recursive(Recursion.Program);
         Recursion.Initialize(Recursive);
-        Check(Recursive.Run(Recursion.Functions.at("fact"), {Value::Number(5)}).AsNumber() == 120,
-              "recursive call");
+        Check(Recursive.Run(Recursion.Functions.at("fact"), {Value::Number(5)}).AsNumber() == 120, "recursive call");
 
         auto HostCall = Compile("def apply(x: number) { return double(x); }", {}, {{"double", "(number)->number"}});
         Vm Hosted(HostCall.Program);
@@ -439,22 +483,16 @@ int RunM4Tests(int, char**) {
 
         auto Assign = Compile("def value() { var x = 1; return x = 2 + 3 * 4; }");
         Vm AssignmentVm(Assign.Program);
-        Check(AssignmentVm.Run(Assign.Functions.at("value")).AsNumber() == 14,
-              "assignment value and precedence");
-        auto NotEqual = Compile(
-            "def values() { return 1 != 2; } "
-            "def same() { return \"x\" != \"x\"; } "
-            "def mixed() { return 1 != \"1\"; } "
-            "def objects() { var value = object(); return value != value; }");
+        Check(AssignmentVm.Run(Assign.Functions.at("value")).AsNumber() == 14, "assignment value and precedence");
+        auto NotEqual = Compile("def values() { return 1 != 2; } "
+                                "def same() { return \"x\" != \"x\"; } "
+                                "def mixed() { return 1 != \"1\"; } "
+                                "def objects() { var value = object(); return value != value; }");
         Vm NotEqualVm(NotEqual.Program);
-        Check(NotEqualVm.Run(NotEqual.Functions.at("values")).AsBool(),
-              "different numbers were equal");
-        Check(!NotEqualVm.Run(NotEqual.Functions.at("same")).AsBool(),
-              "equal strings were different");
-        Check(NotEqualVm.Run(NotEqual.Functions.at("mixed")).AsBool(),
-              "different value types were equal");
-        Check(!NotEqualVm.Run(NotEqual.Functions.at("objects")).AsBool(),
-              "one object was different from itself");
+        Check(NotEqualVm.Run(NotEqual.Functions.at("values")).AsBool(), "different numbers were equal");
+        Check(!NotEqualVm.Run(NotEqual.Functions.at("same")).AsBool(), "equal strings were different");
+        Check(NotEqualVm.Run(NotEqual.Functions.at("mixed")).AsBool(), "different value types were equal");
+        Check(!NotEqualVm.Run(NotEqual.Functions.at("objects")).AsBool(), "one object was different from itself");
         auto LoopControl = Compile(R"(
             def nested() {
                 var outer = 0;
@@ -485,21 +523,28 @@ int RunM4Tests(int, char**) {
         )");
         Vm LoopControlVm(LoopControl.Program);
         Check(LoopControl.Initialize(LoopControlVm).GetType() == ValueType::Null &&
-              LoopControlVm.GetGlobal("top").AsNumber() == 2,
+                  LoopControlVm.GetGlobal("top").AsNumber() == 2,
               "top-level break/continue failed");
         Check(LoopControlVm.Run(LoopControl.Functions.at("nested")).AsNumber() == 132,
               "nested break/continue targeted the wrong loop");
         Check(LoopControlVm.Run(LoopControl.Functions.at("stop")).AsNumber() == 1,
               "break did not skip the rest of the loop body");
-        auto Exported = Compile("export var answer = 41; export def add(x: number) { return answer + x; } var hidden = 9;");
-        Check(Exported.Exports.size() == 2 && Exported.Exports[0] == "answer" &&
-              Exported.Exports[1] == "add", "export declarations were not recorded");
+        auto Exported =
+            Compile("export var answer = 41; export def add(x: number) { return answer + x; } var hidden = 9;");
+        Check(Exported.Exports.size() == 2 && Exported.Exports[0] == "answer" && Exported.Exports[1] == "add",
+              "export declarations were not recorded");
         Vm ExportVm(Exported.Program);
         Exported.Initialize(ExportVm);
         Check(ExportVm.Run(Exported.Functions.at("add"), {Value::Number(1)}).AsNumber() == 42,
               "export modifier changed function behavior");
-        try { Compiled.Initialize(AssignmentVm); throw std::runtime_error("foreign module accepted"); }
-        catch (const std::invalid_argument&) {}
+        try
+        {
+            Compiled.Initialize(AssignmentVm);
+            throw std::runtime_error("foreign module accepted");
+        }
+        catch (const std::invalid_argument&)
+        {
+        }
 
         Reject("def f(a:Array) { a.Add(); }", "missing raw array argument accepted");
         Reject("def f(a:Array) { a.Add(1, 2); }", "extra raw array argument accepted");
@@ -540,10 +585,13 @@ int RunM4Tests(int, char**) {
         Reject("def f(s: string) { return s & 1; }", "string bitwise operand accepted");
         Reject("def f(x: number): number { select(x) { default: out; return 2; } }",
                "unreachable select return accepted");
-        try {
+        try
+        {
             (void)Compile("/* a\nb */  /* unclosed");
             throw std::logic_error("unterminated block comment accepted");
-        } catch (const std::runtime_error& E) {
+        }
+        catch (const std::runtime_error& E)
+        {
             Check(std::string(E.what()).find("source byte 11 (2:7): unterminated block comment") != std::string::npos,
                   "wrong block comment diagnostic position");
         }
@@ -556,7 +604,9 @@ int RunM4Tests(int, char**) {
         Reject("def a() { return " + std::string(300, '-') + "1; }", "deep unary expression accepted");
         std::cout << "M4 compiler tests passed\n";
         return 0;
-    } catch (const std::exception& Failure) {
+    }
+    catch (const std::exception& Failure)
+    {
         std::cerr << "M4 compiler tests failed: " << Failure.what() << '\n';
         return 1;
     }

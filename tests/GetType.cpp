@@ -3,11 +3,17 @@
 #include <iostream>
 #include <stdexcept>
 using namespace Feather;
-namespace {
-void Check(bool Good, const char* Message) {
-    if (!Good) throw std::runtime_error(Message);
+
+namespace
+{
+void Check(bool Good, const char* Message)
+{
+    if (!Good)
+        throw std::runtime_error(Message);
 }
-void CheckReflectedModules() {
+
+void CheckReflectedModules()
+{
     auto Model = Compile(R"(
         export enum State { Idle = -7, Running, Done = 10, Alias = 10, }
         typedef Local = State;
@@ -26,14 +32,20 @@ void CheckReflectedModules() {
     const auto& Folded = Model.Program->Constants[Model.Functions.at("Idle")].Function->Code;
     Check(Folded.size() == 2 && Folded[0].Code == Op::LoadConst && Folded[1].Code == Op::Return,
           "enum member did not compile to a constant");
-    auto Resolve = [&](std::string_view Spec) -> std::optional<CompiledProgram> {
-        if (Spec == "model") return Model;
+    auto Resolve = [&](std::string_view Spec) -> std::optional<CompiledProgram>
+    {
+        if (Spec == "model")
+            return Model;
         return {};
     };
-    try {
+    try
+    {
         Compile("import model; def Echo(v:model.Local):model.Local {return v;}", Resolve);
         throw std::logic_error("imported a module-local alias");
-    } catch (const std::runtime_error&) {}
+    }
+    catch (const std::runtime_error&)
+    {
+    }
     auto Mirror = Compile(R"(
         import type;
         import model;
@@ -41,7 +53,8 @@ void CheckReflectedModules() {
         export def StateType() { return type.From(model.State); }
         export def WorkType() { return type.From(model.Work); }
         export def NumberType() { return type.Number; }
-    )", Resolve);
+    )",
+                          Resolve);
     auto Root = Compile(R"(
         import type;
         import a from "model";
@@ -238,10 +251,13 @@ void CheckReflectedModules() {
             CheckBuiltin(type.Of, type.NativeObject);
             return 0;
         }
-    )", [&](std::string_view Spec) -> std::optional<CompiledProgram> {
-        if (Spec == "mirror") return Mirror;
-        return Resolve(Spec);
-    });
+    )",
+                        [&](std::string_view Spec) -> std::optional<CompiledProgram>
+                        {
+                            if (Spec == "mirror")
+                                return Mirror;
+                            return Resolve(Spec);
+                        });
     Root = DeserializeProgram(SerializeProgram(Root));
     const auto Image = SerializeProgram(Model);
     Check(Image.at(8) == 35 && Image.at(9) == 0, "enum image version");
@@ -250,33 +266,44 @@ void CheckReflectedModules() {
     Vm Machine(Root.Program);
     Model.LoadInto(Machine, "model");
     Mirror.LoadInto(Machine, "mirror");
-    RegisterModuleImport(Machine, [&](auto, auto Spec) {
-        return Spec == "type" ? Machine.GetTypeModule() : Machine.GetModuleNamespace(Spec);
-    });
+    RegisterModuleImport(Machine, [&](auto, auto Spec)
+                         { return Spec == "type" ? Machine.GetTypeModule() : Machine.GetModuleNamespace(Spec); });
     Check(!Model.InitializeModule(Machine, "model").IsError(), "model initializer failed");
     Check(!Mirror.InitializeModule(Machine, "mirror").IsError(), "mirror initializer failed");
     Check(!Root.Initialize(Machine).IsError(), "reflection import failed");
     auto Result = Machine.Run(Root.Functions.at("main"));
-    if (Result.IsError()) throw std::runtime_error(Result.AsNativeObject()->GetMember(Value::String("message")).AsString());
-    if (Result.AsNumber() != 0) throw std::runtime_error("reflection check " + std::to_string(Result.AsNumber()));
+    if (Result.IsError())
+        throw std::runtime_error(Result.AsNativeObject()->GetMember(Value::String("message")).AsString());
+    if (Result.AsNumber() != 0)
+        throw std::runtime_error("reflection check " + std::to_string(Result.AsNumber()));
 }
 
-}
+} // namespace
 
-int RunGetTypeTests(int, char**) {
-    try {
+int RunGetTypeTests(int, char**)
+{
+    try
+    {
         CheckReflectedModules();
-        for (auto Expr : {"type.From(1).GetEnumEntries()[0].Name = \"changed\"", "type.Of()", "type.Of(1, 2)", "type.Number.Parse(1)", "type.Byte.Parse(\"1\", true)", "type.Bool.Parse(false)",
+        for (auto Expr : {"type.From(1).GetEnumEntries()[0].Name = \"changed\"", "type.Of()", "type.Of(1, 2)",
+                          "type.Number.Parse(1)", "type.Byte.Parse(\"1\", true)", "type.Bool.Parse(false)",
                           "type.Number.ParseInt(\"1\", 10, 1)", "type.String.Join(1, \"\")",
                           "var n: number = 0; type.Number.TryParse(\"1\", n)",
                           "var s: string = \"\"; type.Number.TryParse(\"1\", byref s)",
                           "var b: byte = byte(0); type.Number.TryParseInt(\"1\", byref b)",
                           "var n: number = 0; type.Byte.TryParse(\"1\", byref n)",
-                          "var b: bool = false; type.Bool.TryParse(\"true\", b)",
-                          "type.String.IsEmpty(3)", "type.String.FromCodePoint(\"3\")"}) {
+                          "var b: bool = false; type.Bool.TryParse(\"true\", b)", "type.String.IsEmpty(3)",
+                          "type.String.FromCodePoint(\"3\")"})
+        {
             bool Rejected = false;
-            try { Compile(std::string("import type; def f() { ") + Expr + "; }"); }
-            catch (const std::exception&) { Rejected = true; }
+            try
+            {
+                Compile(std::string("import type; def f() { ") + Expr + "; }");
+            }
+            catch (const std::exception&)
+            {
+                Rejected = true;
+            }
             Check(Rejected, "invalid descriptor call compiled");
         }
         auto Program = Compile(R"(
@@ -300,9 +327,10 @@ int RunGetTypeTests(int, char**) {
         Program.Initialize(Machine);
         auto Result = Machine.Run(Program.Functions.at("main"));
         auto Root = Machine.AddToRoot(Result);
-        const char* Expected[] = {"null", "bool", "byte", "number", "string",
-            "ScriptObject", "Function", "Error", "NativeObject", "number"};
-        for (int I = 0; I < 10; ++I) {
+        const char* Expected[] = {"null",         "bool",     "byte",  "number",       "string",
+                                  "ScriptObject", "Function", "Error", "NativeObject", "number"};
+        for (int I = 0; I < 10; ++I)
+        {
             auto Item = Result.AsScriptObject()->GetRaw(Value::Number(I));
             Check(Item && Item->AsString() == Expected[I], "type name mismatch");
         }
@@ -313,10 +341,14 @@ int RunGetTypeTests(int, char**) {
         auto Alias = Machine.GetGlobal("alias");
         Check(Machine.Call(Alias, {}).IsError() && Machine.Call(Alias, {Value{}, Value{}}).IsError(),
               "host reflection arity check");
-        try {
+        try
+        {
             Machine.SetGlobal("type", Value::Number(7));
             throw std::runtime_error("host replaced an import");
-        } catch (const std::invalid_argument&) {}
+        }
+        catch (const std::invalid_argument&)
+        {
+        }
         Check(Machine.Run(Program.Functions.at("inspect"), {Value::Byte(0)}).AsString() == "byte",
               "first-class builtin alias");
         auto Child = Compile("import type; export def inspect() { return type.Of(byte(1)).Name; }");
@@ -341,7 +373,10 @@ int RunGetTypeTests(int, char**) {
         Check(!BytecodeMachine.Run(Loaded.Functions.at("main")).IsError(), "bytecode builtin");
         std::cout << "type module passed\n";
         return 0;
-    } catch (const std::exception& Error) {
-        std::cerr << Error.what() << '\n'; return 1;
+    }
+    catch (const std::exception& Error)
+    {
+        std::cerr << Error.what() << '\n';
+        return 1;
     }
 }

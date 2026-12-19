@@ -18,20 +18,35 @@
 using namespace Feather;
 void CheckRegisterAllocation(const FunctionRuntime& F);
 
-namespace {
-void Require(bool Good, const char* Reason) {
-    if (!Good) throw std::runtime_error(Reason);
+namespace
+{
+void Require(bool Good, const char* Reason)
+{
+    if (!Good)
+        throw std::runtime_error(Reason);
 }
 
 #if FEATHER_ENABLE_DEBUGGER
-struct DebugTrace final : VmDebugController {
+struct DebugTrace final : VmDebugController
+{
     std::vector<size_t> Sites;
-    void OnSafePoint(const VmDebugContext& Context) override { Sites.push_back(Context.GetFrame(0, false).Pc); }
-    void OnError(const VmDebugContext&, const Value&, DebugErrorOrigin) override {}
-    void OnExecutionFinished(bool) override {}
+
+    void OnSafePoint(const VmDebugContext& Context) override
+    {
+        Sites.push_back(Context.GetFrame(0, false).Pc);
+    }
+
+    void OnError(const VmDebugContext&, const Value&, DebugErrorOrigin) override
+    {
+    }
+
+    void OnExecutionFinished(bool) override
+    {
+    }
 };
 #endif
-void CheckObjectPool(const CompiledProgram& Program) {
+void CheckObjectPool(const CompiledProgram& Program)
+{
     std::weak_ptr<const Module> Owner;
     {
         Vm Machine(Program.Program);
@@ -45,60 +60,83 @@ void CheckObjectPool(const CompiledProgram& Program) {
         constexpr unsigned Batch = 1024;
         // Arrays and open objects have separate pool bins. Force address
         // reuse in each bin, including arrays that grew out of inline storage.
-        for (bool Arrays : {true, false}) {
+        for (bool Arrays : {true, false})
+        {
             std::set<ScriptObject*> Addresses;
             Value Stale;
-            for (unsigned N = 0; N < Batch; ++N) {
+            for (unsigned N = 0; N < Batch; ++N)
+            {
                 auto* Object = Arrays ? Machine.CreateArray() : Machine.CreateScriptObject();
-                if (Arrays) {
-                    if (N % 2) Object->ReserveArray(64);
+                if (Arrays)
+                {
+                    if (N % 2)
+                        Object->ReserveArray(64);
                     Object->AppendArray(Value::Number(N));
-                } else Object->SetRaw(Value::String("key"), Value::Number(N));
+                }
+                else
+                    Object->SetRaw(Value::String("key"), Value::Number(N));
                 Stale = Value::FromScript(Object);
                 Addresses.insert(Object);
             }
             Require(Addresses.size() == Batch && Machine.CollectGarbage() == Batch, "multi-slab sweep");
-            for (unsigned N = 0; N < Batch; ++N) {
+            for (unsigned N = 0; N < Batch; ++N)
+            {
                 auto* Object = Arrays ? Machine.CreateArray(Machine.PrimitiveDescriptor(ValueType::Bool))
                                       : Machine.CreateScriptObject();
                 Require(Addresses.erase(Object) == 1 && Object->IsArray() == Arrays, "pool did not recycle its slots");
-                if (Arrays) {
+                if (Arrays)
+                {
                     Require(!Object->GetArrayLength(), "recycled array has old elements");
                     Object->AppendArray(Value::Bool(true));
-                } else Require(!Object->GetRaw(Value::String("key")), "recycled object has old fields");
+                }
+                else
+                    Require(!Object->GetRaw(Value::String("key")), "recycled object has old fields");
             }
             bool Rejected = false;
-            try { Machine.ValidateOwnedValue(Stale); }
-            catch (const std::invalid_argument&) { Rejected = true; }
+            try
+            {
+                Machine.ValidateOwnedValue(Stale);
+            }
+            catch (const std::invalid_argument&)
+            {
+                Rejected = true;
+            }
             Require(Rejected && Machine.CollectGarbage() == Batch && Machine.GetScriptObjectCount() == Live,
                     "recycled allocation identity");
         }
         Require(Keep.Get().AsScriptObject()->GetRaw(Value::String("n"))->AsNumber() == 37,
                 "sweep corrupted a live neighbor");
         // Leave live instances with shared module ownership for VM teardown.
-        for (unsigned N = 0; N < Batch; ++N) Machine.Call(Machine.GetGlobal("NewDefault"));
+        for (unsigned N = 0; N < Batch; ++N)
+            Machine.Call(Machine.GetGlobal("NewDefault"));
     }
     Require(Owner.expired(), "pool teardown leaked class instances");
 }
 
-void CheckModes(const CompiledProgram& Program) {
-    for (auto Mode : {JitMode::Off, JitMode::Auto, JitMode::Eager}) {
+void CheckModes(const CompiledProgram& Program)
+{
+    for (auto Mode : {JitMode::Off, JitMode::Auto, JitMode::Eager})
+    {
         Vm Machine(Program.Program, 48);
         Machine.SetJitMode(Mode);
         Require(!Program.Initialize(Machine).IsError(), "initializer");
-        auto Run = [&](const char* Name, std::vector<Value> Args = {}) {
+        auto Run = [&](const char* Name, std::vector<Value> Args = {})
+        {
             return Machine.Run(Program.Functions.at(Name), Args);
         };
         Require(Run("Loop").AsNumber() == 499500, "loop OSR");
         Require((Machine.GetJitCompiledFunctionCount() != 0) == (Mode != JitMode::Off), "tier selection");
-        for (unsigned I = 0; I < 40; ++I) {
+        for (unsigned I = 0; I < 40; ++I)
+        {
             Require(Run("Fib", {Value::Number(9)}).AsNumber() == 34, "recursion");
             Require(Run("Join", {Value::String("one"), Value::String("two")}).AsString() == "onetwo", "concatenation");
             Require(Run("Join", {Value::Byte(2), Value::Number(3)}).AsNumber() == 5, "byte arithmetic");
             Require(Run("Caught").AsString() == "boom", "handler");
         }
-        for (unsigned Batch = 0; Batch < 3; ++Batch) {
-            for (unsigned I = 0; I < 600; ++I) {
+        for (unsigned Batch = 0; Batch < 3; ++Batch)
+        {
+            for (unsigned I = 0; I < 600; ++I)
+            {
                 auto Suffix = std::to_string(Batch * 600 + I);
                 Require(Run("Join", {Value::String("key"), Value::String(Suffix)}).AsString() == "key" + Suffix,
                         "unique short concat");
@@ -119,24 +157,30 @@ void CheckModes(const CompiledProgram& Program) {
     }
 }
 
-void CheckNumbers(const CompiledProgram& Program) {
+void CheckNumbers(const CompiledProgram& Program)
+{
     Vm Off(Program.Program), Native(Program.Program);
     Off.SetJitMode(JitMode::Off);
     Native.SetJitMode(JitMode::Eager);
     double Values[] = {-0., 0., -1., 3., INFINITY, -INFINITY, NAN};
     Require(!Program.Initialize(Native).IsError(), "numeric fixture initializer");
-    for (double A : Values) for (double B : Values) {
-        for (auto Name : {"Divide", "Math", "Less", "Same", "Different", "Inclusive", "PhiExit"}) {
-            const auto Id = Program.Functions.at(Name);
-            std::vector<Value> Args{Value::Number(A), Value::Number(B)};
-            auto Left = Off.Run(Id, Args), Right = Native.Run(Id, Args);
-            bool Same = Left.GetType() == ValueType::Number && Right.GetType() == ValueType::Number ?
-                std::bit_cast<uint64_t>(Left.AsNumber()) == std::bit_cast<uint64_t>(Right.AsNumber()) : Left.Equals(Right);
-            Require(Same, Name);
+    for (double A : Values)
+        for (double B : Values)
+        {
+            for (auto Name : {"Divide", "Math", "Less", "Same", "Different", "Inclusive", "PhiExit"})
+            {
+                const auto Id = Program.Functions.at(Name);
+                std::vector<Value> Args{Value::Number(A), Value::Number(B)};
+                auto Left = Off.Run(Id, Args), Right = Native.Run(Id, Args);
+                bool Same = Left.GetType() == ValueType::Number && Right.GetType() == ValueType::Number
+                                ? std::bit_cast<uint64_t>(Left.AsNumber()) == std::bit_cast<uint64_t>(Right.AsNumber())
+                                : Left.Equals(Right);
+                Require(Same, Name);
+            }
         }
-    }
     for (auto Args : std::initializer_list<std::array<double, 3>>{
-             {4, 3, 12}, {4, 0.5, 5}, {-0., 2, -1}, {2, -0., 1}, {9007199254740991., 4, 9007199254740991.}}) {
+             {4, 3, 12}, {4, 0.5, 5}, {-0., 2, -1}, {2, -0., 1}, {9007199254740991., 4, 9007199254740991.}})
+    {
         std::vector<Value> Actual{Value::Number(Args[0]), Value::Number(Args[1]), Value::Number(Args[2])};
         auto Id = Program.Functions.at("StrideEnd");
         auto Want = Off.Run(Id, Actual).AsNumber();
@@ -152,17 +196,21 @@ void CheckNumbers(const CompiledProgram& Program) {
     auto Pc = Fn.Sites.Native->Entry(Slots.data(), &Activation, 0);
     auto Fault = Fn.Body->Code.at(Pc);
     Require((Fault.Code == Op::Div || (Fault.Code == Op::NumBin && Fault.Flags == unsigned(Op::Div))) &&
-            Slots[2].Bits == UINT64_C(0x7ff8000000000000), "numeric phi cold PC or canonical NaN bits");
+                Slots[2].Bits == UINT64_C(0x7ff8000000000000),
+            "numeric phi cold PC or canonical NaN bits");
 }
 
-void CheckLeafCalls(const CompiledProgram& Program) {
+void CheckLeafCalls(const CompiledProgram& Program)
+{
     Vm Machine(Program.Program);
     Machine.SetJitMode(JitMode::Eager);
     Require(!Program.Initialize(Machine).IsError(), "leaf call initializer");
-    auto Run = [&](const char* Name, std::vector<Value> Args) {
+    auto Run = [&](const char* Name, std::vector<Value> Args)
+    {
         return Machine.Run(Program.Functions.at(Name), Args);
     };
-    auto MayCollect = [&](const char* Name) {
+    auto MayCollect = [&](const char* Name)
+    {
         auto* Fn = FunctionObject::FromObject(Machine.GetGlobal(Name).AsObject())->Runtime.Sites.Native;
         Require(Fn && Fn->DirectEntry, "missing direct entry");
         return Fn->MayCollect;
@@ -170,10 +218,11 @@ void CheckLeafCalls(const CompiledProgram& Program) {
     auto Receiver = Run("MakeOffset", {});
     Require(Run("Walk", {Receiver, Value::Number(8)}).AsNumber() == 45 && !MayCollect("Walk"),
             "non-collecting recursion with a live receiver needs no root span");
-    Require(Run("RecurSlice", {Value::String("test"), Value::Number(2)}).AsString() == "st" &&
-            MayCollect("RecurSlice"), "recursive string allocation lost its GC roots");
+    Require(Run("RecurSlice", {Value::String("test"), Value::Number(2)}).AsString() == "st" && MayCollect("RecurSlice"),
+            "recursive string allocation lost its GC roots");
     auto Pair = Machine.GetGlobal("Pair");
-    for (unsigned N = 0; N < 3; ++N) {
+    for (unsigned N = 0; N < 3; ++N)
+    {
         Require(Run("ApplyGlobal", {}).AsNumber() == 27, "global call arguments");
         Require(Run("ApplyValue", {Pair}).AsNumber() == 27, "dynamic call arguments");
         Require(Run("ApplyField", {Pair}).AsNumber() == 27, "callable field omits self");
@@ -181,11 +230,16 @@ void CheckLeafCalls(const CompiledProgram& Program) {
     }
     auto First = Machine.AddToRoot(Run("NewPicker", {}));
     auto Second = Machine.AddToRoot(Run("NewOtherPicker", {}));
-    auto CheckVirtual = [&](const char* Name, bool Proven) {
-        auto Choose = [&](const Value& Receiver) { return Run(Name, {Receiver, Value::Number(5)}).AsNumber(); };
+    auto CheckVirtual = [&](const char* Name, bool Proven)
+    {
+        auto Choose = [&](const Value& Receiver)
+        {
+            return Run(Name, {Receiver, Value::Number(5)}).AsNumber();
+        };
         // Let auto JIT see only the base implementation before the override
         // appears. Both receivers must still reach the native direct entry.
-        if (Proven) {
+        if (Proven)
+        {
             Machine.SetJitMode(JitMode::Auto);
             for (unsigned I = 0; I < Jit::HotThreshold; ++I)
                 Require(Choose(First.Get()) == 11, "single-target virtual warmup");
@@ -201,9 +255,8 @@ void CheckLeafCalls(const CompiledProgram& Program) {
         Require(Worker && Worker->DirectEntry, "override did not compile");
         auto* Original = Worker;
         Jit::NativeFunction Override = *Original;
-        Override.DirectEntry = reinterpret_cast<const void*>(+[](FeatherNativeActivation*, uint32_t, uint64_t, uint64_t) {
-            return VmValue::FromNumber(30).Bits;
-        });
+        Override.DirectEntry = reinterpret_cast<const void*>(+[](FeatherNativeActivation*, uint32_t, uint64_t, uint64_t)
+                                                             { return VmValue::FromNumber(30).Bits; });
         Worker = &Override;
         auto Chosen = Choose(Second.Get());
         Worker = Original;
@@ -225,10 +278,9 @@ void CheckLeafCalls(const CompiledProgram& Program) {
     // Distinguish direct dispatch from an equivalent result through the VM.
     auto* Saved = Target.Sites.Native;
     Jit::NativeFunction Probe = *Saved;
-    Probe.DirectEntry = reinterpret_cast<const void*>(+[](FeatherNativeActivation*, uint32_t,
-            uint64_t, uint64_t, uint64_t, uint64_t Callable) {
-        return VmValue::FromNumber(VmValue{Callable}.IsNativeObject() ? 123 : 0).Bits;
-    });
+    Probe.DirectEntry = reinterpret_cast<const void*>(
+        +[](FeatherNativeActivation*, uint32_t, uint64_t, uint64_t, uint64_t, uint64_t Callable)
+        { return VmValue::FromNumber(VmValue{Callable}.IsNativeObject() ? 123 : 0).Bits; });
     Target.Sites.Native = &Probe;
     auto Probed = Run("Invoke", {Closure.Get(), Value::Number(2)});
     Probe.Constants = nullptr; // Same signature id in a different module must not authorize a direct call.
@@ -237,19 +289,23 @@ void CheckLeafCalls(const CompiledProgram& Program) {
     Require(Probed.AsNumber() == 123, "dynamic invocation missed its direct worker");
     Require(Mismatch.AsNumber() == 43, "indirect call ignored the worker's module binding");
     Machine.SetGlobal("pairTarget", Machine.GetGlobal("WithDefault"));
-    Require(Run("ApplyMutable", {}).AsNumber() == 34 && Run("ApplyGlobal", {}).AsNumber() == 27, "rebound target and default argument");
+    Require(Run("ApplyMutable", {}).AsNumber() == 34 && Run("ApplyGlobal", {}).AsNumber() == 27,
+            "rebound target and default argument");
     Vm Reference(Program.Program);
     Reference.SetJitMode(JitMode::Off);
     auto Recover = Program.Functions.at("Recover");
-    for (auto D : {0., 2., 3., double(NAN)}) {
+    for (auto D : {0., 2., 3., double(NAN)})
+    {
         auto Args = std::vector<Value>{Value::Number(D)};
         auto Expected = Reference.Run(Recover, Args);
         Require(std::bit_cast<uint64_t>(Expected.AsNumber()) ==
-                std::bit_cast<uint64_t>(Machine.Run(Recover, Args).AsNumber()), "resident values on division exit");
+                    std::bit_cast<uint64_t>(Machine.Run(Recover, Args).AsNumber()),
+                "resident values on division exit");
     }
 }
 
-void CheckNativeExit() {
+void CheckNativeExit()
+{
     // Test the machine-code boundary directly. A VM-only result assertion
     // would also pass if every instruction simply took its cold exit.
     auto Owner = std::make_shared<Module>();
@@ -281,7 +337,8 @@ void CheckNativeExit() {
     Require(Native->Entry(R, &State, 0) == 2 && R[1].AsNumber() == 5, "numeric SSA completes natively");
 }
 
-void CheckHelperLiveness() {
+void CheckHelperLiveness()
+{
     // Every partial sum is live across a native NumericBinary helper call.
     auto Owner = std::make_shared<Module>();
     auto Body = std::make_shared<FunctionPrototype>();
@@ -292,7 +349,8 @@ void CheckHelperLiveness() {
     Body->Defaults.resize(2);
     Builder Code;
     unsigned Expected = 0, Last = 7;
-    for (unsigned R = 2; R <= 25; ++R) {
+    for (unsigned R = 2; R <= 25; ++R)
+    {
         Code.ABC(Op::Add, R, R - 1, 0);
         Last += 3;
         Expected += Last;
@@ -307,16 +365,18 @@ void CheckHelperLiveness() {
     FunctionObject Function(Owner->FreezeModule(), Id, true);
     bool Pending = false;
     auto Backend = Jit::CreateX64Backend();
-    auto Native = Backend->Compile(Function.Runtime,&Pending,1u<<20);
-    Require(bool(Native),"cross-helper pressure compilation");
-    std::vector<VmValue> R(27,VmValue::Null());
-    R[0] = VmValue::FromNumber(3); R[1] = VmValue::FromNumber(7);
-    FeatherNativeActivation State{nullptr,1};
-    Require(Native->Entry(R.data(),&State,0) == Body->Code.size()-1 && R[26].AsNumber() == Expected + Last%7,
+    auto Native = Backend->Compile(Function.Runtime, &Pending, 1u << 20);
+    Require(bool(Native), "cross-helper pressure compilation");
+    std::vector<VmValue> R(27, VmValue::Null());
+    R[0] = VmValue::FromNumber(3);
+    R[1] = VmValue::FromNumber(7);
+    FeatherNativeActivation State{nullptr, 1};
+    Require(Native->Entry(R.data(), &State, 0) == Body->Code.size() - 1 && R[26].AsNumber() == Expected + Last % 7,
             "native register or spill corrupted across helper call");
 }
 
-void CheckNativeOsr() {
+void CheckNativeOsr()
+{
     auto Owner = std::make_shared<Module>();
     auto Body = std::make_shared<FunctionPrototype>();
     Body->ReturnType = "dynamic";
@@ -343,9 +403,11 @@ void CheckNativeOsr() {
             "checked OSR used preheader or lost its incoming value");
 }
 
-void CheckFusedInstructions() {
+void CheckFusedInstructions()
+{
     auto Module = std::make_shared<Feather::Module>();
-    auto AddFunction = [&](Builder Code) {
+    auto AddFunction = [&](Builder Code)
+    {
         auto Body = std::make_shared<FunctionPrototype>();
         Body->ReturnType = "dynamic";
         Body->LocalCount = Body->ParameterCount = 2;
@@ -369,22 +431,28 @@ void CheckFusedInstructions() {
     Mutator.ABC(Op::SetField, 1, 0, X);
     Mutator.AsBx(Op::Jump, 0, -4); // A backward edge with no cycle, after a visible store.
     const auto Write = AddFunction(std::move(Mutator));
-    for (auto Mode : {JitMode::Off, JitMode::Auto, JitMode::Eager}) {
+    for (auto Mode : {JitMode::Off, JitMode::Auto, JitMode::Eager})
+    {
         Vm Machine(Module);
         Machine.SetJitMode(Mode);
         auto* Array = Machine.CreateArray();
         Array->AppendArray(Value::Number(17));
         auto Root = Machine.AddToRoot(Value::FromScript(Array));
-        if (Mode == JitMode::Eager) {
+        if (Mode == JitMode::Eager)
+        {
             auto Point = Machine.AddToRoot(Value::FromScript(Machine.CreateScriptObject()));
-            for (auto Name : {"x", "y"}) Point.Get().AsScriptObject()->SetRaw(Value::String(Name), Value::Number(0));
+            for (auto Name : {"x", "y"})
+                Point.Get().AsScriptObject()->SetRaw(Value::String(Name), Value::Number(0));
             Require(Machine.Run(Write, {Point.Get(), Value::Number(3)}).AsNumber() == 3, "nonlinear mutator warmup");
             Require(Machine.Run(Write, {Point.Get(), Value::Number(4)}).AsNumber() == 4 &&
-                    Point.Get().AsScriptObject()->GetRaw(Value::String("y"))->AsNumber() == 4, "backward edge after store");
+                        Point.Get().AsScriptObject()->GetRaw(Value::String("y"))->AsNumber() == 4,
+                    "backward edge after store");
         }
-        for (unsigned I = 0; I < 36; ++I) {
+        for (unsigned I = 0; I < 36; ++I)
+        {
             Require(Machine.Run(Min, {Value::Number(4), Value::Number(-2)}).AsNumber() == -2, "numeric minimum");
-            Require(std::signbit(Machine.Run(Min, {Value::Number(-0.), Value::Number(0.)}).AsNumber()), "minimum signed zero");
+            Require(std::signbit(Machine.Run(Min, {Value::Number(-0.), Value::Number(0.)}).AsNumber()),
+                    "minimum signed zero");
             Require(Machine.Run(Min, {Value::Number(1), Value::Number(NAN)}).AsNumber() == 1, "unordered minimum");
             Require(Machine.Run(Read, {Root.Get(), Value::Number(1)}).AsNumber() == 17, "negative index offset");
         }
@@ -393,14 +461,17 @@ void CheckFusedInstructions() {
     }
 }
 
-void CheckStorage(const CompiledProgram& Program) {
-    for (auto Mode : {JitMode::Off, JitMode::Auto, JitMode::Eager}) {
+void CheckStorage(const CompiledProgram& Program)
+{
+    for (auto Mode : {JitMode::Off, JitMode::Auto, JitMode::Eager})
+    {
         Vm Machine(Program.Program);
         Machine.SetJitMode(Mode);
         const auto Read = Program.Functions.at("Read"), Write = Program.Functions.at("Write");
         auto* Array = Machine.CreateArray();
         auto Root = Machine.AddToRoot(Value::FromScript(Array));
-        for (unsigned I = 0; I < 128; ++I) {
+        for (unsigned I = 0; I < 128; ++I)
+        {
             Array->AppendArray(Value::Number(I));
             auto Args = std::vector<Value>{Root.Get(), Value::Number(I)};
             Require(Machine.Run(Read, Args).AsNumber() == I, "relocated array backing");
@@ -408,14 +479,16 @@ void CheckStorage(const CompiledProgram& Program) {
             Require(Machine.Run(Write, Args).AsNumber() == I + 10, "indexed overwrite");
         }
         Require(Array->RemoveArrayAt(0), "array shrink");
-        for (double Key : {-1., 0.5, 127., 1e150, double(INFINITY), double(NAN)}) {
+        for (double Key : {-1., 0.5, 127., 1e150, double(INFINITY), double(NAN)})
+        {
             Require(Machine.Run(Read, {Root.Get(), Value::Number(Key)}).IsError(), "invalid index accepted");
         }
         Require(Machine.Run(Read, {Root.Get(), Value::Number(-0.)}).AsNumber() == 11, "signed zero index");
         auto* Object = Machine.CreateScriptObject();
         auto Held = Machine.AddToRoot(Value::FromScript(Object));
         auto Field = Program.Functions.at("Field");
-        for (unsigned I = 0; I < 96; ++I) {
+        for (unsigned I = 0; I < 96; ++I)
+        {
             Object->SetRaw(Value::String("n"), Value::Number(I));
             Object->SetRaw(Value::String("k" + std::to_string(I)), Value::Number(I));
             Require(Machine.Run(Field, {Held.Get()}).AsNumber() == I, "shape transition or dictionary");
@@ -423,7 +496,8 @@ void CheckStorage(const CompiledProgram& Program) {
     }
 }
 
-void CheckDebugger(const CompiledProgram& Program) {
+void CheckDebugger(const CompiledProgram& Program)
+{
     const auto Id = Program.Functions.at("Loop");
 #if FEATHER_ENABLE_DEBUGGER
     Vm Machine(Program.Program);
@@ -440,19 +514,27 @@ void CheckDebugger(const CompiledProgram& Program) {
 
     Vm Budget(Program.Program, 1024, 12);
     Budget.SetJitMode(JitMode::Eager);
-    try { Budget.Run(Id); }
-    catch (const std::runtime_error& Error) {
+    try
+    {
+        Budget.Run(Id);
+    }
+    catch (const std::runtime_error& Error)
+    {
         Require(std::string_view(Error.what()) == "VM instruction budget exceeded", "instruction limit");
         return;
     }
     throw std::runtime_error("native execution bypassed instruction limit");
 }
-}
+} // namespace
 
-int RunJitTests(int Count, char** Args) {
-    try {
+int RunJitTests(int Count, char** Args)
+{
+    try
+    {
         const auto* Abi = FeatherGetRuntimeAbi();
-        Require(Abi->Version == FeatherRuntimeAbiVersion && Abi->StructSize == sizeof(*Abi) && Abi->StepState && Abi->ResumeDirect, "runtime ABI");
+        Require(Abi->Version == FeatherRuntimeAbiVersion && Abi->StructSize == sizeof(*Abi) && Abi->StepState &&
+                    Abi->ResumeDirect,
+                "runtime ABI");
         // A hash match must never stand in for content equality.
         VmString Left{std::make_shared<const std::string>("ax"), 42};
         VmString Right{std::make_shared<const std::string>("ay"), 42};
@@ -575,7 +657,8 @@ int RunJitTests(int Count, char** Args) {
         CheckModes(Program);
         CheckNumbers(Program);
         CheckStorage(Program);
-        if (Count != 2) throw std::runtime_error("missing native guard fixture");
+        if (Count != 2)
+            throw std::runtime_error("missing native guard fixture");
         auto Guards = NativeGuardFixture(Args[1]);
         CheckObjectPool(Guards);
 #if defined(_MSC_VER) && defined(_DEBUG)
@@ -589,20 +672,25 @@ int RunJitTests(int Count, char** Args) {
         RegisterGuardFixtureImports(GuardVm);
         GuardVm.SetJitMode(JitMode::Eager);
         Require(!Guards.Initialize(GuardVm).IsError(), "guard fixture initializer");
-        auto RunNative = [](const FunctionRuntime& F, uint32_t Pc, VmValue* Slots, VmValue& Result, bool Pending = false) {
+        auto RunNative =
+            [](const FunctionRuntime& F, uint32_t Pc, VmValue* Slots, VmValue& Result, bool Pending = false)
+        {
             Require(F.Sites.Native != nullptr, "missing compiled JIT function");
             FeatherNativeActivation State{nullptr, 0};
             auto Backend = Pending ? Jit::CreateX64Backend() : nullptr;
             auto Polled = Backend ? Backend->Compile(F, &Pending, SIZE_MAX) : nullptr;
             Require(!Pending || Polled, "compile with a pending GC poll");
             auto Exit = (Pending ? Polled.get() : F.Sites.Native)->Entry(Slots, &State, Pc);
-            if (F.Code[Exit].Code == Op::Return) Result = Slots[F.Code[Exit].A];
+            if (F.Code[Exit].Code == Op::Return)
+                Result = Slots[F.Code[Exit].A];
             return Exit;
         };
-        TestFastNative(GuardVm, [](const FunctionRuntime& F, VmValue* Slots) {
-            FeatherNativeActivation Activation{nullptr, 8};
-            return F.Sites.Native->Entry(Slots, &Activation, 0);
-        });
+        TestFastNative(GuardVm,
+                       [](const FunctionRuntime& F, VmValue* Slots)
+                       {
+                           FeatherNativeActivation Activation{nullptr, 8};
+                           return F.Sites.Native->Entry(Slots, &Activation, 0);
+                       });
         TestLayoutGuards(GuardVm, RunNative);
         CheckRegisterAllocation(FunctionObject::FromObject(GuardVm.GetGlobal("WideExit").AsObject())->Runtime);
         Vm Interpreter(Guards.Program);
@@ -616,16 +704,22 @@ int RunJitTests(int Count, char** Args) {
         GuardVm.CollectGarbage();
         auto BeforeArray = GuardVm.GetGcStatistics().TotalAllocatedScriptObjects;
         Require(GuardVm.Call(GuardVm.GetGlobal("ScalarArray"), {Value::Number(5), Value::Number(7)}).AsNumber() == 19 &&
-                GuardVm.GetGcStatistics().TotalAllocatedScriptObjects == BeforeArray, "private scalar array");
-        auto Observe = [](const FunctionRuntime& F, uint32_t Pc, auto Test) {
+                    GuardVm.GetGcStatistics().TotalAllocatedScriptObjects == BeforeArray,
+                "private scalar array");
+        auto Observe = [](const FunctionRuntime& F, uint32_t Pc, auto Test)
+        {
             static Jit::NativeEntry Original;
             auto* Saved = F.Sites.Native;
             Jit::NativeFunction Instrumented = *Saved;
             static uint32_t Observed;
             Observed = Pc;
             Original = Instrumented.Entry;
-            Instrumented.Entry = [](VmValue* R, FeatherNativeActivation* A, uint32_t At) {
-                auto Enter = [&] { return Original(R, A, At); };
+            Instrumented.Entry = [](VmValue* R, FeatherNativeActivation* A, uint32_t At)
+            {
+                auto Enter = [&]
+                {
+                    return Original(R, A, At);
+                };
                 return At == Observed ? NativeFrameProbe::Run(A, Enter) : Enter();
             };
             F.Sites.Native = &Instrumented;
@@ -643,7 +737,8 @@ int RunJitTests(int Count, char** Args) {
         TestOpenObjectGuard(GuardVm, Observe);
         TestSiteOperations(GuardVm, Observe, false);
         auto Cell = GuardVm.AddToRoot(GuardVm.Call(GuardVm.GetGlobal("MakePoint")));
-        Require(GuardVm.Call(GuardVm.GetGlobal("AliasCells"), {Cell.Get(),Cell.Get(),Value::Number(7)}).AsNumber() == 8,
+        Require(GuardVm.Call(GuardVm.GetGlobal("AliasCells"), {Cell.Get(), Cell.Get(), Value::Number(7)}).AsNumber() ==
+                    8,
                 "aliased field store");
         auto Snapshot = GuardVm.GetGlobal("SnapshotCallback");
         GuardVm.Call(Snapshot, {Value::Number(7)});
@@ -659,7 +754,9 @@ int RunJitTests(int Count, char** Args) {
         CheckFusedInstructions();
         CheckDebugger(Program);
         return 0;
-    } catch (const std::exception& Error) {
+    }
+    catch (const std::exception& Error)
+    {
         std::cerr << Error.what() << '\n';
         return 1;
     }

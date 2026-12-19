@@ -7,16 +7,21 @@
 
 using namespace Feather;
 
-namespace {
-void Check(bool Good, const char* Message) {
-    if (!Good) throw std::runtime_error(Message);
+namespace
+{
+void Check(bool Good, const char* Message)
+{
+    if (!Good)
+        throw std::runtime_error(Message);
 }
-bool IsError(const Value& Input) {
-    return Input.GetType() == ValueType::Object &&
-           Input.AsObject()->GetObjectType() == ObjectType::Error;
+
+bool IsError(const Value& Input)
+{
+    return Input.GetType() == ValueType::Object && Input.AsObject()->GetObjectType() == ObjectType::Error;
 }
-std::uint32_t Function(std::shared_ptr<Module> Program, Builder Code,
-                       std::uint32_t Parameters = 0) {
+
+std::uint32_t Function(std::shared_ptr<Module> Program, Builder Code, std::uint32_t Parameters = 0)
+{
     auto Body = std::make_shared<FunctionPrototype>();
     Body->ReturnType = "dynamic";
     Body->Code = std::move(Code).Finish();
@@ -27,23 +32,36 @@ std::uint32_t Function(std::shared_ptr<Module> Program, Builder Code,
     Body->Defaults.resize(Parameters);
     return Program->AddFunction(Body);
 }
-class MemberNative final : public NativeObject {
+
+class MemberNative final : public NativeObject
+{
 public:
-    ObjectType GetObjectType() const override { return ObjectType::Host; }
-    Value GetMember(const Value& Key) override {
-        if (Key.GetType() == ValueType::String && Key.AsString() == "saved") return Saved;
+    ObjectType GetObjectType() const override
+    {
+        return ObjectType::Host;
+    }
+
+    Value GetMember(const Value& Key) override
+    {
+        if (Key.GetType() == ValueType::String && Key.AsString() == "saved")
+            return Saved;
         return NativeObject::GetMember(Key);
     }
-    Value SetMember(const Value& Key, const Value& Input) override {
+
+    Value SetMember(const Value& Key, const Value& Input) override
+    {
         if (Key.GetType() != ValueType::String || Key.AsString() != "saved")
             return NativeObject::SetMember(Key, Input);
         Saved = Input;
         return Input;
     }
+
 private:
     Value Saved;
 };
-void MemberInstructions() {
+
+void MemberInstructions()
+{
     auto Program = std::make_shared<Module>();
     auto Key = Program->AddString("answer");
     auto Number = Program->AddNumber(42);
@@ -56,14 +74,15 @@ void MemberInstructions() {
     Code.ABC(Op::Return, 1);
     auto Body = std::make_shared<FunctionPrototype>();
     Body->ReturnType = "number";
-    Body->Code = std::move(Code).Finish(); Body->LocalCount = 1; Body->MaxRegisters = 3;
+    Body->Code = std::move(Code).Finish();
+    Body->LocalCount = 1;
+    Body->MaxRegisters = 3;
     auto Id = Program->AddFunction(Body);
     Vm Machine(Program);
     Check(Machine.Run(Id).AsNumber() == 42, "ScriptObject member roundtrip");
 
     auto ObjectValue = Machine.CreateScriptObject();
-    Check(ObjectValue->SetRaw(Value::Number(+0.0), Value::Number(7)).AsNumber() == 7,
-          "write +0 key");
+    Check(ObjectValue->SetRaw(Value::Number(+0.0), Value::Number(7)).AsNumber() == 7, "write +0 key");
     Check(ObjectValue->GetRaw(Value::Number(-0.0))->AsNumber() == 7, "read -0 key");
     auto Nan = Value::Number(std::numeric_limits<double>::quiet_NaN());
     Check(IsError(ObjectValue->SetRaw(Nan, Value::Number(1))), "NaN write Error");
@@ -71,7 +90,9 @@ void MemberInstructions() {
     ObjectValue->SetRaw(Value::String("present"), Value{});
     Check(ObjectValue->GetRaw(Value::String("present")).has_value(), "null is present member");
 }
-void FlatDictionary() {
+
+void FlatDictionary()
+{
     auto Program = std::make_shared<Module>();
     Builder Code;
     Code.ABC(Op::LoadNull, 0);
@@ -83,19 +104,30 @@ void FlatDictionary() {
 
     // These keys start at the last bucket of every capacity through 256, forcing wraparound.
     std::vector<std::string> Keys;
-    for (unsigned N = 0; Keys.size() < 180; ++N) {
+    for (unsigned N = 0; Keys.size() < 180; ++N)
+    {
         auto Text = std::string(80, 'k') + std::to_string(N);
-        if ((std::hash<std::string_view>{}(Text) & 255) != 255) continue;
+        if ((std::hash<std::string_view>{}(Text) & 255) != 255)
+            continue;
         auto Index = Value::Number(static_cast<double>(Keys.size()));
-        if (Keys.size() % 2) Dict->SetRaw(Value::String(Text), Index);
-        else Dict->SetRawString(Text, Index);
+        if (Keys.size() % 2)
+            Dict->SetRaw(Value::String(Text), Index);
+        else
+            Dict->SetRawString(Text, Index);
         Keys.push_back(std::move(Text));
     }
     bool Rejected = false;
-    try { Dict->SetRawString(std::string(1, char(0xff)), Value{}); }
-    catch (const std::invalid_argument&) { Rejected = true; }
+    try
+    {
+        Dict->SetRawString(std::string(1, char(0xff)), Value{});
+    }
+    catch (const std::invalid_argument&)
+    {
+        Rejected = true;
+    }
     Check(Rejected, "invalid UTF-8 field name accepted");
-    for (int I = 0; I < 600; ++I) Dict->SetRaw(Value::Number(I), Value::Number(I));
+    for (int I = 0; I < 600; ++I)
+        Dict->SetRaw(Value::Number(I), Value::Number(I));
     Dict->SetRaw(Value::Number(-0.0), Value{});
     Dict->SetRaw(Value::Byte(7), Value::String("seven"));
     const auto Nan = Value::Number(std::numeric_limits<double>::quiet_NaN());
@@ -105,18 +137,21 @@ void FlatDictionary() {
     Child->SetRaw(Value::String("value"), Value::String(std::string(90, 'v')));
     Dict->SetRaw(Value::String(Keys.back()), Value::FromScript(Child));
     const auto Before = Machine.GetGcStatistics();
-    while (Machine.GetScriptObjectCount() < Before.NextCollectionObjectCount) Machine.CreateScriptObject();
+    while (Machine.GetScriptObjectCount() < Before.NextCollectionObjectCount)
+        Machine.CreateScriptObject();
     Machine.Run(Idle);
     Check(Machine.GetGcStatistics().MinorCollectionCount > Before.MinorCollectionCount, "expected minor GC");
     Machine.CollectGarbage();
-    auto Verify = [&](ScriptObject* Object) {
+    auto Verify = [&](ScriptObject* Object)
+    {
         Check(Object->GetOwnEntries().size() == Keys.size() + 600, "dictionary size after overwrites");
         for (size_t I = 0; I + 1 < Keys.size(); ++I)
             Check(Object->GetRaw(Value::String(Keys[I])).value().AsNumber() == I, "collision chain lookup");
         auto Child = Object->GetRaw(Value::String(Keys.back())).value().AsScriptObject();
         Check(Child->GetRaw(Value::String("value")).value().AsString() == std::string(90, 'v'), "lost young child");
         Check(Object->GetRaw(Value::Number(+0.0)).value().GetType() == ValueType::Null &&
-              !Object->GetRaw(Value::String("absent")), "stored null vs absent key");
+                  !Object->GetRaw(Value::String("absent")),
+              "stored null vs absent key");
         Check(Object->GetRaw(Value::Number(7)).value().AsString() == "seven", "byte/number overwrite");
     };
     Verify(Dict);
@@ -125,7 +160,9 @@ void FlatDictionary() {
     Target.CollectGarbage();
     Verify(Copy.Get().AsScriptObject());
 }
-void NativeAndErrorMembers() {
+
+void NativeAndErrorMembers()
+{
     auto Program = std::make_shared<Module>();
     auto Key = Program->AddString("saved");
     auto ValueId = Program->AddNumber(5);
@@ -137,10 +174,8 @@ void NativeAndErrorMembers() {
     auto Id = Function(Program, std::move(Code), 1);
     Vm Machine(Program);
     auto Host = std::make_shared<MemberNative>();
-    Check(Machine.Run(Id, {Value::FromObject(Host)}).AsNumber() == 5,
-          "NativeObject get/set_member");
-    Check(IsError(Host->SetMember(Value::String("other"), Value::Number(6))),
-          "NativeObject write failure");
+    Check(Machine.Run(Id, {Value::FromObject(Host)}).AsNumber() == 5, "NativeObject get/set_member");
+    Check(IsError(Host->SetMember(Value::String("other"), Value::Number(6))), "NativeObject write failure");
 
     Builder Message;
     Message.ABC(Op::GetField, 1, 0, Program->AddString("message"));
@@ -150,7 +185,9 @@ void NativeAndErrorMembers() {
     Check(Messages.Run(MessageId, {Value::FromObject(std::make_shared<ErrorObject>("oops"))}).AsString() == "oops",
           "Error.message member");
 }
-void ShapeAndDictionaryFallback() {
+
+void ShapeAndDictionaryFallback()
+{
     auto Program = std::make_shared<Module>();
     auto KeyA = Program->AddString("a");
     auto KeyB = Program->AddString("b");
@@ -186,7 +223,8 @@ void ShapeAndDictionaryFallback() {
 
     // Exceed MaxFields (64) to trigger dictionary mode fallback.
     auto* Large = Machine.CreateScriptObject();
-    for (int I = 0; I < 80; ++I) {
+    for (int I = 0; I < 80; ++I)
+    {
         Large->SetRaw(Value::String("f" + std::to_string(I)), Value::Number(I));
     }
     Large->SetRaw(Value::String("a"), Value::Number(99));
@@ -195,16 +233,21 @@ void ShapeAndDictionaryFallback() {
           "dictionary fallback write");
     Check(Large->GetRaw(Value::String("f79"))->AsNumber() == 79, "dictionary mode retained all fields");
     Check(Large->GetRaw(Value::String("a"))->AsNumber() == 100, "dictionary mode updated field");
-    for (auto* Object : {First, Large}) {
+    for (auto* Object : {First, Large})
+    {
         Object->SetRaw(Value::Byte(7), Value::String("original"));
         auto Entries = Object->GetOwnEntries();
         Check(Entries.size() == (Object == First ? 3 : 82), "own entry count");
         Object->SetRaw(Value::Number(7), Value::String("updated"));
         bool SawNumber = false;
-        for (const auto& [Key, Field] : Entries) {
-            if (Key.GetType() == ValueType::Number) {
+        for (const auto& [Key, Field] : Entries)
+        {
+            if (Key.GetType() == ValueType::Number)
+            {
                 SawNumber = Key.AsNumber() == 7 && Field.AsString() == "original";
-            } else {
+            }
+            else
+            {
                 Check(Object->GetRaw(Key)->Equals(Field), "snapshot string key/value mismatch");
             }
         }
@@ -214,12 +257,19 @@ void ShapeAndDictionaryFallback() {
 }
 } // namespace
 
-int RunM2Tests(int, char**) {
-    try {
-        MemberInstructions(); FlatDictionary(); NativeAndErrorMembers(); ShapeAndDictionaryFallback();
+int RunM2Tests(int, char**)
+{
+    try
+    {
+        MemberInstructions();
+        FlatDictionary();
+        NativeAndErrorMembers();
+        ShapeAndDictionaryFallback();
         std::cout << "M2 tests passed\n";
         return 0;
-    } catch (const std::exception& Failure) {
+    }
+    catch (const std::exception& Failure)
+    {
         std::cerr << "M2 tests failed: " << Failure.what() << '\n';
         return 1;
     }

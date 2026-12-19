@@ -9,57 +9,117 @@
 
 using namespace Feather;
 
-namespace {
-void Check(bool Condition, const char* Message) {
-    if (!Condition) throw std::runtime_error(Message);
+namespace
+{
+void Check(bool Condition, const char* Message)
+{
+    if (!Condition)
+        throw std::runtime_error(Message);
 }
-template<class Action> void Reject(Action Run, const char* Message) {
-    try { Run(); } catch (const std::exception&) { return; }
+
+template <class Action> void Reject(Action Run, const char* Message)
+{
+    try
+    {
+        Run();
+    }
+    catch (const std::exception&)
+    {
+        return;
+    }
     throw std::runtime_error(Message);
 }
-std::shared_ptr<Module> Program() {
+
+std::shared_ptr<Module> Program()
+{
     auto ModuleValue = std::make_shared<Module>();
     auto Body = std::make_shared<FunctionPrototype>();
     Body->ReturnType = "dynamic";
-    Builder Code; Code.ABC(Op::LoadNull, 0); Code.ABC(Op::Return, 0);
+    Builder Code;
+    Code.ABC(Op::LoadNull, 0);
+    Code.ABC(Op::Return, 0);
     Body->MaxRegisters = 2;
     Body->Code = std::move(Code).Finish();
     ModuleValue->AddFunction(Body);
     return ModuleValue;
 }
-class HostNative final : public NativeObject {
+
+class HostNative final : public NativeObject
+{
 public:
-    ObjectType GetObjectType() const override { return ObjectType::Host; }
+    ObjectType GetObjectType() const override
+    {
+        return ObjectType::Host;
+    }
 };
-class GcDuringCall final : public NativeObject {
+
+class GcDuringCall final : public NativeObject
+{
 public:
-    explicit GcDuringCall(Vm& Owner) : Owner(Owner) {}
-    ObjectType GetObjectType() const override { return ObjectType::Host; }
-    bool IsCallable() const override { return true; }
-    Value Call(std::span<const Value>) override {
-        if (Owner.GetNativeCallDepth() != 1) return Value::Bool(false);
-        try { Owner.CollectGarbage(); }
-        catch (const std::logic_error&) { return Value::Bool(true); }
+    explicit GcDuringCall(Vm& Owner) : Owner(Owner)
+    {
+    }
+
+    ObjectType GetObjectType() const override
+    {
+        return ObjectType::Host;
+    }
+
+    bool IsCallable() const override
+    {
+        return true;
+    }
+
+    Value Call(std::span<const Value>) override
+    {
+        if (Owner.GetNativeCallDepth() != 1)
+            return Value::Bool(false);
+        try
+        {
+            Owner.CollectGarbage();
+        }
+        catch (const std::logic_error&)
+        {
+            return Value::Bool(true);
+        }
         return Value::Bool(false);
     }
+
 private:
     Vm& Owner;
 };
-class AllocateDuringCall final : public NativeObject {
+
+class AllocateDuringCall final : public NativeObject
+{
 public:
-    explicit AllocateDuringCall(Vm& Owner) : Owner(Owner) {}
-    ObjectType GetObjectType() const override { return ObjectType::Host; }
-    bool IsCallable() const override { return true; }
-    Value Call(std::span<const Value>) override {
+    explicit AllocateDuringCall(Vm& Owner) : Owner(Owner)
+    {
+    }
+
+    ObjectType GetObjectType() const override
+    {
+        return ObjectType::Host;
+    }
+
+    bool IsCallable() const override
+    {
+        return true;
+    }
+
+    Value Call(std::span<const Value>) override
+    {
         Value Last;
         for (int I = 0; I < 7; ++I)
             Last = Value::FromScript(Owner.CreateScriptObject());
         return Last;
     }
+
 private:
     Vm& Owner;
 };
-void CyclesAndRoots() {
+
+void CyclesAndRoots()
+{
     Vm Machine(Program());
     auto A = Machine.CreateScriptObject();
     auto B = Machine.CreateScriptObject();
@@ -68,16 +128,19 @@ void CyclesAndRoots() {
     Check(Machine.GetScriptObjectCount() == 2, "cycle allocations");
     auto BeforeGc = Machine.GetGcStatistics();
     Check(BeforeGc.ScriptObjectCount == 2 && BeforeGc.ScriptMemberCount == 2 &&
-          BeforeGc.EstimatedScriptBytes >= 3 * sizeof(void*), "GC statistics before collection");
+              BeforeGc.EstimatedScriptBytes >= 3 * sizeof(void*),
+          "GC statistics before collection");
     Check(Machine.CollectGarbage() == 2, "unrooted cycle should collect");
     Check(Machine.GetScriptObjectCount() == 0, "all objects collected");
     Check(Machine.GetGcStatistics().ScriptMemberCount == 0, "GC statistics after collection");
 
     auto Array = Machine.CreateArray();
     auto EmptyBytes = Machine.GetGcStatistics().EstimatedScriptBytes;
-    for (int I = 0; I < 4; ++I) Array->AppendArray(Value::Number(I));
+    for (int I = 0; I < 4; ++I)
+        Array->AppendArray(Value::Number(I));
     Check(Machine.GetGcStatistics().EstimatedScriptBytes == EmptyBytes, "small array allocated an external buffer");
-    for (int I = 4; I < 256; ++I) Array->AppendArray(Value::Number(I));
+    for (int I = 4; I < 256; ++I)
+        Array->AppendArray(Value::Number(I));
     Check(Array->GetArrayElement(3).AsNumber() == 3, "inline elements lost on growth");
     Check(Machine.GetGcStatistics().EstimatedScriptBytes >= EmptyBytes + 256 * sizeof(VmValue),
           "array storage missing from GC statistics");
@@ -91,14 +154,17 @@ void CyclesAndRoots() {
     Handle.Reset();
     Reject([&] { Handle.Reset(); }, "double RootHandle release accepted");
     Check(Machine.CollectGarbage() == 1, "released root should collect");
-
 }
-void NativeVisibilityAndBoundaries() {
+
+void NativeVisibilityAndBoundaries()
+{
     Vm Machine(Program());
     auto Native = std::make_shared<HostNative>();
-    for (int I = 0; I < 64; ++I) Machine.RegisterNativeObject(std::make_shared<HostNative>());
+    for (int I = 0; I < 64; ++I)
+        Machine.RegisterNativeObject(std::make_shared<HostNative>());
     Machine.RegisterNativeObject(Native);
-    for (int I = 0; I < 64; ++I) Machine.RegisterNativeObject(std::make_shared<HostNative>());
+    for (int I = 0; I < 64; ++I)
+        Machine.RegisterNativeObject(std::make_shared<HostNative>());
     auto Script = Machine.CreateScriptObject();
     auto Borrowed = Value::FromScript(Script);
     Native->SetGcVisibleMember("held", Borrowed);
@@ -113,8 +179,10 @@ void NativeVisibilityAndBoundaries() {
 
     auto Foreign = std::make_unique<Vm>(Program());
     auto ForeignScript = Foreign->CreateScriptObject();
-    Reject([&] { Machine.ValidateOwnedValue(Value::FromScript(ForeignScript)); }, "host validation accepted a foreign object");
-    Reject([&] { Machine.SetGlobal("foreign", Value::FromScript(ForeignScript)); }, "imported a foreign script pointer");
+    Reject([&] { Machine.ValidateOwnedValue(Value::FromScript(ForeignScript)); },
+           "host validation accepted a foreign object");
+    Reject([&] { Machine.SetGlobal("foreign", Value::FromScript(ForeignScript)); },
+           "imported a foreign script pointer");
     Native->SetGcVisibleMember("foreign", Value::FromScript(ForeignScript));
     Reject([&] { Machine.CollectGarbage(); }, "foreign native GC member accepted");
     Native->RemoveGcVisibleMember("foreign");
@@ -131,9 +199,14 @@ void NativeVisibilityAndBoundaries() {
     auto CallbackProgram = std::make_shared<Module>();
     auto Body = std::make_shared<FunctionPrototype>();
     Body->ReturnType = "dynamic";
-    Builder Code; Code.ABC(Op::Move, 1, 0); Code.ABC(Op::Call, 1, 1, 0); Code.ABC(Op::Return, 1);
+    Builder Code;
+    Code.ABC(Op::Move, 1, 0);
+    Code.ABC(Op::Call, 1, 1, 0);
+    Code.ABC(Op::Return, 1);
     Body->MaxRegisters = 2;
-    Body->Code = std::move(Code).Finish(); Body->ParameterCount = 1; Body->LocalCount = 1;
+    Body->Code = std::move(Code).Finish();
+    Body->ParameterCount = 1;
+    Body->LocalCount = 1;
     Body->ParameterTypes.assign(1, "dynamic");
     Body->Defaults.resize(1);
     auto Id = CallbackProgram->AddFunction(Body);
@@ -142,7 +215,9 @@ void NativeVisibilityAndBoundaries() {
           "GC during active VM call should reject");
     Check(CallbackVm.GetNativeCallDepth() == 0, "native call depth must unwind");
 }
-void NativeRegistryChurn() {
+
+void NativeRegistryChurn()
+{
     auto Source = Compile(R"(
         def read(buffer: ByteBuffer, count: number) {
             var i = 0;
@@ -167,13 +242,15 @@ void NativeRegistryChurn() {
     Native.reset();
     Check(Machine.CollectGarbage() == 1, "expired native registration retained a script object");
 }
-void BoxedValues() {
+
+void BoxedValues()
+{
     auto Source = Compile("def negate(x: number) { return -x; } def multiply(x: number, y: number) { return x * y; }");
     Vm Machine(Source.Program);
     constexpr std::uint64_t Canonical = 0x7ff8'0000'0000'0000ULL;
-    for (auto Bits : {0x7ff0'0000'0000'0001ULL, 0xfff0'0000'0000'0001ULL,
-                      0xfff8'0000'0000'0000ULL, 0xfffc'0000'0000'1234ULL,
-                      0xfffe'0000'0000'1234ULL, 0xffff'ffff'ffff'ffffULL}) {
+    for (auto Bits : {0x7ff0'0000'0000'0001ULL, 0xfff0'0000'0000'0001ULL, 0xfff8'0000'0000'0000ULL,
+                      0xfffc'0000'0000'1234ULL, 0xfffe'0000'0000'1234ULL, 0xffff'ffff'ffff'ffffULL})
+    {
         auto NaN = Value::Number(std::bit_cast<double>(Bits));
         auto Boxed = Machine.ImportValue(NaN);
         Check(Boxed.IsNumber() && Boxed.Bits == Canonical && !Boxed.Equals(Boxed), "NaN ingress");
@@ -196,12 +273,14 @@ void BoxedValues() {
           "raised and ordinary error must share a box");
 
     std::weak_ptr<const std::string> Dead = Machine.ImportValue(Value::String("temporary")).StringBox()->Text;
-    for (unsigned I = 0; I < 1024; ++I) Machine.ImportValue(Value::String(std::to_string(I)));
+    for (unsigned I = 0; I < 1024; ++I)
+        Machine.ImportValue(Value::String(std::to_string(I)));
     Machine.Run(Source.Functions.at("negate"), {Value::Number(1)});
     Check(Dead.expired() && Exported.AsString() == "shared text", "string-only collection");
 }
 
-void ShortStringReuse() {
+void ShortStringReuse()
+{
     auto Source = Compile("def join(a: string, b: string) { return a + b; }");
     Vm Machine(Source.Program);
     const auto Join = Source.Functions.at("join");
@@ -212,14 +291,16 @@ void ShortStringReuse() {
     auto Interned = Machine.ImportValue(Value::String(Key));
     std::weak_ptr<const std::string> Lifetime = Interned.StringBox()->Text;
     auto Before = Machine.GetGcStatistics().CollectionCount;
-    for (unsigned I = 0; I < 2048; ++I) {
+    for (unsigned I = 0; I < 2048; ++I)
+    {
         auto Split = I % (Key.size() + 1);
         auto Joined = Machine.Run(Join, {Value::String(Key.substr(0, Split)), Value::String(Key.substr(Split))});
         Check(&Joined.AsString() == Interned.StringBox()->Text.get(), "short concatenation missed reuse");
     }
     Check(Machine.GetGcStatistics().CollectionCount == Before, "repeated concatenation scheduled GC");
     Machine.CollectGarbage();
-    Check(Machine.ImportValue(Value::String(Key)).StringBox() == Interned.StringBox(), "GC lost a live interned string");
+    Check(Machine.ImportValue(Value::String(Key)).StringBox() == Interned.StringBox(),
+          "GC lost a live interned string");
     Machine.SetGlobal("key", {});
     Machine.CollectGarbage();
     Check(Lifetime.expired(), "short-string pool retained an unreachable string");
@@ -243,7 +324,8 @@ void ShortStringReuse() {
           "concatenation above the reuse limit");
 }
 
-void SubstringStorageAndWrapperPressure() {
+void SubstringStorageAndWrapperPressure()
+{
     auto Source = Compile("def slice(s: string, n: number) { return s.Substring(n); } def idle() {}");
     Vm Machine(Source.Program);
     auto Long = Value::String(std::string(64, 'a') + "abc");
@@ -261,20 +343,25 @@ void SubstringStorageAndWrapperPressure() {
 
     auto Before = Machine.GetGcStatistics().MajorCollectionCount;
     std::vector<std::weak_ptr<const std::string>> Samples;
-    for (unsigned Batch = 0; Batch < 24; ++Batch) {
-        for (unsigned I = 0; I < 1024; ++I) {
+    for (unsigned Batch = 0; Batch < 24; ++Batch)
+    {
+        for (unsigned I = 0; I < 1024; ++I)
+        {
             auto Box = Machine.ImportValue(Value::String(std::string(50, 'x')));
-            if (I == 0) Samples.emplace_back(Box.StringBox()->Text);
+            if (I == 0)
+                Samples.emplace_back(Box.StringBox()->Text);
         }
         Machine.Run(Source.Functions.at("idle"));
-        if (Batch >= 8) Check(Samples[Batch - 8].expired(), "temporary wrapper survived sustained pressure");
+        if (Batch >= 8)
+            Check(Samples[Batch - 8].expired(), "temporary wrapper survived sustained pressure");
     }
     const auto Majors = Machine.GetGcStatistics().MajorCollectionCount - Before;
     Check(Majors >= 2 && Majors < 20, "wrapper sweeps did not scale with old generation");
     Check(Root.Get().AsScriptObject()->GetArrayLength() == 4096, "wrapper sweep lost the old graph");
 }
 
-void GlobalRoots() {
+void GlobalRoots()
+{
     auto ModuleValue = std::make_shared<Module>();
     ModuleValue->DeclareBinding("saved", BindingKind::Var, ModuleValue->AddType("dynamic"));
     auto Name = ModuleValue->AddString("saved");
@@ -283,16 +370,20 @@ void GlobalRoots() {
     Builder StoreCode;
 
     StoreCode.ABx(Op::SetGlobal, 0, Name);
-    StoreCode.ABC(Op::LoadNull, 0); StoreCode.ABC(Op::Return, 0);
+    StoreCode.ABC(Op::LoadNull, 0);
+    StoreCode.ABC(Op::Return, 0);
     Store->MaxRegisters = 1;
     Store->Code = std::move(StoreCode).Finish();
-    Store->ParameterCount = 1; Store->LocalCount = 1; Store->Defaults.resize(1);
+    Store->ParameterCount = 1;
+    Store->LocalCount = 1;
+    Store->Defaults.resize(1);
     Store->ParameterTypes.assign(1, "dynamic");
     auto StoreId = ModuleValue->AddFunction(Store);
     auto Clear = std::make_shared<FunctionPrototype>();
     Clear->ReturnType = "void";
     Builder ClearCode;
-    ClearCode.ABC(Op::LoadNull, 0); ClearCode.ABx(Op::SetGlobal, 0, Name);
+    ClearCode.ABC(Op::LoadNull, 0);
+    ClearCode.ABx(Op::SetGlobal, 0, Name);
     ClearCode.ABC(Op::Return, 0);
     Clear->MaxRegisters = 1;
     Clear->Code = std::move(ClearCode).Finish();
@@ -304,7 +395,9 @@ void GlobalRoots() {
     Machine.Run(ClearId);
     Check(Machine.CollectGarbage() == 1, "cleared global should release ScriptObject");
 }
-void AutomaticCollection() {
+
+void AutomaticCollection()
+{
     auto Source = Compile(R"(
         def churn(n: number) {
             var i = 0;
@@ -327,24 +420,28 @@ void AutomaticCollection() {
     Check(Stacked.IsScriptObject(), "automatic GC lost an expression stack root");
     auto Root = Machine.AddToRoot(Stacked);
     (void)Machine.CollectGarbage();
-    Check(Root.Get().AsScriptObject() == Stacked.AsScriptObject(),
-          "automatic GC result could not be rooted");
+    Check(Root.Get().AsScriptObject() == Stacked.AsScriptObject(), "automatic GC result could not be rooted");
     auto Statistics = Machine.GetGcStatistics();
     Check(Statistics.CollectionCount > 1 && Statistics.TotalCollectedScriptObjects >= 200 &&
-          Statistics.TotalAllocatedScriptObjects > Statistics.ScriptObjectCount &&
-          Statistics.NextCollectionObjectCount <= 8,
+              Statistics.TotalAllocatedScriptObjects > Statistics.ScriptObjectCount &&
+              Statistics.NextCollectionObjectCount <= 8,
           "automatic GC statistics are incomplete");
 }
-void GenerationalCollection() {
+
+void GenerationalCollection()
+{
     auto Source = Compile("def idle() { return 0; }");
     Vm Machine(Source.Program);
-    auto Minor = [&] {
+    auto Minor = [&]
+    {
         const auto Before = Machine.GetGcStatistics();
-        while (Machine.GetScriptObjectCount() < Before.NextCollectionObjectCount) Machine.CreateScriptObject();
+        while (Machine.GetScriptObjectCount() < Before.NextCollectionObjectCount)
+            Machine.CreateScriptObject();
         Machine.Run(Source.Functions.at("idle"));
         const auto After = Machine.GetGcStatistics();
         Check(After.MinorCollectionCount == Before.MinorCollectionCount + 1 &&
-              After.MajorCollectionCount == Before.MajorCollectionCount, "expected one automatic minor GC");
+                  After.MajorCollectionCount == Before.MajorCollectionCount,
+              "expected one automatic minor GC");
         return After.OldScriptObjectCount;
     };
     const auto Key = Value::String("peer");
@@ -392,33 +489,40 @@ void GenerationalCollection() {
     Machine.CollectGarbage();
     Check(Machine.GetGcStatistics().RememberedObjectCount == 0, "major collection left remembered objects");
 
-    for (unsigned I = 0; I < 2100; ++I) Array.Get().AsScriptObject()->AppendArray(Value::FromScript(Machine.CreateScriptObject()));
+    for (unsigned I = 0; I < 2100; ++I)
+        Array.Get().AsScriptObject()->AppendArray(Value::FromScript(Machine.CreateScriptObject()));
     Minor();
     auto Before = Machine.GetGcStatistics();
-    while (Machine.GetScriptObjectCount() < Before.NextCollectionObjectCount) Machine.CreateScriptObject();
+    while (Machine.GetScriptObjectCount() < Before.NextCollectionObjectCount)
+        Machine.CreateScriptObject();
     Machine.Run(Source.Functions.at("idle"));
     auto After = Machine.GetGcStatistics();
     Check(After.MajorCollectionCount == Before.MajorCollectionCount + 1 &&
-          After.MinorCollectionCount == Before.MinorCollectionCount, "promotion pressure should need only one full scan");
+              After.MinorCollectionCount == Before.MinorCollectionCount,
+          "promotion pressure should need only one full scan");
     Check(After.OldScriptObjectCount == Before.ScriptObjectCount && After.ScriptObjectCount == Before.ScriptObjectCount,
           "combined sweep lost survivors or promoted dead objects");
 }
 
-void MajorCollectionAfterBatch() {
+void MajorCollectionAfterBatch()
+{
     auto Source = Compile("def idle() {}");
     Vm Machine(Source.Program);
     auto Graph = Machine.AddToRoot(Value::FromScript(Machine.CreateArray()));
     const auto Batch = Machine.GetGcStatistics().NextCollectionObjectCount + 100;
-    for (size_t I = 0; I < Batch; ++I) {
+    for (size_t I = 0; I < Batch; ++I)
+    {
         Graph.Get().AsScriptObject()->AppendArray(Value::FromScript(Machine.CreateScriptObject()));
         Machine.ImportValue(Value::String(std::string(64, 'x')));
     }
     Machine.Run(Source.Functions.at("idle"));
     const auto Before = Machine.GetGcStatistics();
     Check(Before.MajorCollectionCount == 1 && Before.OldScriptObjectCount >= Batch, "expected batch promotion");
-    for (int Round = 0; Round < 2; ++Round) {
+    for (int Round = 0; Round < 2; ++Round)
+    {
         Machine.CreateScriptObject();
-        for (size_t I = 0; I < Batch; ++I) Machine.CreateScriptObject();
+        for (size_t I = 0; I < Batch; ++I)
+            Machine.CreateScriptObject();
         Machine.Run(Source.Functions.at("idle"));
     }
     Check(Machine.GetGcStatistics().CollectionCount == Before.CollectionCount,
@@ -427,24 +531,33 @@ void MajorCollectionAfterBatch() {
     Machine.CollectGarbage();
     Check(Machine.GetScriptObjectCount() == 0, "released batch survived collection");
 }
-void WrapperPressure() {
+
+void WrapperPressure()
+{
     auto Source = Compile("def idle() {}");
     Vm Machine(Source.Program);
     auto Root = Machine.AddToRoot(Value::FromScript(Machine.CreateArray()));
     for (unsigned I = 0; I < 4096; ++I)
         Root.Get().AsScriptObject()->AppendArray(Value::FromScript(Machine.CreateScriptObject()));
     Machine.CollectGarbage();
-    auto Batch = [&] {
-        for (unsigned I = 0; I < 3000; ++I) Machine.ImportValue(Value::String(std::string(64, 'x')));
+    auto Batch = [&]
+    {
+        for (unsigned I = 0; I < 3000; ++I)
+            Machine.ImportValue(Value::String(std::string(64, 'x')));
         Machine.Run(Source.Functions.at("idle"));
         return Machine.GetGcStatistics().MajorCollectionCount;
     };
     Check(Batch() == 1, "short-lived wrappers caused an early full heap scan");
     Check(Batch() == 2, "wrapper pressure failed to trigger collection");
 }
-void SparseOwnershipAfterCollection() {
+
+void SparseOwnershipAfterCollection()
+{
     Vm Machine(Program());
-    auto Keep = [&] { return Machine.AddToRoot(Value::FromScript(Machine.CreateScriptObject())); };
+    auto Keep = [&]
+    {
+        return Machine.AddToRoot(Value::FromScript(Machine.CreateScriptObject()));
+    };
     auto First = Keep();
     auto Middle = Keep();
     auto Gap = Value::FromScript(Machine.CreateScriptObject());
@@ -458,7 +571,8 @@ void SparseOwnershipAfterCollection() {
     Reject([&] { Machine.ValidateOwnedValue(Gap); }, "collected ID in a compacted heap passed validation");
 }
 
-void AdaptiveNursery() {
+void AdaptiveNursery()
+{
     auto Source = Compile("def idle() {}");
     constexpr size_t Limit = 5000;
     Vm Machine(Source.Program, Limit);
@@ -470,50 +584,63 @@ void AdaptiveNursery() {
     Machine.Run(Source.Functions.at("idle"));
     const auto Live = Machine.GetGcStatistics();
     Check(Live.OldScriptObjectCount == 0 && Live.NextCollectionObjectCount <= Limit &&
-          Live.NextCollectionObjectCount - Live.ScriptObjectCount > Initial,
+              Live.NextCollectionObjectCount - Live.ScriptObjectCount > Initial,
           "nursery did not give surviving young objects more allocation headroom");
     Graph.Reset();
-    while (Machine.GetScriptObjectCount() < Live.NextCollectionObjectCount) Machine.CreateScriptObject();
+    while (Machine.GetScriptObjectCount() < Live.NextCollectionObjectCount)
+        Machine.CreateScriptObject();
     Machine.Run(Source.Functions.at("idle"));
     const auto Dead = Machine.GetGcStatistics();
     Check(Dead.ScriptObjectCount == 0 && Dead.MajorCollectionCount == 0 &&
-          Dead.NextCollectionObjectCount < Live.NextCollectionObjectCount - Live.ScriptObjectCount,
+              Dead.NextCollectionObjectCount < Live.NextCollectionObjectCount - Live.ScriptObjectCount,
           "transient graph survived or its nursery allowance did not decay");
 }
-void LargeOldGeneration() {
+
+void LargeOldGeneration()
+{
     auto Source = Compile("def idle() { return 0; }");
-    auto Measure = [&](bool ForceMajor) {
+    auto Measure = [&](bool ForceMajor)
+    {
         Vm Machine(Source.Program);
         auto Root = Machine.AddToRoot(Value::FromScript(Machine.CreateArray()));
         auto* Items = Root.Get().AsScriptObject();
-        for (unsigned I = 0; I < 50000; ++I) Items->AppendArray(Value::FromScript(Machine.CreateScriptObject()));
+        for (unsigned I = 0; I < 50000; ++I)
+            Items->AppendArray(Value::FromScript(Machine.CreateScriptObject()));
         Machine.CollectGarbage();
         auto First = Items->GetArrayElement(0), Last = Items->GetArrayElement(49999);
         const auto Start = std::chrono::steady_clock::now();
-        for (unsigned Batch = 0; Batch < 40; ++Batch) {
-            for (unsigned I = 0; I < 1250; ++I) Machine.CreateScriptObject();
-            if (ForceMajor) Machine.CollectGarbage();
+        for (unsigned Batch = 0; Batch < 40; ++Batch)
+        {
+            for (unsigned I = 0; I < 1250; ++I)
+                Machine.CreateScriptObject();
+            if (ForceMajor)
+                Machine.CollectGarbage();
             Machine.Run(Source.Functions.at("idle"));
         }
-        const auto Milliseconds = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - Start).count();
+        const auto Milliseconds =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - Start).count();
         auto Stats = Machine.GetGcStatistics();
-        Check(Stats.MinorCollectionCount == (ForceMajor ? 0 : 40) && Stats.MajorCollectionCount == (ForceMajor ? 41 : 1),
+        Check(Stats.MinorCollectionCount == (ForceMajor ? 0 : 40) &&
+                  Stats.MajorCollectionCount == (ForceMajor ? 41 : 1),
               "unexpected large-heap collection schedule");
         Check(Stats.ScriptObjectCount == 50001 && Stats.OldScriptObjectCount == 50001 &&
-              Stats.TotalCollectedScriptObjects == 50000, "large-heap allocation accounting");
+                  Stats.TotalCollectedScriptObjects == 50000,
+              "large-heap allocation accounting");
         Machine.ValidateOwnedValue(First);
         Machine.ValidateOwnedValue(Last);
-        Check(Items->GetArrayElement(0).Equals(First) && Items->GetArrayElement(49999).Equals(Last), "old array corruption");
+        Check(Items->GetArrayElement(0).Equals(First) && Items->GetArrayElement(49999).Equals(Last),
+              "old array corruption");
         Root.Reset();
         Check(Machine.CollectGarbage() == 50001, "large-heap teardown");
         return Milliseconds;
     };
     const auto Minor = Measure(false), Major = Measure(true);
-    std::cout << "50000 old / 50000 temporary objects: " << Minor << " ms minor, " << Major
-              << " ms forced major, " << Major / Minor << "x speedup\n";
+    std::cout << "50000 old / 50000 temporary objects: " << Minor << " ms minor, " << Major << " ms forced major, "
+              << Major / Minor << "x speedup\n";
 }
 
-void CollectionPendingAtThreshold() {
+void CollectionPendingAtThreshold()
+{
     auto Source = Compile("def idle() { return 7; }");
     auto Idle = Source.Functions.at("idle");
     Vm Machine(Source.Program, 2);
@@ -535,7 +662,9 @@ void CollectionPendingAtThreshold() {
     Check(Machine.GetGcStatistics().ScriptObjectCount == 1,
           "full live heap lost its pending collection when the threshold was recomputed");
 }
-void CollectionAfterWindowReuse(JitMode Mode) {
+
+void CollectionAfterWindowReuse(JitMode Mode)
+{
     auto Source = Compile("def fresh() { return object(); }");
     auto Ignore = std::make_shared<FunctionPrototype>();
     Ignore->ReturnType = "void";
@@ -567,14 +696,20 @@ void CollectionAfterWindowReuse(JitMode Mode) {
     Check(Machine.Run(Id).IsScriptObject() && Machine.GetGcStatistics().TotalCollectedScriptObjects == 1,
           "retired argument survived collection in a reused register window");
 }
-void NativeCollectionDeferral() {
+
+void NativeCollectionDeferral()
+{
     auto ModuleValue = std::make_shared<Module>();
     auto Body = std::make_shared<FunctionPrototype>();
     Body->ReturnType = "dynamic";
     Builder Code;
-    Code.ABC(Op::Move, 1, 0); Code.ABC(Op::Call, 1, 1, 0); Code.ABC(Op::Return, 1);
+    Code.ABC(Op::Move, 1, 0);
+    Code.ABC(Op::Call, 1, 1, 0);
+    Code.ABC(Op::Return, 1);
     Body->MaxRegisters = 2;
-    Body->Code = std::move(Code).Finish(); Body->ParameterCount = 1; Body->LocalCount = 1;
+    Body->Code = std::move(Code).Finish();
+    Body->ParameterCount = 1;
+    Body->LocalCount = 1;
     Body->ParameterTypes.assign(1, "dynamic");
     Body->Defaults.resize(1);
     auto Id = ModuleValue->AddFunction(Body);
@@ -583,10 +718,12 @@ void NativeCollectionDeferral() {
     Check(Result.IsScriptObject(), "deferred GC lost the native result");
     auto Statistics = Machine.GetGcStatistics();
     Check(Statistics.CollectionCount == 1 && Statistics.TotalCollectedScriptObjects == 6 &&
-          Statistics.ScriptObjectCount == 1,
+              Statistics.ScriptObjectCount == 1,
           "native allocations were not collected at the next safe point");
 }
-void SparseRegisterRoots(JitMode Mode, bool UseBoth) {
+
+void SparseRegisterRoots(JitMode Mode, bool UseBoth)
+{
     auto ModuleValue = std::make_shared<Module>();
     auto Body = std::make_shared<FunctionPrototype>();
     Body->ReturnType = "dynamic";
@@ -596,7 +733,8 @@ void SparseRegisterRoots(JitMode Mode, bool UseBoth) {
     Code.ABC(Op::CallGlobal, 62, ModuleValue->AddString("allocate"), 0);
     Code.ABC(Op::CallGlobal, 63, ModuleValue->AddString("allocate"), 0);
     // Collection runs before the next instruction. Only its live inputs need roots.
-    if (UseBoth) Code.ABC(Op::Equal, 61, 62, 63);
+    if (UseBoth)
+        Code.ABC(Op::Equal, 61, 62, 63);
     Code.ABC(Op::Return, 62);
     Body->MaxRegisters = 64;
     Body->Code = std::move(Code).Finish();
@@ -608,27 +746,34 @@ void SparseRegisterRoots(JitMode Mode, bool UseBoth) {
     Machine.ValidateOwnedValue(Result);
     auto Stats = Machine.GetGcStatistics();
     const unsigned Live = UseBoth ? 2 : 1;
-    Check(Result.IsScriptObject() && Stats.TotalCollectedScriptObjects == 14 - Live &&
-          Stats.ScriptObjectCount == Live, "incorrect sparse register roots at collection");
+    Check(Result.IsScriptObject() && Stats.TotalCollectedScriptObjects == 14 - Live && Stats.ScriptObjectCount == Live,
+          "incorrect sparse register roots at collection");
 }
-void CompactArrayAccounting() {
+
+void CompactArrayAccounting()
+{
     Vm Machine(Program());
-    auto Compact = Machine.AddToRoot(Value::FromScript(Machine.CreateArray(Machine.PrimitiveDescriptor(ValueType::Bool))));
+    auto Compact =
+        Machine.AddToRoot(Value::FromScript(Machine.CreateArray(Machine.PrimitiveDescriptor(ValueType::Bool))));
     auto Boxed = Machine.AddToRoot(Value::FromScript(Machine.CreateArray()));
     Machine.CollectGarbage();
     const auto Empty = Machine.GetGcStatistics();
-    for (size_t I = 0; I < 50001; ++I) Compact.Get().AsScriptObject()->AppendArray(Value::Bool(I % 2 == 0));
+    for (size_t I = 0; I < 50001; ++I)
+        Compact.Get().AsScriptObject()->AppendArray(Value::Bool(I % 2 == 0));
     const auto Filled = Machine.GetGcStatistics();
     const auto Bytes = Filled.EstimatedScriptBytes - Empty.EstimatedScriptBytes;
     Check(Bytes >= 50001 && Bytes < 100002, "compact capacity accounting");
     Check(Filled.RememberedObjectCount == Empty.RememberedObjectCount, "scalar append remembered its owner");
-    for (size_t I = 0; I < 50001; ++I) Boxed.Get().AsScriptObject()->AppendArray(Value::Bool(false));
+    for (size_t I = 0; I < 50001; ++I)
+        Boxed.Get().AsScriptObject()->AppendArray(Value::Bool(false));
     Check(Machine.GetGcStatistics().EstimatedScriptBytes - Filled.EstimatedScriptBytes == Bytes * sizeof(VmValue),
           "boxed capacity accounting");
     Machine.CollectGarbage();
     Check(Compact.Get().AsScriptObject()->GetArrayElement(50000).AsBool(), "compact payload after major collection");
 }
-void InstanceStorage() {
+
+void InstanceStorage()
+{
     std::string Source = R"(
         class Empty {}
         class Base { var flag:bool = true; var code:byte = byte(9); }
@@ -648,14 +793,19 @@ void InstanceStorage() {
     auto P = Compile(Source + "} def large():Large { return Large(); }");
     Vm Machine(P.Program);
     Check(!P.Initialize(Machine).IsError(), "instance storage initialization");
-    auto Make = [&](const char* Name) {
+    auto Make = [&](const char* Name)
+    {
         auto V = Machine.Run(P.Functions.at(Name));
         Check(V.IsScriptObject(), "instance storage allocation");
         return Machine.AddToRoot(V);
     };
-    auto Bytes = [&] { return Machine.GetGcStatistics().EstimatedScriptBytes; };
+    auto Bytes = [&]
+    {
+        return Machine.GetGcStatistics().EstimatedScriptBytes;
+    };
     const auto Baseline = Bytes();
-    for (int Round = 0; Round < 3; ++Round) {
+    for (int Round = 0; Round < 3; ++Round)
+    {
         auto Empty = Make("empty");
         auto Header = Bytes() - Baseline;
         Check(Header == sizeof(ScriptObject), "empty class allocated a field prefix");
@@ -669,17 +819,20 @@ void InstanceStorage() {
         Check(Bytes() == Baseline + Header * 2 + Compact + Full + 64 * sizeof(VmValue), "large instance accounting");
         auto* Row = Narrow.Get().AsScriptObject();
         Check(Row->GetRaw(Value::String("flag"))->AsBool() && Row->GetRaw(Value::String("code"))->AsByte() == 9 &&
-              Row->GetRaw(Value::String("item"))->AsByte() == 0 &&
-              Wide.Get().AsScriptObject()->GetRaw(Value::String("item"))->AsNumber() == 0 &&
-              Large.Get().AsScriptObject()->GetRaw(Value::String("n63"))->AsNumber() == 63, "instance defaults");
+                  Row->GetRaw(Value::String("item"))->AsByte() == 0 &&
+                  Wide.Get().AsScriptObject()->GetRaw(Value::String("item"))->AsNumber() == 0 &&
+                  Large.Get().AsScriptObject()->GetRaw(Value::String("n63"))->AsNumber() == 63,
+              "instance defaults");
         Check(!Row->SetRawString("peer", Empty.Get()).IsError(), "reference store");
         Empty.Reset();
         auto* Open = Machine.CreateScriptObject();
-        for (int I = 0; I < 80; ++I) Open->SetRaw(Value::Number(I), Value::Number(I));
+        for (int I = 0; I < 80; ++I)
+            Open->SetRaw(Value::Number(I), Value::Number(I));
         Machine.CollectGarbage();
         Check(Row->GetRaw(Value::String("peer"))->IsScriptObject() &&
-              Row->GetRaw(Value::String("score"))->AsNumber() == 41 &&
-              Row->GetRaw(Value::String("label"))->AsString() == "row", "traced fields after sweep");
+                  Row->GetRaw(Value::String("score"))->AsNumber() == 41 &&
+                  Row->GetRaw(Value::String("label"))->AsString() == "row",
+              "traced fields after sweep");
         Machine.ValidateOwnedValue(*Row->GetRaw(Value::String("peer")));
         Large.Reset();
         Wide.Reset();
@@ -688,69 +841,109 @@ void InstanceStorage() {
         Check(Bytes() == Baseline, "instance storage after sweep");
     }
 }
-void RecycledBuffers() {
+
+void RecycledBuffers()
+{
     Vm Machine(Program());
     const auto* Bool = Machine.PrimitiveDescriptor(ValueType::Bool);
     // Mix byte arrays, boxed arrays and six-slot fields in the same pool. Keep one
     // array live across sweeps, and cross the pooled/global boundary in both rounds.
     auto Root = Machine.AddToRoot(Value::FromScript(Machine.CreateArray()));
-    for (int Round = 0; Round < 2; ++Round) {
-        for (int I = 0; I < 300; ++I) {
+    for (int Round = 0; Round < 2; ++Round)
+    {
+        for (int I = 0; I < 300; ++I)
+        {
             auto* Bits = Machine.CreateArray(Bool);
             auto* Items = Machine.CreateArray();
             auto* Fields = Machine.CreateScriptObject();
-            for (int J = 0; J < 6; ++J) Fields->SetRaw(Value::Number(J), Value::Number(I + J));
-            for (int J = 0; J <= I % 80; ++J) {
+            for (int J = 0; J < 6; ++J)
+                Fields->SetRaw(Value::Number(J), Value::Number(I + J));
+            for (int J = 0; J <= I % 80; ++J)
+            {
                 Bits->AppendArray(Value::Bool(J % 2 == 0));
                 Items->AppendArray(Value::FromScript(Fields));
             }
-            if (I == 79) {
+            if (I == 79)
+            {
                 Root.Get().AsScriptObject()->AppendArray(Value::FromScript(Bits));
                 Root.Get().AsScriptObject()->AppendArray(Value::FromScript(Items));
             }
         }
         Machine.CollectGarbage();
-        for (int I = 0; I <= Round; ++I) {
+        for (int I = 0; I <= Round; ++I)
+        {
             auto* Bits = Root.Get().AsScriptObject()->GetArrayElement(2 * I).AsScriptObject();
             auto* Items = Root.Get().AsScriptObject()->GetArrayElement(2 * I + 1).AsScriptObject();
             auto* Fields = Items->GetArrayElement(79).AsScriptObject();
             Check(Bits->GetArrayElement(78).AsBool() && !Bits->GetArrayElement(79).AsBool() &&
-                  Fields->GetRaw(Value::Number(5)).value().AsNumber() == 84, "recycled storage overlaps live payload");
+                      Fields->GetRaw(Value::Number(5)).value().AsNumber() == 84,
+                  "recycled storage overlaps live payload");
         }
     }
 }
-void FatalAllocationPath() {
+
+void FatalAllocationPath()
+{
     auto ModuleValue = std::make_shared<Module>();
     auto Body = std::make_shared<FunctionPrototype>();
     Body->ReturnType = "object";
-    Builder Code; Code.ABC(Op::NewObject, 0); Code.ABC(Op::Return, 0);
+    Builder Code;
+    Code.ABC(Op::NewObject, 0);
+    Code.ABC(Op::Return, 0);
     Body->MaxRegisters = 2;
     Body->Code = std::move(Code).Finish();
     auto Id = ModuleValue->AddFunction(Body);
     Vm Limited(ModuleValue, 1);
     auto Full = Limited.AddToRoot(Value::FromScript(Limited.CreateScriptObject()));
-    try { Limited.Run(Id); }
-    catch (const std::bad_alloc&) { return; }
+    try
+    {
+        Limited.Run(Id);
+    }
+    catch (const std::bad_alloc&)
+    {
+        return;
+    }
     throw std::runtime_error("allocation limit did not reach fatal host path");
 }
 } // namespace
 
-int RunM3Tests(int, char**) {
-    try {
-        CyclesAndRoots(); NativeVisibilityAndBoundaries(); GlobalRoots();
-        GenerationalCollection(); MajorCollectionAfterBatch(); WrapperPressure(); SparseOwnershipAfterCollection();
-        AdaptiveNursery(); LargeOldGeneration(); CompactArrayAccounting(); InstanceStorage(); RecycledBuffers();
-        AutomaticCollection(); CollectionPendingAtThreshold(); NativeCollectionDeferral();
+int RunM3Tests(int, char**)
+{
+    try
+    {
+        CyclesAndRoots();
+        NativeVisibilityAndBoundaries();
+        GlobalRoots();
+        GenerationalCollection();
+        MajorCollectionAfterBatch();
+        WrapperPressure();
+        SparseOwnershipAfterCollection();
+        AdaptiveNursery();
+        LargeOldGeneration();
+        CompactArrayAccounting();
+        InstanceStorage();
+        RecycledBuffers();
+        AutomaticCollection();
+        CollectionPendingAtThreshold();
+        NativeCollectionDeferral();
         CollectionAfterWindowReuse(JitMode::Off);
-        for (bool Both : {false, true}) SparseRegisterRoots(JitMode::Off, Both);
+        for (bool Both : {false, true})
+            SparseRegisterRoots(JitMode::Off, Both);
 #if FEATHER_ENABLE_JIT
         CollectionAfterWindowReuse(JitMode::Eager);
-        for (bool Both : {false, true}) SparseRegisterRoots(JitMode::Eager, Both);
+        for (bool Both : {false, true})
+            SparseRegisterRoots(JitMode::Eager, Both);
 #endif
-        FatalAllocationPath(); NativeRegistryChurn(); BoxedValues(); ShortStringReuse(); SubstringStorageAndWrapperPressure();
+        FatalAllocationPath();
+        NativeRegistryChurn();
+        BoxedValues();
+        ShortStringReuse();
+        SubstringStorageAndWrapperPressure();
         std::cout << "M3 tests passed\n";
         return 0;
-    } catch (const std::exception& Failure) {
+    }
+    catch (const std::exception& Failure)
+    {
         std::cerr << "M3 tests failed: " << Failure.what() << '\n';
         return 1;
     }

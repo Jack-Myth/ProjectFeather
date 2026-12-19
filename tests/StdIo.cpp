@@ -16,20 +16,26 @@
 
 using namespace Feather;
 
-namespace {
+namespace
+{
 
-void Check(bool Good, const char* Message) {
-    if (!Good) throw std::runtime_error(Message);
+void Check(bool Good, const char* Message)
+{
+    if (!Good)
+        throw std::runtime_error(Message);
 }
 
-bool ErrorMessage(const Value& V, std::string_view Text) {
+bool ErrorMessage(const Value& V, std::string_view Text)
+{
     return V.IsError() && static_cast<ErrorObject*>(V.AsObject())->GetMessage() == Text;
 }
 
-Value Call(Value Object, const char* Name, std::vector<Value> Arguments = {}) {
+Value Call(Value Object, const char* Name, std::vector<Value> Arguments = {})
+{
     auto* Native = dynamic_cast<NativeObject*>(Object.AsObject());
     Check(Native != nullptr, "expected native standard library object");
-    if (auto* Type = Native->GetInstanceClass(); Type && Type->HasMethod(Name)) {
+    if (auto* Type = Native->GetInstanceClass(); Type && Type->HasMethod(Name))
+    {
         Arguments.insert(Arguments.begin(), Object);
         return Type->FindMethod(Name).AsNativeObject()->Call(Arguments);
     }
@@ -37,38 +43,50 @@ Value Call(Value Object, const char* Name, std::vector<Value> Arguments = {}) {
     Check(!Function.IsError(), "standard library method is missing");
     return dynamic_cast<NativeObject*>(Function.AsObject())->Call(Arguments);
 }
-Value Member(Value Object, const char* Name) {
+
+Value Member(Value Object, const char* Name)
+{
     auto* Native = dynamic_cast<NativeObject*>(Object.AsObject());
     Check(Native != nullptr, "expected native standard library object");
     return Native->GetMember(Value::String(Name));
 }
 
-struct TempTree {
+struct TempTree
+{
     std::filesystem::path Root;
-    TempTree() {
-        do {
+
+    TempTree()
+    {
+        do
+        {
             Root = std::filesystem::temp_directory_path() / ("feather-stdio-" + std::to_string(std::random_device{}()));
         } while (!std::filesystem::create_directory(Root));
     }
-    ~TempTree() {
+
+    ~TempTree()
+    {
         std::error_code Ignored;
         std::filesystem::remove_all(Root, Ignored);
     }
 };
 
-Value PathValue(const std::filesystem::path& Path) {
+Value PathValue(const std::filesystem::path& Path)
+{
     auto Bytes = Path.u8string();
     return Value::String(std::string(Bytes.begin(), Bytes.end()));
 }
 
-void CheckFiles(Value IO, const std::filesystem::path& Root, Value Buffer) {
+void CheckFiles(Value IO, const std::filesystem::path& Root, Value Buffer)
+{
     auto Directory = Root / u8"文件" / u8"目录";
     auto Dir = PathValue(Directory);
     auto Path = PathValue(Directory / u8"雪.txt");
     auto Copy = PathValue(Directory / u8"副本");
     auto Temp = Call(IO, "TempDir");
-    Check(std::filesystem::equivalent(std::filesystem::path(std::u8string(Temp.AsString().begin(), Temp.AsString().end())),
-                                      std::filesystem::temp_directory_path()), "TempDir");
+    Check(std::filesystem::equivalent(
+              std::filesystem::path(std::u8string(Temp.AsString().begin(), Temp.AsString().end())),
+              std::filesystem::temp_directory_path()),
+          "TempDir");
     Check(!Call(IO, "Exists", {Dir}).AsBool(), "absent directory");
     Check(Call(IO, "Stat", {Dir}).IsError(), "missing stat");
     Check(Call(IO, "CreateDirectories", {Dir}).AsBool(), "nested directory");
@@ -76,16 +94,22 @@ void CheckFiles(Value IO, const std::filesystem::path& Root, Value Buffer) {
     Check(Call(IO, "ReadAllText", {Path}).IsError(), "invalid UTF-8 file");
     auto Bytes = Call(IO, "ReadAllBytes", {Path});
     Check(Call(Bytes, "Get", {Value::Number(0)}).AsByte() == 0 &&
-          Call(Bytes, "Get", {Value::Number(1)}).AsByte() == 255, "binary round trip");
+              Call(Bytes, "Get", {Value::Number(1)}).AsByte() == 255,
+          "binary round trip");
     auto Entries = Call(IO, "ListDir", {Dir});
     Check(Entries.AsScriptObject()->GetArrayLength() == 1 &&
-          Entries.AsScriptObject()->GetArrayElement(0).Equals(PathValue(std::filesystem::path(u8"雪.txt"))), "directory names");
+              Entries.AsScriptObject()->GetArrayElement(0).Equals(PathValue(std::filesystem::path(u8"雪.txt"))),
+          "directory names");
     auto Info = Call(IO, "Stat", {Path});
     Check(Info.AsNativeObject()->GetInstanceClass()->GetId().Name == "IO.FileStat", "nested FileStat identity");
     Check(Info.AsNativeObject()->SetMember(Value::String("Size"), Value::Number(0)).IsError(), "mutable file stat");
-    auto Field = [&](const char* Name) { return Member(Info, Name); };
+    auto Field = [&](const char* Name)
+    {
+        return Member(Info, Name);
+    };
     Check(Field("Exists").AsBool() && Field("IsFile").AsBool() && !Field("IsDirectory").AsBool() &&
-          !Field("IsSymlink").AsBool() && Field("Size").AsNumber() == 2, "file metadata");
+              !Field("IsSymlink").AsBool() && Field("Size").AsNumber() == 2,
+          "file metadata");
     double Now = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
     Check(std::abs(Now - Field("ModifiedTime").AsNumber()) < 60, "Unix timestamp");
     Check(Call(IO, "CopyFile", {Path, Copy}).AsBool(), "copy");
@@ -123,8 +147,10 @@ void CheckFiles(Value IO, const std::filesystem::path& Root, Value Buffer) {
 
 } // namespace
 
-int RunStdIoTests(int, char**) {
-    try {
+int RunStdIoTests(int, char**)
+{
+    try
+    {
         std::istringstream Input("first line\n");
         std::ostringstream Output;
         Vm LibraryVm(std::make_shared<Module>());
@@ -153,21 +179,20 @@ int RunStdIoTests(int, char**) {
         NativeRegistry Registry(StdIoModuleGuid, "stdio");
         ExportStdIo(Registry);
         auto Schema = CompileNativeDeclarations(Registry.Declaration().Describe());
-        auto Program = Compile(
-            "def main() { stdio.Console.PrintLine(\"script\"); "
-            "var f = stdio.IO.FileHandle.Open(testPath, \"w+\"); "
-            "f.WriteText(\"A\\nB\"); "
-            "f.Seek(0, \"start\"); "
-            "var data = f.Read(3); "
-            "var position = f.Tell(); "
-            "f.Close(); "
-            "return data.Get(2) + position; } "
-            "import stdio;", [&](std::string_view) { return Schema; }, {{"testPath", "string"}});
+        auto Program = Compile("def main() { stdio.Console.PrintLine(\"script\"); "
+                               "var f = stdio.IO.FileHandle.Open(testPath, \"w+\"); "
+                               "f.WriteText(\"A\\nB\"); "
+                               "f.Seek(0, \"start\"); "
+                               "var data = f.Read(3); "
+                               "var position = f.Tell(); "
+                               "f.Close(); "
+                               "return data.Get(2) + position; } "
+                               "import stdio;",
+                               [&](std::string_view) { return Schema; }, {{"testPath", "string"}});
         Vm Machine(Program.Program);
         StdIoLibrary ScriptLibrary(Machine, Input, Output);
-        RegisterModuleImport(Machine, [&ScriptLibrary](std::string_view, std::string_view Specifier) {
-            return Specifier == "stdio" ? ScriptLibrary.GetModule() : Value{};
-        });
+        RegisterModuleImport(Machine, [&ScriptLibrary](std::string_view, std::string_view Specifier)
+                             { return Specifier == "stdio" ? ScriptLibrary.GetModule() : Value{}; });
         TempTree Tree;
         auto Path = Tree.Root / "script.bin";
         Machine.SetGlobal("testPath", PathValue(Path));
@@ -178,12 +203,12 @@ int RunStdIoTests(int, char**) {
         Check(Machine.GetGlobal("stdio").AsObject() == ScriptLibrary.GetModule().AsObject(),
               "top-level import did not create a global value");
         Result = Machine.Run(Program.Functions.at("main"));
-        if (Result.IsError()) {
+        if (Result.IsError())
+        {
             auto* Failure = dynamic_cast<ErrorObject*>(Result.AsObject());
             throw std::runtime_error(Failure ? Failure->GetMessage() : "script returned Error");
         }
-        Check(Result.GetType() == ValueType::Number && Result.AsNumber() == 69,
-              "script file round trip failed");
+        Check(Result.GetType() == ValueType::Number && Result.AsNumber() == 69, "script file round trip failed");
         std::ifstream File(Path, std::ios::binary);
         std::string Bytes((std::istreambuf_iterator<char>(File)), std::istreambuf_iterator<char>());
         Check(Bytes == std::string("A\nB", 3), "file bytes were changed");
@@ -196,15 +221,12 @@ int RunStdIoTests(int, char**) {
         auto Handle = Call(IO, "OpenFile", {PathValue(Path), Value::String("r")});
         Check(!Handle.IsError(), "binary file open failed");
         auto Buffer = Call(Handle, "Read", {Value::Number(2)});
-        Check(Call(Buffer, "Get", {Value::Number(1)}).AsNumber() == 255,
-              "non-UTF-8 byte was changed");
+        Check(Call(Buffer, "Get", {Value::Number(1)}).AsNumber() == 255, "non-UTF-8 byte was changed");
         auto Empty = Call(Handle, "Read", {Value::Number(2)});
         auto* NativeEmpty = dynamic_cast<NativeObject*>(Empty.AsObject());
-        Check(NativeEmpty->GetMember(Value::String("Length")).AsNumber() == 0,
-              "EOF should return an empty ByteBuffer");
+        Check(NativeEmpty->GetMember(Value::String("Length")).AsNumber() == 0, "EOF should return an empty ByteBuffer");
         Check(Call(Buffer, "ToString").IsError(), "invalid UTF-8 must not become a string");
-        Check(Call(Handle, "WriteText", {Value::String("bad")}).IsError(),
-              "read-only file should reject writes");
+        Check(Call(Handle, "WriteText", {Value::String("bad")}).IsError(), "read-only file should reject writes");
         Check(Call(Handle, "Close").AsBool(), "binary file close failed");
         Check(Call(Handle, "Close").IsError(), "double close should fail");
         CheckFiles(IO, Tree.Root, Buffer);
@@ -213,12 +235,13 @@ int RunStdIoTests(int, char**) {
               "invalid mode should fail");
         for (auto Name : {"Read", "ReadLine", "Write", "Seek", "Tell", "Flush", "CloseFile"})
             Check(Member(IO, Name).IsError(), "procedural file method still exported");
-        Check(Library.GetModule().AsObject() == Stdio.AsObject(),
-              "stdio import should preserve identity");
+        Check(Library.GetModule().AsObject() == Stdio.AsObject(), "stdio import should preserve identity");
         Check(Member(Stdio, "unknown").IsError(), "unknown stdio member should fail");
         std::cout << "StdIo tests passed\n";
         return 0;
-    } catch (const std::exception& Failure) {
+    }
+    catch (const std::exception& Failure)
+    {
         std::cerr << "StdIo tests failed: " << Failure.what() << '\n';
         return 1;
     }

@@ -1,17 +1,21 @@
 #pragma once
+// 提供 Feather 源码编译器与原生声明单元编译器的公共入口。
 
 #include <Feather/Program.h>
 #include <functional>
 
-namespace Feather {
+namespace Feather
+{
 
-// Compile a complete UTF-8 source unit. Throws std::runtime_error on a source error.
+// 编译期模块声明解析回调，按模块标识符返回已编译程序（若无法解析则返回空）。
 using DeclarationResolver = std::function<std::optional<CompiledProgram>(std::string_view)>;
-// Compiler-visible VM globals, e.g. {{"Scale", "(number)->number"}, {"Count", "number"}}.
+// 对编译器可见的宿主 VM 全局变量声明表，例如 {{"Scale", "(number)->number"}, {"Count", "number"}}。
 using GlobalDeclarations = std::unordered_map<std::string, std::string>;
+// 编译完整的 UTF-8 源码单元；若存在语法或语义错误则抛出 std::runtime_error。
 FEATHER_API CompiledProgram Compile(std::string_view Source, const DeclarationResolver& Resolve = {},
                                     const GlobalDeclarations& HostGlobals = {});
 
+// 编译仅包含原生类型与函数签名的声明单元，供导入类型检查使用。
 FEATHER_API CompiledProgram CompileNativeDeclarations(std::string_view Source);
 
 } // namespace Feather

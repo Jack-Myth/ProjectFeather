@@ -12,19 +12,25 @@
 
 using namespace Feather;
 
-namespace {
-void Check(bool Ok, const char* Message) {
-    if (!Ok) throw std::runtime_error(Message);
+namespace
+{
+void Check(bool Ok, const char* Message)
+{
+    if (!Ok)
+        throw std::runtime_error(Message);
 }
 
-Value Call(const Value& Module, const char* Name, const std::vector<Value>& Args = {}) {
+Value Call(const Value& Module, const char* Name, const std::vector<Value>& Args = {})
+{
     auto Member = Module.AsNativeObject()->GetMember(Value::String(Name));
     return Member.AsNativeObject()->Call(Args);
 }
-}
+} // namespace
 
-int main(int Count, char** Args) {
-    try {
+int main(int Count, char** Args)
+{
+    try
+    {
 #ifdef _WIN32
         if (Count == 2 && std::string_view(Args[1]) == "--check-hidden-console")
             return GetConsoleWindow() == nullptr ? 0 : 1;
@@ -33,22 +39,31 @@ int main(int Count, char** Args) {
         Cli::NativeModules Modules(std::cin, std::cout);
         Vm Machine(Compile("").Program);
         const std::vector<std::filesystem::path> Paths{Args[1]};
-        auto Resolve = [&](std::string_view Name) -> std::optional<CompiledProgram> {
+        auto Resolve = [&](std::string_view Name) -> std::optional<CompiledProgram>
+        {
             auto Decl = Modules.Export(Name, Modules.LibraryPath(Paths.front(), Name));
-            if (!Decl) return {};
+            if (!Decl)
+                return {};
             return CompileNativeDeclarations(*Decl);
         };
         for (auto Source : {
-            "import os; def f(): number { return os.Args()[0]; }",
-            "import stdio; def f(): string { return stdio.IO.Stat(\".\").Size; }",
-            "import process; def f(a: Array<number>) { process.Run(\"cli\", a); }",
-            "import time; def f(): bool { return time.ToUtc(0).Year; }",
-            "import network; def f(s: network.Socket): string { return network.LocalAddress(s).Port; }",
-            "import type; def f(a: Array<number>) { type.String.Join(a, \"\"); }",
-        }) {
+                 "import os; def f(): number { return os.Args()[0]; }",
+                 "import stdio; def f(): string { return stdio.IO.Stat(\".\").Size; }",
+                 "import process; def f(a: Array<number>) { process.Run(\"cli\", a); }",
+                 "import time; def f(): bool { return time.ToUtc(0).Year; }",
+                 "import network; def f(s: network.Socket): string { return network.LocalAddress(s).Port; }",
+                 "import type; def f(a: Array<number>) { type.String.Join(a, \"\"); }",
+             })
+        {
             bool Rejected = false;
-            try { Compile(Source, Resolve); }
-            catch (const std::exception& E) { Rejected = std::string_view(E.what()).find("expected ") != std::string_view::npos; }
+            try
+            {
+                Compile(Source, Resolve);
+            }
+            catch (const std::exception& E)
+            {
+                Rejected = std::string_view(E.what()).find("expected ") != std::string_view::npos;
+            }
             Check(Rejected, Source);
         }
         auto Os = Modules.Resolve(Machine, "os", Paths).value();
@@ -58,14 +73,16 @@ int main(int Count, char** Args) {
         ProbeArgs->AppendArray(Value::String("--check-hidden-console"));
         auto* Options = Machine.CreateScriptObject();
         Options->SetRaw(Value::String("HideWindow"), Value::Bool(true));
-        auto Probe = Call(Process, "Run", {Value::String(Args[0]), Value::FromScript(ProbeArgs), Value::FromScript(Options)});
+        auto Probe =
+            Call(Process, "Run", {Value::String(Args[0]), Value::FromScript(ProbeArgs), Value::FromScript(Options)});
         Check(Probe.AsNativeObject()->GetMember(Value::String("ExitCode")).AsNumber() == 0,
               "hidden child owns a console window");
 #endif
         auto* BadArgs = Machine.CreateArray();
         BadArgs->AppendArray(Value::Bool(false));
         auto BadArgument = Call(Process, "Run", {Value::String("unused"), Value::FromScript(BadArgs)});
-        Check(BadArgument.IsError() && static_cast<ErrorObject*>(BadArgument.AsObject())->GetMessage().find("string") != std::string::npos,
+        Check(BadArgument.IsError() &&
+                  static_cast<ErrorObject*>(BadArgument.AsObject())->GetMessage().find("string") != std::string::npos,
               "host call did not reject the non-string process argument");
         auto Json = Modules.Resolve(Machine, "json", Paths).value();
 #ifdef _WIN32
@@ -90,7 +107,8 @@ int main(int Count, char** Args) {
         Check(Call(Os, "GetExitCode").AsNumber() == 81, "host exit code");
         Check(Call(Os, "SetExitCode", {Value::Number(-3)}).AsBool() && Machine.GetExitCode() == -3,
               "module exit code did not reach host");
-        for (double Bad : {std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity()}) {
+        for (double Bad : {std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity()})
+        {
             Check(Call(Json, "Stringify", {Value::Number(Bad)}).IsError(), "non-finite JSON number");
             Check(Call(Os, "SetExitCode", {Value::Number(Bad)}).IsError(), "non-finite exit code");
         }
@@ -119,7 +137,9 @@ int main(int Count, char** Args) {
         OtherModules.ReleaseRoots();
         Modules.ReleaseRoots();
         return 0;
-    } catch (const std::exception& Failure) {
+    }
+    catch (const std::exception& Failure)
+    {
         std::cerr << Failure.what() << '\n';
         return 1;
     }

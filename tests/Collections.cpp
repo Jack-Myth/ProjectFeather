@@ -6,17 +6,29 @@
 
 using namespace Feather;
 
-int main(int Count, char** Args) {
-    try {
-        if (Count != 2) throw std::runtime_error("missing module directory");
+int main(int Count, char** Args)
+{
+    try
+    {
+        if (Count != 2)
+            throw std::runtime_error("missing module directory");
         std::filesystem::path Dir = Args[1];
         std::ifstream In(Dir / "collections.fdecl");
         auto Schema = CompileNativeDeclarations(std::string{std::istreambuf_iterator<char>(In), {}});
-        DeclarationResolver Resolve = [&](std::string_view) { return Schema; };
-        auto Reject = [&](std::string Statement, std::string_view Diagnostic) {
-            try { Compile("import collections; " + Statement, Resolve); }
-            catch (const std::exception& E) {
-                if (std::string_view(E.what()).find(Diagnostic) != std::string_view::npos) return;
+        DeclarationResolver Resolve = [&](std::string_view)
+        {
+            return Schema;
+        };
+        auto Reject = [&](std::string Statement, std::string_view Diagnostic)
+        {
+            try
+            {
+                Compile("import collections; " + Statement, Resolve);
+            }
+            catch (const std::exception& E)
+            {
+                if (std::string_view(E.what()).find(Diagnostic) != std::string_view::npos)
+                    return;
                 throw;
             }
             throw std::runtime_error("unexpected compile success: " + Statement);
@@ -78,13 +90,16 @@ int main(int Count, char** Args) {
                 map.Set(set, map);
                 set.Add(map);
             }
-        )", Resolve);
+        )",
+                               Resolve);
         Cli::NativeModules Modules(std::cin, std::cout);
         Vm Machine(Program.Program);
         auto Module = Modules.Resolve(Machine, "collections", {Dir}).value();
         RegisterModuleImport(Machine, [&](std::string_view, std::string_view) { return Module; });
-        auto Check = [](const Value& V) {
-            if (V.IsError()) throw std::runtime_error(static_cast<ErrorObject*>(V.AsObject())->GetMessage());
+        auto Check = [](const Value& V)
+        {
+            if (V.IsError())
+                throw std::runtime_error(static_cast<ErrorObject*>(V.AsObject())->GetMessage());
         };
         Check(Program.Initialize(Machine));
         Machine.CollectGarbage(); // Promote the backing arrays before inserting young objects.
@@ -95,12 +110,19 @@ int main(int Count, char** Args) {
         Machine.CollectGarbage();
         Check(Machine.Run(Program.Functions.at("Verify"), {}));
         Check(Machine.Run(Program.Functions.at("Drop"), {}));
-        if (Machine.CollectGarbage() < 4096 * 3) throw std::runtime_error("Clear retained collection entries");
+        if (Machine.CollectGarbage() < 4096 * 3)
+            throw std::runtime_error("Clear retained collection entries");
         auto Baseline = Machine.GetScriptObjectCount();
         Check(Machine.Run(Program.Functions.at("MakeCycle"), {}));
         Machine.CollectGarbage();
-        if (Machine.GetScriptObjectCount() != Baseline) throw std::runtime_error("unreachable collection cycle retained");
+        if (Machine.GetScriptObjectCount() != Baseline)
+            throw std::runtime_error("unreachable collection cycle retained");
         Modules.ReleaseRoots();
         return 0;
-    } catch (const std::exception& E) { std::cerr << E.what() << '\n'; return 1; }
+    }
+    catch (const std::exception& E)
+    {
+        std::cerr << E.what() << '\n';
+        return 1;
+    }
 }

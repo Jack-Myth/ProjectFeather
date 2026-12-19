@@ -3,13 +3,30 @@
 #include <iostream>
 #include <stdexcept>
 using namespace Feather;
-namespace {
-void Check(bool good, const char* message) { if (!good) throw std::runtime_error(message); }
-template<class F> void Reject(F action) {
-    try { action(); } catch (const std::exception&) { return; }
+
+namespace
+{
+void Check(bool good, const char* message)
+{
+    if (!good)
+        throw std::runtime_error(message);
+}
+
+template <class F> void Reject(F action)
+{
+    try
+    {
+        action();
+    }
+    catch (const std::exception&)
+    {
+        return;
+    }
     throw std::runtime_error("invalid source accepted");
 }
-void Exercise(CompiledProgram program) {
+
+void Exercise(CompiledProgram program)
+{
     Vm machine(program.Program);
     Check(!program.Initialize(machine).IsError(), "initialize");
     Check(machine.GetGlobal("total").AsNumber() == 0, "literal executed while created");
@@ -17,9 +34,12 @@ void Exercise(CompiledProgram program) {
     Check(!result.IsError() && result.AsNumber() == 42, "execution/context/global scope/repeated evaluation");
     Check(machine.GetGlobal("total").AsNumber() == 2, "global assignments not preserved");
 }
-}
-int RunAnonymousFunctionTests(int, char**) {
-    try {
+} // namespace
+
+int RunAnonymousFunctionTests(int, char**)
+{
+    try
+    {
         auto program = Compile(R"(
             var total = 0;
             var code = @(context: object) { total = total + 1; var local = 20; context.value = (context.value as number) + 1; return local + (context.value as number); };
@@ -55,11 +75,11 @@ int RunAnonymousFunctionTests(int, char**) {
             export var code = @{ value = value + 1; return value; };
         )");
         Vm moduleVm(root.Program);
-        module.LoadInto(moduleVm,"file:test");
-        module.InitializeModule(moduleVm,"file:test");
+        module.LoadInto(moduleVm, "file:test");
+        module.InitializeModule(moduleVm, "file:test");
         moduleVm.SetGlobal("value", Value::Number(900));
         Check(moduleVm.Call(moduleVm.GetModuleGlobal("file:test", "code")).AsNumber() == 41, "module globals");
-        Check(moduleVm.GetModuleGlobal("file:test","value").AsNumber() == 41, "module writeback");
+        Check(moduleVm.GetModuleGlobal("file:test", "value").AsNumber() == 41, "module writeback");
         auto gc = Compile(R"(
             def main() {
                 var kept = array();
@@ -129,11 +149,13 @@ int RunAnonymousFunctionTests(int, char**) {
             def snapshotRef() { var n = 42; var read = fromRef(byref n); n = 0; return read(); }
             def empty() { return @[]{}; }
         )");
-        for (auto image : {captures, DeserializeProgram(SerializeProgram(captures))}) {
+        for (auto image : {captures, DeserializeProgram(SerializeProgram(captures))})
+        {
             Vm vm(image.Program);
             RegisterModuleImport(vm, [&](std::string_view, std::string_view) { return vm.GetVmModule(); });
             image.Initialize(vm);
-            Check(vm.Run(image.Functions.at("snapshotRef")).AsNumber() == 42, "captured a reference instead of its value");
+            Check(vm.Run(image.Functions.at("snapshotRef")).AsNumber() == 42,
+                  "captured a reference instead of its value");
             auto fn = vm.Run(image.Functions.at("make"));
             vm.CollectGarbage();
             Check(vm.Call(fn).AsNumber() == 42, "host-held closure lost captures or default");
@@ -143,27 +165,34 @@ int RunAnonymousFunctionTests(int, char**) {
         }
         auto malformed = Compile("def f(x:number){ return @[x]{ return x; }; }");
         auto& maker = malformed.Program->Constants[malformed.Functions.at("f")].EditFunction();
-        for (auto& instruction : maker.Code) {
-            if (instruction.Code != Op::MakeClosure) continue;
+        for (auto& instruction : maker.Code)
+        {
+            if (instruction.Code != Op::MakeClosure)
+                continue;
             auto base = instruction.BC.C;
             instruction.BC.C = static_cast<uint16_t>(maker.MaxRegisters);
-            Reject([&]{ malformed.Program->Validate(); });
+            Reject([&] { malformed.Program->Validate(); });
             instruction.BC.C = base;
             auto& body = malformed.Program->Constants[instruction.BC.B].EditFunction();
             body.CaptureCount = UINT32_MAX;
-            Reject([&]{ malformed.Program->Validate(); });
+            Reject([&] { malformed.Program->Validate(); });
             break;
         }
         auto budget = Compile("def main(){ return @{ while(true) {} }(); }");
-        Vm budgetVm(budget.Program,100,1000);
+        Vm budgetVm(budget.Program, 100, 1000);
         budget.Initialize(budgetVm);
-        Reject([&]{ budgetVm.Run(budget.Functions.at("main")); });
-        Reject([]{ Compile("var code = @(x, x) {};"); });
-        Reject([]{ Compile("var code = @(x = 1, y) {};"); });
-        Reject([]{ Compile("var code = @{ var x = ; };"); });
-        Reject([]{ Compile("while(true) { var code = @{ break; }; }"); });
-        Reject([]{ Compile("var code = @{ def f() {} };"); });
+        Reject([&] { budgetVm.Run(budget.Functions.at("main")); });
+        Reject([] { Compile("var code = @(x, x) {};"); });
+        Reject([] { Compile("var code = @(x = 1, y) {};"); });
+        Reject([] { Compile("var code = @{ var x = ; };"); });
+        Reject([] { Compile("while(true) { var code = @{ break; }; }"); });
+        Reject([] { Compile("var code = @{ def f() {} };"); });
         std::cout << "Anonymous function tests passed\n";
-    } catch(const std::exception& failure) { std::cerr << failure.what() << '\n'; return 1; }
+    }
+    catch (const std::exception& failure)
+    {
+        std::cerr << failure.what() << '\n';
+        return 1;
+    }
     return 0;
 }

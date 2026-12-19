@@ -1,12 +1,22 @@
+// 汇总运行时对象（ScriptObject、VmString、ByteBuffer、VmNativeBox、TypeGuard 等）的字段字节偏移，
+// 并生成布局指纹供 JIT / AOT 本地代码在绑定入口前校验 ABI 一致性。
 #pragma once
 #include "../Vm/Internal.h"
 #include <Feather/ByteBuffer.h>
-namespace Feather {
+
+namespace Feather
+{
 static_assert(sizeof(void*) != 8 || sizeof(ScriptObject) <= 56);
 static_assert(sizeof(void*) != 8 || sizeof(VmNativeBox) <= 80);
-// Offsets are local to this runtime build. No STL layout is exposed to code.
-struct NativeObjectLayout {
-    static const ObjectShape* ShapeOf(const ScriptObject& Object) { return Object.Shape; }
+
+// 仅限当前运行时构建使用的底层结构体偏移表，不向生成代码暴露任何 STL 内部布局。
+struct NativeObjectLayout
+{
+    static const ObjectShape* ShapeOf(const ScriptObject& Object)
+    {
+        return Object.Shape;
+    }
+
     static constexpr int Shape = offsetof(ScriptObject, Shape);
     static constexpr int Locations = offsetof(ObjectShape, Locations);
     static constexpr int InlineFields = sizeof(ScriptObject);
@@ -41,17 +51,48 @@ struct NativeObjectLayout {
     static constexpr int ScalarFirst = offsetof(Codegen::TypeGuard, Scalars) + offsetof(Codegen::BoxedTypeRange, First);
     static constexpr int ScalarLimit = offsetof(Codegen::TypeGuard, Scalars) + offsetof(Codegen::BoxedTypeRange, Limit);
 
-    // FNC code embeds these displacements. Check them before binding any entry.
-    static constexpr uint64_t Fingerprint() {
+    // FNC（AOT 产物）会内嵌上述字段偏移，绑定任何入口前必须通过该 FNV-1a 指纹校验布局一致。
+    static constexpr uint64_t Fingerprint()
+    {
         using Guard = Codegen::TypeGuard;
         uint64_t Hash = 14695981039346656037ull;
-        for (int Offset : {Shape, Locations, ExternalCapacity, InlineFields, OwnerVm, Age, State, InstanceType, ElementMask, StoreMask,
-                           Data, Count, Capacity, Kind, RememberedNext, RememberedHead, StringHash, StringLength, StringNul,
-                           StringData, BufferData, BufferSize, NativeMemory, NativeMemoryKind, CallableSites,
-                           Captures, FastNative, VerifiedSignature, ClosureEnvironment, ScalarFirst, ScalarLimit, int(sizeof(Guard)),
-                           int(offsetof(Guard, Environment)), int(offsetof(Guard, Expected)), int(offsetof(Guard, AcceptedInstance))})
+        for (int Offset : {Shape,
+                           Locations,
+                           ExternalCapacity,
+                           InlineFields,
+                           OwnerVm,
+                           Age,
+                           State,
+                           InstanceType,
+                           ElementMask,
+                           StoreMask,
+                           Data,
+                           Count,
+                           Capacity,
+                           Kind,
+                           RememberedNext,
+                           RememberedHead,
+                           StringHash,
+                           StringLength,
+                           StringNul,
+                           StringData,
+                           BufferData,
+                           BufferSize,
+                           NativeMemory,
+                           NativeMemoryKind,
+                           CallableSites,
+                           Captures,
+                           FastNative,
+                           VerifiedSignature,
+                           ClosureEnvironment,
+                           ScalarFirst,
+                           ScalarLimit,
+                           int(sizeof(Guard)),
+                           int(offsetof(Guard, Environment)),
+                           int(offsetof(Guard, Expected)),
+                           int(offsetof(Guard, AcceptedInstance))})
             Hash = (Hash ^ Offset) * 1099511628211ull;
         return Hash;
     }
 };
-}
+} // namespace Feather

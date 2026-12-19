@@ -10,25 +10,37 @@
 #include <iostream>
 
 using namespace Feather;
-namespace {
-void Reject(const char* Source, std::string_view Diagnostic, const DeclarationResolver& Resolve = {}) {
-    try { Compile(Source, Resolve); }
-    catch (const std::exception& E) {
-        if (std::string_view(E.what()).find(Diagnostic) != std::string_view::npos) return;
+
+namespace
+{
+void Reject(const char* Source, std::string_view Diagnostic, const DeclarationResolver& Resolve = {})
+{
+    try
+    {
+        Compile(Source, Resolve);
+    }
+    catch (const std::exception& E)
+    {
+        if (std::string_view(E.what()).find(Diagnostic) != std::string_view::npos)
+            return;
         throw;
     }
     throw std::runtime_error(std::string("missing diagnostic for ") + Source);
 }
 
-}
+} // namespace
 
-int RunGenericsTests(int Count, char** Args) {
-    try {
+int RunGenericsTests(int Count, char** Args)
+{
+    try
+    {
         Reject("class B<T>{var v:T;} var b=B<number>(); b.v=true;", "expected number");
         Reject("class B<T>{} var b=B<string,number>();", "type argument count");
         Reject("class B<T>{} var b:B<string>=B<number>();", "expected B<string>");
-        Reject("interface I<T>{def F(x:T):T;} class C:I<number>{def F(x:string):string{return x;}}", "missing interface method");
-        Reject("class B<T>{def F(x:T):T{return x;}} class C:B<string>{override def F(x:number):number{return x;}}", "override signature");
+        Reject("interface I<T>{def F(x:T):T;} class C:I<number>{def F(x:string):string{return x;}}",
+               "missing interface method");
+        Reject("class B<T>{def F(x:T):T{return x;}} class C:B<string>{override def F(x:number):number{return x;}}",
+               "override signature");
         Reject("var a:Array<number>=array(); a.Add(true);", "expected number");
         Reject("var a:Array<number>=[]; a.SetLength(3,true);", "expected number");
         Reject("var a:Array<number>=[]; a.Reserve(false);", "expected number");
@@ -37,7 +49,8 @@ int RunGenericsTests(int Count, char** Args) {
         Reject("var a:Array<string>=array(); var x:number=a[0];", "expected number");
         Reject("var a:Array<string,number>=array();", "type argument count");
         Reject("class V<T>{def Each(f:(T)->void):void{}} "
-               "var x=V<number>(); x.Each(@[](s:string):void{});", "expected (number)->void");
+               "var x=V<number>(); x.Each(@[](s:string):void{});",
+               "expected (number)->void");
         Reject("class Bad {var values:Array<number>=[1];}", "field initializer requires a literal");
         Reject("class Bad {var values:Array<number>;}", "array field requires an empty array initializer");
         Reject("class Bad<T> {var values:Array<T>;}", "array field requires an empty array initializer");
@@ -58,7 +71,10 @@ int RunGenericsTests(int Count, char** Args) {
             export def Make(): Holder<string> { return Holder<string>(); }
         )");
         Library = DeserializeProgram(SerializeProgram(Library));
-        DeclarationResolver Script = [&](std::string_view) { return Library; };
+        DeclarationResolver Script = [&](std::string_view)
+        {
+            return Library;
+        };
         auto Importer = Compile(R"(
             import lib from "./lib";
             def makeReader() { return lib.Numbers(); }
@@ -74,7 +90,8 @@ int RunGenericsTests(int Count, char** Args) {
                 return b.Item == "" && b is lib.Reader<string> && !(b is lib.Holder<number>) &&
                     d.Item == 0 && d is lib.Holder<number> && d is lib.Reader<number>;
             }
-        )", Script);
+        )",
+                                Script);
         Vm Imported(Importer.Program);
         Library.LoadInto(Imported, "lib");
         std::string LinkedId = "lib";
@@ -95,20 +112,30 @@ int RunGenericsTests(int Count, char** Args) {
             !Imported.Run(AsReader, {NewReader.Get()}).Equals(NewReader.Get()))
             throw std::runtime_error("imported guard retained the previous declaration identity");
         Compile(R"(import lib from "./lib"; var x:lib.Reader<number>=lib.Numbers();
-                    var b=lib.Holder<string>(); b.Item="ok"; var s:string=lib.Make().Item;)", Script);
+                    var b=lib.Holder<string>(); b.Item="ok"; var s:string=lib.Make().Item;)",
+                Script);
         Reject(R"(import lib from "./lib"; var b=lib.Make(); b.Item=1;)", "expected string", Script);
         NativeRegistry Registry({{0x39}}, "exportonly");
         RegisterGenericFixture(Registry);
-        if (Count < 2) throw std::runtime_error("missing exported declaration");
+        if (Count < 2)
+            throw std::runtime_error("missing exported declaration");
         std::ifstream Input(Args[1]);
         std::string Text{std::istreambuf_iterator<char>(Input), {}};
-        if (Text.find("class Map<K, V>") == Text.npos) throw std::runtime_error("missing generic export");
+        if (Text.find("class Map<K, V>") == Text.npos)
+            throw std::runtime_error("missing generic export");
         auto Schema = CompileNativeDeclarations(Text);
-        DeclarationResolver Resolve = [&](std::string_view) { return Schema; };
-        Reject(R"(import m from "exportonly"; var b=m.Map<string,number>.Create(); b[5]=1;)", "expected string", Resolve);
-        Reject(R"(import m from "exportonly"; var b=m.Map<string,number>.Create(); b["k"]=false;)", "expected number", Resolve);
-        Reject(R"(import m from "exportonly"; var keys=m.Map<string,number>.Create().Keys(); keys.Add(1);)", "expected string", Resolve);
-        Reject(R"(import m from "exportonly"; var value:string=m.Map<string,number>.Create().Value;)", "expected string", Resolve);
+        DeclarationResolver Resolve = [&](std::string_view)
+        {
+            return Schema;
+        };
+        Reject(R"(import m from "exportonly"; var b=m.Map<string,number>.Create(); b[5]=1;)", "expected string",
+               Resolve);
+        Reject(R"(import m from "exportonly"; var b=m.Map<string,number>.Create(); b["k"]=false;)", "expected number",
+               Resolve);
+        Reject(R"(import m from "exportonly"; var keys=m.Map<string,number>.Create().Keys(); keys.Add(1);)",
+               "expected string", Resolve);
+        Reject(R"(import m from "exportonly"; var value:string=m.Map<string,number>.Create().Value;)",
+               "expected string", Resolve);
         Reject(R"(import m from "exportonly"; var h=m.IO.Handle("wrong");)", "expected number", Resolve);
         Reject(R"(import m from "exportonly"; var x=m.IO.Resource();)", "no constructor", Resolve);
         auto P = Compile(R"(
@@ -298,22 +325,28 @@ int RunGenericsTests(int Count, char** Args) {
                 var xs:Array<string>=array();
                 return xs as Array<number>;
             }
-        )", Resolve);
+        )",
+                         Resolve);
         unsigned Instances = 0;
         bool ClosedMethod = false;
-        for (const auto& K : P.Program->Constants) {
-            if (!K.Function) continue;
-            if (K.Function->DebugName.starts_with("Rec.Deeper [")) ++Instances;
-            if (K.Function->DebugName == "RowsOf.Add [RowsOf<byte>]") {
+        for (const auto& K : P.Program->Constants)
+        {
+            if (!K.Function)
+                continue;
+            if (K.Function->DebugName.starts_with("Rec.Deeper ["))
+                ++Instances;
+            if (K.Function->DebugName == "RowsOf.Add [RowsOf<byte>]")
+            {
                 ClosedMethod = K.Function->DeclaredType && P.Program->IsClosedType(*K.Function->DeclaredType) &&
-                    K.Function->ParameterTypes.at(1) == "byte";
+                               K.Function->ParameterTypes.at(1) == "byte";
             }
         }
         if (!ClosedMethod || Instances == 0 || Instances > 8)
             throw std::runtime_error("missing closed method or unbounded specialization");
         auto Bytes = SerializeProgram(P);
         std::string_view Mode = Count > 2 ? Args[2] : "";
-        if (Mode == "--emit" && Count == 4) {
+        if (Mode == "--emit" && Count == 4)
+        {
             std::ofstream Output(Args[3], std::ios::binary);
             Output.write(reinterpret_cast<const char*>(Bytes.data()), Bytes.size());
             Output.close();
@@ -322,21 +355,27 @@ int RunGenericsTests(int Count, char** Args) {
         auto Image = DeserializeProgram(Bytes);
 #if FEATHER_ENABLE_AOT
         auto Native = Mode == "--aot" && Count == 4 ? Aot::NativeImage::Load(Args[3]) : nullptr;
-        if (Native) Image = Native->Program;
+        if (Native)
+            Image = Native->Program;
 #endif
         Vm Machine(Image.Program);
         Machine.SetJitMode(Mode == "--jit" ? JitMode::Eager : JitMode::Off);
 #if FEATHER_ENABLE_AOT
-        if (Native) Native->Bind(Machine);
+        if (Native)
+            Native->Bind(Machine);
 #endif
         auto Module = Registry.Install(Machine);
-        RegisterModuleImport(Machine, [&](std::string_view, std::string_view Name) {
-            return Name == "type" ? Machine.GetTypeModule() : Name == "vm" ? Machine.GetVmModule() : Module;
-        });
+        RegisterModuleImport(
+            Machine, [&](std::string_view, std::string_view Name)
+            { return Name == "type" ? Machine.GetTypeModule()
+                     : Name == "vm" ? Machine.GetVmModule()
+                                    : Module; });
         auto Init = Image.Initialize(Machine);
         auto Result = Init.IsError() ? Init : Machine.Run(Image.Functions.at("main"), {});
-        if (Result.IsError()) throw std::runtime_error(static_cast<ErrorObject*>(Result.AsObject())->GetMessage());
-        if (!Result.Equals(Value::Number(17))) throw std::runtime_error("generic native index round trip failed");
+        if (Result.IsError())
+            throw std::runtime_error(static_cast<ErrorObject*>(Result.AsObject())->GetMessage());
+        if (!Result.Equals(Value::Number(17)))
+            throw std::runtime_error("generic native index round trip failed");
         if (!Machine.Run(Image.Functions.at("bags")).Equals(Value::Bool(true)) ||
             !Machine.Run(Image.Functions.at("depth")).Equals(Value::Number(10)))
             throw std::runtime_error("closed array field, closure or recursive fallback failed");
@@ -345,7 +384,8 @@ int RunGenericsTests(int Count, char** Args) {
         if (!Machine.Run(Rows.Methods.at("Each"), {Bag.Get(), Machine.GetGlobal("badVisitor")}).IsError())
             throw std::runtime_error("shared generic method accepted mismatched callback");
         auto Box = Machine.AddToRoot(Machine.Run(Image.Functions.at("boxes")));
-        if (Box.Get().IsError()) throw std::runtime_error(static_cast<ErrorObject*>(Box.Get().AsObject())->GetMessage());
+        if (Box.Get().IsError())
+            throw std::runtime_error(static_cast<ErrorObject*>(Box.Get().AsObject())->GetMessage());
         auto Key = Value::String("Item"), Bad = Value::String("bad");
         auto Object = Box.Get().AsScriptObject();
         auto StringBox = Machine.AddToRoot(Machine.Run(Image.Functions.at("stringBox")));
@@ -357,30 +397,42 @@ int RunGenericsTests(int Count, char** Args) {
             !Machine.Run(Image.Functions.at("reflected"), {Box.Get()}).IsError() ||
             !Machine.Run(Image.Functions.at("interfaceCast"), {Box.Get()}).Equals(Box.Get()) ||
             !Machine.Run(Image.Functions.at("interfaceCast"), {StringBox.Get()}).IsError() ||
-            !Object->GetRaw(Key)->Equals(Value::Number(0)) ||
-            !Machine.Run(Image.Functions.at("badCast"), {}).IsError())
+            !Object->GetRaw(Key)->Equals(Value::Number(0)) || !Machine.Run(Image.Functions.at("badCast"), {}).IsError())
             throw std::runtime_error("instantiated field or cast contract failed");
         if (!Machine.Run(Image.Functions.at("invalidDefault")).Equals(Value::Bool(true)))
             throw std::runtime_error("accepted an invalid instantiated field default");
-        for (int I = 0; I < 3; ++I) {
+        for (int I = 0; I < 3; ++I)
+        {
             auto Guards = Machine.Run(Image.Functions.at("guardSequence"));
-            if (Guards.IsError()) throw std::runtime_error(static_cast<ErrorObject*>(Guards.AsObject())->GetMessage());
-            if (!Guards.Equals(Value::Bool(true))) throw std::runtime_error("type guard reused an incompatible proof");
+            if (Guards.IsError())
+                throw std::runtime_error(static_cast<ErrorObject*>(Guards.AsObject())->GetMessage());
+            if (!Guards.Equals(Value::Bool(true)))
+                throw std::runtime_error("type guard reused an incompatible proof");
         }
         auto Fresh = Machine.AddToRoot(Machine.Run(Image.Functions.at("fresh")));
         auto FactoryResult = Machine.Run(Image.Functions.at("boundFactory"));
-        if (FactoryResult.IsError() || FactoryResult.AsScriptObject()->GetTypeDescriptor() != Object->GetTypeDescriptor() ||
+        if (FactoryResult.IsError() ||
+            FactoryResult.AsScriptObject()->GetTypeDescriptor() != Object->GetTypeDescriptor() ||
             Fresh.Get().AsScriptObject()->GetTypeDescriptor() != Object->GetTypeDescriptor())
             throw std::runtime_error("type descriptor was not interned");
         auto Array = Machine.AddToRoot(Machine.Run(Image.Functions.at("arrays")));
-        if (Array.Get().IsError()) throw std::runtime_error(static_cast<ErrorObject*>(Array.Get().AsObject())->GetMessage());
+        if (Array.Get().IsError())
+            throw std::runtime_error(static_cast<ErrorObject*>(Array.Get().AsObject())->GetMessage());
         auto* Typed = Array.Get().AsScriptObject();
         Typed->AppendArray(Value{});
         if (!Typed->SetRaw(Value::Number(0), Bad).IsError() || Typed->GetArrayElement(0).GetType() != ValueType::Null)
             throw std::runtime_error("host write violated element contract");
         bool Refused = false;
-        try { Typed->AppendArray(Bad); } catch (const std::invalid_argument&) { Refused = true; }
-        if (!Refused || Typed->GetArrayLength() != 1) throw std::runtime_error("invalid host append");
+        try
+        {
+            Typed->AppendArray(Bad);
+        }
+        catch (const std::invalid_argument&)
+        {
+            Refused = true;
+        }
+        if (!Refused || Typed->GetArrayLength() != 1)
+            throw std::runtime_error("invalid host append");
         auto Archive = Machine.SerializeArguments(std::array{Box.Get()});
         Vm Worker(Image.Program);
         auto Copy = Worker.DeserializeArguments(Archive).front();
@@ -388,7 +440,8 @@ int RunGenericsTests(int Count, char** Args) {
         if (Base.Owner != Copy.AsScriptObject()->GetClassModule() || Base.Owner == Object->GetClassModule() ||
             Base.ClassIndex != Copy.AsScriptObject()->GetClassIndex() || Base.ClassIndex != Object->GetClassIndex())
             throw std::runtime_error("message lost resolved class identity");
-        if (!Copy.AsScriptObject()->SetRaw(Key, Bad).IsError() || !Copy.AsScriptObject()->GetRaw(Key)->Equals(Value::Number(0)))
+        if (!Copy.AsScriptObject()->SetRaw(Key, Bad).IsError() ||
+            !Copy.AsScriptObject()->GetRaw(Key)->Equals(Value::Number(0)))
             throw std::runtime_error("message lost field contract");
         if (!Machine.Run(Image.Functions.at("badEnum"), {}).IsError())
             throw std::runtime_error("invalid native enum result accepted");
@@ -397,5 +450,10 @@ int RunGenericsTests(int Count, char** Args) {
         if (!Machine.Run(Image.Functions.at("corrupted"), {}).IsError())
             throw std::runtime_error("invalid empty array cast");
         return 0;
-    } catch (const std::exception& E) { std::cerr << E.what() << '\n'; return 1; }
+    }
+    catch (const std::exception& E)
+    {
+        std::cerr << E.what() << '\n';
+        return 1;
+    }
 }

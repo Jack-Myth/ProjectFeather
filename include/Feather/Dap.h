@@ -1,4 +1,5 @@
 #pragma once
+// 定义与传输层解耦的 Debug Adapter Protocol（DAP）适配器及宿主消息通道接口。
 
 #include <Feather/Export.h>
 
@@ -7,32 +8,33 @@
 #include <string>
 #include <string_view>
 
-namespace Feather {
+namespace Feather
+{
 
-// Host-provided message boundary between an IDE-side DAP transport and a
-// Feather debug target transport. Messages are complete UTF-8 JSON objects;
-// Content-Length framing, sockets and process ownership remain host concerns.
-class FEATHER_API DapChannel {
+// 宿主提供的双向消息通道，连接 IDE 侧 DAP 传输与 Feather 调试目标传输。
+// 消息为完整的 UTF-8 JSON 对象；Content-Length 分帧、套接字及进程生命周期由宿主管理。
+class FEATHER_API DapChannel
+{
 public:
     virtual ~DapChannel() = default;
     virtual void SendDapMessage(std::string_view Message) noexcept = 0;
     virtual void SendTargetMessage(std::string_view Message) noexcept = 0;
 };
 
-struct DapAdapterOptions {
-    // The primary source is represented by an empty Feather module ID.
-    // Entry-relative file: module IDs are mapped to and from source paths.
-    // Other module IDs are forwarded unchanged.
+// DAP 适配器初始化选项。
+struct DapAdapterOptions
+{
+    // 主源码在 Feather 中以空模块 ID 表示；相对于入口的 file: 模块 ID 会与源码路径互转，其余模块 ID 原样透传。
     std::string PrimarySourcePath;
     std::size_t MaxMessageBytes = 1024 * 1024;
 };
 
-// Transport-independent DAP adapter. It owns no VM and opens no connection.
-// Dispatch methods are thread-safe; channel callbacks must not throw.
-class FEATHER_API DapAdapter final {
+// 传输无关的 DAP 协议转换器，不持有 VM 也不主动建立连接。
+// Dispatch* 方法线程安全；通道回调（DapChannel）不得抛出异常。
+class FEATHER_API DapAdapter final
+{
 public:
-    explicit DapAdapter(std::shared_ptr<DapChannel> Channel,
-                        DapAdapterOptions Options = {});
+    explicit DapAdapter(std::shared_ptr<DapChannel> Channel, DapAdapterOptions Options = {});
     ~DapAdapter();
     DapAdapter(const DapAdapter&) = delete;
     DapAdapter& operator=(const DapAdapter&) = delete;

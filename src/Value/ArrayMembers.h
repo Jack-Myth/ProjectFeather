@@ -1,19 +1,44 @@
+// 定义数组（Array<T>）内置成员方法的元数据表与操作码，供编译器类型检查与 VM 运行时分发共享。
 #pragma once
 #include <string_view>
 
-namespace Feather::ArrayMembers {
-enum class Operation { Add, Remove, RemoveAt, Pop, Insert, Clear, Reserve, SetLength, Slice, Contains, IndexOf };
-struct Method {
+namespace Feather::ArrayMembers
+{
+enum class Operation
+{
+    Add,
+    Remove,
+    RemoveAt,
+    Pop,
+    Insert,
+    Clear,
+    Reserve,
+    SetLength,
+    Slice,
+    Contains,
+    IndexOf
+};
+
+// 数组内置方法描述：包含必填/总参数数、泛型占位类型签名及写操作元素类型检查判定。
+struct Method
+{
     Operation Action;
     std::string_view Name;
     unsigned Required, Count;
     const char* Parameters[2];
     const char* Result;
-    bool AcceptsCount(std::size_t N) const { return N >= Required && N <= Count; }
-    bool ChecksElement(std::size_t N) const {
+
+    bool AcceptsCount(std::size_t N) const
+    {
+        return N >= Required && N <= Count;
+    }
+
+    bool ChecksElement(std::size_t N) const
+    {
         return Action == Operation::Add || Action == Operation::Insert || (Action == Operation::SetLength && N == 2);
     }
 };
+
 inline constexpr Method Methods[] = {
     {Operation::Add, "Add", 1, 1, {"T"}, "bool"},
     {Operation::Remove, "Remove", 1, 1, {"T"}, "bool"},
@@ -27,8 +52,12 @@ inline constexpr Method Methods[] = {
     {Operation::Contains, "Contains", 1, 1, {"T"}, "bool"},
     {Operation::IndexOf, "IndexOf", 1, 1, {"T"}, "number"},
 };
-inline const Method* Find(std::string_view Name) {
-    for (const auto& M : Methods) if (M.Name == Name) return &M;
+
+inline const Method* Find(std::string_view Name)
+{
+    for (const auto& M : Methods)
+        if (M.Name == Name)
+            return &M;
     return nullptr;
 }
-}
+} // namespace Feather::ArrayMembers

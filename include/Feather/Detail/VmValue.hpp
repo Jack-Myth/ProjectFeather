@@ -1,4 +1,5 @@
 #pragma once
+// 定义 VM 内部 64 位 NaN-boxing 值表示（VmValue）、GC 代际标记、原生标量快速调用 ABI 及字段物理存储布局。
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -10,23 +11,54 @@
 #include <string>
 #include <type_traits>
 
-namespace Feather {
+namespace Feather
+{
 
-// The old states are distinct so a native store can test a single byte for an unremembered owner.
-enum ScriptFlag : std::uint8_t { ScriptIndexed = 1, ScriptMarked = 2 };
-enum class ScriptAge : std::uint8_t { New, Survival, Old, Remembered };
-enum class ValueType { Null, Bool, Number, String, Object, Byte };
+// 脚本对象状态位标志（数组标记与 GC 标记）。
+enum ScriptFlag : std::uint8_t
+{
+    ScriptIndexed = 1,
+    ScriptMarked = 2
+};
+// 分代 GC 对象年龄状态：将 Old 与 Remembered 区分开，便于原生写屏障通过单字节判断未记录的老年代对象。
+enum class ScriptAge : std::uint8_t
+{
+    New,
+    Survival,
+    Old,
+    Remembered
+};
+// Feather 公共值类型标签。
+enum class ValueType
+{
+    Null,
+    Bool,
+    Number,
+    String,
+    Object,
+    Byte
+};
 class ScriptObject;
 class NativeObject;
-struct VmString {
+
+// VM 内部字符串包装节点，缓存哈希、长度及延迟计算的 NUL 字节状态供 FFI 与哈希表快速访问。
+struct VmString
+{
     std::shared_ptr<const std::string> Text;
     const std::size_t Hash;
     const std::size_t Length = Text->size();
     bool Marked = false;
-    enum class NulState : uint8_t { Unknown, Absent, Present };
+    enum class NulState : uint8_t
+    {
+        Unknown,
+        Absent,
+        Present
+    };
     mutable NulState Nul = NulState::Unknown;
     const char* Data = Text->c_str();
-    bool HasNul() const {
+
+    bool HasNul() const
+    {
         if (Nul == NulState::Unknown)
             Nul = Text->find('\0') == std::string::npos ? NulState::Absent : NulState::Present;
         return Nul == NulState::Present;
@@ -35,60 +67,94 @@ struct VmString {
 struct ByteBufferStorage;
 struct FunctionRuntime;
 struct VmValue;
-namespace Codegen { struct SiteView; }
-// The high bit terminates the signature. Bit 0 describes the result and
-// subsequent bits describe the arguments (zero = double, one = bool).
-struct NativeScalarAbi {
+
+namespace Codegen
+{
+struct SiteView;
+}
+
+// 原生标量快速调用（FastNative）的 16 位位掩码签名编码。
+// 最高置位比特标志签名结束；第 0 位表示返回值类型，后续各位依次表示参数类型（0 = double，1 = bool）。
+struct NativeScalarAbi
+{
     static constexpr unsigned MaxArguments = 14;
-    static constexpr uint16_t Encode(unsigned Count, unsigned BoolMask) {
+
+    static constexpr uint16_t Encode(unsigned Count, unsigned BoolMask)
+    {
         return static_cast<uint16_t>((2u << Count) | BoolMask);
     }
-    static constexpr bool IsBool(unsigned Signature, unsigned Position) {
+
+    static constexpr bool IsBool(unsigned Signature, unsigned Position)
+    {
         return (Signature & (1u << Position)) != 0;
     }
 };
-struct FastNativeTarget {
+
+// 不分配调用帧的原生标量函数快速入口描述符，供解释器与 JIT 直接派发。
+struct FastNativeTarget
+{
     using Pointer = void (*)() noexcept;
     Pointer Entry = nullptr;
     uint16_t Signature = 0;
     bool (*TryInvoke)(Pointer, const VmValue*, size_t, VmValue&) noexcept = nullptr;
 };
-struct VmNativeBox {
-    explicit VmNativeBox(std::shared_ptr<NativeObject> Target) noexcept : Object(std::move(Target)) {}
+
+// VM 内部持有的原生对象包装盒，缓存快速调用目标、脚本闭包信息及缓冲区/外部指针直通视图。
+struct VmNativeBox
+{
+    explicit VmNativeBox(std::shared_ptr<NativeObject> Target) noexcept : Object(std::move(Target))
+    {
+    }
     const struct TypeDescriptor* VerifiedSignature = nullptr;
     const FastNativeTarget* FastNative = nullptr;
     const FunctionRuntime* Script = nullptr;
-    enum class MemoryKind : std::uint8_t { None, Buffer, ForeignPointer };
-    union {
+    enum class MemoryKind : std::uint8_t
+    {
+        None,
+        Buffer,
+        ForeignPointer
+    };
+
+    union
+    {
         const ByteBufferStorage* Buffer = nullptr;
         void* const* ForeignAddress;
     };
-    const ByteBufferStorage* GetBuffer() const noexcept {
+
+    const ByteBufferStorage* GetBuffer() const noexcept
+    {
         return Memory == MemoryKind::Buffer ? Buffer : nullptr;
     }
-    void* const* GetForeignAddress() const noexcept {
+
+    void* const* GetForeignAddress() const noexcept
+    {
         return Memory == MemoryKind::ForeignPointer ? ForeignAddress : nullptr;
     }
-    void BindForeignAddress(void* const* Slot) noexcept {
+
+    void BindForeignAddress(void* const* Slot) noexcept
+    {
         ForeignAddress = Slot;
         Memory = MemoryKind::ForeignPointer;
     }
-    // Only ordinary script callables have a worker binding. Captures belong to this box's object.
+
+    // 仅普通脚本可调用对象拥有调用点视图；捕获槽位归当前包装盒对应的闭包对象所有。
     const Codegen::SiteView* CallableSites = nullptr;
     const VmValue* Captures = nullptr;
     const struct TypeDescriptor* ClosureEnvironment = nullptr;
     MemoryKind Memory = MemoryKind::None;
     bool PreparedArrayAdd = false;
     bool Marked = false;
-    // The callable owns its immutable target for the lifetime of this box.
+    // 在包装盒存活期间持有不可变的底层原生对象实例。
     std::shared_ptr<NativeObject> Object;
 };
 
-// Private storage layout embedded in Vm and ScriptObject containers.
-struct VmValue {
-    static constexpr std::uint64_t NullTag   = 0xfff8'0000'0000'0000ULL;
-    static constexpr std::uint64_t BoolTag   = 0xfff9'0000'0000'0000ULL;
-    static constexpr std::uint64_t ByteTag   = 0xfffa'0000'0000'0000ULL;
+// 嵌入于 VM 寄存器与 ScriptObject 容器中的 64 位 NaN-boxing 内部值。
+// 除负安静 NaN 外的所有 IEEE-754 double 按无符号整数排序均小于 NullTag。
+struct VmValue
+{
+    static constexpr std::uint64_t NullTag = 0xfff8'0000'0000'0000ULL;
+    static constexpr std::uint64_t BoolTag = 0xfff9'0000'0000'0000ULL;
+    static constexpr std::uint64_t ByteTag = 0xfffa'0000'0000'0000ULL;
     static constexpr std::uint64_t ScriptTag = 0xfffb'0000'0000'0000ULL;
     static constexpr std::uint64_t StringTag = 0xfffc'0000'0000'0000ULL;
     static constexpr std::uint64_t NativeTag = 0xfffd'0000'0000'0000ULL;
@@ -127,73 +193,202 @@ struct VmValue {
     ValueType ValueTypeTag() const;
     bool IsTruthy() const;
     bool Equals(VmValue Other) const;
+
 private:
     std::uint64_t Tag() const;
     static VmValue Pointer(std::uint64_t Tag, const void* P);
 };
+
 static_assert(sizeof(VmValue) == 8);
 static_assert(std::is_trivially_copyable_v<VmValue>);
 
-// All doubles except negative quiet NaNs sort below NullTag as unsigned words.
-inline VmValue VmValue::Null() { return {}; }
-inline VmValue VmValue::FromNumberRaw(double N) { return {std::bit_cast<std::uint64_t>(N)}; }
-inline VmValue VmValue::FromNumber(double N) {
+// 所有有效 double（规范化 NaN 后）作为无符号 64 位整数均小于 NullTag。
+inline VmValue VmValue::Null()
+{
+    return {};
+}
+
+inline VmValue VmValue::FromNumberRaw(double N)
+{
+    return {std::bit_cast<std::uint64_t>(N)};
+}
+
+inline VmValue VmValue::FromNumber(double N)
+{
     auto Value = FromNumberRaw(N);
     constexpr auto Magnitude = 0x7fff'ffff'ffff'ffffULL;
     constexpr auto Infinity = 0x7ff0'0000'0000'0000ULL;
     return (Value.Bits & Magnitude) > Infinity ? VmValue{0x7ff8'0000'0000'0000ULL} : Value;
 }
-inline VmValue VmValue::FromBool(bool B) { return {BoolTag | static_cast<std::uint64_t>(B)}; }
-inline VmValue VmValue::FromByte(std::uint8_t B) { return {ByteTag | B}; }
-inline VmValue VmValue::FromScript(ScriptObject* P) { return Pointer(ScriptTag, P); }
-inline VmValue VmValue::FromString(VmString* P) { return Pointer(StringTag, P); }
-inline VmValue VmValue::FromNative(VmNativeBox* P) { return Pointer(NativeTag, P); }
-inline VmValue VmValue::FromRaised(VmNativeBox* P) { return Pointer(RaisedTag, P); }
 
-inline bool VmValue::IsNumber() const { return Bits < NullTag; }
-inline bool VmValue::IsNull() const { return Bits == NullTag; }
-inline bool VmValue::IsBool() const { return Tag() == BoolTag; }
-inline bool VmValue::IsByte() const { return Tag() == ByteTag; }
-inline bool VmValue::IsNumeric() const { return IsNumber() || IsByte(); }
-inline bool VmValue::IsString() const { return Tag() == StringTag; }
-inline bool VmValue::IsScriptObject() const { return Tag() == ScriptTag; }
-inline bool VmValue::IsNativeObject() const { return Bits >= NativeTag; }
-inline bool VmValue::IsRaised() const { return Bits >= RaisedTag; }
-inline bool VmValue::AsBool() const { return Bits == (BoolTag | 1); }
-inline std::uint8_t VmValue::AsByte() const { return static_cast<std::uint8_t>(Bits); }
-inline double VmValue::AsNumber() const { return std::bit_cast<double>(Bits); }
-inline double VmValue::NumericValue() const { return IsNumber() ? AsNumber() : AsByte(); }
-inline ScriptObject* VmValue::AsScriptObject() const { return reinterpret_cast<ScriptObject*>(Bits & Payload); }
-inline VmString* VmValue::StringBox() const { return reinterpret_cast<VmString*>(Bits & Payload); }
-inline VmNativeBox* VmValue::NativeBox() const { return reinterpret_cast<VmNativeBox*>(Bits & Payload); }
-inline const std::string& VmValue::AsString() const { return *StringBox()->Text; }
-inline NativeObject* VmValue::AsNativeObject() const { return NativeBox()->Object.get(); }
-inline ValueType VmValue::ValueTypeTag() const {
-    if (IsNumber()) return ValueType::Number;
-    if (IsBool()) return ValueType::Bool;
-    if (IsNull()) return ValueType::Null;
-    if (IsByte()) return ValueType::Byte;
-    if (IsString()) return ValueType::String;
+inline VmValue VmValue::FromBool(bool B)
+{
+    return {BoolTag | static_cast<std::uint64_t>(B)};
+}
+
+inline VmValue VmValue::FromByte(std::uint8_t B)
+{
+    return {ByteTag | B};
+}
+
+inline VmValue VmValue::FromScript(ScriptObject* P)
+{
+    return Pointer(ScriptTag, P);
+}
+
+inline VmValue VmValue::FromString(VmString* P)
+{
+    return Pointer(StringTag, P);
+}
+
+inline VmValue VmValue::FromNative(VmNativeBox* P)
+{
+    return Pointer(NativeTag, P);
+}
+
+inline VmValue VmValue::FromRaised(VmNativeBox* P)
+{
+    return Pointer(RaisedTag, P);
+}
+
+inline bool VmValue::IsNumber() const
+{
+    return Bits < NullTag;
+}
+
+inline bool VmValue::IsNull() const
+{
+    return Bits == NullTag;
+}
+
+inline bool VmValue::IsBool() const
+{
+    return Tag() == BoolTag;
+}
+
+inline bool VmValue::IsByte() const
+{
+    return Tag() == ByteTag;
+}
+
+inline bool VmValue::IsNumeric() const
+{
+    return IsNumber() || IsByte();
+}
+
+inline bool VmValue::IsString() const
+{
+    return Tag() == StringTag;
+}
+
+inline bool VmValue::IsScriptObject() const
+{
+    return Tag() == ScriptTag;
+}
+
+inline bool VmValue::IsNativeObject() const
+{
+    return Bits >= NativeTag;
+}
+
+inline bool VmValue::IsRaised() const
+{
+    return Bits >= RaisedTag;
+}
+
+inline bool VmValue::AsBool() const
+{
+    return Bits == (BoolTag | 1);
+}
+
+inline std::uint8_t VmValue::AsByte() const
+{
+    return static_cast<std::uint8_t>(Bits);
+}
+
+inline double VmValue::AsNumber() const
+{
+    return std::bit_cast<double>(Bits);
+}
+
+inline double VmValue::NumericValue() const
+{
+    return IsNumber() ? AsNumber() : AsByte();
+}
+
+inline ScriptObject* VmValue::AsScriptObject() const
+{
+    return reinterpret_cast<ScriptObject*>(Bits & Payload);
+}
+
+inline VmString* VmValue::StringBox() const
+{
+    return reinterpret_cast<VmString*>(Bits & Payload);
+}
+
+inline VmNativeBox* VmValue::NativeBox() const
+{
+    return reinterpret_cast<VmNativeBox*>(Bits & Payload);
+}
+
+inline const std::string& VmValue::AsString() const
+{
+    return *StringBox()->Text;
+}
+
+inline NativeObject* VmValue::AsNativeObject() const
+{
+    return NativeBox()->Object.get();
+}
+
+inline ValueType VmValue::ValueTypeTag() const
+{
+    if (IsNumber())
+        return ValueType::Number;
+    if (IsBool())
+        return ValueType::Bool;
+    if (IsNull())
+        return ValueType::Null;
+    if (IsByte())
+        return ValueType::Byte;
+    if (IsString())
+        return ValueType::String;
     return ValueType::Object;
 }
-inline bool VmValue::IsTruthy() const {
-    if (IsNumber()) return AsNumber() != 0;
-    if (IsString()) return !AsString().empty();
+
+inline bool VmValue::IsTruthy() const
+{
+    if (IsNumber())
+        return AsNumber() != 0;
+    if (IsString())
+        return !AsString().empty();
     return !IsNull() && Bits != BoolTag && Bits != ByteTag;
 }
-inline bool VmValue::Equals(VmValue Other) const {
-    if (IsNumeric() && Other.IsNumeric()) return NumericValue() == Other.NumericValue();
-    if (IsString() && Other.IsString()) {
-        if (Bits == Other.Bits) return true;
+
+inline bool VmValue::Equals(VmValue Other) const
+{
+    if (IsNumeric() && Other.IsNumeric())
+        return NumericValue() == Other.NumericValue();
+    if (IsString() && Other.IsString())
+    {
+        if (Bits == Other.Bits)
+            return true;
         auto* L = StringBox();
         auto* R = Other.StringBox();
         return L->Length == R->Length && L->Hash == R->Hash && std::memcmp(L->Data, R->Data, L->Length) == 0;
     }
-    if (IsNativeObject() && Other.IsNativeObject()) return AsNativeObject() == Other.AsNativeObject();
+    if (IsNativeObject() && Other.IsNativeObject())
+        return AsNativeObject() == Other.AsNativeObject();
     return Bits == Other.Bits;
 }
-inline std::uint64_t VmValue::Tag() const { return Bits & ~Payload; }
-inline VmValue VmValue::Pointer(std::uint64_t Tag, const void* P) {
+
+inline std::uint64_t VmValue::Tag() const
+{
+    return Bits & ~Payload;
+}
+
+inline VmValue VmValue::Pointer(std::uint64_t Tag, const void* P)
+{
     auto Address = reinterpret_cast<std::uintptr_t>(P);
     if (Address > (Payload >> 1) || !Address)
         throw std::logic_error("pointer outside VM address range");
@@ -202,29 +397,54 @@ inline VmValue VmValue::Pointer(std::uint64_t Tag, const void* P) {
 
 static_assert(sizeof(void*) == 8 && std::numeric_limits<double>::is_iec559);
 
-// Physical storage is selected from a verified, non-nullable primitive contract.
-enum class StorageKind : uint8_t { Boxed, Bool8, Byte8, Float64, Runtime };
-constexpr StorageKind PrimitiveStorage(std::string_view Name) {
-    if (Name == "number") return StorageKind::Float64;
-    if (Name == "bool") return StorageKind::Bool8;
-    if (Name == "byte") return StorageKind::Byte8;
+// 字段与数组的物理存储种类，依据编译期已验证的非空原语契约选择拆箱或装箱布局。
+enum class StorageKind : uint8_t
+{
+    Boxed,
+    Bool8,
+    Byte8,
+    Float64,
+    Runtime
+};
+
+constexpr StorageKind PrimitiveStorage(std::string_view Name)
+{
+    if (Name == "number")
+        return StorageKind::Float64;
+    if (Name == "bool")
+        return StorageKind::Bool8;
+    if (Name == "byte")
+        return StorageKind::Byte8;
     return StorageKind::Boxed;
 }
-constexpr unsigned StorageWidth(StorageKind Kind) {
+
+constexpr unsigned StorageWidth(StorageKind Kind)
+{
     return Kind == StorageKind::Bool8 || Kind == StorageKind::Byte8 ? 1 : sizeof(VmValue);
 }
-inline VmValue ReadStorage(const std::byte* Address, StorageKind Kind) {
-    if (Kind == StorageKind::Bool8) return VmValue::FromBool(*Address != std::byte{});
-    if (Kind == StorageKind::Byte8) return VmValue::FromByte(static_cast<uint8_t>(*Address));
+
+inline VmValue ReadStorage(const std::byte* Address, StorageKind Kind)
+{
+    if (Kind == StorageKind::Bool8)
+        return VmValue::FromBool(*Address != std::byte{});
+    if (Kind == StorageKind::Byte8)
+        return VmValue::FromByte(static_cast<uint8_t>(*Address));
     VmValue Word;
     std::memcpy(&Word, Address, sizeof(Word));
     return Kind == StorageKind::Float64 ? VmValue::FromNumber(Word.AsNumber()) : Word;
 }
-inline void WriteStorage(std::byte* Address, StorageKind Kind, VmValue Value) {
-    if (StorageWidth(Kind) == 1) *Address = static_cast<std::byte>(Value.AsByte());
-    else std::memcpy(Address, &Value, sizeof(Value));
+
+inline void WriteStorage(std::byte* Address, StorageKind Kind, VmValue Value)
+{
+    if (StorageWidth(Kind) == 1)
+        *Address = static_cast<std::byte>(Value.AsByte());
+    else
+        std::memcpy(Address, &Value, sizeof(Value));
 }
-struct FieldLocation {
+
+// 描述字段在对象内联/存储区中的字节偏移与物理存储种类。
+struct FieldLocation
+{
     uint32_t Offset;
     StorageKind Kind;
 };

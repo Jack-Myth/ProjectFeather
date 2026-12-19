@@ -1,3 +1,4 @@
+// Feather CLI 调试器使用的跨平台 TCP 传输层接口：提供端点解析以及基于 Content-Length 帧格式的连接与监听封装。
 #pragma once
 
 #include <cstddef>
@@ -7,9 +8,12 @@
 #include <string>
 #include <string_view>
 
-namespace Feather::Cli {
+namespace Feather::Cli
+{
 
-struct TcpEndpoint {
+// TCP 主机地址与端口二元组
+struct TcpEndpoint
+{
     std::string Host;
     std::uint16_t Port = 0;
 };
@@ -17,10 +21,10 @@ struct TcpEndpoint {
 TcpEndpoint ParseTcpEndpoint(std::string_view Text);
 std::string FormatTcpEndpoint(const TcpEndpoint& Endpoint);
 
-// A single full-duplex TCP stream carrying Content-Length framed UTF-8
-// messages. Exactly one thread may call ReceiveMessage; SendMessage is
-// serialized and may be called from multiple threads.
-class TcpConnection final {
+// 承载 Content-Length 分帧 UTF-8 消息的单条全双工 TCP 连接；
+// 同一时刻仅允许单个线程调用 ReceiveMessage，SendMessage 内部已加锁序列化，可多线程并发调用。
+class TcpConnection final
+{
 public:
     TcpConnection() = default;
     ~TcpConnection();
@@ -42,7 +46,9 @@ private:
     friend class TcpListener;
 };
 
-class TcpListener final {
+// TCP 服务端监听器封装，用于绑定端口并接受单个调试客户端连接
+class TcpListener final
+{
 public:
     TcpListener() = default;
     ~TcpListener();

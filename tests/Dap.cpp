@@ -10,30 +10,45 @@
 
 using namespace Feather;
 
-namespace {
+namespace
+{
 
-void Check(bool Condition, const char* Message) {
-    if (!Condition) throw std::runtime_error(Message);
+void Check(bool Condition, const char* Message)
+{
+    if (!Condition)
+        throw std::runtime_error(Message);
 }
 
-class RecordingChannel final : public DapChannel {
+class RecordingChannel final : public DapChannel
+{
 public:
-    void SendDapMessage(std::string_view Message) noexcept override {
+    void SendDapMessage(std::string_view Message) noexcept override
+    {
         std::lock_guard Lock(Mutex);
         Dap.emplace_back(Message);
     }
-    void SendTargetMessage(std::string_view Message) noexcept override {
+
+    void SendTargetMessage(std::string_view Message) noexcept override
+    {
         std::lock_guard Lock(Mutex);
         Target.emplace_back(Message);
     }
-    bool DapContains(std::string_view Text) const {
+
+    bool DapContains(std::string_view Text) const
+    {
         std::lock_guard Lock(Mutex);
-        for (const auto& Message : Dap) if (Message.find(Text) != std::string::npos) return true;
+        for (const auto& Message : Dap)
+            if (Message.find(Text) != std::string::npos)
+                return true;
         return false;
     }
-    bool TargetContains(std::string_view Text) const {
+
+    bool TargetContains(std::string_view Text) const
+    {
         std::lock_guard Lock(Mutex);
-        for (const auto& Message : Target) if (Message.find(Text) != std::string::npos) return true;
+        for (const auto& Message : Target)
+            if (Message.find(Text) != std::string::npos)
+                return true;
         return false;
     }
 
@@ -43,14 +58,15 @@ private:
     std::vector<std::string> Target;
 };
 
-void Run() {
+void Run()
+{
     auto Channel = std::make_shared<RecordingChannel>();
     DapAdapter Adapter(Channel, {.PrimarySourcePath = "main.fe"});
 
     Adapter.DispatchDapMessage(R"({"seq":1,"type":"request","command":"initialize"})");
-    Check(Channel->DapContains(R"("supportsConfigurationDoneRequest":true)"),
-          "initialize capabilities missing");
-    for (std::string Name : {"supportsConditionalBreakpoints", "supportsEvaluateForHovers", "supportsSetVariable"}) {
+    Check(Channel->DapContains(R"("supportsConfigurationDoneRequest":true)"), "initialize capabilities missing");
+    for (std::string Name : {"supportsConditionalBreakpoints", "supportsEvaluateForHovers", "supportsSetVariable"})
+    {
         auto Expected = "\"" + Name + (FEATHER_ENABLE_COMPILER ? "\":true" : "\":false");
         Check(Channel->DapContains(Expected), "incorrect expression capability");
     }
@@ -63,16 +79,14 @@ void Run() {
     Adapter.DispatchDapMessage(
         R"({"seq":3,"type":"request","command":"setBreakpoints","arguments":{"source":{"path":"main.fe"},"breakpoints":[{"line":4,"condition":"value == 2"}]}})");
     Check(Channel->TargetContains(R"("moduleId":"")"), "primary source was not mapped to root module");
-    Check(Channel->TargetContains(R"("condition":"value == 2")"),
-          "conditional breakpoint was not forwarded");
+    Check(Channel->TargetContains(R"("condition":"value == 2")"), "conditional breakpoint was not forwarded");
     Adapter.DispatchTargetMessage(R"({"id":2,"result":{"breakpointId":7}})");
     Check(Channel->DapContains(R"("command":"setBreakpoints")"), "setBreakpoints response missing");
 
     Adapter.DispatchTargetMessage(
         R"({"method":"Debugger.breakpointResolved","params":{"breakpointId":7,"moduleId":"","line":4,"column":1}})");
     Check(Channel->DapContains(R"("event":"breakpoint")"), "breakpoint changed event missing");
-    Adapter.DispatchTargetMessage(
-        R"({"method":"Debugger.paused","params":{"stopId":1,"reason":"breakpoint"}})");
+    Adapter.DispatchTargetMessage(R"({"method":"Debugger.paused","params":{"stopId":1,"reason":"breakpoint"}})");
     Check(Channel->DapContains(R"("event":"stopped")"), "stopped event missing");
 
     Adapter.DispatchDapMessage(R"({"seq":4,"type":"request","command":"stackTrace","arguments":{"threadId":1}})");
@@ -83,14 +97,17 @@ void Run() {
 
     Adapter.DispatchDapMessage(R"({"seq":5,"type":"request","command":"scopes","arguments":{"frameId":0}})");
     Check(Channel->DapContains(R"("name":"Locals")"), "locals scope missing");
-    Check(Channel->DapContains(R"("name":"Globals")") && !Channel->DapContains(R"("name":"Stack")"), "incorrect variable scopes");
-    Adapter.DispatchDapMessage(R"({"seq":6,"type":"request","command":"variables","arguments":{"variablesReference":1}})");
+    Check(Channel->DapContains(R"("name":"Globals")") && !Channel->DapContains(R"("name":"Stack")"),
+          "incorrect variable scopes");
+    Adapter.DispatchDapMessage(
+        R"({"seq":6,"type":"request","command":"variables","arguments":{"variablesReference":1}})");
     Adapter.DispatchTargetMessage(
         R"({"id":4,"result":{"variables":[{"name":"value","type":"object","description":"Object","objectId":9}]}})");
     Check(Channel->DapContains(R"("name":"value")"), "variable was not translated");
     Check(Channel->DapContains(R"("variablesReference":3)"), "object reference missing");
 
-    Adapter.DispatchDapMessage(R"({"seq":7,"type":"request","command":"variables","arguments":{"variablesReference":3}})");
+    Adapter.DispatchDapMessage(
+        R"({"seq":7,"type":"request","command":"variables","arguments":{"variablesReference":3}})");
     Adapter.DispatchTargetMessage(
         R"({"id":5,"result":{"properties":[{"name":"answer","type":"number","description":"42","value":42}]}})");
     Check(Channel->DapContains(R"("name":"answer")"), "object property was not translated");
@@ -106,39 +123,33 @@ void Run() {
     Adapter.DispatchDapMessage(
         R"({"seq":9,"type":"request","command":"setExceptionBreakpoints","arguments":{"filters":["error"]}})");
     Check(Channel->TargetContains(R"("method":"Debugger.setPauseOnErrors")") &&
-          Channel->TargetContains(R"("enabled":true)"),
+              Channel->TargetContains(R"("enabled":true)"),
           "DAP Error filter was not forwarded to the target");
     Adapter.DispatchTargetMessage(R"({"id":7,"result":{}})");
-    Check(Channel->DapContains(R"("command":"setExceptionBreakpoints")"),
-          "DAP Error filter response missing");
+    Check(Channel->DapContains(R"("command":"setExceptionBreakpoints")"), "DAP Error filter response missing");
     Adapter.DispatchTargetMessage(
         R"({"method":"Debugger.paused","params":{"stopId":2,"reason":"error","origin":"operation","error":{"type":"object","description":"Error: invalid operands","objectId":1}}})");
     Check(Channel->DapContains(R"("reason":"exception")") &&
-          Channel->DapContains(R"("text":"Error: invalid operands")"),
+              Channel->DapContains(R"("text":"Error: invalid operands")"),
           "Error stop was not mapped to a DAP exception stop");
 
     Adapter.DispatchDapMessage(
         R"({"seq":10,"type":"request","command":"evaluate","arguments":{"frameId":0,"expression":"value + 1","context":"watch"}})");
     Check(Channel->TargetContains(R"("method":"Debugger.evaluate")") &&
-          Channel->TargetContains(R"("expression":"value + 1")"),
+              Channel->TargetContains(R"("expression":"value + 1")"),
           "DAP evaluate was not forwarded");
-    Adapter.DispatchTargetMessage(
-        R"({"id":8,"result":{"type":"number","description":"43","value":43}})");
-    Check(Channel->DapContains(R"("command":"evaluate")") &&
-          Channel->DapContains(R"("result":"43")"),
+    Adapter.DispatchTargetMessage(R"({"id":8,"result":{"type":"number","description":"43","value":43}})");
+    Check(Channel->DapContains(R"("command":"evaluate")") && Channel->DapContains(R"("result":"43")"),
           "evaluate result was not mapped to DAP");
 
-    Adapter.DispatchDapMessage(
-        R"({"seq":11,"type":"request","command":"scopes","arguments":{"frameId":0}})");
+    Adapter.DispatchDapMessage(R"({"seq":11,"type":"request","command":"scopes","arguments":{"frameId":0}})");
     Adapter.DispatchDapMessage(
         R"({"seq":12,"type":"request","command":"setVariable","arguments":{"variablesReference":1,"name":"value","value":"43"}})");
     Check(Channel->TargetContains(R"("method":"Debugger.setVariable")") &&
-          Channel->TargetContains(R"("scope":"locals")"),
+              Channel->TargetContains(R"("scope":"locals")"),
           "DAP variable mutation was not forwarded");
-    Adapter.DispatchTargetMessage(
-        R"({"id":9,"result":{"type":"number","description":"43","value":43}})");
-    Check(Channel->DapContains(R"("command":"setVariable")") &&
-          Channel->DapContains(R"("value":"43")"),
+    Adapter.DispatchTargetMessage(R"({"id":9,"result":{"type":"number","description":"43","value":43}})");
+    Check(Channel->DapContains(R"("command":"setVariable")") && Channel->DapContains(R"("value":"43")"),
           "setVariable result was not mapped to DAP");
 
     Adapter.DispatchTargetMessage(
@@ -159,23 +170,25 @@ void Run() {
         R"({"seq":1,"type":"request","command":"setBreakpoints","arguments":{"source":{"path":"C:/lib/math.fe"},"breakpoints":[{"line":1}]}})");
     Check(CrossDriveChannel->TargetContains(R"("moduleId":"C:/lib/math.fe")"),
           "cross-drive breakpoint lost its absolute module ID");
-    CrossDrive.DispatchDapMessage(
-        R"({"seq":2,"type":"request","command":"stackTrace","arguments":{}})");
+    CrossDrive.DispatchDapMessage(R"({"seq":2,"type":"request","command":"stackTrace","arguments":{}})");
     CrossDrive.DispatchTargetMessage(
         R"({"id":2,"result":{"frames":[{"frameId":0,"functionId":1,"functionName":"f","pc":0,"moduleId":"C:/lib/math.fe","line":1,"column":1}]}})");
-    Check(CrossDriveChannel->DapContains(R"("path":"C:/lib/math.fe")"),
-          "cross-drive stack frame lost its source path");
+    Check(CrossDriveChannel->DapContains(R"("path":"C:/lib/math.fe")"), "cross-drive stack frame lost its source path");
 #endif
 }
 
 } // namespace
 
-int RunDapTests(int, char**) {
-    try {
+int RunDapTests(int, char**)
+{
+    try
+    {
         Run();
         std::cout << "DAP adapter tests passed\n";
         return 0;
-    } catch (const std::exception& Failure) {
+    }
+    catch (const std::exception& Failure)
+    {
         std::cerr << "DAP adapter tests failed: " << Failure.what() << '\n';
         return 1;
     }

@@ -10,31 +10,54 @@
 
 using namespace Feather;
 
-namespace {
+namespace
+{
 
-void Check(bool Good, const char* Message) {
-    if (!Good) throw std::runtime_error(Message);
+void Check(bool Good, const char* Message)
+{
+    if (!Good)
+        throw std::runtime_error(Message);
 }
 
-template <typename Action>
-void BudgetExceeded(Action&& Run, const char* Message) {
-    try { Run(); }
-    catch (const std::runtime_error& Failure) {
-        if (std::string_view(Failure.what()) == "VM instruction budget exceeded") return;
+template <typename Action> void BudgetExceeded(Action&& Run, const char* Message)
+{
+    try
+    {
+        Run();
+    }
+    catch (const std::runtime_error& Failure)
+    {
+        if (std::string_view(Failure.what()) == "VM instruction budget exceeded")
+            return;
         throw;
     }
     throw std::runtime_error(Message);
 }
 
-class NestedCall final : public NativeObject {
+class NestedCall final : public NativeObject
+{
 public:
-    NestedCall(Vm& Machine, std::uint32_t Entry) : Machine(Machine), Entry(Entry) {}
-    ObjectType GetObjectType() const override { return ObjectType::Host; }
-    bool IsCallable() const override { return true; }
-    Value Call(std::span<const Value> Arguments) override {
-        if (!Arguments.empty()) return Value::Error("no arguments expected");
+    NestedCall(Vm& Machine, std::uint32_t Entry) : Machine(Machine), Entry(Entry)
+    {
+    }
+
+    ObjectType GetObjectType() const override
+    {
+        return ObjectType::Host;
+    }
+
+    bool IsCallable() const override
+    {
+        return true;
+    }
+
+    Value Call(std::span<const Value> Arguments) override
+    {
+        if (!Arguments.empty())
+            return Value::Error("no arguments expected");
         return Machine.Run(Entry);
     }
+
 private:
     Vm& Machine;
     std::uint32_t Entry;
@@ -42,7 +65,8 @@ private:
 
 // These probes exercise the generic bytecode instructions across scalar tags and
 // object layouts, including inputs a typed source-level entry would reject.
-void AddProbe(CompiledProgram& Program, std::string Name, unsigned Params, unsigned Registers, Builder Code) {
+void AddProbe(CompiledProgram& Program, std::string Name, unsigned Params, unsigned Registers, Builder Code)
+{
     auto F = std::make_shared<FunctionPrototype>();
     F->DebugName = Name;
     F->ParameterCount = F->LocalCount = Params;
@@ -51,54 +75,82 @@ void AddProbe(CompiledProgram& Program, std::string Name, unsigned Params, unsig
     F->Defaults.resize(Params);
     F->ReturnType = "dynamic";
     F->Code = std::move(Code).Finish();
-    for (unsigned Pc = 0; Pc < F->Code.size(); ++Pc) F->Locations.push_back({Pc, {Pc, 1, Pc + 1}});
+    for (unsigned Pc = 0; Pc < F->Code.size(); ++Pc)
+        F->Locations.push_back({Pc, {Pc, 1, Pc + 1}});
     Program.Functions[Name] = Program.Program->AddFunction(F);
 }
 
-void CheckEqualityAndMoves() {
+void CheckEqualityAndMoves()
+{
     auto Program = Compile("def move(x: dynamic, y: dynamic): dynamic { x = y; return x; }");
-    for (auto Name : {"same", "different", "inverted", "numeric", "isFalse", "present", "text", "indexed"}) {
+    for (auto Name : {"same", "different", "inverted", "numeric", "isFalse", "present", "text", "indexed"})
+    {
         const std::string_view Test = Name;
         Builder B;
         unsigned Left = 0, Right = 1, Params = 1;
-        if (Test == "indexed") {
+        if (Test == "indexed")
+        {
             B.ABC(Op::GetIndex, 4, 0, 1);
             B.ABC(Op::GetIndex, 5, 2, 3);
-            Left = 4; Right = 5; Params = 4;
-        } else if (Test == "numeric") B.ABx(Op::LoadConst, 1, Program.Program->AddNumber(7));
-        else if (Test == "text") B.ABx(Op::LoadConst, 1, Program.Program->AddString("seven"));
-        else if (Test == "present") B.ABC(Op::LoadNull, 1);
-        else if (Test == "isFalse") B.ABC(Op::LoadBool, 1, 0);
-        else Params = 2;
+            Left = 4;
+            Right = 5;
+            Params = 4;
+        }
+        else if (Test == "numeric")
+            B.ABx(Op::LoadConst, 1, Program.Program->AddNumber(7));
+        else if (Test == "text")
+            B.ABx(Op::LoadConst, 1, Program.Program->AddString("seven"));
+        else if (Test == "present")
+            B.ABC(Op::LoadNull, 1);
+        else if (Test == "isFalse")
+            B.ABC(Op::LoadBool, 1, 0);
+        else
+            Params = 2;
         bool Equal = Test == "same" || Test == "numeric" || Test == "isFalse";
         B.ABC(Equal ? Op::BranchEqual : Op::BranchNotEqual, Left, Right, 2);
-        B.ABC(Op::LoadBool, 1, 0); B.ABC(Op::Return, 1);
-        B.ABC(Op::LoadBool, 1, 1); B.ABC(Op::Return, 1);
+        B.ABC(Op::LoadBool, 1, 0);
+        B.ABC(Op::Return, 1);
+        B.ABC(Op::LoadBool, 1, 1);
+        B.ABC(Op::Return, 1);
         AddProbe(Program, Name, Params, Test == "indexed" ? 6 : 2, std::move(B));
     }
     Vm Exact(Program.Program);
-    auto Run = [&](const char* Name, std::vector<Value> Args) {
+    auto Run = [&](const char* Name, std::vector<Value> Args)
+    {
         return Exact.Run(Program.Functions.at(Name), Args);
     };
     auto Object = Value::FromObject(std::make_shared<ErrorObject>("ordinary caught error"));
     auto Other = Value::FromObject(std::make_shared<ErrorObject>("ordinary caught error"));
-    std::vector<Value> Values{Value{}, Value::Bool(false), Value::Bool(true), Value::Byte(7),
-                              Value::Number(0), Value::Number(7), Value::String("seven"), Object, Other};
-    for (const auto& A : Values) {
+    std::vector<Value> Values{Value{},
+                              Value::Bool(false),
+                              Value::Bool(true),
+                              Value::Byte(7),
+                              Value::Number(0),
+                              Value::Number(7),
+                              Value::String("seven"),
+                              Object,
+                              Other};
+    for (const auto& A : Values)
+    {
         Check(Run("move", {Value{}, A}).Equals(A), "local copy lost value or identity");
         Check(Run("numeric", {A}).AsBool() == A.Equals(Value::Number(7)), "constant equality");
         Check(Run("isFalse", {A}).AsBool() == A.Equals(Value::Bool(false)), "boolean literal equality");
         Check(Run("present", {A}).AsBool() != A.Equals(Value{}), "null literal inequality");
         Check(Run("text", {A}).AsBool() != A.Equals(Value::String("seven")), "constant inequality");
-        for (const auto& B : Values) {
+        for (const auto& B : Values)
+        {
             Check(Run("same", {A, B}).AsBool() == A.Equals(B), "local equality");
             Check(Run("different", {A, B}).AsBool() != A.Equals(B), "local inequality");
             Check(Run("inverted", {A, B}).AsBool() != A.Equals(B), "inverted local equality");
         }
     }
     auto Error = Value::Error("operand");
-    auto IsOperandError = [&](const Value& Result) { return Result.IsError() && Result.Equals(Error); };
-    for (auto Name : {"different", "inverted", "same"}) {
+    auto IsOperandError = [&](const Value& Result)
+    {
+        return Result.IsError() && Result.Equals(Error);
+    };
+    for (auto Name : {"different", "inverted", "same"})
+    {
         Check(IsOperandError(Run(Name, {Error, Object})), "lost left operand error");
         Check(IsOperandError(Run(Name, {Object, Error})), "lost right operand error");
     }
@@ -109,25 +161,39 @@ void CheckEqualityAndMoves() {
     Items->AppendArray(Value{});
     const auto Key = Value::Number(0), OtherKey = Value::Number(1);
     auto ItemsValue = Value::FromScript(Items);
-    for (const auto& A : Values) {
+    for (const auto& A : Values)
+    {
         Items->SetRaw(Key, A);
-        for (const auto& B : Values) {
+        for (const auto& B : Values)
+        {
             Items->SetRaw(OtherKey, B);
-            Check(Indexed.Run(Program.Functions.at("indexed"), {ItemsValue, Key, ItemsValue, OtherKey}).AsBool()
-                      != A.Equals(B), "indexed inverted equality missed its dispatch budget or result");
+            Check(Indexed.Run(Program.Functions.at("indexed"), {ItemsValue, Key, ItemsValue, OtherKey}).AsBool() !=
+                      A.Equals(B),
+                  "indexed inverted equality missed its dispatch budget or result");
         }
     }
-
 }
 
-struct CountSteps final : VmDebugController {
+struct CountSteps final : VmDebugController
+{
     unsigned Count = 0;
-    void OnSafePoint(const VmDebugContext&) override { ++Count; }
-    void OnError(const VmDebugContext&, const Value&, DebugErrorOrigin) override {}
-    void OnExecutionFinished(bool) override {}
+
+    void OnSafePoint(const VmDebugContext&) override
+    {
+        ++Count;
+    }
+
+    void OnError(const VmDebugContext&, const Value&, DebugErrorOrigin) override
+    {
+    }
+
+    void OnExecutionFinished(bool) override
+    {
+    }
 };
 
-void CheckLocalFields() {
+void CheckLocalFields()
+{
     auto Program = Compile(R"(
         def bump(p: object): dynamic { p.x = (p.x as number) + 1; return p.x; }
         def rebind(p: object, q: object): dynamic { return p.x = (p = q).x; }
@@ -139,8 +205,7 @@ void CheckLocalFields() {
     auto* Right = Machine.CreateScriptObject();
     Left->SetRaw(Key, Value::Number(1));
     Right->SetRaw(Key, Value::Number(42));
-    auto Result = Machine.Run(Program.Functions.at("rebind"),
-                              {Value::FromScript(Left), Value::FromScript(Right)});
+    auto Result = Machine.Run(Program.Functions.at("rebind"), {Value::FromScript(Left), Value::FromScript(Right)});
     Check(Result.AsNumber() == 42 && Left->GetRaw(Key)->AsNumber() == 42,
           "assignment must retain its original receiver while evaluating the RHS");
 
@@ -150,7 +215,8 @@ void CheckLocalFields() {
           "debugger must observe every original instruction in a local field update");
 }
 
-void CheckLocalIndices() {
+void CheckLocalIndices()
+{
     auto Program = Compile(R"(
         def update(a: Array, i: number): dynamic { a[i] = a[i-1]; return a[i]; }
         def grow(a: Array, i: byte) { return a[i] = a.Add(9); }
@@ -159,24 +225,33 @@ void CheckLocalIndices() {
         def previous(a: Array, i: number): dynamic { return a[i-1]; }
     )");
     auto OneConstant = Program.Program->AddNumber(1);
-    for (auto Name : {"read", "load", "write", "plus", "minus", "concat", "store", "chain", "copy"}) {
+    for (auto Name : {"read", "load", "write", "plus", "minus", "concat", "store", "chain", "copy"})
+    {
         const std::string_view Test = Name;
         Builder B;
         unsigned Params = 2;
-        if (Test == "copy") {
+        if (Test == "copy")
+        {
             Params = 4;
             B.ABC(Op::GetIndex, 4, 2, 3);
             B.ABC(Op::SetIndex, 4, 0, 1);
-        } else if (Test == "write" || Test == "store" || Test == "chain") {
-            Params = 3;
-            if (Test == "write") B.ABC(Op::AddConst, 1, 1, OneConstant);
-            B.ABC(Op::SetIndex, 2, 0, 1);
-            if (Test != "store") B.ABC(Op::Return, 2);
         }
-        if (Test != "chain" && Test != "write") {
+        else if (Test == "write" || Test == "store" || Test == "chain")
+        {
+            Params = 3;
+            if (Test == "write")
+                B.ABC(Op::AddConst, 1, 1, OneConstant);
+            B.ABC(Op::SetIndex, 2, 0, 1);
+            if (Test != "store")
+                B.ABC(Op::Return, 2);
+        }
+        if (Test != "chain" && Test != "write")
+        {
             B.ABC(Op::GetIndex, 4, 0, 1);
-            if (Test == "plus" || Test == "minus") B.ABC(Test == "plus" ? Op::AddConst : Op::SubConst, 4, 4, OneConstant);
-            if (Test == "concat") {
+            if (Test == "plus" || Test == "minus")
+                B.ABC(Test == "plus" ? Op::AddConst : Op::SubConst, 4, 4, OneConstant);
+            if (Test == "concat")
+            {
                 B.ABx(Op::LoadConst, 5, Program.Program->AddString("1"));
                 B.ABC(Op::Add, 4, 4, 5);
             }
@@ -186,7 +261,8 @@ void CheckLocalIndices() {
     }
     Vm Machine(Program.Program);
     auto* Array = Machine.CreateArray();
-    auto Run = [&](const char* Name, Value Index) {
+    auto Run = [&](const char* Name, Value Index)
+    {
         return Machine.Run(Program.Functions.at(Name), {Value::FromScript(Array), Index});
     };
     Check(Run("grow", Value::Byte(0)).AsBool() && Array->GetArrayElement(0).AsBool(),
@@ -195,24 +271,27 @@ void CheckLocalIndices() {
           "store must check array bounds after the RHS");
     Array->AppendArray(Value{});
     Array->AppendArray(Value{});
-    Check(Run("rebind", Value::Number(0)).AsNumber() == 1 &&
-          Array->GetArrayElement(0).AsNumber() == 1, "store lost its original index");
-    auto Write = [&](ScriptObject* Target, Value Index, Value Input) {
+    Check(Run("rebind", Value::Number(0)).AsNumber() == 1 && Array->GetArrayElement(0).AsNumber() == 1,
+          "store lost its original index");
+    auto Write = [&](ScriptObject* Target, Value Index, Value Input)
+    {
         return Machine.Run(Program.Functions.at("write"), {Value::FromScript(Target), Index, Input});
     };
     Check(Write(Array, Value::Number(0), Value::Number(9)).AsNumber() == 9 &&
-          Run("read", Value::Byte(1)).AsNumber() == 9, "offset store and byte index read");
+              Run("read", Value::Byte(1)).AsNumber() == 9,
+          "offset store and byte index read");
     auto* Object = Machine.CreateScriptObject();
     Check(Write(Object, Value::Number(6), Value::Number(23)).AsNumber() == 23 &&
-          Machine.Run(Program.Functions.at("read"), {Value::FromScript(Object), Value::Number(7)}).AsNumber() == 23,
+              Machine.Run(Program.Functions.at("read"), {Value::FromScript(Object), Value::Number(7)}).AsNumber() == 23,
           "non-array index operations must replay the generic path");
     const auto Zero = Value::Number(0), One = Value::Number(1);
     const auto Target = Value::FromScript(Array), Dictionary = Value::FromScript(Object);
-    auto Call = [&](const char* Name, std::vector<Value> Args) {
+    auto Call = [&](const char* Name, std::vector<Value> Args)
+    {
         return Machine.Run(Program.Functions.at(Name), Args);
     };
     Check(Run("load", One).AsNumber() == 9 && Run("previous", One).AsNumber() == 1 &&
-          Run("plus", One).AsNumber() == 10 && Run("minus", One).AsNumber() == 8,
+              Run("plus", One).AsNumber() == 10 && Run("minus", One).AsNumber() == 8,
           "array read consumers lost their index or arithmetic constant");
     auto* Source = Machine.CreateArray();
     Source->ReserveArray(16);
@@ -221,35 +300,52 @@ void CheckLocalIndices() {
     Check(Source->GetArrayLength() == 1 && Source->GetArrayElement(0).AsString() == "copied",
           "native array resize lost prefix");
     Check(Machine.Call(Source->GetRaw(Value::String("Slice")).value()).IsError() &&
-          Machine.Call(Source->GetRaw(Value::String("Clear")).value(), {One}).IsError() &&
-          Source->GetArrayLength() == 1, "bound array method accepted the wrong arity");
+              Machine.Call(Source->GetRaw(Value::String("Clear")).value(), {One}).IsError() &&
+              Source->GetArrayLength() == 1,
+          "bound array method accepted the wrong arity");
     bool Overflow = false;
-    try { Source->ReserveArray(SIZE_MAX); } catch (const std::length_error&) { Overflow = true; }
+    try
+    {
+        Source->ReserveArray(SIZE_MAX);
+    }
+    catch (const std::length_error&)
+    {
+        Overflow = true;
+    }
     Check(Overflow && Source->GetArrayLength() == 1, "oversized array reserve");
     Check(Call("copy", {Target, Zero, Value::FromScript(Source), Zero}).AsString() == "copied" &&
-          Array->GetArrayElement(0).AsString() == "copied", "copy between distinct arrays");
+              Array->GetArrayElement(0).AsString() == "copied",
+          "copy between distinct arrays");
     Check(Call("store", {Dictionary, One, Value::Byte(31)}).AsByte() == 31 &&
-          Call("copy", {Target, Zero, Dictionary, One}).AsByte() == 31 &&
-          Call("copy", {Dictionary, Zero, Target, One}).AsNumber() == 9,
+              Call("copy", {Target, Zero, Dictionary, One}).AsByte() == 31 &&
+              Call("copy", {Dictionary, Zero, Target, One}).AsNumber() == 9,
           "copy must replay dictionary reads and writes independently");
     Check(Run("plus", Zero).AsNumber() == 32, "byte element must promote on addition");
     Check(Call("chain", {Target, Zero, Value::String("x")}).AsString() == "x" &&
-          Run("concat", Zero).AsString() == "x1" && Run("plus", Zero).IsError(),
+              Run("concat", Zero).AsString() == "x1" && Run("plus", Zero).IsError(),
           "chained assignment and string addition must preserve public semantics");
     const auto Raised = Value::Error("array element error");
     bool Rejected = false;
-    try { Array->AppendArray(Raised); } catch (const std::invalid_argument&) { Rejected = true; }
+    try
+    {
+        Array->AppendArray(Raised);
+    }
+    catch (const std::invalid_argument&)
+    {
+        Rejected = true;
+    }
     Check(Rejected && Array->GetArrayLength() == 2, "failed append changed the array");
     const auto Result = Call("store", {Target, One, Raised});
-    Check(Result.IsError() && Result.AsObject() == Raised.AsObject() &&
-          Machine.GetErrorLocation(Result).has_value(), "array store swallowed a raised error");
+    Check(Result.IsError() && Result.AsObject() == Raised.AsObject() && Machine.GetErrorLocation(Result).has_value(),
+          "array store swallowed a raised error");
     Check(Run("load", One).AsNumber() == 9, "failed array stores changed the destination");
     Call("store", {Target, Zero, One});
     for (auto Key : {Value::Number(-1), Value::Number(0.5), Value::Number(3),
                      Value::Number(std::numeric_limits<double>::infinity()),
-                     Value::Number(std::numeric_limits<double>::quiet_NaN()), Value::Bool(false)}) {
-        for (auto Error : {Run("load", Key), Call("store", {Target, Key, One}),
-                           Call("copy", {Target, One, Target, Key})})
+                     Value::Number(std::numeric_limits<double>::quiet_NaN()), Value::Bool(false)})
+    {
+        for (auto Error :
+             {Run("load", Key), Call("store", {Target, Key, One}), Call("copy", {Target, One, Target, Key})})
             Check(Error.IsError() && Machine.GetErrorLocation(Error).has_value(), "invalid index lost its origin");
     }
     auto Debug = std::make_shared<CountSteps>();
@@ -263,20 +359,23 @@ void CheckLocalIndices() {
     Child->SetRawString("id", Value::Number(42));
     Array->SetArrayLength(8, Value::FromScript(Child));
     const auto Before = Machine.GetGcStatistics();
-    while (Machine.GetScriptObjectCount() < Before.NextCollectionObjectCount) Machine.CreateScriptObject();
+    while (Machine.GetScriptObjectCount() < Before.NextCollectionObjectCount)
+        Machine.CreateScriptObject();
     Run("load", Zero);
     Check(Machine.GetGcStatistics().MinorCollectionCount > Before.MinorCollectionCount &&
-          Array->GetArrayElement(7).AsScriptObject()->GetRaw(Value::String("id"))->AsNumber() == 42,
+              Array->GetArrayElement(7).AsScriptObject()->GetRaw(Value::String("id"))->AsNumber() == 42,
           "array fill lost a young reference during minor GC");
 }
 
-void CheckFieldUpdates() {
+void CheckFieldUpdates()
+{
     auto Program = Compile(R"(
         class Particle { var x: number = 10; var vx: number = 2; }
         class Octet { var x: byte = byte(10); var vx: number = 2; }
         var particle = Particle(); var octet = Octet();
     )");
-    for (auto [Name, Operation] : {std::pair{"add", Op::Add}, {"sub", Op::Sub}}) {
+    for (auto [Name, Operation] : {std::pair{"add", Op::Add}, {"sub", Op::Sub}})
+    {
         Builder B;
         auto X = Program.Program->AddString("x");
         B.ABC(Op::GetField, 1, 0, X);
@@ -292,15 +391,20 @@ void CheckFieldUpdates() {
     Vm Machine(Program.Program);
     Check(!Program.Initialize(Machine).IsError(), "field test initializer");
     const auto Target = Machine.GetGlobal("particle");
-    for (int Pass = 0; Pass < 2; ++Pass) {
+    for (int Pass = 0; Pass < 2; ++Pass)
+    {
         Check(Machine.Run(Add, {Target}).AsNumber() == 12 &&
-              Machine.Run(Program.Functions.at("sub"), {Target}).AsNumber() == 10, "class field add/sub");
+                  Machine.Run(Program.Functions.at("sub"), {Target}).AsNumber() == 10,
+              "class field add/sub");
     }
     auto Octet = Machine.GetGlobal("octet");
     Check(Machine.Run(Add, {Octet}).IsError() && Octet.AsScriptObject()->GetRaw(X)->AsByte() == 10,
           "number assigned to byte field");
     auto* Object = Machine.CreateScriptObject();
-    auto Run = [&] { return Machine.Run(Add, {Value::FromScript(Object)}); };
+    auto Run = [&]
+    {
+        return Machine.Run(Add, {Value::FromScript(Object)});
+    };
     Object->SetRaw(Vx, Value::Number(2));
     Object->SetRaw(X, Value::Byte(3));
     Check(Run().GetType() == ValueType::Number && Run().AsNumber() == 7, "byte promotion");
@@ -313,46 +417,70 @@ void CheckFieldUpdates() {
     Object->SetRaw(Vx, Error);
     auto Raised = Run();
     Check(Raised.IsError() && Raised.Equals(Error) && Machine.GetErrorLocation(Raised).has_value() &&
-          Object->GetRaw(X)->AsString() == "abcd", "raised field error or origin lost");
-    for (unsigned I = 0; I < 80; ++I) Object->SetRaw(Value::Number(I), Value{});
+              Object->GetRaw(X)->AsString() == "abcd",
+          "raised field error or origin lost");
+    for (unsigned I = 0; I < 80; ++I)
+        Object->SetRaw(Value::Number(I), Value{});
     Object->SetRaw(X, Value::Number(5));
     Object->SetRaw(Vx, Value::Number(8));
     Check(Run().AsNumber() == 13, "dictionary-backed field update");
     for (auto Bad : {Value{}, Value::Bool(false)})
         Check(Machine.Run(Add, {Bad}).IsError(), "invalid field receiver");
-    struct EditField final : VmDebugController {
+
+    struct EditField final : VmDebugController
+    {
         Value Target;
         bool Edited = false;
-        void OnSafePoint(const VmDebugContext& Context) override {
-            if (Edited) return;
+
+        void OnSafePoint(const VmDebugContext& Context) override
+        {
+            if (Edited)
+                return;
             Edited = true;
             auto X = Value::String("x"), Extra = Value::String("extra");
             Context.SetProperty(Target, X, Value::Number(20));
-            auto Reject = [&](const Value& Key, Value Input) {
-                try { Context.SetProperty(Target, Key, Input); }
-                catch (const std::invalid_argument&) { return; }
+            auto Reject = [&](const Value& Key, Value Input)
+            {
+                try
+                {
+                    Context.SetProperty(Target, Key, Input);
+                }
+                catch (const std::invalid_argument&)
+                {
+                    return;
+                }
                 throw std::runtime_error("debugger accepted invalid class field write");
             };
-            for (auto Bad : {Value::Byte(20), Value{}, Value::String("bad")}) Reject(X, Bad);
+            for (auto Bad : {Value::Byte(20), Value{}, Value::String("bad")})
+                Reject(X, Bad);
             Reject(Extra, Value::Number(1));
             Check(Target.AsScriptObject()->GetRaw(X)->AsNumber() == 20 && !Target.AsScriptObject()->GetRaw(Extra),
                   "debugger changed a field on rejection");
         }
-        void OnError(const VmDebugContext&, const Value&, DebugErrorOrigin) override {}
-        void OnExecutionFinished(bool) override {}
+
+        void OnError(const VmDebugContext&, const Value&, DebugErrorOrigin) override
+        {
+        }
+
+        void OnExecutionFinished(bool) override
+        {
+        }
     };
+
     auto Debug = std::make_shared<EditField>();
     Debug->Target = Target;
     Machine.SetDebugController(Debug);
     Check(Machine.Run(Add, {Target}).AsNumber() == 22 && Debug->Edited, "debugger field edit");
 }
 
-void CheckFieldBranches() {
+void CheckFieldBranches()
+{
     auto Program = Compile(R"(
         class Particle { var x: number = 0; }
         def make() { return Particle(); }
     )");
-    for (auto Name : {"low", "high"}) {
+    for (auto Name : {"low", "high"})
+    {
         const bool Low = std::string_view(Name) == "low";
         Builder B;
         B.ABC(Op::GetField, 1, 0, Program.Program->AddString("x"));
@@ -365,11 +493,14 @@ void CheckFieldBranches() {
     Vm Machine(Program.Program);
     const auto Plain = Value::FromScript(Machine.CreateScriptObject());
     const auto Particle = Machine.Run(Program.Functions.at("make"));
-    for (auto Name : {"low", "high"}) {
+    for (auto Name : {"low", "high"})
+    {
         const auto Entry = Program.Functions.at(Name);
         const bool Low = std::string_view(Name) == "low";
-        auto TestNumbers = [&](const Value& Receiver) {
-            for (int XValue : {-1, 0, 255, 256}) {
+        auto TestNumbers = [&](const Value& Receiver)
+        {
+            for (int XValue : {-1, 0, 255, 256})
+            {
                 Receiver.AsScriptObject()->SetRaw(X, Value::Number(XValue));
                 Check(Machine.Run(Entry, {Receiver}).AsBool() == (Low ? XValue < 0 : XValue > 255),
                       "field branch used the wrong slot or comparison");
@@ -380,7 +511,8 @@ void CheckFieldBranches() {
         auto Changed = Value::FromScript(Machine.CreateScriptObject());
         Changed.AsScriptObject()->SetRaw(Value::String("other"), Value::Number(99));
         TestNumbers(Changed);
-        for (auto Bad : {Value::String("256"), Value{}}) {
+        for (auto Bad : {Value::String("256"), Value{}})
+        {
             Changed.AsScriptObject()->SetRaw(X, Bad);
             auto Error = Machine.Run(Entry, {Changed});
             Check(Error.IsError() && Machine.GetErrorLocation(Error).has_value(), "invalid field comparison");
@@ -388,7 +520,8 @@ void CheckFieldBranches() {
         auto Raised = Value::Error("field");
         Changed.AsScriptObject()->SetRaw(X, Raised);
         Check(Machine.Run(Entry, {Changed}).Equals(Raised), "raised field lost its identity");
-        for (unsigned I = 0; I < 80; ++I) Changed.AsScriptObject()->SetRaw(Value::Number(I), Value{});
+        for (unsigned I = 0; I < 80; ++I)
+            Changed.AsScriptObject()->SetRaw(Value::Number(I), Value{});
         TestNumbers(Changed);
         Plain.AsScriptObject()->SetRaw(X, Value::Number(Low ? -1 : 256));
         auto Debug = std::make_shared<CountSteps>();
@@ -398,14 +531,27 @@ void CheckFieldBranches() {
     }
 }
 
-class EchoArgument final : public NativeObject {
+class EchoArgument final : public NativeObject
+{
 public:
-    ObjectType GetObjectType() const override { return ObjectType::Host; }
-    bool IsCallable() const override { return true; }
-    Value Call(std::span<const Value> Arguments) override { return Arguments[0]; }
+    ObjectType GetObjectType() const override
+    {
+        return ObjectType::Host;
+    }
+
+    bool IsCallable() const override
+    {
+        return true;
+    }
+
+    Value Call(std::span<const Value> Arguments) override
+    {
+        return Arguments[0];
+    }
 };
 
-void CheckIndexedCalls() {
+void CheckIndexedCalls()
+{
     auto Program = Compile(R"(
         def work(x: dynamic): dynamic { return x; }
         var target = work;
@@ -423,9 +569,13 @@ void CheckIndexedCalls() {
     Check(!Program.Initialize(Machine).IsError(), "indexed call initializer");
     auto Array = Value::FromScript(Machine.CreateArray());
     Array.AsScriptObject()->AppendArray(Answer);
-    auto Run = [&] { return Machine.Run(Entry, {Array, Zero}); };
+    auto Run = [&]
+    {
+        return Machine.Run(Entry, {Array, Zero});
+    };
     Check(Run().Equals(Answer) && Machine.Run(Program.Functions.at("fixed"), {Array}).Equals(Answer) &&
-          Machine.Run(Program.Functions.at("offset"), {Array, Value::Number(1)}).Equals(Answer), "indexed arguments");
+              Machine.Run(Program.Functions.at("offset"), {Array, Value::Number(1)}).Equals(Answer),
+          "indexed arguments");
     Machine.SetGlobal("target", Machine.GetGlobal("alternate"));
     Check(Run().AsNumber() == 19, "stale indexed callee after rebinding");
     Machine.SetGlobal("target", Value::FromObject(std::make_shared<EchoArgument>()));
@@ -444,7 +594,8 @@ void CheckIndexedCalls() {
     Program.LoadInto(Machine, "other");
     Array.AsScriptObject()->SetRaw(Zero, Machine.RunModule("other", Program.Functions.at("item")));
     auto BadCast = Machine.Run(Checked, {Array});
-    Check(BadCast.IsError() && Machine.GetErrorLocation(BadCast).has_value(), "warmed cast accepted another module's class");
+    Check(BadCast.IsError() && Machine.GetErrorLocation(BadCast).has_value(),
+          "warmed cast accepted another module's class");
     auto Oob = Machine.Run(Entry, {Array, Value::Number(1)});
     Check(Oob.IsError() && Machine.GetErrorLocation(Oob).has_value(), "out-of-bounds indexed argument");
     auto Raised = Value::Error("element");
@@ -457,28 +608,46 @@ void CheckIndexedCalls() {
     Check(Run().Equals(Answer) && Debug->Count > 0, "debugger skipped indexed call PCs");
 }
 
-class FrameLifetimeProbe final : public NativeObject {
+class FrameLifetimeProbe final : public NativeObject
+{
 public:
-    explicit FrameLifetimeProbe(Vm& Machine) : Machine(Machine) {}
-    ObjectType GetObjectType() const override { return ObjectType::Host; }
-    bool IsCallable() const override { return true; }
-    Value Call(std::span<const Value>) override {
+    explicit FrameLifetimeProbe(Vm& Machine) : Machine(Machine)
+    {
+    }
+
+    ObjectType GetObjectType() const override
+    {
+        return ObjectType::Host;
+    }
+
+    bool IsCallable() const override
+    {
+        return true;
+    }
+
+    Value Call(std::span<const Value>) override
+    {
         Machine.SetGlobal("target", {});
         Check(Active.use_count() == 1, "active function has unexpected owners after unbinding");
         auto Result = Machine.Call(Machine.GetGlobal("answer"), {});
         Check(!Active.expired(), "function released across reentrant host call");
         // Native wrappers are swept by a major collection while this frame is still active.
-        for (unsigned I = 0; I < 2048; ++I) Machine.ImportValue(Value::String(std::to_string(I)));
+        for (unsigned I = 0; I < 2048; ++I)
+            Machine.ImportValue(Value::String(std::to_string(I)));
         return Result;
     }
+
     std::weak_ptr<NativeObject> Active;
+
 private:
     Vm& Machine;
 };
 
-void CheckFrameLifetimes() {
+void CheckFrameLifetimes()
+{
     auto Program = Compile("def answer() { return 42; } def work() { return probe(); } "
-                           "var target = work; def run() { return target(); }", {}, {{"probe", "()->number"}});
+                           "var target = work; def run() { return target(); }",
+                           {}, {{"probe", "()->number"}});
     Vm Machine(Program.Program);
     auto Probe = std::make_shared<FrameLifetimeProbe>(Machine);
     Machine.RegisterNativeFunction("probe", Probe);
@@ -486,11 +655,12 @@ void CheckFrameLifetimes() {
 
     auto Work = Machine.GetGlobal("work");
     auto Owner = FunctionObject::FromObject(Work.AsObject())->GetOwner();
-    for (bool Borrowed : {true, false}) {
-        if (!Borrowed) {
+    for (bool Borrowed : {true, false})
+    {
+        if (!Borrowed)
+        {
             // Same module and prototype, but this function has no constant-table root.
-            auto Temporary = std::make_shared<FunctionObject>(Owner,
-                Program.Functions.at("work"), false);
+            auto Temporary = std::make_shared<FunctionObject>(Owner, Program.Functions.at("work"), false);
             Work = Value::FromObject(std::move(Temporary));
             Machine.SetGlobal("target", Work);
         }
@@ -506,7 +676,8 @@ void CheckFrameLifetimes() {
     }
 }
 
-void CheckRegisterLoops() {
+void CheckRegisterLoops()
+{
     auto Source = Compile(R"(
         def merge(v: Array,s: Array,a: number,b: number,middle: number,writeIndex: number,stop: number) {
             var start = writeIndex;
@@ -540,42 +711,59 @@ void CheckRegisterLoops() {
         }
     )");
     auto Image = SerializeProgram(Source);
-    for (bool Loaded : {false, true}) {
+    for (bool Loaded : {false, true})
+    {
         auto Program = Loaded ? DeserializeProgram(Image) : Source;
         Vm Machine(Program.Program);
-        auto Array = [&](std::initializer_list<Value> Items) {
+        auto Array = [&](std::initializer_list<Value> Items)
+        {
             auto V = Value::FromScript(Machine.CreateArray());
-            for (const auto& Item : Items) V.AsScriptObject()->AppendArray(Item);
+            for (const auto& Item : Items)
+                V.AsScriptObject()->AppendArray(Item);
             return V;
         };
         auto N = Value::Number;
-        auto V = Array({N(1),N(3),N(0),N(2)}), S = Array({{},{},{},{}});
+        auto V = Array({N(1), N(3), N(0), N(2)}), S = Array({{}, {}, {}, {}});
         auto Merge = Program.Functions.at("merge");
-        Check(Machine.Run(Merge, {V,S,N(0),N(2),N(2),N(0),N(4)}).AsNumber() == 4, "merge loop");
+        Check(Machine.Run(Merge, {V, S, N(0), N(2), N(2), N(0), N(4)}).AsNumber() == 4, "merge loop");
         for (unsigned I = 0; I < 4; ++I)
             Check(S.AsScriptObject()->GetArrayElement(I).AsNumber() == I, "merge output");
-        auto Flags = Array({Value::Bool(false),Value::Bool(true),Value::Bool(false)});
-        auto P = Array({N(0),N(1),N(2)}), C = Array({N(1),{},{}});
-        Check(Machine.Run(Program.Functions.at("row"), {Flags,Flags,P,C,N(1),N(1),N(3)}).AsNumber() == 3 &&
-              C.AsScriptObject()->GetArrayElement(1).AsNumber() == 0 &&
-              C.AsScriptObject()->GetArrayElement(2).AsNumber() == 1, "edit row with aliased input sequences");
-        auto Alias = Array({N(3),N(4),N(1),N(2)});
-        Check(Machine.Run(Merge, {Alias,Alias,N(0),N(2),N(2),N(0),N(4)}).AsNumber() == 4 &&
-              Alias.AsScriptObject()->GetArrayElement(1).AsNumber() == 1 &&
-              Alias.AsScriptObject()->GetArrayElement(2).AsNumber() == 1, "aliased array copy");
+        auto Flags = Array({Value::Bool(false), Value::Bool(true), Value::Bool(false)});
+        auto P = Array({N(0), N(1), N(2)}), C = Array({N(1), {}, {}});
+        Check(Machine.Run(Program.Functions.at("row"), {Flags, Flags, P, C, N(1), N(1), N(3)}).AsNumber() == 3 &&
+                  C.AsScriptObject()->GetArrayElement(1).AsNumber() == 0 &&
+                  C.AsScriptObject()->GetArrayElement(2).AsNumber() == 1,
+              "edit row with aliased input sequences");
+        auto Alias = Array({N(3), N(4), N(1), N(2)});
+        Check(Machine.Run(Merge, {Alias, Alias, N(0), N(2), N(2), N(0), N(4)}).AsNumber() == 4 &&
+                  Alias.AsScriptObject()->GetArrayElement(1).AsNumber() == 1 &&
+                  Alias.AsScriptObject()->GetArrayElement(2).AsNumber() == 1,
+              "aliased array copy");
 
         Check(Machine.Run(Program.Functions.at("protected_loop"), {N(0), N(4)}).AsNumber() == 4, "protected loop");
     }
 }
 
-struct Trace final : VmDebugController {
+struct Trace final : VmDebugController
+{
     std::vector<std::size_t> Slots;
-    void OnSafePoint(const VmDebugContext& C) override { Slots.push_back(C.GetFrame(0).Pc); }
-    void OnError(const VmDebugContext&, const Value&, DebugErrorOrigin) override {}
-    void OnExecutionFinished(bool) override {}
+
+    void OnSafePoint(const VmDebugContext& C) override
+    {
+        Slots.push_back(C.GetFrame(0).Pc);
+    }
+
+    void OnError(const VmDebugContext&, const Value&, DebugErrorOrigin) override
+    {
+    }
+
+    void OnExecutionFinished(bool) override
+    {
+    }
 };
 
-void CheckLoopInstructions() {
+void CheckLoopInstructions()
+{
     auto Source = Compile(R"(
         def count(i: number) { while (i < 3) { i = i + 1; } return i; }
         def skip(i: number) {
@@ -586,7 +774,8 @@ void CheckLoopInstructions() {
         def min(a: number,b: number) { if (b < a) { a = b; } return a; }
         def previous(a: object,i: byte): dynamic { return a[i-1]; }
     )");
-    for (auto Name : {"count", "min"}) {
+    for (auto Name : {"count", "min"})
+    {
         auto& F = Source.Program->Constants.at(Source.Functions.at(Name)).EditFunction();
         F.ParameterTypes.assign(F.ParameterCount, "dynamic");
         F.DeclaredType.reset();
@@ -596,16 +785,22 @@ void CheckLoopInstructions() {
     auto Image = DeserializeProgram(SerializeProgram(Source));
     const auto Count = Image.Functions.at("count");
     const auto& Code = Image.Program->Constants[Count].Function->Code;
-    Check(Code.size() == 3 && Code[0].Code == Op::BranchLessConst &&
-          Code[1].Code == Op::IncrementBranchLessConst, "missing guard or counted latch");
-    for (unsigned Limit : {4u, 5u}) {
+    Check(Code.size() == 3 && Code[0].Code == Op::BranchLessConst && Code[1].Code == Op::IncrementBranchLessConst,
+          "missing guard or counted latch");
+    for (unsigned Limit : {4u, 5u})
+    {
         Vm Machine(Image.Program, 100, Limit);
         auto Observer = std::make_shared<Trace>();
         Machine.SetDebugController(Observer);
-        auto Run = [&] { return Machine.Run(Count, {Value::Byte(0)}); };
-        if (Limit == 4) BudgetExceeded(Run, "counted latch skipped a budget unit");
-        else {
-            Check(Run().AsNumber() == 3 && Observer->Slots == std::vector<std::size_t>{0,1,1,1,2},
+        auto Run = [&]
+        {
+            return Machine.Run(Count, {Value::Byte(0)});
+        };
+        if (Limit == 4)
+            BudgetExceeded(Run, "counted latch skipped a budget unit");
+        else
+        {
+            Check(Run().AsNumber() == 3 && Observer->Slots == std::vector<std::size_t>{0, 1, 1, 1, 2},
                   "counted latch byte promotion or debugger trace");
         }
         Check(Machine.Run(Count, {Value::Byte(3)}).GetType() == ValueType::Byte,
@@ -616,8 +811,9 @@ void CheckLoopInstructions() {
           "continue incremented the counter");
     auto Min = Image.Functions.at("min");
     Check(Machine.Run(Min, {Value::Number(2), Value::Byte(1)}).GetType() == ValueType::Byte &&
-          std::signbit(Machine.Run(Min, {Value::Number(-0.0), Value::Number(0)}).AsNumber()) &&
-          std::isnan(Machine.Run(Min, {Value::Number(std::numeric_limits<double>::quiet_NaN()), Value::Number(0)}).AsNumber()),
+              std::signbit(Machine.Run(Min, {Value::Number(-0.0), Value::Number(0)}).AsNumber()) &&
+              std::isnan(Machine.Run(Min, {Value::Number(std::numeric_limits<double>::quiet_NaN()), Value::Number(0)})
+                             .AsNumber()),
           "conditional minimum lost the selected tag, signed zero or unordered comparison");
     auto Object = Value::FromScript(Machine.CreateScriptObject());
     Object.AsScriptObject()->SetRaw(Value::Number(-1), Value::String("previous"));
@@ -642,12 +838,13 @@ void CheckLoopInstructions() {
     auto Text = Value::String("held");
     auto Other = Value::FromObject(std::make_shared<ErrorObject>("ordinary object"));
     Check(Compared.Run(Entry, {Text, Text}).AsString() == "held" &&
-          Compared.Run(Entry, {Text, Other}).AsObject() == Other.AsObject() &&
-          Compared.Run(Entry, {Value::Bool(true), Value::Bool(false)}).GetType() == ValueType::Bool,
+              Compared.Run(Entry, {Text, Other}).AsObject() == Other.AsObject() &&
+              Compared.Run(Entry, {Value::Bool(true), Value::Bool(false)}).GetType() == ValueType::Bool,
           "comparison changed a live operand");
 }
 
-void CheckExactBudget() {
+void CheckExactBudget()
+{
     auto P = std::make_shared<Module>();
     auto One = P->AddNumber(1);
     auto X = P->AddString("x");
@@ -681,26 +878,37 @@ void CheckExactBudget() {
     C.ABC(Op::Return, 1);
     Caller->Code = std::move(C).Finish();
     auto Main = P->AddFunction(Caller);
-    const std::vector<std::size_t> Path{0,1,3,4,5,0,1,6,7,8,9,0,1,10};
-    for (auto Budget : {7u, 8u, 13u, 14u}) {
+    const std::vector<std::size_t> Path{0, 1, 3, 4, 5, 0, 1, 6, 7, 8, 9, 0, 1, 10};
+    for (auto Budget : {7u, 8u, 13u, 14u})
+    {
         Vm Machine(P, 100, Budget);
         auto V = Value::FromScript(Machine.CreateScriptObject());
         auto Key = Value::String("x");
-        for (int Pass = 0; Pass < 2; ++Pass) {
+        for (int Pass = 0; Pass < 2; ++Pass)
+        {
             V.AsScriptObject()->SetRaw(Key, Value::Number(1));
             auto Observer = std::make_shared<Trace>();
-            if (Pass) Machine.SetDebugController(Observer);
-            auto Run = [&] { return Machine.Run(Main, {V}); };
-            if (Budget < Path.size()) BudgetExceeded(Run, "budget allowed extra dispatch");
-            else {
+            if (Pass)
+                Machine.SetDebugController(Observer);
+            auto Run = [&]
+            {
+                return Machine.Run(Main, {V});
+            };
+            if (Budget < Path.size())
+                BudgetExceeded(Run, "budget allowed extra dispatch");
+            else
+            {
                 Check(Run().AsNumber() == 2, "exact call/branch budget");
-                if (Pass) Check(Observer->Slots == Path, "incorrect fetched slots");
+                if (Pass)
+                    Check(Observer->Slots == Path, "incorrect fetched slots");
             }
             Check(V.AsScriptObject()->GetRaw(Key)->AsNumber() == (Budget < 8 ? 1 : 2), "partial field store");
         }
     }
 }
-void CheckMethodAndIndexBudget() {
+
+void CheckMethodAndIndexBudget()
+{
     auto Source = Compile("class Counter { def next(x: number): number { return x + 1; } }");
     auto Main = std::make_shared<FunctionPrototype>();
     Main->ReturnType = "dynamic";
@@ -722,30 +930,42 @@ void CheckMethodAndIndexBudget() {
     B.ABC(Op::Return, 3);
     Main->Code = std::move(B).Finish();
     auto Entry = Source.Program->AddFunction(Main);
-    const std::vector<std::size_t> Path{0,1,2,3,4,5,0,1,6,7,3,4,5,0,1,6,7,8};
+    const std::vector<std::size_t> Path{0, 1, 2, 3, 4, 5, 0, 1, 6, 7, 3, 4, 5, 0, 1, 6, 7, 8};
     Builder New;
-    New.ABx(Op::NewInstance, 0, 0); New.ABC(Op::Return, 0);
+    New.ABx(Op::NewInstance, 0, 0);
+    New.ABC(Op::Return, 0);
     auto Factory = std::make_shared<FunctionPrototype>();
     Factory->ReturnType = "Counter";
-    Factory->MaxRegisters = 1; Factory->Code = std::move(New).Finish();
+    Factory->MaxRegisters = 1;
+    Factory->Code = std::move(New).Finish();
     auto Create = Source.Program->AddFunction(Factory);
-    for (auto Budget : {Path.size() - 1, Path.size()}) {
+    for (auto Budget : {Path.size() - 1, Path.size()})
+    {
         Vm Machine(Source.Program, 100, Budget);
         auto Target = Machine.Run(Create);
         auto Observer = std::make_shared<Trace>();
-        for (bool Debug : {false, true}) {
-            if (Debug) Machine.SetDebugController(Observer);
-            auto Run = [&] { return Machine.Run(Entry, {Target}); };
-            if (Budget < Path.size()) BudgetExceeded(Run, "method loop exceeded budget");
-            else {
+        for (bool Debug : {false, true})
+        {
+            if (Debug)
+                Machine.SetDebugController(Observer);
+            auto Run = [&]
+            {
+                return Machine.Run(Entry, {Target});
+            };
+            if (Budget < Path.size())
+                BudgetExceeded(Run, "method loop exceeded budget");
+            else
+            {
                 Check(Run().AsNumber() == 2, "index update or method result failed");
-                if (Debug) Check(Observer->Slots == Path, "method/index trace");
+                if (Debug)
+                    Check(Observer->Slots == Path, "method/index trace");
             }
         }
     }
 }
 
-void CheckCallWindows() {
+void CheckCallWindows()
+{
     auto Source = Compile(R"(
 
         def combine(first: number, second: number, third: number) { return first * 100 + second * 10 + third; }
@@ -758,14 +978,26 @@ void CheckCallWindows() {
             return total + (originalArg(0) as number);
         }
         def inspect(x: number) { return x + originalArg(0); }
-    )", {}, {{"originalArg", "(number)->number"}});
-    struct Edit final : VmDebugController {
-        void OnSafePoint(const VmDebugContext& C) override {
-            if (C.GetFrame(0).Pc == 0) C.SetLocal(0, 0, Value::Number(20));
+    )",
+                          {}, {{"originalArg", "(number)->number"}});
+
+    struct Edit final : VmDebugController
+    {
+        void OnSafePoint(const VmDebugContext& C) override
+        {
+            if (C.GetFrame(0).Pc == 0)
+                C.SetLocal(0, 0, Value::Number(20));
         }
-        void OnError(const VmDebugContext&, const Value&, DebugErrorOrigin) override {}
-        void OnExecutionFinished(bool) override {}
+
+        void OnError(const VmDebugContext&, const Value&, DebugErrorOrigin) override
+        {
+        }
+
+        void OnExecutionFinished(bool) override
+        {
+        }
     };
+
     Vm Machine(Source.Program);
     Source.Initialize(Machine);
     Machine.SetGlobal("originalArg", Machine.GetVmModule().AsNativeObject()->GetMember(Value::String("GetArgument")));
@@ -776,7 +1008,8 @@ void CheckCallWindows() {
           "debugger write lost borrowed original argument");
 }
 
-void CheckPreparedLookup() {
+void CheckPreparedLookup()
+{
     auto Source = Compile(R"(
         var calls = 0;
         var fail = false;
@@ -793,35 +1026,46 @@ void CheckPreparedLookup() {
         def apply(receiver: Proxy) { return (receiver["member"])(argument()); }
         def proxy() { return Proxy(); }
     )");
-    for (const auto& P : {Source, DeserializeProgram(SerializeProgram(Source))}) {
+    for (const auto& P : {Source, DeserializeProgram(SerializeProgram(Source))})
+    {
         Vm Machine(P.Program);
         P.Initialize(Machine);
         auto Receiver = Machine.Run(P.Functions.at("proxy"));
-        auto Apply = [&] { return Machine.Run(P.Functions.at("apply"), {Receiver}); };
+        auto Apply = [&]
+        {
+            return Machine.Run(P.Functions.at("apply"), {Receiver});
+        };
         Check(Apply().AsNumber() == 12 && Apply().AsNumber() == 22, "method lookup ran after argument evaluation");
         Machine.SetGlobal("fail", Value::Bool(true));
-        Check(Apply().IsError() && Machine.GetGlobal("calls").AsNumber() == 2, "argument ran after failed method lookup");
+        Check(Apply().IsError() && Machine.GetGlobal("calls").AsNumber() == 2,
+              "argument ran after failed method lookup");
     }
 }
 
-void CheckPreparedArrayAdd() {
+void CheckPreparedArrayAdd()
+{
     auto Source = Compile(R"(
         def echo(x: dynamic): dynamic { return x; }
         def field() { var o = object(); o.Add = echo; return o; }
     )");
-    for (auto Name : {"append", "discard", "missing", "extra"}) {
+    for (auto Name : {"append", "discard", "missing", "extra"})
+    {
         const std::string_view Test = Name;
         const bool Passed = Test == "append" || Test == "discard";
         Builder B;
         B.ABC(Op::ResolveMethod, 2, 0, Source.Program->AddString("Add"));
-        if (Passed) B.ABC(Op::Move, 4, 1);
-        if (Test == "extra") {
+        if (Passed)
+            B.ABC(Op::Move, 4, 1);
+        if (Test == "extra")
+        {
             B.ABx(Op::LoadConst, 4, Source.Program->AddNumber(1));
             B.ABx(Op::LoadConst, 5, Source.Program->AddNumber(2));
         }
         B.ABC(Op::CallMethod, 1, 2, Passed ? 1 : Test == "extra" ? 2 : 0);
-        if (Test == "discard") B.ABC(Op::ReturnNull, 0);
-        else B.ABC(Op::Return, 1);
+        if (Test == "discard")
+            B.ABC(Op::ReturnNull, 0);
+        else
+            B.ABC(Op::Return, 1);
         AddProbe(Source, Name, Passed ? 2 : 1, 6, std::move(B));
     }
     Vm Machine(Source.Program);
@@ -831,20 +1075,24 @@ void CheckPreparedArrayAdd() {
     auto Item = Value::String("item");
     auto Append = Source.Functions.at("append");
     Check(Machine.Run(Append, {Array, Item}).AsBool() &&
-          Machine.Run(Source.Functions.at("discard"), {Array, Array}).GetType() == ValueType::Null &&
-          Array.AsScriptObject()->GetArrayElement(0).Equals(Item) &&
-          Array.AsScriptObject()->GetArrayElement(1).Equals(Array), "prepared append result or stored value");
-    for (auto Name : {"missing", "extra"}) {
+              Machine.Run(Source.Functions.at("discard"), {Array, Array}).GetType() == ValueType::Null &&
+              Array.AsScriptObject()->GetArrayElement(0).Equals(Item) &&
+              Array.AsScriptObject()->GetArrayElement(1).Equals(Array),
+          "prepared append result or stored value");
+    for (auto Name : {"missing", "extra"})
+    {
         auto Error = Machine.Run(Source.Functions.at(Name), {Array});
         Check(Error.IsError() && static_cast<ErrorObject*>(Error.AsObject())->GetMessage() ==
-              "array method expects exactly one argument", "prepared append arity fallback");
+                                     "array method expects exactly one argument",
+              "prepared append arity fallback");
     }
     auto Field = Machine.Run(Source.Functions.at("field"));
     Check(Machine.Run(Append, {Field, Item}).Equals(Item) && Array.AsScriptObject()->GetArrayLength() == 2,
           "prepared append intercepted a callable field");
 }
 
-void CheckProtectedCall() {
+void CheckProtectedCall()
+{
     auto Source = Compile(R"(
         def empty() {} var fault = empty; var seen = 0;
         def nested(x: number) {
@@ -857,7 +1105,8 @@ void CheckProtectedCall() {
     auto F = std::make_shared<FunctionPrototype>();
     F->ReturnType = "void";
     F->DebugName = "fault";
-    F->LocalCount = 1; F->MaxRegisters = 2;
+    F->LocalCount = 1;
+    F->MaxRegisters = 2;
     Builder Code;
     Code.ABC(Op::LocalRef, 1, 0, Source.Program->AddType("dynamic"));
     Source.Program->DeclareBinding("escaped", BindingKind::Var, Source.Program->AddType("dynamic"));
@@ -866,34 +1115,46 @@ void CheckProtectedCall() {
     Code.ABC(Op::MakeError, 1, 1);
     auto Site = Code.ABC(Op::Throw, 1);
     F->Code = std::move(Code).Finish();
-    for (unsigned I = 0; I < F->Code.size(); ++I) F->Locations.push_back({I, {100 + I, 20 + I, 1}});
+    for (unsigned I = 0; I < F->Code.size(); ++I)
+        F->Locations.push_back({I, {100 + I, 20 + I, 1}});
     auto Fault = Source.Program->AddFunction(F);
     auto Getter = std::make_shared<FunctionPrototype>();
     Getter->ReturnType = "Function";
     Builder Load;
-    Load.ABx(Op::LoadConst, 0, Fault); Load.ABC(Op::Return, 0);
-    Getter->MaxRegisters = 1; Getter->Code = std::move(Load).Finish();
+    Load.ABx(Op::LoadConst, 0, Fault);
+    Load.ABC(Op::Return, 0);
+    Getter->MaxRegisters = 1;
+    Getter->Code = std::move(Load).Finish();
     auto Get = Source.Program->AddFunction(Getter);
     auto Loaded = DeserializeProgram(SerializeProgram(Source));
     AttachSymbols(Loaded, SerializeSymbols(Source));
-    for (const auto& P : {Source, Loaded}) {
+    for (const auto& P : {Source, Loaded})
+    {
         Vm Machine(P.Program);
         P.Initialize(Machine);
         Machine.SetGlobal("fault", Machine.Run(Get));
         auto Error = Machine.Run(P.Functions.at("nested"), {Value::Number(41)});
         auto Origin = Machine.GetErrorLocation(Error);
         Check(Error.IsError() && Origin && Origin->ByteOffset == 100 + Site &&
-              Machine.GetGlobal("seen").AsNumber() == 42, "nested catch selection, source, or live caller local");
+                  Machine.GetGlobal("seen").AsNumber() == 42,
+              "nested catch selection, source, or live caller local");
         auto Ref = Machine.GetGlobal("escaped");
         Check(Ref.GetType() == ValueType::Object && !LocalReference::Resolve(Ref), "unwound reference still resolves");
     }
 }
 
-void CheckGlobalAndTailCalls() {
-    for (auto Source : {"def f() {} f = f;", "def f() {} f += 1;"}) {
-        try { Compile(Source); }
-        catch (const std::exception& E) {
-            if (std::string_view(E.what()).find("top-level def") != std::string_view::npos) continue;
+void CheckGlobalAndTailCalls()
+{
+    for (auto Source : {"def f() {} f = f;", "def f() {} f += 1;"})
+    {
+        try
+        {
+            Compile(Source);
+        }
+        catch (const std::exception& E)
+        {
+            if (std::string_view(E.what()).find("top-level def") != std::string_view::npos)
+                continue;
             throw;
         }
         throw std::runtime_error("accepted assignment to def");
@@ -920,49 +1181,89 @@ void CheckGlobalAndTailCalls() {
             return recurse(n - 1);
         }
     )");
-    for (const auto& P : {Source, DeserializeProgram(SerializeProgram(Source))}) {
-        auto Body = [&](const char* Name) -> const auto& {
+    for (const auto& P : {Source, DeserializeProgram(SerializeProgram(Source))})
+    {
+        auto Body = [&](const char* Name) -> const auto&
+        {
             return P.Program->Constants[P.Functions.at(Name)].Function->Code;
         };
-        Check(std::ranges::any_of(Body("direct"), [](const auto& I) {
-            return I.Code == Op::CallDirect && (I.Flags & Instruction::Tail);
-        }), "missing direct tail call");
-        Check(std::ranges::none_of(Body("protect"), [](const auto& I) {
-            return (I.Code == Op::CallDirect || I.Code == Op::CallGlobal) && (I.Flags & Instruction::Tail);
-        }), "tail reuse in try");
+        Check(std::ranges::any_of(Body("direct"), [](const auto& I)
+                                  { return I.Code == Op::CallDirect && (I.Flags & Instruction::Tail); }),
+              "missing direct tail call");
+        Check(std::ranges::none_of(
+                  Body("protect"), [](const auto& I)
+                  { return (I.Code == Op::CallDirect || I.Code == Op::CallGlobal) && (I.Flags & Instruction::Tail); }),
+              "tail reuse in try");
         Vm Machine(P.Program);
         P.Initialize(Machine);
-        auto Run = [&](const char* Name) { return Machine.Run(P.Functions.at(Name)); };
+        auto Run = [&](const char* Name)
+        {
+            return Machine.Run(P.Functions.at(Name));
+        };
         auto Fixed = Machine.GetGlobal("fixedMarker");
-        try { Machine.SetGlobal("fixedMarker", {}); throw std::runtime_error("overwrote def"); }
-        catch (const std::invalid_argument&) {}
-        try {
+        try
+        {
+            Machine.SetGlobal("fixedMarker", {});
+            throw std::runtime_error("overwrote def");
+        }
+        catch (const std::invalid_argument&)
+        {
+        }
+        try
+        {
             Machine.RegisterNativeFunction("fixedMarker", std::make_shared<EchoArgument>());
             throw std::runtime_error("registered native over def");
-        } catch (const std::invalid_argument&) {}
+        }
+        catch (const std::invalid_argument&)
+        {
+        }
         P.LoadInto(Machine, "bound");
-        try { Machine.SetModuleGlobal("bound", "fixedMarker", {}); throw std::runtime_error("overwrote module def"); }
-        catch (const std::invalid_argument&) {}
-        struct DebugWrite final : VmDebugController {
-            void OnError(const VmDebugContext&, const Value&, DebugErrorOrigin) override {}
-            void OnExecutionFinished(bool) override {}
+        try
+        {
+            Machine.SetModuleGlobal("bound", "fixedMarker", {});
+            throw std::runtime_error("overwrote module def");
+        }
+        catch (const std::invalid_argument&)
+        {
+        }
+
+        struct DebugWrite final : VmDebugController
+        {
+            void OnError(const VmDebugContext&, const Value&, DebugErrorOrigin) override
+            {
+            }
+
+            void OnExecutionFinished(bool) override
+            {
+            }
+
             bool Rejected = false;
-            void OnSafePoint(const VmDebugContext& Context) override {
-                try { Context.SetGlobal(0, "fixedMarker", {}); }
-                catch (const std::invalid_argument&) { Rejected = true; }
+
+            void OnSafePoint(const VmDebugContext& Context) override
+            {
+                try
+                {
+                    Context.SetGlobal(0, "fixedMarker", {});
+                }
+                catch (const std::invalid_argument&)
+                {
+                    Rejected = true;
+                }
             }
         };
+
         auto Probe = std::make_shared<DebugWrite>();
         Machine.SetDebugController(Probe);
         Check(Run("direct").AsNumber() == 1 && Probe->Rejected, "debugger overwrote def");
         Machine.SetDebugController({});
-        Check(Run("shadow").AsNumber() == 2 &&
-              Machine.Run(P.Functions.at("invokeValue"), {Fixed}).AsNumber() == 1, "function binding as value");
+        Check(Run("shadow").AsNumber() == 2 && Machine.Run(P.Functions.at("invokeValue"), {Fixed}).AsNumber() == 1,
+              "function binding as value");
         P.Initialize(Machine);
         Check(Fixed.Equals(Machine.GetGlobal("fixedMarker")), "initializer changed def identity");
         auto Original = Machine.GetGlobal("marker");
-        Check(Run("direct").AsNumber() == 1 && Run("apply").AsNumber() == 1 &&
-              Run("mutableCall").AsNumber() == 2 && Run("direct").AsNumber() == 1, "global call lost its captured or rebound target");
+        Check(Run("direct").AsNumber() == 1 && Run("apply").AsNumber() == 1 && Run("mutableCall").AsNumber() == 2 &&
+                  Run("direct").AsNumber() == 1,
+              "global call lost its captured or rebound target");
         Machine.SetGlobal("marker", Original);
         Check(Run("mutableCall").AsNumber() == 1, "global call cached the host's previous binding");
         Check(Run("reference").AsNumber() == 9, "tail call invalidated a live reference");
@@ -971,22 +1272,33 @@ void CheckGlobalAndTailCalls() {
         Check(Machine.Run(P.Functions.at("recurse"), {Value::Number(12000)}).AsNumber() == 42,
               "tail recursion consumed call frames");
 #endif
-        struct Depth final : VmDebugController {
+        struct Depth final : VmDebugController
+        {
             std::size_t Maximum = 0;
-            void OnSafePoint(const VmDebugContext& Context) override {
+
+            void OnSafePoint(const VmDebugContext& Context) override
+            {
                 Maximum = std::max(Maximum, Context.GetFrameCount());
             }
-            void OnError(const VmDebugContext&, const Value&, DebugErrorOrigin) override {}
-            void OnExecutionFinished(bool) override {}
+
+            void OnError(const VmDebugContext&, const Value&, DebugErrorOrigin) override
+            {
+            }
+
+            void OnExecutionFinished(bool) override
+            {
+            }
         };
+
         auto Debug = std::make_shared<Depth>();
         Machine.SetDebugController(Debug);
-        Check(Machine.Run(P.Functions.at("recurse"), {Value::Number(4)}).AsNumber() == 42 &&
-              Debug->Maximum == 5, "debugger lost tail frames");
+        Check(Machine.Run(P.Functions.at("recurse"), {Value::Number(4)}).AsNumber() == 42 && Debug->Maximum == 5,
+              "debugger lost tail frames");
     }
 }
 
-void CheckWindowClobbers() {
+void CheckWindowClobbers()
+{
     auto P = Compile("");
     Builder B;
     B.ABC(Op::Return, 0);
@@ -1003,13 +1315,15 @@ void CheckWindowClobbers() {
     C.ABC(Op::LoadBool, 3, 1);
     C.ABC(Op::Call, 0, 1, 1);
     C.AsBx(Op::JumpIfFalse, 0, 4);
-    for (unsigned Slot = 1; Slot <= 3; ++Slot) C.AsBx(Op::JumpIfTrue, Slot, 4 - Slot);
+    for (unsigned Slot = 1; Slot <= 3; ++Slot)
+        C.AsBx(Op::JumpIfTrue, Slot, 4 - Slot);
     C.ABC(Op::Return, 0);
     C.ABC(Op::LoadBool, 0, 0);
     C.ABC(Op::Return, 0);
     auto F = std::make_shared<FunctionPrototype>();
     F->ReturnType = "bool";
-    F->LocalCount = 1; F->MaxRegisters = 4;
+    F->LocalCount = 1;
+    F->MaxRegisters = 4;
     F->Code = std::move(C).Finish();
     auto Id = P.Program->AddFunction(F);
 
@@ -1057,7 +1371,8 @@ void CheckWindowClobbers() {
     Join->ReturnType = "dynamic";
     Join->MaxRegisters = 2;
     Builder Repeat;
-    for (bool Write : {true, false}) {
+    for (bool Write : {true, false})
+    {
         Repeat.ABx(Op::LoadConst, 0, ConditionalId);
         Repeat.ABC(Op::LoadBool, 1, Write);
         Repeat.ABC(Op::Call, 0, 0, 1);
@@ -1071,9 +1386,11 @@ void CheckWindowClobbers() {
     Check(Machine.Run(JoinId).GetType() == ValueType::Null, "conditional write survived frame reuse");
 }
 
-void CheckWideRegisters() {
+void CheckWideRegisters()
+{
     std::string Text = "def far(x: number,y: number) { if (x < y) {";
-    for (unsigned I = 0; I < 32770; ++I) Text += "x=x+1;";
+    for (unsigned I = 0; I < 32770; ++I)
+        Text += "x=x+1;";
     Text += "} return x; }";
     auto Source = Compile(Text);
     auto FarId = Source.Functions.at("far");
@@ -1087,7 +1404,8 @@ void CheckWideRegisters() {
     C.ABC(Op::Add, 65535, 255, 256);
     C.ABC(Op::BranchLess, 255, 256, 1, Instruction::Invert);
     auto Far = C.AsBx(Op::Jump);
-    for (unsigned I = 0; I < 32768; ++I) C.ABC(Op::LoadNull, 65535);
+    for (unsigned I = 0; I < 32768; ++I)
+        C.ABC(Op::LoadNull, 65535);
     C.PatchJump(Far, C.Offset());
     C.ABC(Op::Return, 65535);
     auto F = std::make_shared<FunctionPrototype>();
@@ -1095,11 +1413,15 @@ void CheckWideRegisters() {
     F->MaxRegisters = 65536;
     F->Code = std::move(C).Finish();
     auto Id = Source.Program->AddFunction(F);
-    for (const auto& Program : {Source, DeserializeProgram(SerializeProgram(Source))}) {
+    for (const auto& Program : {Source, DeserializeProgram(SerializeProgram(Source))})
+    {
         Vm Machine(Program.Program);
-        for (bool Debug : {false, true}) {
-            if (Debug) Machine.SetDebugController(std::make_shared<Trace>());
-            auto Unordered = Machine.Run(FarId, {Value::Number(7), Value::Number(std::numeric_limits<double>::quiet_NaN())});
+        for (bool Debug : {false, true})
+        {
+            if (Debug)
+                Machine.SetDebugController(std::make_shared<Trace>());
+            auto Unordered =
+                Machine.Run(FarId, {Value::Number(7), Value::Number(std::numeric_limits<double>::quiet_NaN())});
             Check(Unordered.AsNumber() == 7, "inverted far comparison mishandled NaN");
             Check(Machine.Run(Id).AsNumber() == 3, "wide register or far target truncated");
         }
@@ -1108,8 +1430,10 @@ void CheckWideRegisters() {
 
 } // namespace
 
-int RunBudgetTests(int, char**) {
-    try {
+int RunBudgetTests(int, char**)
+{
+    try
+    {
         CheckExactBudget();
         CheckLoopInstructions();
         CheckMethodAndIndexBudget();
@@ -1131,30 +1455,36 @@ int RunBudgetTests(int, char**) {
         auto Loop = Compile("def spin() { while (true) { } } def answer() { return 42; }");
         Vm Limited(Loop.Program, std::numeric_limits<std::size_t>::max(), 40);
         Check(!Loop.Initialize(Limited).IsError(), "initializer should fit its budget");
-        BudgetExceeded([&] { (void)Limited.Run(Loop.Functions.at("spin")); },
-                       "infinite loop was not stopped");
+        BudgetExceeded([&] { (void)Limited.Run(Loop.Functions.at("spin")); }, "infinite loop was not stopped");
         Check(Limited.Run(Loop.Functions.at("answer")).AsNumber() == 42,
               "next independent Run should receive a fresh budget");
 
-        auto Nested = Compile(
-            "def tiny() { return 1; } "
-            "def outer() { return invoke() + invoke() + invoke(); }", {}, {{"invoke", "()->number"}});
+        auto Nested = Compile("def tiny() { return 1; } "
+                              "def outer() { return invoke() + invoke() + invoke(); }",
+                              {}, {{"invoke", "()->number"}});
         Vm Reentrant(Nested.Program, std::numeric_limits<std::size_t>::max(), 12);
         Reentrant.RegisterNativeFunction("invoke",
-            std::make_shared<NestedCall>(Reentrant, Nested.Functions.at("tiny")));
+                                         std::make_shared<NestedCall>(Reentrant, Nested.Functions.at("tiny")));
         Check(!Nested.Initialize(Reentrant).IsError(), "nested test initializer failed");
-        BudgetExceeded([&] { (void)Reentrant.Run(Nested.Functions.at("outer")); },
-                       "nested Run reset the outer budget");
+        BudgetExceeded([&] { (void)Reentrant.Run(Nested.Functions.at("outer")); }, "nested Run reset the outer budget");
         Check(Reentrant.Run(Nested.Functions.at("tiny")).AsNumber() == 1,
               "fresh execution after nested failure was rejected");
 
         bool ZeroRejected = false;
-        try { Vm Invalid(Loop.Program, 100, 0); }
-        catch (const std::invalid_argument&) { ZeroRejected = true; }
+        try
+        {
+            Vm Invalid(Loop.Program, 100, 0);
+        }
+        catch (const std::invalid_argument&)
+        {
+            ZeroRejected = true;
+        }
         Check(ZeroRejected, "zero instruction budget should be invalid");
         std::cout << "Budget tests passed\n";
         return 0;
-    } catch (const std::exception& Failure) {
+    }
+    catch (const std::exception& Failure)
+    {
         std::cerr << "Budget tests failed: " << Failure.what() << '\n';
         return 1;
     }

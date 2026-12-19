@@ -11,32 +11,54 @@
 #include <stdexcept>
 
 using namespace Feather;
-namespace {
-void Check(bool Good, const char* Message) {
-    if (!Good) throw std::runtime_error(Message);
+
+namespace
+{
+void Check(bool Good, const char* Message)
+{
+    if (!Good)
+        throw std::runtime_error(Message);
 }
-template<class Action> void Reject(Action Run, const char* Message) {
-    try { Run(); } catch (const std::exception&) { return; }
+
+template <class Action> void Reject(Action Run, const char* Message)
+{
+    try
+    {
+        Run();
+    }
+    catch (const std::exception&)
+    {
+        return;
+    }
     throw std::runtime_error(Message);
 }
-Value Evaluate(const std::string& Expression) {
+
+Value Evaluate(const std::string& Expression)
+{
     auto Program = Compile("def main() { return " + Expression + "; }");
     Vm Machine(Program.Program);
     Program.Initialize(Machine);
     return Machine.Run(Program.Functions.at("main"));
 }
-Value Call(Value Object, const char* Name, std::vector<Value> Arguments = {}) {
-    if (auto* Type = Object.AsNativeObject()->GetInstanceClass(); Type && Type->HasMethod(Name)) {
+
+Value Call(Value Object, const char* Name, std::vector<Value> Arguments = {})
+{
+    if (auto* Type = Object.AsNativeObject()->GetInstanceClass(); Type && Type->HasMethod(Name))
+    {
         Arguments.insert(Arguments.begin(), Object);
         return Type->FindMethod(Name).AsNativeObject()->Call(Arguments);
     }
     auto Method = dynamic_cast<NativeObject*>(Object.AsObject())->GetMember(Value::String(Name));
     return dynamic_cast<NativeObject*>(Method.AsObject())->Call(Arguments);
 }
-Value Member(Value Object, const char* Name) {
+
+Value Member(Value Object, const char* Name)
+{
     return dynamic_cast<NativeObject*>(Object.AsObject())->GetMember(Value::String(Name));
 }
-void TestWritableBuffer() {
+
+void TestWritableBuffer()
+{
     auto Source = Compile(R"(
         def main(): string {
             var b = ByteBuffer(5);
@@ -51,7 +73,8 @@ void TestWritableBuffer() {
         }
     )");
     auto Bytecode = DeserializeProgram(SerializeProgram(Source));
-    for (auto* Entry : {&Source, &Bytecode}) {
+    for (auto* Entry : {&Source, &Bytecode})
+    {
         Vm M(Entry->Program);
         Entry->Initialize(M);
         Check(M.Run(Entry->Functions.at("main")).AsString() == "ABCA", "overlap and independent slice");
@@ -86,56 +109,84 @@ void TestWritableBuffer() {
     Reject([] { Compile("def f() { ByteBuffer(2).WriteInt16(0, 1); }"); }, "unexpected typed write");
     Reject([] { Compile("def f() { ByteBuffer(1).Set(0, true); }"); }, "invalid static byte type");
 }
-void TestOrderedComparisons() {
-    struct Operator { std::string Token; bool Less, Equal, Greater; };
-    for (const Operator& Op : {Operator{"<", true, false, false}, {"<=", true, true, false},
-                               {">", false, false, true}, {">=", false, true, true}}) {
+
+void TestOrderedComparisons()
+{
+    struct Operator
+    {
+        std::string Token;
+        bool Less, Equal, Greater;
+    };
+
+    for (const Operator& Op : {Operator{"<", true, false, false},
+                               {"<=", true, true, false},
+                               {">", false, false, true},
+                               {">=", false, true, true}})
+    {
         const auto& T = Op.Token;
         auto Source = Compile("enum E { High = 7, Low = -2, Alias = -2 } "
-            "var trace = 0; "
-            "def mark(n: number): number { trace = trace * 10 + n; return n; } "
-            "def order() { if (mark(1) " + T + " mark(2)) { return trace; } return trace; } "
-            "def cmp(a: number, b: number): bool { return a " + T + " b; } "
-            "def branch(a: number, b: number): bool { if (a " + T + " b) { return true; } return false; } "
-            "def enums(a: E, b: E): bool { return a " + T + " b; } "
-            "def low() { return enums(E.Low, E.High); } "
-            "def high() { return enums(E.High, E.Low); } "
-            "def alias() { return enums(E.Alias, E.Low); }");
+                              "var trace = 0; "
+                              "def mark(n: number): number { trace = trace * 10 + n; return n; } "
+                              "def order() { if (mark(1) " +
+                              T +
+                              " mark(2)) { return trace; } return trace; } "
+                              "def cmp(a: number, b: number): bool { return a " +
+                              T +
+                              " b; } "
+                              "def branch(a: number, b: number): bool { if (a " +
+                              T +
+                              " b) { return true; } return false; } "
+                              "def enums(a: E, b: E): bool { return a " +
+                              T +
+                              " b; } "
+                              "def low() { return enums(E.Low, E.High); } "
+                              "def high() { return enums(E.High, E.Low); } "
+                              "def alias() { return enums(E.Alias, E.Low); }");
         auto Bytes = SerializeProgram(Source);
         auto Loaded = DeserializeProgram(Bytes);
         Check(SerializeProgram(Loaded) == Bytes, "ordered comparison round-trip");
         Vm Machine(Loaded.Program);
         Loaded.Initialize(Machine);
-        auto Run = [&](const char* Name) { return Machine.Run(Loaded.Functions.at(Name)); };
+        auto Run = [&](const char* Name)
+        {
+            return Machine.Run(Loaded.Functions.at(Name));
+        };
         Check(Run("order").AsNumber() == 12, "comparison operand evaluation order");
-        Check(Run("low").AsBool() == Op.Less && Run("high").AsBool() == Op.Greater &&
-              Run("alias").AsBool() == Op.Equal, "enum ordering");
+        Check(Run("low").AsBool() == Op.Less && Run("high").AsBool() == Op.Greater && Run("alias").AsBool() == Op.Equal,
+              "enum ordering");
         double NaN = std::numeric_limits<double>::quiet_NaN();
-        for (auto Name : {"cmp", "branch"}) {
-            auto Compare = [&](double A, double B) {
+        for (auto Name : {"cmp", "branch"})
+        {
+            auto Compare = [&](double A, double B)
+            {
                 return Machine.Run(Loaded.Functions.at(Name), {Value::Number(A), Value::Number(B)}).AsBool();
             };
             Check(Compare(0.0, -0.0) == Op.Equal && Compare(-0.0, 0.0) == Op.Equal, "signed zero ordering");
             const auto Inf = std::numeric_limits<double>::infinity();
-            Check(Compare(-Inf, Inf) == Op.Less && Compare(Inf, -Inf) == Op.Greater &&
-                  Compare(Inf, Inf) == Op.Equal && Compare(-Inf, -Inf) == Op.Equal &&
-                  Compare(0, Inf) == Op.Less && Compare(0, -Inf) == Op.Greater, "infinity ordering");
+            Check(Compare(-Inf, Inf) == Op.Less && Compare(Inf, -Inf) == Op.Greater && Compare(Inf, Inf) == Op.Equal &&
+                      Compare(-Inf, -Inf) == Op.Equal && Compare(0, Inf) == Op.Less && Compare(0, -Inf) == Op.Greater,
+                  "infinity ordering");
             Check(!Compare(NaN, 1) && !Compare(1, NaN) && !Compare(NaN, NaN), "NaN ordering");
         }
         Check(Evaluate("byte(254) " + T + " 254.5").AsBool() == Op.Less &&
-              Evaluate("254.5 " + T + " byte(254)").AsBool() == Op.Greater &&
-              Evaluate("byte(255) " + T + " byte(255)").AsBool() == Op.Equal, "byte ordering");
-        for (const std::string Bad : {"false", "null", "object()", "\"1\""}) {
+                  Evaluate("254.5 " + T + " byte(254)").AsBool() == Op.Greater &&
+                  Evaluate("byte(255) " + T + " byte(255)").AsBool() == Op.Equal,
+              "byte ordering");
+        for (const std::string Bad : {"false", "null", "object()", "\"1\""})
+        {
             Check(Evaluate(Bad + T + "1").IsError() && Evaluate("1" + T + Bad).IsError(), "invalid ordering");
         }
-        for (const std::string Other : {"F.A", "1", "byte(1)"}) {
+        for (const std::string Other : {"F.A", "1", "byte(1)"})
+        {
             const std::string Prefix = "enum E { A } enum F { A } var x = ";
             Reject([&] { Compile(Prefix + "E.A" + T + Other + ";"); }, "invalid enum comparison accepted");
             Reject([&] { Compile(Prefix + Other + T + "E.A;"); }, "invalid reversed enum comparison accepted");
         }
     }
-    for (const std::string Token : {"==", "!="}) {
-        for (const std::string Other : {"F.A", "0", "byte(0)"}) {
+    for (const std::string Token : {"==", "!="})
+    {
+        for (const std::string Other : {"F.A", "0", "byte(0)"})
+        {
             const std::string Prefix = "enum E { A } enum F { A } var result = ";
             Reject([&] { Compile(Prefix + "E.A" + Token + Other + ";"); }, "invalid enum equality");
             Reject([&] { Compile(Prefix + Other + Token + "E.A;"); }, "invalid reversed enum equality");
@@ -146,22 +197,26 @@ void TestOrderedComparisons() {
 }
 } // namespace
 
-int RunByteTests(int Argc, char** Argv) {
-    try {
+int RunByteTests(int Argc, char** Argv)
+{
+    try
+    {
         TestOrderedComparisons();
         TestWritableBuffer();
         static_assert(sizeof(std::uint8_t) == 1);
-        for (unsigned I = 0; I < 256; ++I) {
+        for (unsigned I = 0; I < 256; ++I)
+        {
             auto Original = Value::Byte(I);
             auto Copy = Original;
             Value Moved(std::move(Copy));
             Copy = Value::String("replace");
             Copy = Moved;
-            Check(Copy.GetType() == ValueType::Byte && Copy.AsByte() == I &&
-                  Copy.AsNumber() == I && Copy.IsTruthy() == (I != 0), "byte value/copy/truth");
+            Check(Copy.GetType() == ValueType::Byte && Copy.AsByte() == I && Copy.AsNumber() == I &&
+                      Copy.IsTruthy() == (I != 0),
+                  "byte value/copy/truth");
         }
-        for (double Bad : {-1.0, 256.0, 0.5, std::numeric_limits<double>::infinity(),
-                           std::numeric_limits<double>::quiet_NaN()})
+        for (double Bad :
+             {-1.0, 256.0, 0.5, std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()})
             Reject([&] { (void)Value::Byte(Bad); }, "invalid native byte accepted");
         Reject([] { (void)Value::Number(1).AsByte(); }, "AsByte accepted number");
         Check(Evaluate("ByteBuffer(3).Get(2)").AsByte() == 0, "new buffer was not zero filled");
@@ -171,8 +226,7 @@ int RunByteTests(int Argc, char** Argv) {
         Check(Evaluate("byte(0)").AsByte() == 0, "zero conversion");
         Check(Evaluate("byte(255)").AsByte() == 255, "255 conversion");
         Check(Evaluate("byte(byte(128))").AsByte() == 128, "idempotent conversion");
-        for (const auto* Bad : {"-1", "256", "1.5", "1 / 0", "0 / 0",
-                                "null", "true", "\"1\"", "object()"})
+        for (const auto* Bad : {"-1", "256", "1.5", "1 / 0", "0 / 0", "null", "true", "\"1\"", "object()"})
             Check(Evaluate(std::string("byte(") + Bad + ")").IsError(), "invalid conversion accepted");
         for (const auto* Bad : {"byte()", "byte(1, 2)", "byte(1", "byte"})
             Reject([&] { (void)Evaluate(Bad); }, "invalid byte syntax accepted");
@@ -180,10 +234,13 @@ int RunByteTests(int Argc, char** Argv) {
         Reject([] { (void)Compile("def f(x = byte(1.5)) {}"); }, "fractional default accepted");
         Reject([] { (void)Compile("def f(x = byte(true)) {}"); }, "non-numeric default accepted");
         for (const auto& [Expression, Expected] :
-             std::vector<std::pair<std::string, double>>{
-                 {"byte(255) + byte(1)", 256}, {"byte(0) - byte(1)", -1},
-                 {"byte(255) * 2", 510}, {"2 + byte(255)", 257},
-                 {"byte(3) / byte(2)", 1.5}, {"-byte(255)", -255}}) {
+             std::vector<std::pair<std::string, double>>{{"byte(255) + byte(1)", 256},
+                                                         {"byte(0) - byte(1)", -1},
+                                                         {"byte(255) * 2", 510},
+                                                         {"2 + byte(255)", 257},
+                                                         {"byte(3) / byte(2)", 1.5},
+                                                         {"-byte(255)", -255}})
+        {
             auto Result = Evaluate(Expression);
             Check(Result.GetType() == ValueType::Number && Result.AsNumber() == Expected,
                   "arithmetic must promote to number");
@@ -230,7 +287,8 @@ int RunByteTests(int Argc, char** Argv) {
         auto Truncated = SerializeProgram(ByteConstant);
         Truncated.resize(Truncated.size() - 1);
         Reject([&] { (void)DeserializeProgram(Truncated); }, "truncated byte artifact accepted");
-        auto Old = Bytes; Old[8] = 3;
+        auto Old = Bytes;
+        Old[8] = 3;
         Reject([&] { (void)DeserializeProgram(Old); }, "old bytecode version accepted");
         auto Broken = Compile("def main() { return byte(1); }");
         auto& Body = Broken.Program->Constants[Broken.Functions.at("main")].EditFunction();
@@ -249,7 +307,7 @@ int RunByteTests(int Argc, char** Argv) {
             auto File = Call(IO, "OpenFile", {Value::String(Path.string()), Value::String("w+")});
             Check(!File.IsError(), "open byte test file");
             for (unsigned I = 0; I < 256; ++I)
-                Check(Call(File, "WriteByte", { Value::Byte(I)}).AsNumber() == 1, "single byte write");
+                Check(Call(File, "WriteByte", {Value::Byte(I)}).AsNumber() == 1, "single byte write");
             Check(Call(File, "Tell").AsNumber() == 256, "bytes must occupy exactly 256 bytes");
             Check(!Call(File, "Seek", {Value::Byte(0), Value::String("start")}).IsError(), "byte offset");
             auto Buffer = Call(File, "Read", {Value::Number(256)});
@@ -259,14 +317,16 @@ int RunByteTests(int Argc, char** Argv) {
             Check(Call(Buffer, "Get", {Value::Number(256)}).IsError(), "out-of-range buffer index");
             Check(Call(Buffer, "ToString").IsError(), "invalid UTF-8 bytes accepted as string");
             Check(!Call(File, "Close").IsError(), "close byte test file");
-            Check(!Call(Member(Library->GetModule(), "Console"), "PrintLine",
-                        {Value::Byte(255)}).IsError(), "print byte");
+            Check(!Call(Member(Library->GetModule(), "Console"), "PrintLine", {Value::Byte(255)}).IsError(),
+                  "print byte");
         }
         Check(Output.str() == "255\n", "byte printed as character");
         std::filesystem::remove(Path);
         std::cout << "Byte tests passed\n";
         return 0;
-    } catch (const std::exception& Failure) {
+    }
+    catch (const std::exception& Failure)
+    {
         std::cerr << Failure.what() << '\n';
         return 1;
     }

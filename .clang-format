@@ -1,0 +1,43 @@
+---
+Language: Cpp
+BasedOnStyle: LLVM
+Standard: c++20
+
+# Indentation and line width
+IndentWidth: 4
+TabWidth: 4
+UseTab: Never
+ColumnLimit: 120
+ContinuationIndentWidth: 4
+AccessModifierOffset: -4
+
+# Allman brace style: opening braces on their own line
+BreakBeforeBraces: Allman
+
+# Unpack crammed single-line blocks, statements, and functions
+AllowShortBlocksOnASingleLine: Never
+AllowShortCaseLabelsOnASingleLine: false
+AllowShortEnumsOnASingleLine: false
+AllowShortFunctionsOnASingleLine: None
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+AllowShortNamespacesOnASingleLine: false
+AllowShortLambdasOnASingleLine: Inline
+
+# Spacing and vertical breathing room
+SeparateDefinitionBlocks: Always
+MaxEmptyLinesToKeep: 1
+KeepEmptyLinesAtTheStartOfBlocks: false
+KeepEmptyLinesAtEOF: false
+InsertNewlineAtEOF: true
+
+# Pointer/reference alignment and safe include ordering
+PointerAlignment: Left
+ReferenceAlignment: Pointer
+SortIncludes: Never
+
+# Namespace and switch formatting
+NamespaceIndentation: None
+IndentCaseLabels: false
+FixNamespaceComments: true
+...

@@ -1,3 +1,4 @@
+// `featherc` 编译器命令行入口：将 .fe 源码编译为 .fbc 字节码（可选输出 .fbs 符号表），并支持 --aot 生成 .fnc 原生镜像。
 #include "Support.h"
 #if FEATHER_ENABLE_AOT
 #include "../Aot/Compiler.h"
@@ -12,122 +13,172 @@
 #include <windows.h>
 #endif
 
-namespace {
+namespace
+{
 #if FEATHER_ENABLE_AOT
-int CompileNative(std::span<const std::filesystem::path> Arguments) {
+// 处理 --aot 子命令：解析输入/输出路径及 --dump-ir / --cpu 选项，并将 .fe 或 .fbc 编译为 AOT 原生镜像(.fnc)
+int CompileNative(std::span<const std::filesystem::path> Arguments)
+{
     std::filesystem::path Input, Output;
     Feather::Aot::EmitOptions Options;
-    for (size_t I = 0; I < Arguments.size(); ++I) {
+    for (size_t I = 0; I < Arguments.size(); ++I)
+    {
         const auto& A = Arguments[I];
         const auto Text = Feather::Cli::PathText(A);
-        if (Text.starts_with("--dump-ir=")) {
+        if (Text.starts_with("--dump-ir="))
+        {
             Options.DumpFunction = Text.substr(10);
-            if (Options.DumpFunction.empty()) throw std::invalid_argument("expected a function name or *");
-        } else if (Text.starts_with("--cpu=")) {
+            if (Options.DumpFunction.empty())
+                throw std::invalid_argument("expected a function name or *");
+        }
+        else if (Text.starts_with("--cpu="))
+        {
             Options.Cpu = Text.substr(6);
-            if (Options.Cpu == "v3") Options.Cpu = "x86-64-v3";
+            if (Options.Cpu == "v3")
+                Options.Cpu = "x86-64-v3";
             else if (Options.Cpu != "generic" && Options.Cpu != "native")
                 throw std::invalid_argument("expected --cpu=generic|v3|native");
-        } else if (A == "-o") {
-            if (++I == Arguments.size() || !Output.empty()) throw std::invalid_argument("expected one output path");
+        }
+        else if (A == "-o")
+        {
+            if (++I == Arguments.size() || !Output.empty())
+                throw std::invalid_argument("expected one output path");
             Output = Arguments[I];
-        } else if (A.native().starts_with('-')) throw std::invalid_argument("unknown AOT option");
-        else if (Input.empty()) Input = A;
-        else throw std::invalid_argument("expected one AOT input");
+        }
+        else if (A.native().starts_with('-'))
+            throw std::invalid_argument("unknown AOT option");
+        else if (Input.empty())
+            Input = A;
+        else
+            throw std::invalid_argument("expected one AOT input");
     }
-    if (Input.empty()) throw std::invalid_argument("usage: featherc --aot <entry.fe|entry.fbc> [-o output.fnc] [--dump-ir=<fn>] [--cpu=generic|v3|native]");
-    if (Output.empty()) Output = std::filesystem::path(Input).replace_extension(".fnc");
+    if (Input.empty())
+        throw std::invalid_argument(
+            "usage: featherc --aot <entry.fe|entry.fbc> [-o output.fnc] [--dump-ir=<fn>] [--cpu=generic|v3|native]");
+    if (Output.empty())
+        Output = std::filesystem::path(Input).replace_extension(".fnc");
     Output = std::filesystem::absolute(Output);
     if (std::filesystem::exists(Output) && std::filesystem::equivalent(Input, Output))
         throw std::invalid_argument("input and output need distinct paths");
     Feather::CompiledProgram Program;
-    if (Input.extension() == ".fe") Program = Feather::Cli::CompileSourceFile(Input);
-    else if (Input.extension() == ".fbc") Program = Feather::DeserializeProgram(Feather::Cli::ReadFile(Input));
-    else throw std::invalid_argument("AOT input must be .fe or .fbc");
+    if (Input.extension() == ".fe")
+        Program = Feather::Cli::CompileSourceFile(Input);
+    else if (Input.extension() == ".fbc")
+        Program = Feather::DeserializeProgram(Feather::Cli::ReadFile(Input));
+    else
+        throw std::invalid_argument("AOT input must be .fe or .fbc");
 
     Feather::Aot::Compile(Program, Feather::Cli::PathText(Input.filename()), Output, Options);
     return 0;
 }
 #endif
-bool SameFile(const std::filesystem::path& A, const std::filesystem::path& B) {
+// 判断两个路径是否指向同一文件（处理不存在目标文件及 Windows 大小写不敏感文件名比较）
+bool SameFile(const std::filesystem::path& A, const std::filesystem::path& B)
+{
     const bool ExistsA = std::filesystem::exists(A);
     const bool ExistsB = std::filesystem::exists(B);
-    if (ExistsA || ExistsB) return ExistsA && ExistsB && std::filesystem::equivalent(A, B);
+    if (ExistsA || ExistsB)
+        return ExistsA && ExistsB && std::filesystem::equivalent(A, B);
     const auto Left = std::filesystem::absolute(A);
     const auto Right = std::filesystem::absolute(B);
-    if (!std::filesystem::equivalent(Left.parent_path(), Right.parent_path())) return false;
+    if (!std::filesystem::equivalent(Left.parent_path(), Right.parent_path()))
+        return false;
 #ifdef _WIN32
     return CompareStringOrdinal(Left.filename().c_str(), -1, Right.filename().c_str(), -1, TRUE) == CSTR_EQUAL;
 #else
     return Left.filename() == Right.filename();
 #endif
 }
-}
+} // namespace
 
+// Windows 使用 wmain 支持 Unicode 路径，其他平台使用标准 main
 #ifdef _WIN32
-int wmain(int ArgCount, wchar_t** Arguments) {
+int wmain(int ArgCount, wchar_t** Arguments)
+{
     const bool HasOutput = ArgCount >= 3 && std::wstring_view(Arguments[2]) == L"-o";
     const bool HasSymbols = ArgCount == 6 && std::wstring_view(Arguments[4]) == L"--symbols";
 #else
-int main(int ArgCount, char** Arguments) {
+int main(int ArgCount, char** Arguments)
+{
     const bool HasOutput = ArgCount >= 3 && std::string_view(Arguments[2]) == "-o";
     const bool HasSymbols = ArgCount == 6 && std::string_view(Arguments[4]) == "--symbols";
 #endif
 #if FEATHER_ENABLE_AOT
-    if (ArgCount > 1 && std::filesystem::path(Arguments[1]) == "--aot") {
-        try {
+    if (ArgCount > 1 && std::filesystem::path(Arguments[1]) == "--aot")
+    {
+        try
+        {
             return CompileNative(std::vector<std::filesystem::path>(Arguments + 2, Arguments + ArgCount));
-        } catch (const std::exception& Error) {
+        }
+        catch (const std::exception& Error)
+        {
             std::cerr << "featherc: " << Error.what() << '\n';
             return 1;
         }
     }
 #endif
-    if ((ArgCount != 4 && !HasSymbols) || !HasOutput) {
+    if ((ArgCount != 4 && !HasSymbols) || !HasOutput)
+    {
         std::cerr << "usage: featherc <source.fe> -o <program.fbc> [--symbols <program.fbs>]\n";
 #if FEATHER_ENABLE_AOT
-        std::cerr << "       featherc --aot <entry.fe|entry.fbc> [-o output.fnc] [--dump-ir=<fn>] [--cpu=generic|v3|native]\n";
+        std::cerr << "       featherc --aot <entry.fe|entry.fbc> [-o output.fnc] [--dump-ir=<fn>] "
+                     "[--cpu=generic|v3|native]\n";
 #endif
         return 2;
     }
     auto SourcePath = std::filesystem::path(Arguments[1]);
     auto OutputPath = std::filesystem::path(Arguments[3]);
     auto SymbolPath = HasSymbols ? std::filesystem::path(Arguments[5]) : std::filesystem::path{};
-    try {
+    // 校验源码、字节码输出与符号表输出路径互不冲突，防止覆盖输入文件
+    try
+    {
         if (SameFile(SourcePath, OutputPath) ||
-            (HasSymbols && (SameFile(SourcePath, SymbolPath) || SameFile(OutputPath, SymbolPath)))) {
+            (HasSymbols && (SameFile(SourcePath, SymbolPath) || SameFile(OutputPath, SymbolPath))))
+        {
             std::cerr << "featherc: source, bytecode and symbols need distinct paths\n";
             return 2;
         }
-    } catch (const std::filesystem::filesystem_error& Failure) {
+    }
+    catch (const std::filesystem::filesystem_error& Failure)
+    {
         std::cerr << "featherc: " << Failure.what() << '\n';
         return 2;
     }
     std::vector<std::uint8_t> Bytes;
     std::vector<std::uint8_t> Symbols;
-    try {
+    // 阶段 1：读取并编译源码，序列化字节码与可选调试符号
+    try
+    {
         auto Source = Feather::Cli::ReadSource(SourcePath);
         auto Program = Feather::Cli::CompileSourceFile(SourcePath, Source);
         Bytes = Feather::SerializeProgram(Program, Feather::Cli::MaxFileBytes, Source.size());
-        if (HasSymbols) Symbols = Feather::SerializeSymbols(Program);
-    } catch (const std::exception& Failure) {
-        std::cerr << "featherc: " << Feather::Cli::PathText(SourcePath) << ": "
-                  << Failure.what() << '\n';
+        if (HasSymbols)
+            Symbols = Feather::SerializeSymbols(Program);
+    }
+    catch (const std::exception& Failure)
+    {
+        std::cerr << "featherc: " << Feather::Cli::PathText(SourcePath) << ": " << Failure.what() << '\n';
         return 1;
     }
-    try {
+    // 阶段 2：写出 .fbc 字节码及可选 .fbs 符号文件
+    try
+    {
         Feather::Cli::WriteFile(OutputPath, Bytes);
-    } catch (const std::exception& Failure) {
-        std::cerr << "featherc: " << Feather::Cli::PathText(OutputPath) << ": "
-                  << Failure.what() << '\n';
+    }
+    catch (const std::exception& Failure)
+    {
+        std::cerr << "featherc: " << Feather::Cli::PathText(OutputPath) << ": " << Failure.what() << '\n';
         return 1;
     }
-    if (HasSymbols) try {
-        Feather::Cli::WriteFile(SymbolPath, Symbols);
-    } catch (const std::exception& Failure) {
-        std::cerr << "featherc: " << Feather::Cli::PathText(SymbolPath) << ": "
-                  << Failure.what() << '\n';
-        return 1;
-    }
+    if (HasSymbols)
+        try
+        {
+            Feather::Cli::WriteFile(SymbolPath, Symbols);
+        }
+        catch (const std::exception& Failure)
+        {
+            std::cerr << "featherc: " << Feather::Cli::PathText(SymbolPath) << ": " << Failure.what() << '\n';
+            return 1;
+        }
     return 0;
 }

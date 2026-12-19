@@ -7,42 +7,60 @@
 #include <iostream>
 
 using namespace Feather;
-namespace {
-void Check(bool Good, const char* Message) {
-    if (!Good) throw std::runtime_error(Message);
+
+namespace
+{
+void Check(bool Good, const char* Message)
+{
+    if (!Good)
+        throw std::runtime_error(Message);
 }
-template<class F> void Reject(F Test) {
-    try { Test(); } catch (const std::invalid_argument&) { return; }
+
+template <class F> void Reject(F Test)
+{
+    try
+    {
+        Test();
+    }
+    catch (const std::invalid_argument&)
+    {
+        return;
+    }
     throw std::runtime_error("unverified module accepted");
 }
-const FunctionPrototype& Function(const CompiledProgram& P, const char* Name) {
+
+const FunctionPrototype& Function(const CompiledProgram& P, const char* Name)
+{
     return *P.Program->Constants[P.Functions.at(Name)].Function;
 }
-Instruction& Site(FunctionPrototype& F, Op Code) {
+
+Instruction& Site(FunctionPrototype& F, Op Code)
+{
     auto It = std::ranges::find(F.Code, Code, &Instruction::Code);
-    if (It == F.Code.end()) throw std::runtime_error("missing expected opcode " + std::to_string(unsigned(Code)));
+    if (It == F.Code.end())
+        throw std::runtime_error("missing expected opcode " + std::to_string(unsigned(Code)));
     return *It;
 }
-void LiveTemporaries() {
+
+void LiveTemporaries()
+{
     FunctionPrototype F;
     F.ReturnType = "dynamic";
     F.MaxRegisters = 70;
     F.LocalCount = 1;
-    F.Code = {
-        {Op::LoadBool, 0, 65, {{1, 0}}},
-        {Op::Move, 0, 1, {{65, 0}}},
-        {Op::JumpIfTrue, 0, 1, {}},
-        {Op::Call, 0, 1, {{66, 3}}},
-        {Op::Return, 0, 1, {}}
-    };
+    F.Code = {{Op::LoadBool, 0, 65, {{1, 0}}},
+              {Op::Move, 0, 1, {{65, 0}}},
+              {Op::JumpIfTrue, 0, 1, {}},
+              {Op::Call, 0, 1, {{66, 3}}},
+              {Op::Return, 0, 1, {}}};
     F.Code[2].sBx = -2;
     Module M;
-    auto V = Bytecode::VerifyFunction(M,F);
-    Check(!V.Live(0,0) && !V.Live(0,65) && V.Live(2,65) && !V.Live(3,65), "loop-carried temporary");
-    Check(V.Live(1,66) && V.Live(1,69) && !V.Live(3,1) && V.Live(4,1), "call window and destination");
+    auto V = Bytecode::VerifyFunction(M, F);
+    Check(!V.Live(0, 0) && !V.Live(0, 65) && V.Live(2, 65) && !V.Live(3, 65), "loop-carried temporary");
+    Check(V.Live(1, 66) && V.Live(1, 69) && !V.Live(3, 1) && V.Live(4, 1), "call window and destination");
     Check(V.EntryClearEnd == 70 && !V.ClearAfterCall, "wide frame entry and consumed window");
     F.Code[4].A = 68;
-    V = Bytecode::VerifyFunction(M,F);
+    V = Bytecode::VerifyFunction(M, F);
     Check(V.ClearAfterCall, "read of consumed argument must see null");
 
     auto Guarded = std::make_shared<FunctionPrototype>();
@@ -50,13 +68,13 @@ void LiveTemporaries() {
     Guarded->MaxRegisters = 2;
     Guarded->LocalCount = 1;
     Builder B;
-    B.ABC(Op::LoadBool,0,1);
-    B.ABC(Op::Move,1,0);
-    B.ABx(Op::CheckType,1,M.AddType("bool"));
-    B.ABC(Op::ReturnNull,0);
-    B.ABC(Op::ReturnNull,0);
+    B.ABC(Op::LoadBool, 0, 1);
+    B.ABC(Op::Move, 1, 0);
+    B.ABx(Op::CheckType, 1, M.AddType("bool"));
+    B.ABC(Op::ReturnNull, 0);
+    B.ABC(Op::ReturnNull, 0);
     Guarded->Code = std::move(B).Finish();
-    Guarded->Handlers.push_back({2,3,4,0,0});
+    Guarded->Handlers.push_back({2, 3, 4, 0, 0});
     M.AddFunction(Guarded);
     M.Validate();
     Bytecode::Specialize(M);
@@ -64,9 +82,12 @@ void LiveTemporaries() {
     Check(Guarded->Code[1].Code == Op::Move && Guarded->Code[2].Code == Op::CheckType,
           "retained exception boundary lost its input");
 }
-void ReusedWindows() {
+
+void ReusedWindows()
+{
     auto M = std::make_shared<Module>();
-    auto Add = [&](std::vector<Instruction> Code) {
+    auto Add = [&](std::vector<Instruction> Code)
+    {
         auto F = std::make_shared<FunctionPrototype>();
         F->ReturnType = "dynamic";
         F->MaxRegisters = 70;
@@ -74,18 +95,17 @@ void ReusedWindows() {
         return static_cast<uint16_t>(M->AddFunction(F));
     };
     auto Read = Add({{Op::Return, 0, 65, {}}});
-    auto Dirty = Add({{Op::LoadBool, 0, 65, {{1,0}}}, {Op::ReturnNull, 0, 0, {}}});
-    auto Entry = Add({{Op::LoadBool, 0, 66, {{1,0}}},
-                      {Op::CallDirect, 0, 1, {{Read,0}}},
-                      {Op::Return, 0, 1, {}}});
-    auto Suffix = Add({{Op::CallDirect, 0, 1, {{Dirty,0}}},
-                       {Op::Return, 0, 66, {}}});
+    auto Dirty = Add({{Op::LoadBool, 0, 65, {{1, 0}}}, {Op::ReturnNull, 0, 0, {}}});
+    auto Entry = Add({{Op::LoadBool, 0, 66, {{1, 0}}}, {Op::CallDirect, 0, 1, {{Read, 0}}}, {Op::Return, 0, 1, {}}});
+    auto Suffix = Add({{Op::CallDirect, 0, 1, {{Dirty, 0}}}, {Op::Return, 0, 66, {}}});
     Vm Machine(M);
     Machine.SetJitMode(JitMode::Off);
     Check(Machine.Run(Entry).GetType() == ValueType::Null, "frame entry exposed a stale temporary");
     Check(Machine.Run(Suffix).GetType() == ValueType::Null, "return exposed a callee temporary");
 }
-void CopyPropagation() {
+
+void CopyPropagation()
+{
     auto P = Compile(R"(
         def forward(n:number):number { return (
             n
@@ -99,9 +119,9 @@ void CopyPropagation() {
     auto& Find = Function(P, "find");
     Check(std::ranges::none_of(Find.Code, [](const auto& I) { return I.Code == Op::CheckStringReceiver; }),
           "redundant typed string receiver check");
-    auto& Forward = Function(P,"forward");
-    Check(Forward.Code.size() == 1 && Forward.Code.front().Code == Op::Return &&
-          Forward.Code.front().A == 0, "redundant temporary copy");
+    auto& Forward = Function(P, "forward");
+    Check(Forward.Code.size() == 1 && Forward.Code.front().Code == Op::Return && Forward.Code.front().A == 0,
+          "redundant temporary copy");
     Vm Machine(P.Program);
     Check(!P.Initialize(Machine).IsError(), "copy test init failed");
     auto Arg = Value::Number(8);
@@ -110,7 +130,9 @@ void CopyPropagation() {
     Check(Machine.Run(P.Functions.at("join"), {Value::String("abc")}).AsString() == "abcabcabc",
           "contiguous concat operands");
 }
-void CallProofs() {
+
+void CallProofs()
+{
     auto P = DeserializeProgram(SerializeProgram(Compile(R"(
         def even(n:number):bool { if (n==0) { return true; } return odd(n-1); }
         def odd(n:number):bool { if (n==0) { return false; } return even(n-1); }
@@ -119,18 +141,18 @@ void CallProofs() {
         def bad(n:number):number { return n; }
         def start(n:number):bool { return relay(@[](k:number):bool { return even(k); },n); }
     )")));
-    Check(Function(P,"even").ProvenResult && Function(P,"odd").ProvenResult, "recursive return proof");
-    Check(!Function(P,"apply").ProvenResult && !Function(P,"relay").ProvenResult,
+    Check(Function(P, "even").ProvenResult && Function(P, "odd").ProvenResult, "recursive return proof");
+    Check(!Function(P, "apply").ProvenResult && !Function(P, "relay").ProvenResult,
           "unverified indirect result leaked through a direct call");
-    auto& Relay = Function(P,"relay");
+    auto& Relay = Function(P, "relay");
     Check(std::ranges::none_of(Relay.Code, [](auto I) { return I.Code == Op::CheckType; }) &&
-          std::ranges::any_of(Relay.Code, [](auto I) {
-              return I.Code == Op::CallDirect && (I.Flags & Instruction::ArgumentsProven);
-          }), "lost callback signature while forwarding");
+              std::ranges::any_of(Relay.Code, [](auto I)
+                                  { return I.Code == Op::CallDirect && (I.Flags & Instruction::ArgumentsProven); }),
+          "lost callback signature while forwarding");
     Vm M(P.Program);
     Check(!P.Initialize(M).IsError(), "call proof initialization");
     Check(M.Run(P.Functions.at("start"), {Value::Number(6)}).AsBool(), "recursive callback result");
-    Check(M.Run(P.Functions.at("relay"), {M.GetGlobal("bad"),Value::Number(1)}).IsError(),
+    Check(M.Run(P.Functions.at("relay"), {M.GetGlobal("bad"), Value::Number(1)}).IsError(),
           "host entry skipped callback check");
     auto Changed = *P.Program;
     auto& Base = Changed.Constants[P.Functions.at("odd")].EditFunction();
@@ -142,7 +164,9 @@ void CallProofs() {
     Forward.ParameterTypes[0] = "dynamic";
     Reject([&] { Wrong.Validate(); });
 }
-void EnumProofs() {
+
+void EnumProofs()
+{
     auto P = DeserializeProgram(SerializeProgram(Compile(R"(
         enum Mode { Off = 3, On = 7, Alias = 7 }
         class Box { var mode:Mode; }
@@ -153,13 +177,13 @@ void EnumProofs() {
         def change(byref n:number) { n = 5; }
         def changed():Mode { var n=7; change(byref n); return n as Mode; }
     )")));
-    auto HasProof = [&](const char* Name, Op Code) {
-        return std::ranges::any_of(Function(P,Name).Code, [&](auto I) {
-            return I.Code == Code && (I.Flags & Instruction::Proven);
-        });
+    auto HasProof = [&](const char* Name, Op Code)
+    {
+        return std::ranges::any_of(Function(P, Name).Code,
+                                   [&](auto I) { return I.Code == Code && (I.Flags & Instruction::Proven); });
     };
-    Check(HasProof("put", Op::StoreSlot) && HasProof("push", Op::ArrayAppend) &&
-          Function(P,"get").ProvenResult, "enum constant lost its membership proof");
+    Check(HasProof("put", Op::StoreSlot) && HasProof("push", Op::ArrayAppend) && Function(P, "get").ProvenResult,
+          "enum constant lost its membership proof");
     auto Wrong = *P.Program;
     auto& Body = Wrong.Constants[P.Functions.at("put")].EditFunction();
     auto& Load = Site(Body, Op::LoadConst);
@@ -167,10 +191,12 @@ void EnumProofs() {
     Reject([&] { Wrong.Validate(); });
     Vm M(P.Program);
     Check(!P.Initialize(M).IsError(), "enum proof initialization");
-    Check(M.Run(P.Functions.at("read"), {Value::Number(5)}).IsError() &&
-          M.Run(P.Functions.at("changed")).IsError(), "unchecked enum conversion");
+    Check(M.Run(P.Functions.at("read"), {Value::Number(5)}).IsError() && M.Run(P.Functions.at("changed")).IsError(),
+          "unchecked enum conversion");
 }
-void FlowProofs() {
+
+void FlowProofs()
+{
     auto P = Compile(R"(
         class Link<T> {
             var next:Link<T>;
@@ -211,23 +237,23 @@ void FlowProofs() {
     Check(Link != M.Classes.end(), "missing generic class");
     auto Copy = Link->Methods.at("copy");
     const auto& Code = M.Constants[Copy].Function->Code;
-    Check(std::ranges::count(Code, Op::CheckType, &Instruction::Code) == 2,
-          "generic field rechecked after projection");
-    Check(std::ranges::count_if(Code, [](auto I) {
-        return I.Code == Op::StoreSlot && (I.Flags & Instruction::Proven);
-    }) == 2, "generic field lost its argument identity");
-    auto Guards = [&](const char* Name) {
+    Check(std::ranges::count(Code, Op::CheckType, &Instruction::Code) == 2, "generic field rechecked after projection");
+    Check(std::ranges::count_if(Code,
+                                [](auto I) { return I.Code == Op::StoreSlot && (I.Flags & Instruction::Proven); }) == 2,
+          "generic field lost its argument identity");
+    auto Guards = [&](const char* Name)
+    {
         return std::ranges::count(Function(P, Name).Code, Op::CheckNonNull, &Instruction::Code);
     };
     Check(!Guards("read") && !Guards("reverse") && Guards("twice") == 1, "lost non-null proof");
-    Check(!Guards("firstField") && std::ranges::any_of(Function(P, "firstField").Code, [](auto I) {
-        return I.Code == Op::LoadSlot && (I.Flags & Instruction::CheckReceiver);
-    }), "checked field access lost its non-null proof");
+    Check(!Guards("firstField") &&
+              std::ranges::any_of(Function(P, "firstField").Code, [](auto I)
+                                  { return I.Code == Op::LoadSlot && (I.Flags & Instruction::CheckReceiver); }),
+          "checked field access lost its non-null proof");
     auto Wrong = M;
     auto& Body = Wrong.Constants[P.Functions.at("reverse")].EditFunction();
-    auto Test = std::ranges::find_if(Body.Code, [](auto I) {
-        return I.Code == Op::BranchEqual || I.Code == Op::BranchNotEqual;
-    });
+    auto Test = std::ranges::find_if(Body.Code,
+                                     [](auto I) { return I.Code == Op::BranchEqual || I.Code == Op::BranchNotEqual; });
     Check(Test != Body.Code.end(), "missing null test");
     Test->Flags ^= Instruction::Invert;
     Reject([&] { Wrong.Validate(); });
@@ -239,15 +265,18 @@ void FlowProofs() {
     Vm Machine(Loaded.Program);
     Check(!Loaded.Initialize(Machine).IsError(), "generic test initialization");
     bool Jit = Machine.GetJitMode() != JitMode::Off;
-    for (auto Mode : {JitMode::Off, JitMode::Eager}) {
-        if (Mode == JitMode::Eager && !Jit) continue;
+    for (auto Mode : {JitMode::Off, JitMode::Eager})
+    {
+        if (Mode == JitMode::Eager && !Jit)
+            continue;
         Machine.SetJitMode(Mode);
         auto V = Machine.Run(Loaded.Functions.at("run"));
         Check(!V.IsError() && V.AsNumber() == 45, "incorrect branch or generic copy");
     }
 }
 
-void InvalidPrograms() {
+void InvalidPrograms()
+{
     auto Source = Compile(R"(
         export class Box { var x: number; def Hit(y: number): number { return this.x; } }
         def read(b: Box): number { return b.x; }
@@ -264,7 +293,8 @@ void InvalidPrograms() {
         def call(): number { return square(4); }
         def write(byref n: number) { n = 1; }
     )");
-    auto Change = [&](const char* Name, auto Edit) {
+    auto Change = [&](const char* Name, auto Edit)
+    {
         auto M = std::make_shared<Module>(*Source.Program);
         auto& F = M->Constants[Source.Functions.at(Name)].EditFunction();
         Edit(F);
@@ -275,49 +305,80 @@ void InvalidPrograms() {
     Change("square", [](auto& F) { F.ParameterTypes.clear(); });
     Change("square", [](auto& F) { F.ParameterTypes[0].clear(); });
     Change("square", [](auto& F) { F.ReturnType.clear(); });
-    Change("square", [](auto& F) {
-        Check(F.ProvenResult, "missing verified numeric result");
-        Site(F, Op::NumBin) = {Op::LoadBool, 0, Site(F, Op::NumBin).A, {{1, 0}}};
-    });
-    Change("concat", [](auto& F) { auto& I = Site(F, Op::ConcatStrings); Check(I.BC.C == 3, "concat arity"); I.BC.C = 1; });
+    Change("square",
+           [](auto& F)
+           {
+               Check(F.ProvenResult, "missing verified numeric result");
+               Site(F, Op::NumBin) = {Op::LoadBool, 0, Site(F, Op::NumBin).A, {{1, 0}}};
+           });
+    Change("concat",
+           [](auto& F)
+           {
+               auto& I = Site(F, Op::ConcatStrings);
+               Check(I.BC.C == 3, "concat arity");
+               I.BC.C = 1;
+           });
     Change("concat", [](auto& F) { Site(F, Op::ConcatStrings).BC.B = 0; });
     Change("concat", [](auto& F) { Site(F, Op::ConcatStrings).BC.B = F.MaxRegisters - 1; });
     Change("size", [](auto& F) { Site(F, Op::StringLength).BC.B = 0; });
-    Change("search", [](auto& F) {
-        auto Receiver = Site(F, Op::CallStringMethod).BC.B;
-        auto It = std::ranges::find_if(F.Code, [&](auto I) { return I.Code == Op::Move && I.A == Receiver; });
-        Check(It != F.Code.end(), "missing string receiver");
-        It->BC.B = 0;
-    });
-    Change("octet", [](auto& F) { auto& I = Site(F, Op::StringByteAt); I.BC.C = I.BC.B; });
-    Change("octet", [](auto& F) { auto& I = Site(F, Op::StringByteAt); I.BC.B = I.BC.C; });
-    Change("append", [](auto& F) {
-        auto& Append = Site(F, Op::ArrayAppend);
-        Check(Append.Flags == Instruction::Proven, "missing append element proof");
-        Append.BC.B = Append.A;
-    });
+    Change("search",
+           [](auto& F)
+           {
+               auto Receiver = Site(F, Op::CallStringMethod).BC.B;
+               auto It = std::ranges::find_if(F.Code, [&](auto I) { return I.Code == Op::Move && I.A == Receiver; });
+               Check(It != F.Code.end(), "missing string receiver");
+               It->BC.B = 0;
+           });
+    Change("octet",
+           [](auto& F)
+           {
+               auto& I = Site(F, Op::StringByteAt);
+               I.BC.C = I.BC.B;
+           });
+    Change("octet",
+           [](auto& F)
+           {
+               auto& I = Site(F, Op::StringByteAt);
+               I.BC.B = I.BC.C;
+           });
+    Change("append",
+           [](auto& F)
+           {
+               auto& Append = Site(F, Op::ArrayAppend);
+               Check(Append.Flags == Instruction::Proven, "missing append element proof");
+               Append.BC.B = Append.A;
+           });
     Change("resize", [](auto& F) { Site(F, Op::CallArrayMethod).Flags = 3; });
-    Change("resize", [](auto& F) {
-        auto Self = Site(F, Op::CallArrayMethod).BC.B;
-        auto It = std::ranges::find_if(F.Code, [&](auto I) { return I.Code == Op::Move && I.A == Self; });
-        Check(It != F.Code.end(), "missing array receiver");
-        It->BC.B = 0;
-    });
-    Change("replace", [](auto& F) {
-        auto& Set = Site(F, Op::ArraySet);
-        Check(Set.Flags == Instruction::Proven, "missing array store proof");
-        Set.A = Set.BC.B;
-    });
+    Change("resize",
+           [](auto& F)
+           {
+               auto Self = Site(F, Op::CallArrayMethod).BC.B;
+               auto It = std::ranges::find_if(F.Code, [&](auto I) { return I.Code == Op::Move && I.A == Self; });
+               Check(It != F.Code.end(), "missing array receiver");
+               It->BC.B = 0;
+           });
+    Change("replace",
+           [](auto& F)
+           {
+               auto& Set = Site(F, Op::ArraySet);
+               Check(Set.Flags == Instruction::Proven, "missing array store proof");
+               Set.A = Set.BC.B;
+           });
     Change("square", [](auto& F) { F.ParameterTypes[0] = "dynamic"; });
-    Change("square", [](auto& F) { Site(F,Op::NumBin).Flags = 255; });
-    Change("read", [](auto& F) { Site(F,Op::LoadSlot).BC.C = UINT16_MAX; });
-    Change("read", [](auto& F) { Site(F,Op::LoadSlot).Flags = 0; });
+    Change("square", [](auto& F) { Site(F, Op::NumBin).Flags = 255; });
+    Change("read", [](auto& F) { Site(F, Op::LoadSlot).BC.C = UINT16_MAX; });
+    Change("read", [](auto& F) { Site(F, Op::LoadSlot).Flags = 0; });
     Change("read", [](auto& F) { F.ParameterTypes[0] = "dynamic"; });
-    Change("square", [](auto& F) { Site(F,Op::NumBin).Code = Op::NumCmp; });
-    Change("hit", [](auto& F) { Site(F,Op::CallVirtual).BC.B = UINT16_MAX; });
-    Change("call", [](auto& F) { Site(F,Op::CallDirect).BC.B = UINT16_MAX; });
-    Change("call", [](auto& F) { Site(F,Op::LoadConst) = {Op::LoadBool,0,Site(F,Op::LoadConst).A,{{1,0}}}; });
-    Change("write", [](auto& F) { auto& I = Site(F,Op::LoadConst); I = {Op::LoadBool,0,I.A,{}}; });
+    Change("square", [](auto& F) { Site(F, Op::NumBin).Code = Op::NumCmp; });
+    Change("hit", [](auto& F) { Site(F, Op::CallVirtual).BC.B = UINT16_MAX; });
+    Change("call", [](auto& F) { Site(F, Op::CallDirect).BC.B = UINT16_MAX; });
+    Change("call", [](auto& F) { Site(F, Op::LoadConst) = {Op::LoadBool, 0, Site(F, Op::LoadConst).A, {{1, 0}}}; });
+    Change("write",
+           [](auto& F)
+           {
+               auto& I = Site(F, Op::LoadConst);
+               I = {Op::LoadBool, 0, I.A, {}};
+           });
     {
         auto M = *Source.Program;
         auto& Box = M.Classes.front();
@@ -325,8 +386,8 @@ void InvalidPrograms() {
         Reject([&] { M.Validate(); });
     }
     auto Bytes = SerializeProgram(Source);
-    auto Encoded = std::bit_cast<std::array<std::uint8_t,8>>(*std::ranges::find(Function(Source,"square").Code,
-                                                     Op::NumBin, &Instruction::Code));
+    auto Encoded = std::bit_cast<std::array<std::uint8_t, 8>>(
+        *std::ranges::find(Function(Source, "square").Code, Op::NumBin, &Instruction::Code));
     auto Found = std::search(Bytes.begin(), Bytes.end(), Encoded.begin(), Encoded.end());
     Check(Found != Bytes.end(), "missing numeric instruction on wire");
     Found[1] = 255;
@@ -339,27 +400,28 @@ void InvalidPrograms() {
     F->MaxRegisters = 65536;
     F->LocalCount = 2;
     Builder B;
-    B.ABx(Op::LoadConst,0,N);
-    B.ABC(Op::LoadBool,1,1);
-    B.AsBx(Op::JumpIfTrue,1,1);
-    B.ABC(Op::LoadNull,0);
-    B.ABC(Op::Throw,1);
-    B.ABC(Op::NumNeg,2,0);
-    B.ABC(Op::Return,2);
+    B.ABx(Op::LoadConst, 0, N);
+    B.ABC(Op::LoadBool, 1, 1);
+    B.AsBx(Op::JumpIfTrue, 1, 1);
+    B.ABC(Op::LoadNull, 0);
+    B.ABC(Op::Throw, 1);
+    B.ABC(Op::NumNeg, 2, 0);
+    B.ABC(Op::Return, 2);
     F->Code = std::move(B).Finish();
-    F->Handlers.push_back({4,5,5,1,0});
+    F->Handlers.push_back({4, 5, 5, 1, 0});
     M.AddFunction(F);
     Reject([&] { M.Validate(); });
     F->Code[3] = F->Code.front();
     M.Validate();
-    auto V = Bytecode::VerifyFunction(M,*F);
-    Check(V.Blocks.back().Entry->at(0).Tag == Bytecode::Kind::Number &&
-          V.Blocks.back().Entry->size() <= 4, "incorrect sparse catch state");
+    auto V = Bytecode::VerifyFunction(M, *F);
+    Check(V.Blocks.back().Entry->at(0).Tag == Bytecode::Kind::Number && V.Blocks.back().Entry->size() <= 4,
+          "incorrect sparse catch state");
     F->Handlers[0].CatchLocal = 0;
     Reject([&] { M.Validate(); });
 }
 
-void Imports() {
+void Imports()
+{
     auto Library = Compile(R"(
         export class Base { var z:number; def Z():number{return 1;} def A():number{return this.z;} }
         export def update(b:Base,n:number=3):number { b.z=n; return b.A(); }
@@ -372,40 +434,52 @@ void Imports() {
         def replacement(b:lib.Base,n:number=3):number { return 38+n; }
         def wrong(b:lib.Base,n:number=3):bool { return true; }
         def required(b:lib.Base,n:number):number { return n; }
-    )",[&](std::string_view){ return Library; });
+    )",
+                        [&](std::string_view) { return Library; });
     auto Loaded = DeserializeProgram(SerializeProgram(Root));
     Vm M(Loaded.Program);
-    Library.LoadInto(M,"lib");
-    RegisterModuleImport(M,[&](auto,auto){return M.GetModuleNamespace("lib");});
-    Check(!Library.InitializeModule(M,"lib").IsError() && !Loaded.Initialize(M).IsError(),"import binding failed");
-    Check(M.Run(Loaded.Functions.at("work")).AsNumber()==5,"cross-module field and method prefixes");
-    const auto& Code = Function(Loaded,"work").Code;
-    Check(std::ranges::any_of(Code,[](auto& I){ return I.Code == Op::LoadImport; }),
-          "missing bound import load");
+    Library.LoadInto(M, "lib");
+    RegisterModuleImport(M, [&](auto, auto) { return M.GetModuleNamespace("lib"); });
+    Check(!Library.InitializeModule(M, "lib").IsError() && !Loaded.Initialize(M).IsError(), "import binding failed");
+    Check(M.Run(Loaded.Functions.at("work")).AsNumber() == 5, "cross-module field and method prefixes");
+    const auto& Code = Function(Loaded, "work").Code;
+    Check(std::ranges::any_of(Code, [](auto& I) { return I.Code == Op::LoadImport; }), "missing bound import load");
     Vm Proxy(Loaded.Program);
     auto Object = Proxy.AddToRoot(Value::FromScript(Proxy.CreateScriptObject()));
     const auto Key = Value::String("update");
-    RegisterModuleImport(Proxy,[&](auto,auto){
-        Object.Get().AsScriptObject()->SetRaw(Key,Proxy.GetGlobal("replacement"));
-        return Object.Get();
-    });
-    Check(!Loaded.Initialize(Proxy).IsError(),"declared proxy rejected");
-    Check(Object.Get().AsScriptObject()->SetRaw(Key,Proxy.GetGlobal("wrong")).IsError(),"host replaced fixed export");
-    Check(!Object.Get().AsScriptObject()->SetRaw(Value::String("data"),Value::Number(2)).IsError(),"data frozen");
+    RegisterModuleImport(Proxy,
+                         [&](auto, auto)
+                         {
+                             Object.Get().AsScriptObject()->SetRaw(Key, Proxy.GetGlobal("replacement"));
+                             return Object.Get();
+                         });
+    Check(!Loaded.Initialize(Proxy).IsError(), "declared proxy rejected");
+    Check(Object.Get().AsScriptObject()->SetRaw(Key, Proxy.GetGlobal("wrong")).IsError(), "host replaced fixed export");
+    Check(!Object.Get().AsScriptObject()->SetRaw(Value::String("data"), Value::Number(2)).IsError(), "data frozen");
     Reject([&] { Proxy.SetGlobal("lib", Value{}); });
     Proxy.CollectGarbage();
-    Check(Proxy.Run(Loaded.Functions.at("proxy")).AsNumber()==41,"bound import proxy call");
-    for (auto Bad : {"", "wrong", "required"}) {
+    Check(Proxy.Run(Loaded.Functions.at("proxy")).AsNumber() == 41, "bound import proxy call");
+    for (auto Bad : {"", "wrong", "required"})
+    {
         Vm Other(Loaded.Program);
-        RegisterModuleImport(Other,[&](auto,auto){
-            auto* O = Other.CreateScriptObject();
-            if (*Bad) O->SetRaw(Key,Other.GetGlobal(Bad));
-            return Value::FromScript(O);
-        });
+        RegisterModuleImport(Other,
+                             [&](auto, auto)
+                             {
+                                 auto* O = Other.CreateScriptObject();
+                                 if (*Bad)
+                                     O->SetRaw(Key, Other.GetGlobal(Bad));
+                                 return Value::FromScript(O);
+                             });
         bool Failed = false;
-        try { Failed = Loaded.Initialize(Other).IsError(); }
-        catch (const std::runtime_error& E) { Failed = std::string_view(E.what()).find("lib.update") != std::string_view::npos; }
-        Check(Failed,"invalid module passed initialization");
+        try
+        {
+            Failed = Loaded.Initialize(Other).IsError();
+        }
+        catch (const std::runtime_error& E)
+        {
+            Failed = std::string_view(E.what()).find("lib.update") != std::string_view::npos;
+        }
+        Check(Failed, "invalid module passed initialization");
     }
 
     auto Math = Compile("export def step(x:number):number { return x+1; }");
@@ -418,12 +492,14 @@ void Imports() {
             if (local) { f=plus; }
             return f(10);
         }
-    )", [&](auto){return Math;});
-    auto& Body = Function(User,"plus");
-    auto& Alias = Function(User,"run");
-    Check(Alias.ProvenResult && std::ranges::any_of(Alias.Code, [](auto I) {
-        return I.Code == Op::Call && (I.Flags & Instruction::ArgumentsProven);
-    }), "first-class import lost its call proof");
+    )",
+                        [&](auto) { return Math; });
+    auto& Body = Function(User, "plus");
+    auto& Alias = Function(User, "run");
+    Check(Alias.ProvenResult &&
+              std::ranges::any_of(Alias.Code, [](auto I)
+                                  { return I.Code == Op::Call && (I.Flags & Instruction::ArgumentsProven); }),
+          "first-class import lost its call proof");
     auto Forged = *User.Program;
     auto& Load = Site(Forged.Constants[User.Functions.at("plus")].EditFunction(), Op::LoadImport);
     Load = {Op::LoadNull, 0, Load.A, {}};
@@ -433,26 +509,34 @@ void Imports() {
     Check(!(Call.Flags & Instruction::ArgumentsProven), "branch retained a stale import identity");
     Call.Flags |= Instruction::ArgumentsProven;
     Reject([&] { Mixed.Validate(); });
-    Check(Body.ProvenResult && std::ranges::none_of(Body.Code, [](auto I){return I.Code == Op::CheckType;}) &&
-          std::ranges::any_of(Body.Code, [](auto I){return I.Code == Op::Call && (I.Flags & Instruction::ArgumentsProven);}),
+    Check(Body.ProvenResult && std::ranges::none_of(Body.Code, [](auto I) { return I.Code == Op::CheckType; }) &&
+              std::ranges::any_of(Body.Code, [](auto I)
+                                  { return I.Code == Op::Call && (I.Flags & Instruction::ArgumentsProven); }),
           "import lost verified parameters or result");
     Vm Consumer(User.Program);
-    Math.LoadInto(Consumer,"math");
-    RegisterModuleImport(Consumer,[&](auto,auto){return Consumer.GetModuleNamespace("math");});
-    Check(!Math.InitializeModule(Consumer,"math").IsError() && !User.Initialize(Consumer).IsError() &&
-          Consumer.Run(User.Functions.at("run")).AsNumber()==11,"first-class imported function");
-    for (bool Local : {false, true}) {
+    Math.LoadInto(Consumer, "math");
+    RegisterModuleImport(Consumer, [&](auto, auto) { return Consumer.GetModuleNamespace("math"); });
+    Check(!Math.InitializeModule(Consumer, "math").IsError() && !User.Initialize(Consumer).IsError() &&
+              Consumer.Run(User.Functions.at("run")).AsNumber() == 11,
+          "first-class imported function");
+    for (bool Local : {false, true})
+    {
         Check(Consumer.Run(User.Functions.at("choose"), {Value::Bool(Local)}).AsNumber() == (Local ? 13 : 11),
               "local callback reassignment ignored");
     }
 }
-void DiamondImports() {
+
+void DiamondImports()
+{
     auto D = Compile(R"(
         export class Item { def Hit():number {return 7;} def Other():Unused {return null;} }
         export class Unused {}
         export def unused():number {return 0;}
     )");
-    DeclarationResolver Leaf = [&](auto) { return D; };
+    DeclarationResolver Leaf = [&](auto)
+    {
+        return D;
+    };
     auto B = Compile(R"(import d from "./d"; export def make():d.Item {return d.Item();})", Leaf);
     auto C = Compile(R"(import d from "./d"; export def read(x:d.Item):number {return x.Hit();})", Leaf);
     auto Root = Compile(R"(
@@ -465,7 +549,10 @@ void DiamondImports() {
             if (!(x is two.Item)) {return 0;}
             return callback.Invoke(x as two.Item) + c.read(x);
         }
-    )", [&](auto Path) {return Path == "./b" ? B : Path == "./c" ? C : D;});
+    )",
+                        [&](auto Path) { return Path == "./b"   ? B
+                                                : Path == "./c" ? C
+                                                                : D; });
     Check(Root.Program->Classes.size() == 1 && Root.Program->Classes[0].DefinitionName == "Item",
           "diamond retained duplicate or unused classes");
     Check(Root.Program->ImportedFunctions.size() == 2 && Root.Program->Classes[0].MethodReferences.size() == 1,
@@ -473,28 +560,36 @@ void DiamondImports() {
     Check(!Root.Program->Classes[0].Methods.contains("Other"), "unused imported method retained");
     for (const auto& [Name, Id] : Root.Program->Classes[0].Methods)
         Check(Root.Program->Constants.at(Id).Type == Constant::Kind::ImportedMethod &&
-              Root.Program->Constants.at(Id).Function->Code.empty(), "executable import forwarder");
+                  Root.Program->Constants.at(Id).Function->Code.empty(),
+              "executable import forwarder");
     auto Loaded = DeserializeProgram(SerializeProgram(Root));
     auto Symbols = SerializeSymbols(Loaded);
     Check(Symbols.size() == 36, "empty symbol table grew with the function count");
     AttachSymbols(Loaded, Symbols);
     Vm M(Loaded.Program);
-    D.LoadInto(M, "./d"); B.LoadInto(M, "./b"); C.LoadInto(M, "./c");
-    RegisterModuleImport(M, [&](auto, auto Path) {return M.GetModuleNamespace(std::string(Path));});
+    D.LoadInto(M, "./d");
+    B.LoadInto(M, "./b");
+    C.LoadInto(M, "./c");
+    RegisterModuleImport(M, [&](auto, auto Path) { return M.GetModuleNamespace(std::string(Path)); });
     Check(!D.InitializeModule(M, "./d").IsError() && !B.InitializeModule(M, "./b").IsError() &&
-          !C.InitializeModule(M, "./c").IsError() && !Loaded.Initialize(M).IsError(), "diamond linking");
+              !C.InitializeModule(M, "./c").IsError() && !Loaded.Initialize(M).IsError(),
+          "diamond linking");
     Check(M.Run(Loaded.Functions.at("check")).AsNumber() == 14, "diamond method reference or virtual dispatch");
     auto Class = M.GetModuleNamespace("./d").AsNativeObject()->GetMember(Value::String("Item"));
-    auto Invoke = Class.AsNativeObject()->GetMember(Value::String("Hit")).AsNativeObject()->GetMember(Value::String("Invoke"));
+    auto Invoke =
+        Class.AsNativeObject()->GetMember(Value::String("Hit")).AsNativeObject()->GetMember(Value::String("Invoke"));
     auto X = M.AddToRoot(M.Call(Class, {}));
     Check(M.Run(Loaded.Functions.at("use"), {Invoke, X.Get()}).AsNumber() == 7,
           "dynamically acquired method reference lost its callback signature");
-    auto Native = CompileNativeDeclarations("// Feather native 00112233445566778899aabbccddeeff\nexport class Box { def Get():number {} }");
+    auto Native = CompileNativeDeclarations(
+        "// Feather native 00112233445566778899aabbccddeeff\nexport class Box { def Get():number {} }");
     Check(Native.Program->Classes.front().Signature->Methods.contains("Get") &&
-          std::ranges::count(Native.Program->Constants, Constant::Kind::Function, &Constant::Type) == 1,
+              std::ranges::count(Native.Program->Constants, Constant::Kind::Function, &Constant::Type) == 1,
           "native method emitted executable code");
 }
-void Execution() {
+
+void Execution()
+{
     auto P = Compile(R"(
         interface I { def Hit(n:number):number; }
         def reference(x:I):number { return I.Hit.Invoke(x, 2); }
@@ -549,15 +644,22 @@ void Execution() {
     AttachSymbols(Loaded, SerializeSymbols(P));
     Vm M(Loaded.Program);
     Loaded.Initialize(M);
-    auto Run = [&](const char* Name, std::vector<Value> Args = {}) { return M.Run(Loaded.Functions.at(Name), Args); };
+    auto Run = [&](const char* Name, std::vector<Value> Args = {})
+    {
+        return M.Run(Loaded.Functions.at(Name), Args);
+    };
     auto LongPart = Value::String(std::string(64, 'x'));
     auto Identity = Run("identity", {LongPart});
     Check(&Identity.AsString() == &LongPart.AsString(), "single nonempty part lost its storage");
     auto& Updates = Function(Loaded, "accumulate").Code;
     Check(std::ranges::count(Updates, Op::CheckNonNull, &Instruction::Code) == 0 &&
-          std::ranges::count_if(Updates, [](auto I) {
-              return (I.Code == Op::LoadSlot || I.Code == Op::StoreSlot) && (I.Flags & Instruction::CheckReceiver);
-          }) == 1, "compound update must check the receiver on the first field access only");
+              std::ranges::count_if(Updates,
+                                    [](auto I)
+                                    {
+                                        return (I.Code == Op::LoadSlot || I.Code == Op::StoreSlot) &&
+                                               (I.Flags & Instruction::CheckReceiver);
+                                    }) == 1,
+          "compound update must check the receiver on the first field access only");
     auto& Increment = Function(Loaded, "increment").Code;
     Check(std::ranges::none_of(Increment, [](auto I) { return I.Code == Op::Move; }),
           "arithmetic assignment used a redundant register");
@@ -565,29 +667,31 @@ void Execution() {
     Check(std::ranges::none_of(Indexed, [](auto I) { return I.Code == Op::Move && I.BC.B == 0; }),
           "removed receiver check kept the array copy live");
     const auto& Inside = Function(Loaded, "inside").Code;
-    Check(std::ranges::count_if(Inside, [](auto I) {
-        return I.Code == Op::BranchLess || I.Code == Op::BranchLessConst;
-    }) == 3 && std::ranges::none_of(Inside, [](auto I) {
-        return I.Code == Op::NumCmp || I.Code == Op::JumpIfTrue || I.Code == Op::JumpIfFalse;
-    }), "short-circuit condition materialized a comparison");
+    Check(std::ranges::count_if(Inside, [](auto I)
+                                { return I.Code == Op::BranchLess || I.Code == Op::BranchLessConst; }) == 3 &&
+              std::ranges::none_of(
+                  Inside,
+                  [](auto I) { return I.Code == Op::NumCmp || I.Code == Op::JumpIfTrue || I.Code == Op::JumpIfFalse; }),
+          "short-circuit condition materialized a comparison");
     for (double N : {-1., 0., 2., 3., double(NAN)})
         Check(Run("inside", {Value::Number(N), Value::Number(3)}).AsBool() == !(N < 0 || N >= 3),
               "negated comparison changed unordered semantics");
     auto& Inclusive = Function(Loaded, "inclusive").Code;
-    Check(std::ranges::any_of(Inclusive, [](auto I) {
-        return I.Code == Op::BranchLess && (I.Flags & Instruction::Inclusive);
-    }), "ordered condition materialized a boolean");
+    Check(std::ranges::any_of(Inclusive,
+                              [](auto I) { return I.Code == Op::BranchLess && (I.Flags & Instruction::Inclusive); }),
+          "ordered condition materialized a boolean");
     Check(!Run("flags").AsBool(), "typed array writes");
-    const auto& Flags = Function(Loaded,"flags").Code;
+    const auto& Flags = Function(Loaded, "flags").Code;
     for (auto O : {Op::NewArray, Op::ArrayAppend, Op::ArraySet, Op::ArrayGet})
-        Check(std::ranges::find(Flags,O,&Instruction::Code) != Flags.end(), "missing typed array operation");
-    const auto& Count = Function(Loaded,"count").Code;
-    Check(std::ranges::find(Count,Op::ArrayLength,&Instruction::Code) != Count.end(), "missing array length");
-    const auto Read = std::ranges::find(Count,Op::ArrayGet,&Instruction::Code);
-    Check(Read != Count.end() && std::none_of(Read,Count.end(),[](auto I){return I.Code==Op::CheckType;}),
+        Check(std::ranges::find(Flags, O, &Instruction::Code) != Flags.end(), "missing typed array operation");
+    const auto& Count = Function(Loaded, "count").Code;
+    Check(std::ranges::find(Count, Op::ArrayLength, &Instruction::Code) != Count.end(), "missing array length");
+    const auto Read = std::ranges::find(Count, Op::ArrayGet, &Instruction::Code);
+    Check(Read != Count.end() && std::none_of(Read, Count.end(), [](auto I) { return I.Code == Op::CheckType; }),
           "array read lost its verified class");
     auto& Replace = Function(Loaded, "replace");
-    Check(std::ranges::any_of(Replace.Code, [](auto I) { return I.Code == Op::ArraySet && (I.Flags & Instruction::Proven); }),
+    Check(std::ranges::any_of(Replace.Code,
+                              [](auto I) { return I.Code == Op::ArraySet && (I.Flags & Instruction::Proven); }),
           "derived array element store lost its static proof");
     auto ArrayEntry = Bytecode::VerifyFunction(*Loaded.Program, Replace).Blocks.front().Entry->at(0);
     Check(ArrayEntry.Tag == Bytecode::Kind::Contract && Loaded.Program->TypeName(ArrayEntry.Id) == "Array",
@@ -606,34 +710,52 @@ void Execution() {
     auto Tail = std::ranges::find(InterfaceCall, Op::CallVirtual, &Instruction::Code);
     Check(Tail != InterfaceCall.end() && (Tail->Flags & Instruction::Tail), "interface wrapper lost virtual tail call");
     Check(Run("project").AsNumber() == 7, "generic field projection");
-    Check(std::signbit(Run("negate",{Value::Number(0)}).AsNumber()), "negative zero");
-    Check(std::isnan(Run("negate",{Value::Number(NAN)}).AsNumber()), "canonical NaN");
-    Check(Run("bytes",{Value::Byte(255),Value::Number(1)}).AsNumber()==256, "byte promotion");
-    Check(!Run("less",{Value::Number(NAN),Value::Number(INFINITY)}).AsBool(), "unordered comparison");
-    for (auto [Name,O] : {std::pair{"negate",Op::NumNeg},{"bytes",Op::ByteToNum},{"less",Op::NumCmp}}) {
-        const auto& Code = Function(Loaded,Name).Code;
-        Check(std::ranges::find(Code,O,&Instruction::Code) != Code.end(),"typed instruction was not emitted");
+    Check(std::signbit(Run("negate", {Value::Number(0)}).AsNumber()), "negative zero");
+    Check(std::isnan(Run("negate", {Value::Number(NAN)}).AsNumber()), "canonical NaN");
+    Check(Run("bytes", {Value::Byte(255), Value::Number(1)}).AsNumber() == 256, "byte promotion");
+    Check(!Run("less", {Value::Number(NAN), Value::Number(INFINITY)}).AsBool(), "unordered comparison");
+    for (auto [Name, O] : {std::pair{"negate", Op::NumNeg}, {"bytes", Op::ByteToNum}, {"less", Op::NumCmp}})
+    {
+        const auto& Code = Function(Loaded, Name).Code;
+        Check(std::ranges::find(Code, O, &Instruction::Code) != Code.end(), "typed instruction was not emitted");
     }
 #if FEATHER_ENABLE_DEBUGGER
-    struct Debug final : VmDebugController {
+    struct Debug final : VmDebugController
+    {
         unsigned Pc;
         bool Rejected = false;
-        void OnError(const VmDebugContext&,const Value&,DebugErrorOrigin) override {}
-        void OnExecutionFinished(bool) override {}
-        void OnSafePoint(const VmDebugContext& C) override {
-            if (C.GetFrame(0).Pc != Pc) return;
-            try { C.SetLocal(0,1,Value::String("wrong")); }
-            catch (const std::invalid_argument&) { Rejected = true; }
+
+        void OnError(const VmDebugContext&, const Value&, DebugErrorOrigin) override
+        {
+        }
+
+        void OnExecutionFinished(bool) override
+        {
+        }
+
+        void OnSafePoint(const VmDebugContext& C) override
+        {
+            if (C.GetFrame(0).Pc != Pc)
+                return;
+            try
+            {
+                C.SetLocal(0, 1, Value::String("wrong"));
+            }
+            catch (const std::invalid_argument&)
+            {
+                Rejected = true;
+            }
         }
     };
+
     auto Hook = std::make_shared<Debug>();
-    auto& Code = Function(Loaded,"debug").Code;
-    Hook->Pc = static_cast<unsigned>(std::ranges::find(Code,Op::NumBin,&Instruction::Code)-Code.begin());
+    auto& Code = Function(Loaded, "debug").Code;
+    Hook->Pc = static_cast<unsigned>(std::ranges::find(Code, Op::NumBin, &Instruction::Code) - Code.begin());
     M.SetDebugController(Hook);
-    Check(Run("debug",{Value::Number(3)}).AsNumber()==9 && Hook->Rejected,"debugger invalidated numeric proof");
+    Check(Run("debug", {Value::Number(3)}).AsNumber() == 9 && Hook->Rejected, "debugger invalidated numeric proof");
 #endif
     auto Invalid = *P.Program;
-    auto& Derived = *std::ranges::find(Invalid.Classes,"Derived",&ClassLayout::Name);
+    auto& Derived = *std::ranges::find(Invalid.Classes, "Derived", &ClassLayout::Name);
     auto Target = Derived.Methods.at("Hit");
     Derived.Methods.at("Hit") = P.Functions.at("negate");
     Reject([&] { Invalid.Validate(); });
@@ -644,7 +766,9 @@ void Execution() {
     Derived.DeclaredMethods.front().Override = false;
     Reject([&] { Invalid.Validate(); });
 }
-void CastConversions() {
+
+void CastConversions()
+{
     auto P = DeserializeProgram(SerializeProgram(Compile(R"(
         class Widget {}
         def Test(): bool {
@@ -691,14 +815,34 @@ void CastConversions() {
     )")));
     Vm M(P.Program);
     Check(!P.Initialize(M).IsError(), "cast test init failed");
-    for (int I = 0; I < 100; ++I) {
+    for (int I = 0; I < 100; ++I)
+    {
         auto Result = M.Run(P.Functions.at("Test"));
         Check(!Result.IsError() && Result.AsBool(), "explicit as cast conversions failed");
     }
 }
-}
-int RunTypedBytecodeTests(int, char**) {
-    try { LiveTemporaries(); ReusedWindows(); CopyPropagation(); CallProofs(); EnumProofs(); FlowProofs(); InvalidPrograms(); Execution(); Imports(); DiamondImports(); CastConversions(); }
-    catch (const std::exception& E) { std::cerr << E.what() << '\n'; return 1; }
+} // namespace
+
+int RunTypedBytecodeTests(int, char**)
+{
+    try
+    {
+        LiveTemporaries();
+        ReusedWindows();
+        CopyPropagation();
+        CallProofs();
+        EnumProofs();
+        FlowProofs();
+        InvalidPrograms();
+        Execution();
+        Imports();
+        DiamondImports();
+        CastConversions();
+    }
+    catch (const std::exception& E)
+    {
+        std::cerr << E.what() << '\n';
+        return 1;
+    }
     return 0;
 }

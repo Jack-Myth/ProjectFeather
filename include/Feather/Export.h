@@ -1,4 +1,5 @@
 #pragma once
+// 定义动态库导出/导入宏（FEATHER_API）与原生扩展模块导出宏（FEATHER_NATIVE_EXPORT）。
 #include <Feather/Config.h>
 
 #if defined(_WIN32) && !defined(FEATHER_STATIC) && FEATHER_SHARED

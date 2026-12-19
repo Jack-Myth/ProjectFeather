@@ -1,3 +1,5 @@
+// 实现渲染设备（Device）的初始化、窗口表面桥接、swapchain 尺寸调整、帧/Pass 生命周期管理
+// 以及渲染能力与统计信息的脚本绑定（基于 bgfx）。
 #include "Render.hpp"
 #include <atomic>
 #ifdef _WIN32
@@ -8,8 +10,11 @@
 #include <dlfcn.h>
 #endif
 
-namespace Feather::Render {
-namespace {
+namespace Feather::Render
+{
+namespace
+{
+// bgfx 仅支持进程内单一活跃上下文，用原子标志阻止重复创建 Device。
 std::atomic_flag InUse{};
 using Backend = bgfx::RendererType;
 constexpr std::pair<const char*, Backend::Enum> Backends[] = {
@@ -17,20 +22,23 @@ constexpr std::pair<const char*, Backend::Enum> Backends[] = {
     {"d3d12", Backend::Direct3D12}, {"vulkan", Backend::Vulkan}, {"opengl", Backend::OpenGL},
     {"metal", Backend::Metal}};
 
-GetWindowSurfaceV1 ResolveWindow(const Value& W) {
+// 通过原生对象 type_info 所在模块地址反查窗口模块导出的 FeatherGetWindowSurfaceV1 函数指针。
+GetWindowSurfaceV1 ResolveWindow(const Value& W)
+{
     Check(W.GetType() == ValueType::Object && !W.IsScriptObject(), "expected window.Window");
-    // Locate the provider of this native instance, including RTLD_LOCAL modules.
+    // 定位该原生实例所属动态库（兼容 RTLD_LOCAL 加载的模块）。
     const void* Address = &typeid(*W.AsNativeObject());
 #ifdef _WIN32
     HMODULE Module{};
-    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                            reinterpret_cast<LPCWSTR>(Address), &Module))
         return reinterpret_cast<GetWindowSurfaceV1>(GetProcAddress(Module, WindowSurfaceEntry));
 #else
     Dl_info Info{};
-    if (dladdr(Address, &Info)) {
-        if (auto Module = dlopen(Info.dli_fname, RTLD_NOW | RTLD_NOLOAD)) {
+    if (dladdr(Address, &Info))
+    {
+        if (auto Module = dlopen(Info.dli_fname, RTLD_NOW | RTLD_NOLOAD))
+        {
             auto Fn = reinterpret_cast<GetWindowSurfaceV1>(dlsym(Module, WindowSurfaceEntry));
             dlclose(Module);
             return Fn;
@@ -39,31 +47,41 @@ GetWindowSurfaceV1 ResolveWindow(const Value& W) {
 #endif
     return nullptr;
 }
-WindowSurfaceV1 Surface(Device& D) {
+
+WindowSurfaceV1 Surface(Device& D)
+{
     return QueryWindowSurface(D.Query, D.Window);
 }
 } // namespace
-GetWindowSurfaceV1 ResolveWindowSurface(const Value& W) {
+
+GetWindowSurfaceV1 ResolveWindowSurface(const Value& W)
+{
     return ResolveWindow(W);
 }
-WindowSurfaceV1 QueryWindowSurface(GetWindowSurfaceV1 Query, const Value& W) {
+
+WindowSurfaceV1 QueryWindowSurface(GetWindowSurfaceV1 Query, const Value& W)
+{
     WindowSurfaceV1 S{};
     Check(Query && Query(&W, &S, sizeof S) && S.Open, "expected open window.Window");
     return S;
 }
-namespace {
-Value Create(Frame& F) {
+
+namespace
+{
+// 创建并初始化 bgfx 渲染设备：可选绑定窗口 swapchain，支持 auto/d3d11/d3d12/vulkan/opengl/metal/noop 后端。
+Value Create(Frame& F)
+{
     auto D = std::make_shared<Device>();
     D->Window = F.ArgumentOrDefault(0);
     auto& Config = F.ArgumentOrDefault(1);
     auto Requested = Option(Config, "Backend", Null(D->Window) ? "noop" : "auto");
     bgfx::Init Init;
-    auto It =
-        std::find_if(std::begin(Backends), std::end(Backends), [&](auto B) { return Requested == B.first; });
+    auto It = std::find_if(std::begin(Backends), std::end(Backends), [&](auto B) { return Requested == B.first; });
     Check(It != std::end(Backends), "unknown render backend");
     Init.type = It->second;
     uint32_t W = 1, H = 1;
-    if (!Null(D->Window)) {
+    if (!Null(D->Window))
+    {
         D->Query = ResolveWindow(D->Window);
         auto S = Surface(*D);
         Check(S.Window || Init.type == Backend::Noop, "window has no native surface");
@@ -84,7 +102,8 @@ Value Create(Frame& F) {
     D->Swap = Init.swapChain;
     Init.reset = D->ResetFlags = Flag(Config, "VSync", true) ? BGFX_RESET_VSYNC : BGFX_RESET_NONE;
     Check(!InUse.test_and_set(), "a render device is already open");
-    if (!bgfx::init(Init)) {
+    if (!bgfx::init(Init))
+    {
         InUse.clear();
         throw std::runtime_error("bgfx initialization failed");
     }
@@ -92,47 +111,63 @@ Value Create(Frame& F) {
     Check(Init.type == Backend::Count || bgfx::getRendererType() == Init.type, "requested backend unavailable");
     return Wrap(F, D);
 }
-struct Clear {
+
+struct Clear
+{
     uint16_t Flags{};
     uint32_t Color{};
     float Depth{1};
     uint8_t Stencil{};
 };
-float Unit(const Value& V) {
+
+float Unit(const Value& V)
+{
     auto N = V.AsNumber();
     Check(N >= 0 && N <= 1, "expected component in [0,1]");
     return static_cast<float>(N);
 }
-Clear ParseClear(const Value& Config) {
+
+Clear ParseClear(const Value& Config)
+{
     Clear C;
-    if (auto V = Field(Config, "Color")) {
+    if (auto V = Field(Config, "Color"))
+    {
         C.Color = ParseColor(*V);
         C.Flags |= BGFX_CLEAR_COLOR;
     }
-    if (auto V = Field(Config, "Depth")) {
+    if (auto V = Field(Config, "Depth"))
+    {
         C.Flags |= BGFX_CLEAR_DEPTH;
         C.Depth = Unit(*V);
     }
-    if (auto V = Field(Config, "Stencil")) {
+    if (auto V = Field(Config, "Stencil"))
+    {
         C.Flags |= BGFX_CLEAR_STENCIL;
         C.Stencil = uint8_t(UInt(*V, 0, 255));
     }
     return C;
 }
 } // namespace
-uint32_t ParseColor(const Value& V) {
+
+// 解析 RGBA 颜色（支持 4 元素数组或 {R, G, B, A} 对象，分量范围 [0, 1]），打包为 32 位 0xRRGGBBAA。
+uint32_t ParseColor(const Value& V)
+{
     uint32_t Color = 0;
     bool IsArray = V.IsScriptObject() && V.AsScriptObject()->IsArray();
     if (IsArray)
         Check(Array(V).GetArrayLength() == 4, "expected four color components");
     const char* Names[] = {"R", "G", "B", "A"};
-    for (int I = 0; I < 4; ++I) {
+    for (int I = 0; I < 4; ++I)
+    {
         auto Component = IsArray ? Array(V).GetArrayElement(I) : Required(V, Names[I]);
         Color = (Color << 8) | uint32_t(std::lround(Unit(Component) * 255));
     }
     return Color;
 }
-void Device::Close() {
+
+// 按依赖顺序释放文字渲染器、当前绑定、托管 GPU 资源，并关闭 bgfx 上下文。
+void Device::Close()
+{
     if (!Open)
         return;
     Text.reset();
@@ -145,20 +180,35 @@ void Device::Close() {
     Window = {};
     InUse.clear();
 }
-void ExportDevice(NativeRegistry& R) {
-    struct Size { uint32_t Width, Height; };
+
+// 向 NativeRegistry 导出 Size、Capabilities、RenderStats 与 Device 类及其帧/Pass 控制方法。
+void ExportDevice(NativeRegistry& R)
+{
+    struct Size
+    {
+        uint32_t Width, Height;
+    };
+
     auto Dimensions = R.Class<Size>("Size");
     Dimensions.Property("Width", T::Number, [](const auto& V) { return Value::Number(V.Width); });
     Dimensions.Property("Height", T::Number, [](const auto& V) { return Value::Number(V.Height); });
-    struct Capabilities { bool HomogeneousDepth, OriginBottomLeft; };
+
+    struct Capabilities
+    {
+        bool HomogeneousDepth, OriginBottomLeft;
+    };
+
     auto Caps = R.Class<Capabilities>("Capabilities");
     Caps.Property("HomogeneousDepth", T::Bool, [](const auto& V) { return Value::Bool(V.HomogeneousDepth); });
     Caps.Property("OriginBottomLeft", T::Bool, [](const auto& V) { return Value::Bool(V.OriginBottomLeft); });
-    struct RenderStats {
+
+    struct RenderStats
+    {
         uint32_t DrawCalls;
         uint16_t VertexBuffers, IndexBuffers, Textures, FrameBuffers;
         int64_t TextureBytes, TargetBytes, GpuBytes, GpuBudget;
     };
+
     auto Stats = R.Class<RenderStats>("RenderStats");
     Stats.Property("DrawCalls", T::Number, [](const auto& V) { return Value::Number(double(V.DrawCalls)); });
     Stats.Property("VertexBuffers", T::Number, [](const auto& V) { return Value::Number(double(V.VertexBuffers)); });
@@ -170,59 +220,74 @@ void ExportDevice(NativeRegistry& R) {
     Stats.Property("GpuBytes", T::Number, [](const auto& V) { return Value::Number(double(V.GpuBytes)); });
     Stats.Property("GpuBudget", T::Number, [](const auto& V) { return Value::Number(double(V.GpuBudget)); });
     auto C = R.Class<Ptr<Device>>(Device::Name);
-    Method(C, "GetStats", {Stats.Key.Id, {}}, [Key = Stats.Key](Device& D, Frame& F) {
-        D.Require();
-        const auto* S = bgfx::getStats();
-        return Key.In(F.Machine()).New(RenderStats{
-            S->numDraw, S->numVertexBuffers, S->numIndexBuffers, S->numTextures, S->numFrameBuffers,
-            S->textureMemoryUsed, S->rtMemoryUsed, S->gpuMemoryUsed, S->gpuMemoryMax});
-    });
-    Method(C, "GetCapabilities", {Caps.Key.Id, {}}, [Key = Caps.Key](Device& D, Frame& F) {
-        D.Require();
-        const auto* Info = bgfx::getCaps();
-        return Key.In(F.Machine()).New(Capabilities{Info->homogeneousDepth, Info->originBottomLeft});
-    });
-    C.StaticMethod("Create", {C.Key.Id, {{"win", T::Dynamic, Value{}}, {"config", T::Dynamic, Value{}}}},
-                   Create);
+    Method(C, "GetStats", {Stats.Key.Id, {}},
+           [Key = Stats.Key](Device& D, Frame& F)
+           {
+               D.Require();
+               const auto* S = bgfx::getStats();
+               return Key.In(F.Machine())
+                   .New(RenderStats{S->numDraw, S->numVertexBuffers, S->numIndexBuffers, S->numTextures,
+                                    S->numFrameBuffers, S->textureMemoryUsed, S->rtMemoryUsed, S->gpuMemoryUsed,
+                                    S->gpuMemoryMax});
+           });
+    Method(C, "GetCapabilities", {Caps.Key.Id, {}},
+           [Key = Caps.Key](Device& D, Frame& F)
+           {
+               D.Require();
+               const auto* Info = bgfx::getCaps();
+               return Key.In(F.Machine()).New(Capabilities{Info->homogeneousDepth, Info->originBottomLeft});
+           });
+    C.StaticMethod("Create", {C.Key.Id, {{"win", T::Dynamic, Value{}}, {"config", T::Dynamic, Value{}}}}, Create);
     Method(C, "IsOpen", {T::Bool, {}}, [](Device& D, Frame&) { return Value::Bool(D.Open); });
     Method(C, "Close", {T::Void, {}}, [](Device& D, Frame&) { D.Close(); });
-    Method(C, "GetBackend", {T::String, {}}, [](Device& D, Frame&) {
-        D.Require();
-        for (auto [Name, Type] : Backends)
-            if (bgfx::getRendererType() == Type)
-                return Value::String(Name);
-        return Value::String(bgfx::getRendererName(bgfx::getRendererType()));
-    });
-    Method(C, "GetSize", {Dimensions.Key.Id, {}}, [Key = Dimensions.Key](Device& D, Frame& F) {
-        D.Require();
-        return Key.In(F.Machine()).New(Size{D.Swap.width, D.Swap.height});
-    });
-    Method(C, "Resize", {T::Void, {{"width", T::Number}, {"height", T::Number}}}, [](Device& D, Frame& F) {
-        D.Require();
-        Check(!D.FrameOpen, "resize between frames");
-        auto W = Dimension(F.Argument(0)), H = Dimension(F.Argument(1));
-        D.Swap.width = W;
-        D.Swap.height = H;
-        // Noop has no physical swap chain or BACKBUFFER-capable texture format.
-        if (bgfx::getRendererType() != Backend::Noop)
-            bgfx::reset(D.ResetFlags, &D.Swap);
-    });
-    Method(C, "BeginFrame", {T::Void, {}}, [](Device& D, Frame&) {
-        D.Require();
-        Check(!D.FrameOpen, "frame already open");
-        if (D.Query)
-            Surface(D);
-        PruneText(D);
-        D.NextView = 0;
-        D.FrameOpen = true;
-    });
-    Method(C, "EndFrame", {T::Void, {}}, [](Device& D, Frame&) {
-        Check(D.FrameOpen && !D.PassOpen, "expected frame with no active pass");
-        bgfx::frame();
-        D.FrameOpen = false;
-    });
+    Method(C, "GetBackend", {T::String, {}},
+           [](Device& D, Frame&)
+           {
+               D.Require();
+               for (auto [Name, Type] : Backends)
+                   if (bgfx::getRendererType() == Type)
+                       return Value::String(Name);
+               return Value::String(bgfx::getRendererName(bgfx::getRendererType()));
+           });
+    Method(C, "GetSize", {Dimensions.Key.Id, {}},
+           [Key = Dimensions.Key](Device& D, Frame& F)
+           {
+               D.Require();
+               return Key.In(F.Machine()).New(Size{D.Swap.width, D.Swap.height});
+           });
+    Method(C, "Resize", {T::Void, {{"width", T::Number}, {"height", T::Number}}},
+           [](Device& D, Frame& F)
+           {
+               D.Require();
+               Check(!D.FrameOpen, "resize between frames");
+               auto W = Dimension(F.Argument(0)), H = Dimension(F.Argument(1));
+               D.Swap.width = W;
+               D.Swap.height = H;
+               // Noop 后端没有物理 swapchain，也不支持带 BACKBUFFER 能力的纹理格式。
+               if (bgfx::getRendererType() != Backend::Noop)
+                   bgfx::reset(D.ResetFlags, &D.Swap);
+           });
+    Method(C, "BeginFrame", {T::Void, {}},
+           [](Device& D, Frame&)
+           {
+               D.Require();
+               Check(!D.FrameOpen, "frame already open");
+               if (D.Query)
+                   Surface(D);
+               PruneText(D);
+               D.NextView = 0;
+               D.FrameOpen = true;
+           });
+    Method(C, "EndFrame", {T::Void, {}},
+           [](Device& D, Frame&)
+           {
+               Check(D.FrameOpen && !D.PassOpen, "expected frame with no active pass");
+               bgfx::frame();
+               D.FrameOpen = false;
+           });
     Method(C, "BeginPass", {T::Void, {{"target", Key<Target>().Id, Value{}}, {"clear", T::Dynamic, Value{}}}},
-           [](Device& D, Frame& F) {
+           [](Device& D, Frame& F)
+           {
                Check(D.FrameOpen && !D.PassOpen, "expected frame with no active pass");
                Check(D.NextView < bgfx::getCaps()->limits.maxViews, "too many passes");
                auto& V = F.ArgumentOrDefault(0);
@@ -243,12 +308,14 @@ void ExportDevice(NativeRegistry& R) {
                bgfx::touch(D.View);
                D.PassOpen = true;
            });
-    Method(C, "EndPass", {T::Void, {}}, [](Device& D, Frame&) {
-        D.Pass();
-        D.Bound = {};
-        D.ActiveTarget.reset();
-        D.PassOpen = false;
-    });
+    Method(C, "EndPass", {T::Void, {}},
+           [](Device& D, Frame&)
+           {
+               D.Pass();
+               D.Bound = {};
+               D.ActiveTarget.reset();
+               D.PassOpen = false;
+           });
     ExportDraw(C);
     ExportText(C);
 }

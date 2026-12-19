@@ -1,24 +1,31 @@
+// 实现 2D Canvas 即时绘图接口（Canvas2D），提供嵌套裁剪栈（Scissor）、矩形/圆角矩形/圆形的填充与描边、
+// 线段、纹理绘制以及文本绘制，底层复用 Text.cpp 的瞬态网格提交通道。
 #include "Render.hpp"
 #include <cstring>
 #include <vector>
 
-namespace Feather::Render {
-namespace {
+namespace Feather::Render
+{
+namespace
+{
 constexpr float Pi = 3.14159265358979323846f;
 
-struct Vertex2D {
+struct Vertex2D
+{
     float X, Y, Z;
     uint32_t Color;
     float U, V;
 };
 
-float Finite(const Value& V, const char* Message = "expected finite number") {
+float Finite(const Value& V, const char* Message = "expected finite number")
+{
     double N = V.AsNumber();
     Check(std::isfinite(N), Message);
     return static_cast<float>(N);
 }
 
-uint32_t PackColor(const Value& V, bool AllowNull = false) {
+uint32_t PackColor(const Value& V, bool AllowNull = false)
+{
     uint32_t Rgba = (AllowNull && Null(V)) ? UINT32_MAX : ParseColor(V);
     uint8_t Channels[] = {uint8_t(Rgba >> 24), uint8_t(Rgba >> 16), uint8_t(Rgba >> 8), uint8_t(Rgba)};
     uint32_t Packed = 0;
@@ -26,24 +33,33 @@ uint32_t PackColor(const Value& V, bool AllowNull = false) {
     return Packed;
 }
 
-struct ClipRect {
+struct ClipRect
+{
     int X0, Y0, X1, Y1;
-    bool Empty() const { return X1 <= X0 || Y1 <= Y0; }
+
+    bool Empty() const
+    {
+        return X1 <= X0 || Y1 <= Y0;
+    }
 };
 
-struct Canvas2D : Resource {
+// 2D Canvas 资源对象：自身持有一张 1x1 白色纹理用于纯色图元绘制，并维护嵌套裁剪矩形栈与复用几何缓冲。
+struct Canvas2D : Resource
+{
     static constexpr auto Name = "Canvas2D";
     Ptr<Device> OwnerDevice;
     std::vector<ClipRect> Clips;
     std::vector<Vertex2D> Vertices;
     std::vector<uint16_t> Indices;
 
-    void ResetGeometry() {
+    void ResetGeometry()
+    {
         Vertices.clear();
         Indices.clear();
     }
 
-    Device& RequirePass() const {
+    Device& RequirePass() const
+    {
         Require();
         OwnerDevice->Pass();
         if (OwnerDevice->ActiveTarget)
@@ -51,16 +67,22 @@ struct Canvas2D : Resource {
         return *OwnerDevice;
     }
 
-    bool ClippedOut() const { return !Clips.empty() && Clips.back().Empty(); }
+    bool ClippedOut() const
+    {
+        return !Clips.empty() && Clips.back().Empty();
+    }
 
-    void ApplyClip() {
+    void ApplyClip()
+    {
         auto& D = *OwnerDevice;
-        if (Clips.empty()) {
+        if (Clips.empty())
+        {
             D.Bound.Scissor.reset();
             return;
         }
         const auto& R = Clips.back();
-        if (R.Empty()) {
+        if (R.Empty())
+        {
             D.Bound.Scissor = std::array<uint16_t, 4>{0, 0, 0, 0};
             return;
         }
@@ -71,18 +93,19 @@ struct Canvas2D : Resource {
         D.Bound.Scissor = std::array<uint16_t, 4>{uint16_t(X), uint16_t(Y), uint16_t(W), uint16_t(H)};
     }
 
-    void SubmitSolid(const std::vector<Vertex2D>& Vertices, const std::vector<uint16_t>& Indices) {
+    void SubmitSolid(const std::vector<Vertex2D>& Vertices, const std::vector<uint16_t>& Indices)
+    {
         auto& D = RequirePass();
         if (ClippedOut() || Vertices.empty() || Indices.empty())
             return;
-        SubmitQuadMesh(D, bgfx::TextureHandle{Id}, Vertices.data(), uint32_t(Vertices.size()),
-                       Indices.data(), uint32_t(Indices.size()));
+        SubmitQuadMesh(D, bgfx::TextureHandle{Id}, Vertices.data(), uint32_t(Vertices.size()), Indices.data(),
+                       uint32_t(Indices.size()));
     }
 };
 
-void AppendQuad(std::vector<Vertex2D>& Verts, std::vector<uint16_t>& Idxs,
-                float X0, float Y0, float X1, float Y1, uint32_t Color,
-                float U0 = 0.f, float V0 = 0.f, float U1 = 1.f, float V1 = 1.f) {
+void AppendQuad(std::vector<Vertex2D>& Verts, std::vector<uint16_t>& Idxs, float X0, float Y0, float X1, float Y1,
+                uint32_t Color, float U0 = 0.f, float V0 = 0.f, float U1 = 1.f, float V1 = 1.f)
+{
     auto Base = uint16_t(Verts.size());
     Verts.push_back({X0, Y0, 0.f, Color, U0, V0});
     Verts.push_back({X1, Y0, 0.f, Color, U1, V0});
@@ -92,32 +115,43 @@ void AppendQuad(std::vector<Vertex2D>& Verts, std::vector<uint16_t>& Idxs,
         Idxs.push_back(uint16_t(Base + Off));
 }
 
-void BuildRoundedPerimeter(std::vector<std::pair<float, float>>& Pts,
-                           float X, float Y, float W, float H, float R, int Segments) {
+// 生成圆角矩形外轮廓的顺时针采样点序列（四个圆角各按 Segments 段离散）。
+void BuildRoundedPerimeter(std::vector<std::pair<float, float>>& Pts, float X, float Y, float W, float H, float R,
+                           int Segments)
+{
     R = std::clamp(R, 0.f, std::min(W, H) * 0.5f);
-    if (R <= 0.f) {
+    if (R <= 0.f)
+    {
         Pts.push_back({X, Y});
         Pts.push_back({X + W, Y});
         Pts.push_back({X + W, Y + H});
         Pts.push_back({X, Y + H});
         return;
     }
-    struct Corner { float Cx, Cy, Start; };
+
+    struct Corner
+    {
+        float Cx, Cy, Start;
+    };
+
     const Corner Corners[4] = {
         {X + W - R, Y + R, -Pi * 0.5f},
         {X + W - R, Y + H - R, 0.f},
         {X + R, Y + H - R, Pi * 0.5f},
         {X + R, Y + R, Pi},
     };
-    for (const auto& C : Corners) {
-        for (int I = 0; I <= Segments; ++I) {
+    for (const auto& C : Corners)
+    {
+        for (int I = 0; I <= Segments; ++I)
+        {
             float A = C.Start + (Pi * 0.5f) * (float(I) / float(Segments));
             Pts.push_back({C.Cx + std::cos(A) * R, C.Cy + std::sin(A) * R});
         }
     }
 }
 
-void FillRectImpl(Canvas2D& C, float X, float Y, float W, float H, uint32_t Color) {
+void FillRectImpl(Canvas2D& C, float X, float Y, float W, float H, uint32_t Color)
+{
     C.RequirePass();
     if (W <= 0.f || H <= 0.f || C.ClippedOut())
         return;
@@ -128,12 +162,14 @@ void FillRectImpl(Canvas2D& C, float X, float Y, float W, float H, uint32_t Colo
     C.SubmitSolid(Verts, Idxs);
 }
 
-void FillRoundedRectImpl(Canvas2D& C, float X, float Y, float W, float H, float Radius, uint32_t Color) {
+void FillRoundedRectImpl(Canvas2D& C, float X, float Y, float W, float H, float Radius, uint32_t Color)
+{
     C.RequirePass();
     if (W <= 0.f || H <= 0.f || C.ClippedOut())
         return;
     float R = std::clamp(Radius, 0.f, std::min(W, H) * 0.5f);
-    if (R <= 0.f) {
+    if (R <= 0.f)
+    {
         FillRectImpl(C, X, Y, W, H, Color);
         return;
     }
@@ -150,7 +186,8 @@ void FillRoundedRectImpl(Canvas2D& C, float X, float Y, float W, float H, float 
     for (auto [Px, Py] : Ring)
         Verts.push_back({Px, Py, 0.f, Color, 0.5f, 0.5f});
     auto N = uint16_t(Ring.size());
-    for (uint16_t I = 0; I < N; ++I) {
+    for (uint16_t I = 0; I < N; ++I)
+    {
         Idxs.push_back(0);
         Idxs.push_back(uint16_t(1 + I));
         Idxs.push_back(uint16_t(1 + ((I + 1) % N)));
@@ -158,29 +195,38 @@ void FillRoundedRectImpl(Canvas2D& C, float X, float Y, float W, float H, float 
     C.SubmitSolid(Verts, Idxs);
 }
 
+// 将等点数的内外轮廓环缝合为闭合三角带并提交绘制，用于圆角矩形和圆形描边。
 void SubmitRingStrip(Canvas2D& C, const std::vector<std::pair<float, float>>& Outer,
-                     const std::vector<std::pair<float, float>>& Inner, uint32_t Color) {
+                     const std::vector<std::pair<float, float>>& Inner, uint32_t Color)
+{
     auto N = uint16_t(Outer.size());
     C.ResetGeometry();
     auto& Verts = C.Vertices;
     auto& Idxs = C.Indices;
     Verts.reserve(size_t(N) * 2);
     Idxs.reserve(size_t(N) * 6);
-    for (uint16_t I = 0; I < N; ++I) {
+    for (uint16_t I = 0; I < N; ++I)
+    {
         Verts.push_back({Outer[I].first, Outer[I].second, 0.f, Color, 0.5f, 0.5f});
         Verts.push_back({Inner[I].first, Inner[I].second, 0.f, Color, 0.5f, 0.5f});
     }
-    for (uint16_t I = 0; I < N; ++I) {
+    for (uint16_t I = 0; I < N; ++I)
+    {
         uint16_t Next = uint16_t((I + 1) % N);
         uint16_t O0 = uint16_t(I * 2), I0 = uint16_t(I * 2 + 1);
         uint16_t O1 = uint16_t(Next * 2), I1 = uint16_t(Next * 2 + 1);
-        Idxs.push_back(O0); Idxs.push_back(O1); Idxs.push_back(I1);
-        Idxs.push_back(O0); Idxs.push_back(I1); Idxs.push_back(I0);
+        Idxs.push_back(O0);
+        Idxs.push_back(O1);
+        Idxs.push_back(I1);
+        Idxs.push_back(O0);
+        Idxs.push_back(I1);
+        Idxs.push_back(I0);
     }
     C.SubmitSolid(Verts, Idxs);
 }
 
-Value CreateCanvas(Frame& F) {
+Value CreateCanvas(Frame& F)
+{
     auto D = DeviceArg(F);
     auto C = std::make_shared<Canvas2D>();
     C->OwnerDevice = D;
@@ -192,14 +238,16 @@ Value CreateCanvas(Frame& F) {
 }
 } // namespace
 
-void ExportCanvas2D(NativeRegistry& R) {
+// 向 NativeRegistry 导出 Canvas2D 类及其裁剪栈、2D 基础图元、纹理和文本绘制方法。
+void ExportCanvas2D(NativeRegistry& R)
+{
     auto C = R.Class<Ptr<Canvas2D>>(Canvas2D::Name);
     C.StaticMethod("Create", {C.Key.Id, {{"device", Key<Device>().Id}}}, CreateCanvas);
     Lifetime(C);
 
-    Method(C, "PushClip",
-           {T::Void, {{"x", T::Number}, {"y", T::Number}, {"width", T::Number}, {"height", T::Number}}},
-           [](Canvas2D& Self, Frame& F) {
+    Method(C, "PushClip", {T::Void, {{"x", T::Number}, {"y", T::Number}, {"width", T::Number}, {"height", T::Number}}},
+           [](Canvas2D& Self, Frame& F)
+           {
                Self.RequirePass();
                float X = Finite(F.Argument(0)), Y = Finite(F.Argument(1));
                float W = Finite(F.Argument(2)), H = Finite(F.Argument(3));
@@ -208,7 +256,8 @@ void ExportCanvas2D(NativeRegistry& R) {
                int X1 = int(std::ceil(X + std::max(0.f, W)));
                int Y1 = int(std::ceil(Y + std::max(0.f, H)));
                ClipRect Next{X0, Y0, X1, Y1};
-               if (!Self.Clips.empty()) {
+               if (!Self.Clips.empty())
+               {
                    const auto& Prev = Self.Clips.back();
                    Next.X0 = std::max(Next.X0, Prev.X0);
                    Next.Y0 = std::max(Next.Y0, Prev.Y0);
@@ -219,25 +268,30 @@ void ExportCanvas2D(NativeRegistry& R) {
                Self.ApplyClip();
            });
 
-    Method(C, "PopClip", {T::Void, {}}, [](Canvas2D& Self, Frame&) {
-        Self.RequirePass();
-        Check(!Self.Clips.empty(), "clip stack is empty");
-        Self.Clips.pop_back();
-        Self.ApplyClip();
-    });
+    Method(C, "PopClip", {T::Void, {}},
+           [](Canvas2D& Self, Frame&)
+           {
+               Self.RequirePass();
+               Check(!Self.Clips.empty(), "clip stack is empty");
+               Self.Clips.pop_back();
+               Self.ApplyClip();
+           });
 
-    Method(C, "ClearClip", {T::Void, {}}, [](Canvas2D& Self, Frame&) {
-        Self.RequirePass();
-        Self.Clips.clear();
-        Self.ApplyClip();
-    });
+    Method(C, "ClearClip", {T::Void, {}},
+           [](Canvas2D& Self, Frame&)
+           {
+               Self.RequirePass();
+               Self.Clips.clear();
+               Self.ApplyClip();
+           });
 
     Method(C, "FillRect",
            {T::Void,
             {{"x", T::Number}, {"y", T::Number}, {"width", T::Number}, {"height", T::Number}, {"color", T::Dynamic}}},
-           [](Canvas2D& Self, Frame& F) {
-               FillRectImpl(Self, Finite(F.Argument(0)), Finite(F.Argument(1)),
-                            Finite(F.Argument(2)), Finite(F.Argument(3)), PackColor(F.Argument(4)));
+           [](Canvas2D& Self, Frame& F)
+           {
+               FillRectImpl(Self, Finite(F.Argument(0)), Finite(F.Argument(1)), Finite(F.Argument(2)),
+                            Finite(F.Argument(3)), PackColor(F.Argument(4)));
            });
 
     Method(C, "StrokeRect",
@@ -248,7 +302,8 @@ void ExportCanvas2D(NativeRegistry& R) {
              {"height", T::Number},
              {"color", T::Dynamic},
              {"thickness", T::Number, Value::Number(1)}}},
-           [](Canvas2D& Self, Frame& F) {
+           [](Canvas2D& Self, Frame& F)
+           {
                Self.RequirePass();
                float X = Finite(F.Argument(0)), Y = Finite(F.Argument(1));
                float W = Finite(F.Argument(2)), H = Finite(F.Argument(3));
@@ -256,7 +311,8 @@ void ExportCanvas2D(NativeRegistry& R) {
                float Thick = Finite(F.ArgumentOrDefault(5));
                if (W <= 0.f || H <= 0.f || Thick <= 0.f || Self.ClippedOut())
                    return;
-               if (Thick * 2.f >= std::min(W, H)) {
+               if (Thick * 2.f >= std::min(W, H))
+               {
                    FillRectImpl(Self, X, Y, W, H, Color);
                    return;
                }
@@ -280,10 +336,10 @@ void ExportCanvas2D(NativeRegistry& R) {
              {"height", T::Number},
              {"radius", T::Number},
              {"color", T::Dynamic}}},
-           [](Canvas2D& Self, Frame& F) {
-               FillRoundedRectImpl(Self, Finite(F.Argument(0)), Finite(F.Argument(1)),
-                                   Finite(F.Argument(2)), Finite(F.Argument(3)),
-                                   Finite(F.Argument(4)), PackColor(F.Argument(5)));
+           [](Canvas2D& Self, Frame& F)
+           {
+               FillRoundedRectImpl(Self, Finite(F.Argument(0)), Finite(F.Argument(1)), Finite(F.Argument(2)),
+                                   Finite(F.Argument(3)), Finite(F.Argument(4)), PackColor(F.Argument(5)));
            });
 
     Method(C, "StrokeRoundedRect",
@@ -295,7 +351,8 @@ void ExportCanvas2D(NativeRegistry& R) {
              {"radius", T::Number},
              {"color", T::Dynamic},
              {"thickness", T::Number, Value::Number(1)}}},
-           [](Canvas2D& Self, Frame& F) {
+           [](Canvas2D& Self, Frame& F)
+           {
                Self.RequirePass();
                float X = Finite(F.Argument(0)), Y = Finite(F.Argument(1));
                float W = Finite(F.Argument(2)), H = Finite(F.Argument(3));
@@ -305,11 +362,13 @@ void ExportCanvas2D(NativeRegistry& R) {
                if (W <= 0.f || H <= 0.f || Thick <= 0.f || Self.ClippedOut())
                    return;
                float R = std::clamp(Radius, 0.f, std::min(W, H) * 0.5f);
-               if (Thick * 2.f >= std::min(W, H)) {
+               if (Thick * 2.f >= std::min(W, H))
+               {
                    FillRoundedRectImpl(Self, X, Y, W, H, R, Color);
                    return;
                }
-               if (R <= 0.f) {
+               if (R <= 0.f)
+               {
                    Self.ResetGeometry();
                    auto& Verts = Self.Vertices;
                    auto& Idxs = Self.Indices;
@@ -326,9 +385,12 @@ void ExportCanvas2D(NativeRegistry& R) {
                Inner.reserve(size_t(Segs + 1) * 4);
                BuildRoundedPerimeter(Outer, X, Y, W, H, R, Segs);
                float InnerR = std::max(0.f, R - Thick);
-               if (InnerR > 0.f) {
+               if (InnerR > 0.f)
+               {
                    BuildRoundedPerimeter(Inner, X + Thick, Y + Thick, W - Thick * 2.f, H - Thick * 2.f, InnerR, Segs);
-               } else {
+               }
+               else
+               {
                    const std::pair<float, float> Corners[4] = {
                        {X + W - Thick, Y + Thick},
                        {X + W - Thick, Y + H - Thick},
@@ -344,7 +406,8 @@ void ExportCanvas2D(NativeRegistry& R) {
 
     Method(C, "FillCircle",
            {T::Void, {{"cx", T::Number}, {"cy", T::Number}, {"radius", T::Number}, {"color", T::Dynamic}}},
-           [](Canvas2D& Self, Frame& F) {
+           [](Canvas2D& Self, Frame& F)
+           {
                Self.RequirePass();
                float Cx = Finite(F.Argument(0)), Cy = Finite(F.Argument(1)), R = Finite(F.Argument(2));
                uint32_t Color = PackColor(F.Argument(3));
@@ -357,11 +420,13 @@ void ExportCanvas2D(NativeRegistry& R) {
                Verts.reserve(size_t(Segs) + 1);
                Idxs.reserve(size_t(Segs) * 3);
                Verts.push_back({Cx, Cy, 0.f, Color, 0.5f, 0.5f});
-               for (int I = 0; I < Segs; ++I) {
+               for (int I = 0; I < Segs; ++I)
+               {
                    float A = (2.f * Pi * float(I)) / float(Segs);
                    Verts.push_back({Cx + std::cos(A) * R, Cy + std::sin(A) * R, 0.f, Color, 0.5f, 0.5f});
                }
-               for (uint16_t I = 0; I < uint16_t(Segs); ++I) {
+               for (uint16_t I = 0; I < uint16_t(Segs); ++I)
+               {
                    Idxs.push_back(0);
                    Idxs.push_back(uint16_t(1 + I));
                    Idxs.push_back(uint16_t(1 + ((I + 1) % uint16_t(Segs))));
@@ -376,7 +441,8 @@ void ExportCanvas2D(NativeRegistry& R) {
              {"radius", T::Number},
              {"color", T::Dynamic},
              {"thickness", T::Number, Value::Number(1)}}},
-           [](Canvas2D& Self, Frame& F) {
+           [](Canvas2D& Self, Frame& F)
+           {
                Self.RequirePass();
                float Cx = Finite(F.Argument(0)), Cy = Finite(F.Argument(1)), R = Finite(F.Argument(2));
                uint32_t Color = PackColor(F.Argument(3));
@@ -388,7 +454,8 @@ void ExportCanvas2D(NativeRegistry& R) {
                std::vector<std::pair<float, float>> Outer, Inner;
                Outer.reserve(size_t(Segs));
                Inner.reserve(size_t(Segs));
-               for (int I = 0; I < Segs; ++I) {
+               for (int I = 0; I < Segs; ++I)
+               {
                    float A = (2.f * Pi * float(I)) / float(Segs);
                    float Ca = std::cos(A), Sa = std::sin(A);
                    Outer.push_back({Cx + Ca * R, Cy + Sa * R});
@@ -405,7 +472,8 @@ void ExportCanvas2D(NativeRegistry& R) {
              {"y2", T::Number},
              {"color", T::Dynamic},
              {"thickness", T::Number, Value::Number(1)}}},
-           [](Canvas2D& Self, Frame& F) {
+           [](Canvas2D& Self, Frame& F)
+           {
                Self.RequirePass();
                float X1 = Finite(F.Argument(0)), Y1 = Finite(F.Argument(1));
                float X2 = Finite(F.Argument(2)), Y2 = Finite(F.Argument(3));
@@ -442,13 +510,13 @@ void ExportCanvas2D(NativeRegistry& R) {
              {"srcY", T::Number, Value::Number(0)},
              {"srcWidth", T::Number, Value::Number(-1)},
              {"srcHeight", T::Number, Value::Number(-1)}}},
-           [](Canvas2D& Self, Frame& F) {
+           [](Canvas2D& Self, Frame& F)
+           {
                auto& D = Self.RequirePass();
                auto Tex = Get<Texture>(F, F.Argument(0));
                D.Own(Tex->Handle());
-               Check(!D.ActiveTarget ||
-                         ((!D.ActiveTarget->Color || Tex->Storage != D.ActiveTarget->Color->Storage) &&
-                          (!D.ActiveTarget->Depth || Tex->Storage != D.ActiveTarget->Depth->Storage)),
+               Check(!D.ActiveTarget || ((!D.ActiveTarget->Color || Tex->Storage != D.ActiveTarget->Color->Storage) &&
+                                         (!D.ActiveTarget->Depth || Tex->Storage != D.ActiveTarget->Depth->Storage)),
                      "cannot sample an active framebuffer attachment");
                float X = Finite(F.Argument(1)), Y = Finite(F.Argument(2));
                float W = Finite(F.Argument(3)), H = Finite(F.Argument(4));
@@ -458,8 +526,10 @@ void ExportCanvas2D(NativeRegistry& R) {
                if (W <= 0.f || H <= 0.f || Self.ClippedOut())
                    return;
                float Tw = float(Tex->Width), Th = float(Tex->Height);
-               if (Sw < 0.f) Sw = Tw - Sx;
-               if (Sh < 0.f) Sh = Th - Sy;
+               if (Sw < 0.f)
+                   Sw = Tw - Sx;
+               if (Sh < 0.f)
+                   Sh = Th - Sy;
                Check(Sx >= 0.f && Sy >= 0.f && Sw >= 0.f && Sh >= 0.f && Sx + Sw <= Tw && Sy + Sh <= Th,
                      "source texture rectangle out of bounds");
                if (Sw == 0.f || Sh == 0.f)
@@ -480,7 +550,8 @@ void ExportCanvas2D(NativeRegistry& R) {
              {"y", T::Number},
              {"size", T::Number},
              {"color", T::Dynamic, Value{}}}},
-           [](Canvas2D& Self, Frame& F) {
+           [](Canvas2D& Self, Frame& F)
+           {
                auto& D = Self.RequirePass();
                if (Self.ClippedOut())
                    return;

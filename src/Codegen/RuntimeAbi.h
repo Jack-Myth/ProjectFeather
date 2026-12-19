@@ -1,14 +1,25 @@
+// 定义 C 兼容的运行时 ABI（FeatherRuntimeAbi）与本地激活帧结构，
+// 作为 JIT / AOT 生成代码回调 VM 辅助函数、管理 GC 根链、重建栈帧与触发去优化的稳定边界。
 #pragma once
 #include <Feather/Export.h>
 #include <stdint.h>
 #ifdef __cplusplus
-namespace Feather { class Vm; class ScriptObject; struct ExecutionState; struct Frame; struct NativeContext; }
+namespace Feather
+{
+class Vm;
+class ScriptObject;
+struct ExecutionState;
+struct Frame;
+struct NativeContext;
+} // namespace Feather
+
 using FeatherVm = Feather::Vm;
 using FeatherScriptObject = Feather::ScriptObject;
 using FeatherNativeContext = Feather::NativeContext;
 using FeatherExecution = Feather::ExecutionState;
 using FeatherFrame = Feather::Frame;
-extern "C" {
+extern "C"
+{
 #else
 typedef struct FeatherVm FeatherVm;
 typedef struct FeatherScriptObject FeatherScriptObject;
@@ -17,108 +28,128 @@ typedef struct FeatherNativeContext FeatherNativeContext;
 typedef struct FeatherFrame FeatherFrame;
 #endif
 
-enum { FeatherRuntimeAbiVersion = 39 };
+    enum
+    {
+        FeatherRuntimeAbiVersion = 39
+    };
+
 #define FEATHER_NATIVE_TRANSFER UINT32_MAX
-// Nested native calls consume DepthBudget. On transfer, the host resumes the active VM frame.
-typedef struct FeatherRootSpan {
-    const struct FeatherRootSpan* Parent;
-    const uint64_t* Values;
-    uint32_t Count;
-} FeatherRootSpan;
-typedef struct FeatherNativeActivation {
-    FeatherNativeContext* Context;
-    uint32_t DepthBudget;
-    uint32_t TailReusable;
-    const FeatherRootSpan* Roots;
-    const void* TypeEnvironment;
-    // Constant indices used by workers are relative to the active module.
-    const void* Constants;
-} FeatherNativeActivation;
-enum FeatherStepStatus { FeatherContinue, FeatherReturned, FeatherFault };
-typedef struct FeatherStepResult {
-    uint32_t NextPc;
-    uint32_t Status;
-    uint64_t Value;
-} FeatherStepResult;
 
-// Passed through native direct calls. Bindings and constants belong to the
-// current worker's frozen module. Workers receive the remaining depth and verified
-// parameters. A capturing LLVM worker also receives its current closure box.
-typedef struct FeatherDirectContext {
-    struct FeatherRuntimeAbi const* Abi;
-    const void* const* Functions;
-    const uint64_t* Constants;
-    const uint8_t* CollectFlag;
-    FeatherNativeActivation* Activation;
-} FeatherDirectContext;
-typedef struct FeatherRuntimeAbi {
-    uint32_t Version;
-    uint32_t StructSize;
-    // Allocation-free leaves.
-    uint64_t (*StringQuery)(uint32_t Method, uint64_t Receiver, uint64_t Needle, uint64_t Start);
-    uint32_t (*EqualStringBytes)(uint64_t Left, uint64_t Right); // Checked string tags and equal lengths.
-    uint64_t (*TryConcat)(FeatherNativeActivation*, uint64_t Left, uint64_t Right); // UINT64_MAX on miss.
-    // Interior pointer expires on any structural change. Never publish it in a VM frame.
-    uint64_t* (*LookupStringSlot)(FeatherNativeActivation*, uint64_t Receiver, uint64_t Key);
-    // Allocating string operations. Roots links the live native frames until return.
-    uint64_t (*ConcatStrings)(FeatherNativeActivation*, const uint64_t* Parts, uint32_t Count);
-    uint64_t (*Substring)(FeatherNativeActivation*, uint64_t Self, uint64_t Start, uint64_t Length, uint32_t HasLength);
-    // Check a module-dependent element descriptor before a native store. Cannot enter script or collect.
-    uint32_t (*AcceptsArrayElement)(FeatherScriptObject* Owner, uint64_t Value);
-    // Binary64 words keep leaf calls independent of platform floating-point argument registers.
-    uint32_t (*IntegerBits)(uint64_t Number);
-    uint32_t (*CanStoreBufferByte)(uint64_t Receiver);
-    uint64_t (*Remainder)(uint64_t Left, uint64_t Right);
-    // Enter a virtual callee while rebuilding an outer-to-inner FrameState chain.
-    // Arguments are boxed original actuals. No VM collection occurs during reconstruction.
-    void* (*RestoreInline)(FeatherNativeActivation*, uint32_t CallPc, uint32_t Function,
-                           const uint64_t* Arguments, uint32_t Count);
-    void* (*ReleaseInline)(FeatherNativeActivation*, uint32_t Count);
-    // Publish a reconstructed PC and transfer to the VM, which owns exception unwinding.
-    uint32_t (*ResumeAt)(FeatherNativeActivation*, uint32_t Pc);
-    // Execute an explicit throw in the reconstructed frame. The VM records its
-    // source, clears consumed windows and selects the enclosing handler.
-    uint32_t (*UnwindAt)(FeatherNativeActivation*, uint32_t FaultPc);
-    // Execute one original instruction, or service a loop poll. The root span
-    // is live until return, including across nested calls. Null transfers control.
-    void* (*StepState)(FeatherNativeActivation*, uint32_t Pc, const uint64_t* Roots,
-                       uint32_t RootCount, uint32_t PollOnly, uint32_t* NextPc);
-    // Reserve a large publication buffer outside the native stack. Count zero
-    // releases Buffer. This operation cannot collect or enter script code.
-    uint64_t* (*StateBuffer)(FeatherNativeActivation*, uint64_t* Buffer, uint32_t Count);
-    // Warmed allocations can proceed while collection is clear. UINT64_MAX requests the original VM operation.
-    uint64_t (*TryNewInstance)(FeatherNativeActivation*, uint32_t Function, uint32_t Pc);
-    uint64_t (*TryNewTyped)(FeatherNativeActivation*, uint32_t Function, uint32_t Pc,
-                            const void* Environment, uint64_t Receiver, uint32_t StorageHint);
-    // Check a module-dependent argument against the callee contract without running script or GC.
-    uint32_t (*AcceptsParameter)(FeatherNativeActivation*, uint32_t Function, uint32_t Parameter, uint64_t Value,
-                                 uint64_t FirstArgument, const void* CallableBox);
-    // Reserve the original actuals followed by the register window on a cold return.
-    uint64_t* (*BeginDirectExit)(FeatherNativeActivation*, uint32_t Function, uint32_t Pc,
-                                 const void* ClosureBox);
-    uint64_t (*ForeignResult)(void* Binding, uint32_t Position, uint64_t Bits, uint64_t Previous);
-    uint32_t (*ResumeDirect)(FeatherNativeActivation*, uint32_t CallPc);
-    // Misses return UINT64_MAX. ResolveMethod writes the second word of its prepared pair.
-    uint64_t (*TryNativeMember)(FeatherNativeActivation*, uint32_t Function, uint32_t Pc,
-                                uint64_t Receiver, uint64_t* Second);
-    uint64_t (*TryCallNative)(FeatherNativeActivation*, const uint64_t* Window, uint32_t Count, uint32_t Method);
-    // No VM collection. UINT64_MAX denotes an omitted argument or a miss before commit.
-    uint64_t (*ArrayOp)(uint32_t Method, uint64_t Self, uint64_t First, uint64_t Second);
-    // Owner is a checked, full array. Growing its backing storage cannot run VM collection
-    // or enter script. Zero requests a cold exit before committing the append.
-    uint32_t (*TryGrowArray)(FeatherNativeActivation*, uint64_t Owner);
-    // A positive result preserves the boxed value. Zero resumes the original cast/check.
-    uint32_t (*MatchType)(void* Guard, uint64_t Value, const void* Environment, uint64_t Receiver);
-    // Execute one supported non-calling operation. A miss precedes any visible store.
-    uint64_t (*WorkerOp)(FeatherNativeActivation*, uint32_t Function, uint32_t Pc,
-                         const void* Environment, const uint64_t* Operands, uint32_t StorageHint);
-    uint32_t (*Poll)(FeatherNativeActivation*);
-    // Cold frame materialization cannot service VM collection.
-    uint64_t (*MaterializeClosure)(FeatherNativeActivation*, uint32_t Target, const uint64_t* Captures, const void* Environment);
-    uint64_t (*ClosurePrototype)(FeatherNativeActivation*, uint32_t Function, uint32_t Pc, uint32_t Target, const void* Hidden, uint64_t Self);
-} FeatherRuntimeAbi;
+    // 栈上串接的 GC 根片段链表，使本地帧中的活跃对象在跨辅助调用期间对 GC 可见。
+    typedef struct FeatherRootSpan
+    {
+        const struct FeatherRootSpan* Parent;
+        const uint64_t* Values;
+        uint32_t Count;
+    } FeatherRootSpan;
 
-FEATHER_API const FeatherRuntimeAbi* FeatherGetRuntimeAbi(void);
+    // 嵌套本地调用会消耗 DepthBudget；发生控制权转移（FEATHER_NATIVE_TRANSFER）时由宿主恢复活跃 VM 帧。
+    typedef struct FeatherNativeActivation
+    {
+        FeatherNativeContext* Context;
+        uint32_t DepthBudget;
+        uint32_t TailReusable;
+        const FeatherRootSpan* Roots;
+        const void* TypeEnvironment;
+        // Worker 使用的常量索引相对于当前活跃模块。
+        const void* Constants;
+    } FeatherNativeActivation;
+
+    // 本地代码单步回退或返回时的状态码。
+    enum FeatherStepStatus
+    {
+        FeatherContinue,
+        FeatherReturned,
+        FeatherFault
+    };
+
+    // 单步执行/返回结果，包含下一个字节码 PC、状态与装箱返回值。
+    typedef struct FeatherStepResult
+    {
+        uint32_t NextPc;
+        uint32_t Status;
+        uint64_t Value;
+    } FeatherStepResult;
+
+    // 通过本地直调路径透传的上下文：函数表与常量均归属当前 worker 所在的冻结模块。
+    // Worker 接收剩余调用深度预算与已校验参数；捕获变量的 LLVM worker 还会额外接收当前闭包盒。
+    typedef struct FeatherDirectContext
+    {
+        struct FeatherRuntimeAbi const* Abi;
+        const void* const* Functions;
+        const uint64_t* Constants;
+        const uint8_t* CollectFlag;
+        FeatherNativeActivation* Activation;
+    } FeatherDirectContext;
+
+    // JIT / AOT 本地代码调用运行时辅助例程的函数指针跳转表（C ABI）。
+    typedef struct FeatherRuntimeAbi
+    {
+        uint32_t Version;
+        uint32_t StructSize;
+        // 无分配的叶子辅助函数。
+        uint64_t (*StringQuery)(uint32_t Method, uint64_t Receiver, uint64_t Needle, uint64_t Start);
+        uint32_t (*EqualStringBytes)(uint64_t Left, uint64_t Right); // 调用前已校验字符串标签且长度相等。
+        uint64_t (*TryConcat)(FeatherNativeActivation*, uint64_t Left, uint64_t Right); // 未命中返回 UINT64_MAX。
+        // 返回的内部槽位指针在发生任何结构变更后立即失效，严禁发布到 VM 帧中。
+        uint64_t* (*LookupStringSlot)(FeatherNativeActivation*, uint64_t Receiver, uint64_t Key);
+        // 可能触发分配的字符串操作；调用期间通过 Roots 链表保持活跃本地帧的 GC 根有效。
+        uint64_t (*ConcatStrings)(FeatherNativeActivation*, const uint64_t* Parts, uint32_t Count);
+        uint64_t (*Substring)(FeatherNativeActivation*, uint64_t Self, uint64_t Start, uint64_t Length,
+                              uint32_t HasLength);
+        // 在本地写入数组前校验依赖模块的元素描述符；不会进入脚本代码或触发 GC。
+        uint32_t (*AcceptsArrayElement)(FeatherScriptObject* Owner, uint64_t Value);
+        // 以 binary64 位模式传递数值，使叶子调用与平台浮点参数寄存器约定解耦。
+        uint32_t (*IntegerBits)(uint64_t Number);
+        uint32_t (*CanStoreBufferByte)(uint64_t Receiver);
+        uint64_t (*Remainder)(uint64_t Left, uint64_t Right);
+        // 重建由外到内的 FrameState 链时进入虚拟内联被调帧；参数为装箱实参，重建期间不触发 GC。
+        void* (*RestoreInline)(FeatherNativeActivation*, uint32_t CallPc, uint32_t Function, const uint64_t* Arguments,
+                               uint32_t Count);
+        void* (*ReleaseInline)(FeatherNativeActivation*, uint32_t Count);
+        // 发布重建后的 PC 并将控制权交回 VM（由 VM 接管异常展开）。
+        uint32_t (*ResumeAt)(FeatherNativeActivation*, uint32_t Pc);
+        // 在重建帧中执行显式抛出：VM 记录异常源、清理已消费调用窗口并定位外层处理器。
+        uint32_t (*UnwindAt)(FeatherNativeActivation*, uint32_t FaultPc);
+        // 执行单条原始字节码指令或响应循环安全点轮询；Root span
+        // 在返回前（含嵌套调用）持续有效，返回空指针表示移交控制权。
+        void* (*StepState)(FeatherNativeActivation*, uint32_t Pc, const uint64_t* Roots, uint32_t RootCount,
+                           uint32_t PollOnly, uint32_t* NextPc);
+        // 在本地栈外预留大尺寸帧发布缓冲区；Count 为 0 时释放 Buffer，不会触发 GC 或进入脚本。
+        uint64_t* (*StateBuffer)(FeatherNativeActivation*, uint64_t* Buffer, uint32_t Count);
+        // GC 标记未置位时执行已预热的快速分配；返回 UINT64_MAX 表示回退执行原始 VM 指令。
+        uint64_t (*TryNewInstance)(FeatherNativeActivation*, uint32_t Function, uint32_t Pc);
+        uint64_t (*TryNewTyped)(FeatherNativeActivation*, uint32_t Function, uint32_t Pc, const void* Environment,
+                                uint64_t Receiver, uint32_t StorageHint);
+        // 校验依赖模块的形参契约，不执行脚本也不触发 GC。
+        uint32_t (*AcceptsParameter)(FeatherNativeActivation*, uint32_t Function, uint32_t Parameter, uint64_t Value,
+                                     uint64_t FirstArgument, const void* CallableBox);
+        // 冷路径退出时预留原始实参与寄存器窗口空间。
+        uint64_t* (*BeginDirectExit)(FeatherNativeActivation*, uint32_t Function, uint32_t Pc, const void* ClosureBox);
+        uint64_t (*ForeignResult)(void* Binding, uint32_t Position, uint64_t Bits, uint64_t Previous);
+        uint32_t (*ResumeDirect)(FeatherNativeActivation*, uint32_t CallPc);
+        // 未命中返回 UINT64_MAX；ResolveMethod 会将结果对的第二个字写入 Second。
+        uint64_t (*TryNativeMember)(FeatherNativeActivation*, uint32_t Function, uint32_t Pc, uint64_t Receiver,
+                                    uint64_t* Second);
+        uint64_t (*TryCallNative)(FeatherNativeActivation*, const uint64_t* Window, uint32_t Count, uint32_t Method);
+        // 不触发 GC；UINT64_MAX 表示省略的可选参数或提交前的未命中。
+        uint64_t (*ArrayOp)(uint32_t Method, uint64_t Self, uint64_t First, uint64_t Second);
+        // Owner 为已校验且已满的数组；扩容不触发 GC 也不进入脚本，返回 0 表示在提交追加前走冷路径退出。
+        uint32_t (*TryGrowArray)(FeatherNativeActivation*, uint64_t Owner);
+        // 命中时保留原装箱值；返回 0 表示恢复执行原始类型转换/检查指令。
+        uint32_t (*MatchType)(void* Guard, uint64_t Value, const void* Environment, uint64_t Receiver);
+        // 执行单条受支持的非调用类操作；未命中发生在任何可见写入之前。
+        uint64_t (*WorkerOp)(FeatherNativeActivation*, uint32_t Function, uint32_t Pc, const void* Environment,
+                             const uint64_t* Operands, uint32_t StorageHint);
+        uint32_t (*Poll)(FeatherNativeActivation*);
+        // 冷路径栈帧物化闭包（不能在其中触发 GC）。
+        uint64_t (*MaterializeClosure)(FeatherNativeActivation*, uint32_t Target, const uint64_t* Captures,
+                                       const void* Environment);
+        uint64_t (*ClosurePrototype)(FeatherNativeActivation*, uint32_t Function, uint32_t Pc, uint32_t Target,
+                                     const void* Hidden, uint64_t Self);
+    } FeatherRuntimeAbi;
+
+    FEATHER_API const FeatherRuntimeAbi* FeatherGetRuntimeAbi(void);
 #ifdef __cplusplus
 }
 #endif

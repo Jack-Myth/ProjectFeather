@@ -2,14 +2,18 @@
 #include <Feather/Compiler.h>
 #include <fstream>
 
-namespace Feather {
+namespace Feather
+{
 // A bytecode producer can issue a generic lookup or call on an explicitly dynamic
 // argument. Exercise those VM instruction contracts in both native backends.
-inline CompiledProgram NativeGuardFixture(const char* SourceFile) {
+inline CompiledProgram NativeGuardFixture(const char* SourceFile)
+{
     std::ifstream Input(SourceFile);
-    if (!Input) throw std::runtime_error("cannot read native guard fixture");
+    if (!Input)
+        throw std::runtime_error("cannot read native guard fixture");
     auto P = Compile(std::string(std::istreambuf_iterator<char>(Input), {}));
-    auto Body = [&](const char* Name, unsigned Registers, Builder Code) {
+    auto Body = [&](const char* Name, unsigned Registers, Builder Code)
+    {
         auto& F = P.Program->Constants.at(P.Functions.at(Name)).EditFunction();
         auto Location = F.Locations.at(0).Source;
         F.MaxRegisters = Registers;
@@ -17,10 +21,12 @@ inline CompiledProgram NativeGuardFixture(const char* SourceFile) {
         F.LocalCount = F.ParameterCount;
         F.LocalVariables.clear();
         F.Locations.clear();
-        for (unsigned Pc = 0; Pc < F.Code.size(); ++Pc) F.Locations.push_back({Pc, Location});
+        for (unsigned Pc = 0; Pc < F.Code.size(); ++Pc)
+            F.Locations.push_back({Pc, Location});
         F.ProvenResult = false;
     };
-    auto Field = [&](const char* Name, const char* Key) {
+    auto Field = [&](const char* Name, const char* Key)
+    {
         Builder B;
         auto Id = P.Program->AddString(Key);
         B.ABC(Op::SetField, 1, 0, Id);
@@ -41,10 +47,12 @@ inline CompiledProgram NativeGuardFixture(const char* SourceFile) {
     Index.ABC(Op::GetIndex, 3, 0, 1);
     Index.ABC(Op::Return, 3);
     Body("StoreAndRead", 4, std::move(Index));
-    auto Method = [&](const char* Name, const char* Key, unsigned Args) {
+    auto Method = [&](const char* Name, const char* Key, unsigned Args)
+    {
         Builder B;
         B.ABC(Op::ResolveMethod, 2, 0, P.Program->AddString(Key));
-        if (Args) B.ABC(Op::Move, 4, 1);
+        if (Args)
+            B.ABC(Op::Move, 4, 1);
         B.ABC(Op::CallMethod, 0, 2, Args);
         B.ABC(Op::Return, 0);
         Body(Name, 4 + Args, std::move(B));
@@ -90,4 +98,4 @@ inline CompiledProgram NativeGuardFixture(const char* SourceFile) {
     Body("NativeScalarProbe", 11, std::move(Scalar));
     return P;
 }
-}
+} // namespace Feather
