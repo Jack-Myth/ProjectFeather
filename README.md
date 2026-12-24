@@ -16,7 +16,7 @@ meson test -C build/debug --print-errorlogs
 
 ### JIT 和 AOT（Windows x64）
 
-JIT 和 AOT 默认关闭，可分别通过 `-Djit=enabled` 和 `-Daot=enabled` 启用。JIT 使用 AsmJit。生成 AOT 产物使用 LLVM 21 或 22 的 X86 后端和本机链接器，`llvm_prefix` 指向 LLVM 安装目录。使用 Release、`/MD` 的 LLVM 时，可在 x64 Native Tools 命令行运行以下命令。
+JIT 和 AOT 默认关闭，可分别通过 `-Djit=enabled` 和 `-Daot=enabled` 启用。JIT 使用 AsmJit。生成 AOT 产物使用 LLVM 23 及以上版本的 X86 后端和本机链接器，`llvm_prefix` 指向 LLVM 安装目录。使用 Release、`/MD` 的 LLVM 时，可在 x64 Native Tools 命令行运行以下命令。
 
 ```text
 meson setup build/native --buildtype=release -Djit=enabled -Daot=enabled -Dllvm_prefix=C:/path/to/llvm-21-x64

@@ -1,8 +1,8 @@
 LlvmPrefix = get_option('llvm_prefix')
 LlvmConfigName = IsWindows ? 'bin/llvm-config.exe' : 'bin/llvm-config'
-LlvmConfig = find_program(LlvmPrefix == '' ? ['llvm-config', 'llvm-config-21', 'llvm-config-22'] : LlvmPrefix / LlvmConfigName)
+LlvmConfig = find_program(LlvmPrefix == '' ? ['llvm-config', 'llvm-config-23'] : LlvmPrefix / LlvmConfigName)
 LlvmVersion = run_command(LlvmConfig, '--version', check : true).stdout().strip()
-assert(LlvmVersion.version_compare('>=21') and LlvmVersion.version_compare('<23'), 'AOT requires LLVM 21 or 22')
+assert(LlvmVersion.version_compare('>=23'), 'AOT requires LLVM version >= 23')
 LlvmInclude = run_command(LlvmConfig, '--includedir', check : true).stdout().strip()
 LlvmLibDir = run_command(LlvmConfig, '--libdir', check : true).stdout().strip()
 LlvmArgs = []

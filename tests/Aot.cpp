@@ -365,20 +365,45 @@ void Test(const std::filesystem::path& File, const char* Symbols)
     };
     Check(RunCommit(1).AsNumber() == 4, "cold field fill");
     Check(RunCommit(1).AsNumber() == 6, "second field fill");
+    auto CaptureExit = [&](Value Target, std::vector<Value> Args, std::vector<VmValue>& Captured)
+    {
+        auto& Fn = FunctionObject::FromObject(Target.AsObject())->Runtime;
+        static FeatherAotEntry Saved;
+        static std::vector<VmValue>* Out;
+        static uint32_t SlotCount;
+        static uint32_t ExitPc;
+        Saved = Fn.AotEntry;
+        Out = &Captured;
+        SlotCount = Fn.RegisterCount;
+        ExitPc = UINT32_MAX;
+        Fn.AotEntry = [](const FeatherRuntimeAbi* Abi, const Codegen::SiteView* Sites, void* Registers,
+                         const bool* Pending, FeatherNativeActivation* A, const void* Constants, uint32_t Pc)
+        {
+            auto Result = Saved(Abi, Sites, Registers, Pending, A, Constants, Pc);
+            if (ExitPc == UINT32_MAX)
+            {
+                ExitPc = Result;
+                auto* Base = static_cast<const VmValue*>(Registers);
+                Out->assign(Base, Base + SlotCount);
+            }
+            return Result;
+        };
+        Machine.Call(Target, std::move(Args));
+        Fn.AotEntry = Saved;
+        return ExitPc;
+    };
     auto& F = FunctionObject::FromObject(Commit.AsObject())->Runtime;
-    std::vector<VmValue> Slots(F.RegisterCount);
-    Slots[0] = Machine.ImportValue(Point.Get());
-    Slots[1] = VmValue::FromNumber(0);
-    FeatherNativeActivation Activation{nullptr, 8};
-    bool Pending = false;
-    auto Exit = F.AotEntry(Runtime, &F.Sites, Slots.data(), &Pending, &Activation, F.Constants, 0);
-    Check(IsNumericInstruction(F.Code[Exit], Op::Div) && Slots[F.Code[Exit].BC.B].AsNumber() == 8 &&
+    std::vector<VmValue> Slots;
+    auto Exit = CaptureExit(Commit, {Point.Get(), Value::Number(0)}, Slots);
+    Check(Exit < F.Body->Code.size() && IsNumericInstruction(F.Code[Exit], Op::Div) &&
+              Slots[F.Code[Exit].BC.B].AsNumber() == 8 &&
               Point.Get().AsScriptObject()->GetRaw(Value::String("x"))->AsNumber() == 4,
           "committed field or numerator lost on division exit");
-    const auto& Wide = FunctionObject::FromObject(Machine.GetGlobal("WideExit").AsObject())->Runtime;
-    std::vector<VmValue> WideSlots(Wide.RegisterCount, VmValue::FromNumber(0));
-    auto WidePc = Wide.AotEntry(Runtime, &Wide.Sites, WideSlots.data(), &Pending, &Activation, Wide.Constants, 0);
-    Check(IsNumericInstruction(Wide.Code[WidePc], Op::Div), "wide deopt PC");
+    auto WideFn = Machine.GetGlobal("WideExit");
+    const auto& Wide = FunctionObject::FromObject(WideFn.AsObject())->Runtime;
+    std::vector<VmValue> WideSlots;
+    auto WidePc = CaptureExit(WideFn, std::vector<Value>(Wide.Body->ParameterCount, Value::Number(0)), WideSlots);
+    Check(WidePc < Wide.Body->Code.size() && IsNumericInstruction(Wide.Code[WidePc], Op::Div), "wide deopt PC");
     for (unsigned J = 0; J < 12; ++J)
         Check(WideSlots[J].AsNumber() == J + 1, "wide deopt local");
     auto Observe = [](const FunctionRuntime& F, uint32_t Site, auto Test)

@@ -50,7 +50,7 @@ ObjectTarget ConfigureTarget(llvm::Module& M, std::string_view Cpu)
         // 独立（freestanding）原生镜像不链接 CRT，因此需要内联提供 x64 栈探测函数 __chkstk：
         // RAX 传入所需栈帧大小，在调用方调整 RSP 前按 4 KiB 步长触碰每个保护页，并保持参数寄存器与 RAX 不变。
         llvm::InitializeNativeTargetAsmParser();
-        M.appendModuleInlineAsm(R"asm(
+        M.appendModuleInlineAsm(llvm::StringRef(R"asm(
             .text
             .p2align 4
             .globl __chkstk
@@ -72,7 +72,7 @@ ObjectTarget ConfigureTarget(llvm::Module& M, std::string_view Cpu)
             popq %r11
             popq %r10
             retq
-        )asm");
+        )asm"));
         // MSVC COFF 后端在生成浮点代码时会引用 _fltused 外部符号
         auto I32 = llvm::Type::getInt32Ty(M.getContext());
         new llvm::GlobalVariable(M, I32, true, llvm::GlobalValue::ExternalLinkage, llvm::ConstantInt::get(I32, 0),

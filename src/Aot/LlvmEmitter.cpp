@@ -2590,6 +2590,9 @@ bool NeedsDirectEnvironment(const FunctionIR& F)
             return true;
         if (N.Op == K::NewArray && !F.Owner->IsClosedType(InstructionOf(F, N).Bx))
             return true;
+        if (N.Op == K::NewInstance && InstructionOf(F, N).Code != Op::NewInstance &&
+            !F.Owner->IsClosedType(InstructionOf(F, N).Bx))
+            return true;
         if (N.Op == K::RuntimeOp && InstructionOf(F, N).Code == Op::BindFactory &&
             !F.Owner->IsClosedType(InstructionOf(F, N).Bx))
             return true;
@@ -2840,7 +2843,7 @@ void DumpLlvm(const llvm::Module& M, std::string_view Filter, llvm::StringRef St
     llvm::ValueToValueMapTy Map;
     auto Copy = llvm::CloneModule(M, Map, [&](const llvm::GlobalValue* V)
                                   { return llvm::isa<llvm::Function>(V) && MatchesDump(V->getName(), Filter); });
-    Copy->setModuleInlineAsm("");
+    Copy->removeModuleInlineAsm();
     for (auto& G : llvm::make_early_inc_range(Copy->globals()))
         if (G.use_empty())
             G.eraseFromParent();

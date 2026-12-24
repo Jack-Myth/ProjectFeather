@@ -26,7 +26,7 @@ build.ps1 [-Debug] [-NoPgo] [-BuildDirectory PATH] [-Jobs N] [-WithoutDebugger]
           [-InstallPrefix PATH] [-WithoutFfi] [-ProjectOnly] [-SkipTests] [-MesonOption KEY=VALUE,...] [-Help]
 
   Default          Full Windows x64 Release build with PGO, LTO, all modules,
-                   JIT, AOT and tests. Requires MSVC and the LLVM 21 SDK.
+                   JIT, AOT and tests. Requires MSVC and the LLVM 23+ SDK.
   -Debug           Debug build with symbols, assertions, no optimization, LTO or PGO.
   -NoPgo           Skip profile training. Release retains optimization and LTO.
   -BuildDirectory  Defaults to build/release or build/debug in the repository root.
@@ -44,7 +44,7 @@ build.ps1 [-Debug] [-NoPgo] [-BuildDirectory PATH] [-Jobs N] [-WithoutDebugger]
   -ProjectOnly     Omit project tests and fixtures from the build graph and skip execution.
                    PGO still builds and runs runtime-bench for profile training.
   -MesonOption     PowerShell string array of Meson options (alias -D).
-                   Use key=value or -Dkey=value. One value per array element.
+                   Use key=value or -D key=value. One value per array element.
                    Options override defaults for this invocation.
   -Help            Show help before initializing any tools.
 
@@ -58,7 +58,7 @@ build.ps1 [-Debug] [-NoPgo] [-BuildDirectory PATH] [-Jobs N] [-WithoutDebugger]
   ffi=auto         Enable foreign calls on Windows x64.
   type_contracts=auto  Check VM call contracts in Debug.
                    Feature values: enabled, disabled, auto. Booleans: true, false.
-  llvm_prefix      LLVM 21 SDK root. Set on first setup or put llvm-config on PATH.
+  llvm_prefix      LLVM 23+ SDK root. Set on first setup or put llvm-config on PATH.
   buildtype        release or debug. Debug also selects the build/debug directory.
   optimization     Release: 3, Debug: 0. b_lto and b_ndebug default to true for
                    Release and false for Debug. PGO requires b_lto=true.

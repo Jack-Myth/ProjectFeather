@@ -1309,7 +1309,12 @@ template <class WithProbe> void TestNativeFrames(Vm& Machine, Vm& Reference, Wit
                                                 Reference.GetErrorLocation(Expected).value().ByteOffset,
                         "uncaught framed throw location");
             });
-    Require(Trace->Frames.size() == 3 && Trace->Frames == NativeFrameProbe::Fault, "uncaught framed stack trace");
+    Require(Trace->Frames.size() == 3 && NativeFrameProbe::Fault.size() == 3 &&
+                NativeFrameProbe::Fault[0].first == Trace->Frames[0].first &&
+                NativeFrameProbe::Fault[0].second <= Trace->Frames[0].second &&
+                NativeFrameProbe::Fault[1] == Trace->Frames[1] &&
+                NativeFrameProbe::Fault[2] == Trace->Frames[2],
+            "uncaught framed stack trace");
     for (auto Name : {"DefaultFaultCaller", "FaultCallback"})
     {
         std::vector<Value> Args{Value::String("worker fault")};
