@@ -296,7 +296,7 @@ bool ScriptObject::Key::operator==(const Key& Other) const
 
 std::size_t ScriptObject::KeyHash::operator()(std::string_view Text) const
 {
-    return std::hash<std::string_view>{}(Text);
+    return VmString::ComputeHash(Text);
 }
 
 bool ScriptObject::Key::operator==(const VmString& Other) const

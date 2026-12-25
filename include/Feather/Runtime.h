@@ -1454,7 +1454,8 @@ private:
     static constexpr std::size_t ShortStringCapacity = 4096;
     VmString* AllocateString(std::size_t Length, std::size_t Hash = 0);
     VmValue BoxString(std::string_view Text);
-    VmValue FindShortString(std::string_view Text) const;
+    VmValue FindShortString(std::string_view Text) const noexcept;
+    VmValue FindShortString(std::string_view Text, std::size_t Hash) const noexcept;
     VmValue NewString(std::string_view Text, std::size_t Hash = 0);
     template <class Word> VmValue ConcatStrings(const Word* Parts, size_t Count);
     template <bool Allocate> VmValue ConcatStrings(VmString* Left, VmString* Right);
@@ -1604,7 +1605,85 @@ private:
     std::size_t NextYoungStringSweep = 4096;
     // Both intern tables are weak. Single bytes need no hashing or string comparison.
     std::array<VmString*, 256> ByteStrings{};
-    std::unordered_map<std::string_view, VmString*> ShortStrings;
+
+    struct FlatStringTable
+    {
+        static constexpr std::size_t Buckets = 8192;
+        static constexpr std::size_t Mask = Buckets - 1;
+
+        struct Slot
+        {
+            std::size_t Hash = 0;
+            VmString* Box = nullptr;
+        };
+
+        std::unique_ptr<Slot[]> Slots = std::make_unique<Slot[]>(Buckets);
+        std::size_t Count = 0;
+
+        std::size_t size() const noexcept
+        {
+            return Count;
+        }
+
+        VmString* Find(std::string_view Text, std::size_t Hash) const noexcept
+        {
+            auto I = Hash & Mask;
+            while (auto* Box = Slots[I].Box)
+            {
+                if (Slots[I].Hash == Hash && Box->Length == Text.size() &&
+                    (Text.empty() || std::memcmp(Box->Data, Text.data(), Text.size()) == 0))
+                    return Box;
+                I = (I + 1) & Mask;
+            }
+            return nullptr;
+        }
+
+        bool Insert(VmString* Box, std::size_t Hash) noexcept
+        {
+            if (Count >= ShortStringCapacity)
+                return false;
+            auto I = Hash & Mask;
+            while (Slots[I].Box)
+            {
+                if (Slots[I].Box == Box)
+                    return false;
+                I = (I + 1) & Mask;
+            }
+            Slots[I] = {Hash, Box};
+            ++Count;
+            return true;
+        }
+
+        void Erase(VmString* Box) noexcept
+        {
+            auto I = Box->Hash & Mask;
+            while (auto* Current = Slots[I].Box)
+            {
+                if (Current == Box)
+                {
+                    --Count;
+                    auto Gap = I;
+                    while (true)
+                    {
+                        I = (I + 1) & Mask;
+                        auto* Next = Slots[I].Box;
+                        if (!Next)
+                        {
+                            Slots[Gap] = {};
+                            return;
+                        }
+                        const auto Home = Slots[I].Hash & Mask;
+                        if (((I - Home) & Mask) >= ((I - Gap) & Mask))
+                        {
+                            Slots[Gap] = Slots[I];
+                            Gap = I;
+                        }
+                    }
+                }
+                I = (I + 1) & Mask;
+            }
+        }
+    } ShortStrings;
 
     struct ConcatEntry
     {

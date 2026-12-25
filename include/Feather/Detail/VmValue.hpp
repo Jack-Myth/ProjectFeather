@@ -48,7 +48,7 @@ struct VmString
     const std::size_t Length;
     const char* Data;
     bool Marked = false;
-    bool Old = false;
+    uint8_t Age = 0; // 0 = New, 1 = Survival, 2 = Old
     bool Interned = false;
     enum class NulState : uint8_t
     {
@@ -65,8 +65,31 @@ struct VmString
 
     static std::size_t ComputeHash(std::string_view Text) noexcept
     {
-        const auto H = std::hash<std::string_view>{}(Text);
-        return H ? H : 1;
+        std::uint64_t H = 14695981039346656037ULL ^ (Text.size() * 0x9e3779b97f4a7c15ULL);
+        const auto* P = reinterpret_cast<const unsigned char*>(Text.data());
+        std::size_t N = Text.size();
+        while (N >= 8)
+        {
+            std::uint64_t W;
+            std::memcpy(&W, P, 8);
+            H = (H ^ W) * 0xbf58476d1ce4e5b9ULL;
+            P += 8;
+            N -= 8;
+        }
+        if (N >= 4)
+        {
+            std::uint32_t W;
+            std::memcpy(&W, P, 4);
+            H = (H ^ W) * 0xbf58476d1ce4e5b9ULL;
+            P += 4;
+            N -= 4;
+        }
+        while (N--)
+            H = (H ^ *P++) * 1099511628211ULL;
+        H ^= H >> 33;
+        H *= 0xff51afd7ed558ccdULL;
+        H ^= H >> 33;
+        return H ? static_cast<std::size_t>(H) : 1;
     }
 
     static std::size_t AllocationBytes(std::size_t Length) noexcept

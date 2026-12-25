@@ -1709,15 +1709,25 @@ VmNativeBox* Vm::BoxNative(const std::shared_ptr<NativeObject>& Native, ModuleIn
     return &It->second;
 }
 
-VmValue Vm::FindShortString(std::string_view Text) const
+VmValue Vm::FindShortString(std::string_view Text, std::size_t Hash) const noexcept
 {
     if (Text.size() == 1)
     {
         auto* Box = ByteStrings[static_cast<unsigned char>(Text.front())];
         return Box ? VmValue::FromString(Box) : VmValue{};
     }
-    auto It = ShortStrings.find(Text);
-    return It == ShortStrings.end() ? VmValue{} : VmValue::FromString(It->second);
+    auto* Box = ShortStrings.Find(Text, Hash);
+    return Box ? VmValue::FromString(Box) : VmValue{};
+}
+
+VmValue Vm::FindShortString(std::string_view Text) const noexcept
+{
+    if (Text.size() == 1)
+    {
+        auto* Box = ByteStrings[static_cast<unsigned char>(Text.front())];
+        return Box ? VmValue::FromString(Box) : VmValue{};
+    }
+    return FindShortString(Text, VmString::ComputeHash(Text));
 }
 
 VmString* Vm::AllocateString(std::size_t Length, std::size_t Hash)
@@ -1734,11 +1744,18 @@ VmString* Vm::AllocateString(std::size_t Length, std::size_t Hash)
 
 VmValue Vm::BoxString(std::string_view Text)
 {
+    if (Text.size() == 1)
+    {
+        if (auto* Box = ByteStrings[static_cast<unsigned char>(Text.front())])
+            return VmValue::FromString(Box);
+        return NewString(Text);
+    }
     if (Text.size() <= ShortStringLength)
     {
-        auto Hit = FindShortString(Text);
-        if (!Hit.IsNull())
-            return Hit;
+        const auto Hash = VmString::ComputeHash(Text);
+        if (auto* Box = ShortStrings.Find(Text, Hash))
+            return VmValue::FromString(Box);
+        return NewString(Text, Hash);
     }
     return NewString(Text);
 }
@@ -1753,8 +1770,9 @@ VmValue Vm::NewString(std::string_view Text, std::size_t Hash)
         ByteStrings[static_cast<unsigned char>(Text.front())] = Box;
     else if (Text.empty() || (Text.size() <= ShortStringLength && ShortStrings.size() < ShortStringCapacity))
     {
-        ShortStrings.emplace(Box->View(), Box);
-        Box->Interned = true;
+        const auto H = Hash ? Hash : Box->EnsureHash();
+        if (ShortStrings.Insert(Box, H))
+            Box->Interned = true;
     }
     return Result;
 }
@@ -4804,6 +4822,42 @@ uint64_t RuntimeBridge::TryCallNative(FeatherNativeActivation* A, const uint64_t
 
 uint64_t RuntimeBridge::ConcatStrings(FeatherNativeActivation* A, const uint64_t* Parts, uint32_t Count) noexcept
 {
+    auto& Machine = A->Context->Machine;
+    if (Count == 2)
+    {
+        auto* L = VmValue{Parts[0]}.StringBox();
+        auto* R = VmValue{Parts[1]}.StringBox();
+        if (!L->Length)
+            return Parts[1];
+        if (!R->Length)
+            return Parts[0];
+        auto Hit = Machine.ConcatStrings<false>(L, R);
+        if (!Hit.IsNull())
+            return Hit.Bits;
+    }
+    else if (Count <= 4)
+    {
+        std::size_t Total = 0;
+        for (uint32_t I = 0; I < Count; ++I)
+            Total += VmValue{Parts[I]}.StringBox()->Length;
+        if (Total <= Vm::ShortStringLength)
+        {
+            char Buffer[Vm::ShortStringLength];
+            auto* Next = Buffer;
+            for (uint32_t I = 0; I < Count; ++I)
+            {
+                auto* S = VmValue{Parts[I]}.StringBox();
+                if (S->Length)
+                {
+                    std::memcpy(Next, S->Data, S->Length);
+                    Next += S->Length;
+                }
+            }
+            auto Hit = Machine.FindShortString(std::string_view(Buffer, Total));
+            if (!Hit.IsNull())
+                return Hit.Bits;
+        }
+    }
     return WithNativeRoots(
         A, Parts, Count,
         [&](Vm& Machine)
@@ -4821,18 +4875,52 @@ uint64_t RuntimeBridge::Substring(FeatherNativeActivation* A, uint64_t Self, uin
     const VmValue Text{Self}, First{Start}, Count{Length};
     if (!Text.IsString() || !First.IsNumber() || (HasLength && !Count.IsNumber()))
         return UINT64_MAX;
-    auto Slice = StringMembers::Substring(Text.AsString(), First.AsNumber(),
-                                          HasLength ? std::optional(Count.AsNumber()) : std::nullopt);
-    auto* Bytes = std::get_if<std::string_view>(&Slice);
-    if (!Bytes)
+    const auto* Box = Text.StringBox();
+    const double StartD = First.AsNumber();
+    const auto StartIdx = static_cast<std::size_t>(StartD);
+    if (StartD < 0 || static_cast<double>(StartIdx) != StartD || StartIdx > Box->Length)
         return UINT64_MAX;
-    if (Bytes->size() == Text.StringBox()->Length)
+    std::size_t Len = Box->Length - StartIdx;
+    if (HasLength)
+    {
+        const double LenD = Count.AsNumber();
+        Len = static_cast<std::size_t>(LenD);
+        if (LenD < 0 || static_cast<double>(Len) != LenD || Len > Box->Length - StartIdx)
+            return UINT64_MAX;
+    }
+    const char* Data = Box->Data;
+    auto& Machine = A->Context->Machine;
+    // Fast path: single ASCII byte (extremely common in pure-script lexers/parsers like AWFY Json).
+    if (Len == 1)
+    {
+        const unsigned char C = static_cast<unsigned char>(Data[StartIdx]);
+        if (C >= 0x80)
+            return UINT64_MAX;
+        if (auto* Cached = Machine.ByteStrings[C])
+            return VmValue::FromString(Cached).Bits;
+    }
+    else
+    {
+        if (StartIdx < Box->Length && (static_cast<unsigned char>(Data[StartIdx]) & 0xc0) == 0x80)
+            return UINT64_MAX;
+        const std::size_t EndIdx = StartIdx + Len;
+        if (EndIdx < Box->Length && (static_cast<unsigned char>(Data[EndIdx]) & 0xc0) == 0x80)
+            return UINT64_MAX;
+    }
+    if (Len == Box->Length)
         return Self;
+    const std::string_view Slice(Data + StartIdx, Len);
+    if (Len <= Vm::ShortStringLength)
+    {
+        auto Hit = Machine.FindShortString(Slice);
+        if (!Hit.IsNull())
+            return Hit.Bits;
+    }
     return WithNativeRoots(A, &Self, 1,
                            [&](Vm& Machine)
                            {
                                Machine.MaybeCollectGarbage();
-                               return Machine.BoxString(*Bytes).Bits;
+                               return Machine.BoxString(Slice).Bits;
                            });
 }
 
