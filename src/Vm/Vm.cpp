@@ -1732,7 +1732,10 @@ VmValue Vm::FindShortString(std::string_view Text) const noexcept
 
 VmString* Vm::AllocateString(std::size_t Length, std::size_t Hash)
 {
-    YoungStringHeap.reserve(YoungStringHeap.size() + 1);
+    // 预先几何扩容以保证 Pool.Allocate 后的 push_back 不会抛异常；
+    // 不可使用 reserve(size() + 1)，否则在 MSVC STL 下会触发精确扩容导致 O(N^2) 重分配。
+    if (YoungStringHeap.size() == YoungStringHeap.capacity())
+        YoungStringHeap.reserve(std::max<std::size_t>(256, YoungStringHeap.capacity() * 2));
     void* Block = Pool.Allocate(VmString::AllocationBytes(Length));
     auto* Buffer = reinterpret_cast<char*>(static_cast<VmString*>(Block) + 1);
     Buffer[Length] = '\0';
@@ -3381,7 +3384,7 @@ struct Vm::Dispatch : NativeContext
 
     VmValue Checked(VmValue V)
     {
-        if (V.IsRaised())
+        if (V.IsRaised()) [[unlikely]]
             Raise(V);
         return V;
     }
@@ -3570,6 +3573,12 @@ struct Vm::Dispatch : NativeContext
     void ReturnSlow(Frame& Finished, VmValue Result);
     Value FinishRun(Frame& Finished, VmValue Result, bool OuterRun);
     void Observe(bool UnlimitedBudget);
+#if FEATHER_HAS_MUSTTAIL
+    struct TailOps;
+    Value TailResult;
+    bool TailOuterRun = false;
+    Value RunTailCall(bool OuterRun);
+#endif
     template <bool SingleStep = false, bool UseNative = false>
     Value Run(bool OuterRun, FeatherStepResult* Step = nullptr);
 };
@@ -4947,6 +4956,1143 @@ uint64_t* RuntimeBridge::LookupStringSlot(FeatherNativeActivation* Activation, u
 }
 #endif
 
+#if FEATHER_HAS_MUSTTAIL
+// 基于强制尾调用（[[msvc::musttail]] / [[clang::musttail]] / [[gnu::musttail]]）的纯解释器分派表：
+// 固定 4 寄存器参数 (D, Ip, R, K)，高频指令保持无普通调用的纯叶函数以消除栈帧与 BTB 冲突。
+struct Vm::Dispatch::TailOps
+{
+    using Handler = std::uint64_t (*)(Vm::Dispatch*, const Instruction*, VmValue*, const VmValue*);
+    static const std::array<Handler, 256> Table;
+
+#define FEATHER_TAIL_NEXT(NextIp)                                                                                      \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        const Feather::Instruction* _next = (NextIp);                                                                  \
+        const Handler _fn = Table.data()[static_cast<std::uint8_t>(_next->Code)];                                      \
+        FEATHER_MUSTTAIL return _fn(D, _next, R, K);                                                                   \
+    } while (false)
+
+#define FEATHER_TAIL_RESUME()                                                                                          \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        const Feather::Instruction* _next = D->ResumeIp;                                                               \
+        VmValue* _r = D->R;                                                                                            \
+        const VmValue* _k = D->Context->Constants;                                                                     \
+        const Handler _fn = Table.data()[static_cast<std::uint8_t>(_next->Code)];                                      \
+        FEATHER_MUSTTAIL return _fn(D, _next, _r, _k);                                                                 \
+    } while (false)
+
+    static FEATHER_NOINLINE std::uint64_t GcPoll(Vm::Dispatch* D, const Instruction* Ip, VmValue* R, const VmValue* K)
+    {
+        if (D->Machine.CollectionPending)
+        {
+            D->Fetched = Ip;
+            D->Current->SavedIp = Ip + 1;
+            D->Machine.CollectGarbageIfSafe();
+        }
+        FEATHER_TAIL_NEXT(Ip);
+    }
+
+    static FEATHER_NOINLINE std::uint64_t SlowRare(Vm::Dispatch* D, const Instruction* Ip, VmValue* R, const VmValue* K)
+    {
+        if (D->Machine.CollectionPending)
+        {
+            D->Fetched = Ip;
+            D->Current->SavedIp = Ip + 1;
+            D->Machine.CollectGarbageIfSafe();
+        }
+        D->Fetched = Ip;
+        D->Rare(*Ip);
+        R = D->R;
+        if (D->Machine.CollectionPending) [[unlikely]]
+        {
+            D->Fetched = Ip + 1;
+            D->Current->SavedIp = Ip + 2;
+            D->Machine.CollectGarbageIfSafe();
+            R = D->R;
+        }
+        FEATHER_TAIL_NEXT(Ip + 1);
+    }
+
+    static FEATHER_NOINLINE std::uint64_t SlowMember(Vm::Dispatch* D, const Instruction* Ip, VmValue*, const VmValue*)
+    {
+        D->Fetched = Ip;
+        D->ResumeIp = Ip + 1;
+        D->MemberSlow(*Ip);
+        FEATHER_TAIL_RESUME();
+    }
+
+    static FEATHER_NOINLINE std::uint64_t SlowRaiseRegA(Vm::Dispatch* D, const Instruction* Ip, VmValue* R,
+                                                        const VmValue*)
+    {
+        D->Fetched = Ip;
+        D->Raise(R[Ip->A]);
+    }
+
+    static FEATHER_NOINLINE std::uint64_t SlowRaiseRegB(Vm::Dispatch* D, const Instruction* Ip, VmValue* R,
+                                                        const VmValue*)
+    {
+        D->Fetched = Ip;
+        D->Raise(R[Ip->BC.B]);
+    }
+
+    static FEATHER_NOINLINE std::uint64_t SlowNoMembers(Vm::Dispatch* D, const Instruction* Ip, VmValue*,
+                                                        const VmValue*)
+    {
+        D->Fetched = Ip;
+        D->Raise(Value::Error("value has no members"), DebugErrorOrigin::Operation);
+    }
+
+    enum SlowId : std::uint8_t
+    {
+        SlowIdRaiseRegA,
+        SlowIdRaiseRegB,
+        SlowIdNoMembers,
+        SlowIdLoadImport,
+    };
+    static const std::array<Handler, 4> SlowTable;
+
+#define FEATHER_TAIL_SLOW(Id)                                                                                          \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        const Handler _fn = SlowTable.data()[static_cast<std::uint8_t>(Id)];                                           \
+        FEATHER_MUSTTAIL return _fn(D, Ip, R, K);                                                                      \
+    } while (false)
+
+    static FEATHER_NOINLINE std::uint64_t OpMove(Vm::Dispatch* D, const Instruction* Ip, VmValue* R, const VmValue* K)
+    {
+        const auto V = R[Ip->BC.B];
+        if (V.IsRaised()) [[unlikely]]
+            FEATHER_TAIL_SLOW(SlowIdRaiseRegB);
+        R[Ip->A] = V;
+        FEATHER_TAIL_NEXT(Ip + 1);
+    }
+
+    static FEATHER_NOINLINE std::uint64_t OpLoadConst(Vm::Dispatch* D, const Instruction* Ip, VmValue* R,
+                                                      const VmValue* K)
+    {
+        R[Ip->A] = K[Ip->Bx];
+        FEATHER_TAIL_NEXT(Ip + 1);
+    }
+
+    static FEATHER_NOINLINE std::uint64_t OpLoadNull(Vm::Dispatch* D, const Instruction* Ip, VmValue* R,
+                                                     const VmValue* K)
+    {
+        R[Ip->A] = VmValue::Null();
+        FEATHER_TAIL_NEXT(Ip + 1);
+    }
+
+    static FEATHER_NOINLINE std::uint64_t OpLoadBool(Vm::Dispatch* D, const Instruction* Ip, VmValue* R,
+                                                     const VmValue* K)
+    {
+        R[Ip->A] = VmValue::FromBool(Ip->BC.B != 0);
+        FEATHER_TAIL_NEXT(Ip + 1);
+    }
+
+    static FEATHER_NOINLINE std::uint64_t SlowCheckType(Vm::Dispatch* D, const Instruction* Ip, VmValue* R,
+                                                        const VmValue* K)
+    {
+        D->Fetched = Ip;
+        const auto& I = *Ip;
+        auto Input = D->Checked(R[I.A]);
+        auto& Guard = D->Context->TypeGuards[I.Bx];
+        auto* Env = Guard.Open ? FrameTypeEnvironment(*D->Current, R) : nullptr;
+        if (!MatchesGuard(Guard, Input, Env))
+            D->Rare(I);
+        R = D->R;
+        FEATHER_TAIL_NEXT(Ip + 1);
+    }
+
+    static FEATHER_NOINLINE std::uint64_t OpGetGlobal(Vm::Dispatch* D, const Instruction* Ip, VmValue* R,
+                                                      const VmValue* K)
+    {
+        const auto& Cache = D->Context->GlobalCache;
+        const auto Pc = static_cast<std::uint32_t>(Ip - D->Context->Code);
+        if (Cache.empty() || !Cache[Pc]) [[unlikely]]
+            FEATHER_MUSTTAIL return SlowRare(D, Ip, R, K);
+        const auto V = *Cache[Pc];
+        if (V.IsRaised()) [[unlikely]]
+            FEATHER_MUSTTAIL return SlowRare(D, Ip, R, K);
+        R[Ip->A] = V;
+        FEATHER_TAIL_NEXT(Ip + 1);
+    }
+
+    [[noreturn]] static FEATHER_NOINLINE void RaiseErrorText(Vm::Dispatch* D, const char* Msg,
+                                                             DebugErrorOrigin Origin = DebugErrorOrigin::Operation)
+    {
+        D->Raise(Value::Error(Msg), Origin);
+    }
+
+    static FEATHER_NOINLINE std::uint64_t SlowNumericBinary(Vm::Dispatch* D, const Instruction* Ip, VmValue* R,
+                                                            const VmValue* K)
+    {
+        D->Fetched = Ip;
+        const auto& I = *Ip;
+        auto L = D->Checked(R[I.BC.B]);
+        auto Rv = D->Checked(R[I.BC.C]);
+        auto Result = NumericBinary(L.Bits, Rv.Bits, static_cast<unsigned>(I.Code));
+        if (Result == UINT64_MAX)
+            RaiseErrorText(D, "invalid operands");
+        R[I.A] = VmValue{Result};
+        FEATHER_TAIL_NEXT(Ip + 1);
+    }
+
+    static FEATHER_NOINLINE std::uint64_t SlowNumBin(Vm::Dispatch* D, const Instruction* Ip, VmValue* R,
+                                                     const VmValue* K)
+    {
+        const auto& I = *Ip;
+        auto O = static_cast<Op>(I.Flags);
+        double L = R[I.BC.B].AsNumber(), Rv = R[I.BC.C].AsNumber();
+        R[I.A] = VmValue{IntegerOrModulo(L, Rv, O)};
+        FEATHER_TAIL_NEXT(Ip + 1);
+    }
+
+    static FEATHER_NOINLINE std::uint64_t OpNumBin(Vm::Dispatch* D, const Instruction* Ip, VmValue* R, const VmValue* K)
+    {
+        const auto& I = *Ip;
+        const auto O = static_cast<Op>(I.Flags);
+        if (O >= Op::Mod) [[unlikely]]
+            FEATHER_MUSTTAIL return SlowNumBin(D, Ip, R, K);
+        const double L = R[I.BC.B].AsNumber(), Rv = R[I.BC.C].AsNumber();
+        R[I.A] = VmValue::FromNumber(ArithmeticResult(O, L, Rv));
+        FEATHER_TAIL_NEXT(Ip + 1);
+    }
+
+    static FEATHER_NOINLINE std::uint64_t OpNumCmp(Vm::Dispatch* D, const Instruction* Ip, VmValue* R, const VmValue* K)
+    {
+        const auto& I = *Ip;
+        const double L = R[I.BC.B].AsNumber(), Rv = R[I.BC.C].AsNumber();
+        const auto O = static_cast<Op>(I.Flags);
+        R[I.A] = VmValue::FromBool(O == Op::Equal      ? L == Rv
+                                   : O == Op::NotEqual ? L != Rv
+                                   : O == Op::Less     ? L < Rv
+                                                       : L <= Rv);
+        FEATHER_TAIL_NEXT(Ip + 1);
+    }
+
+    static FEATHER_NOINLINE std::uint64_t OpNumNeg(Vm::Dispatch* D, const Instruction* Ip, VmValue* R, const VmValue* K)
+    {
+        R[Ip->A] = VmValue::FromNumber(-R[Ip->BC.B].AsNumber());
+        FEATHER_TAIL_NEXT(Ip + 1);
+    }
+
+    static FEATHER_NOINLINE std::uint64_t OpByteToNum(Vm::Dispatch* D, const Instruction* Ip, VmValue* R,
+                                                      const VmValue* K)
+    {
+        R[Ip->A] = VmValue::FromNumberRaw(R[Ip->BC.B].AsByte());
+        FEATHER_TAIL_NEXT(Ip + 1);
+    }
+
+    static FEATHER_NOINLINE std::uint64_t OpCheckNonNull(Vm::Dispatch* D, const Instruction* Ip, VmValue* R,
+                                                         const VmValue* K)
+    {
+        if (R[Ip->A].IsNull()) [[unlikely]]
+            FEATHER_TAIL_SLOW(SlowIdNoMembers);
+        FEATHER_TAIL_NEXT(Ip + 1);
+    }
+
+    static FEATHER_NOINLINE std::uint64_t OpStringLength(Vm::Dispatch* D, const Instruction* Ip, VmValue* R,
+                                                         const VmValue* K)
+    {
+        R[Ip->A] = VmValue::FromNumberRaw(static_cast<double>(R[Ip->BC.B].StringBox()->Length));
+        FEATHER_TAIL_NEXT(Ip + 1);
+    }
+
+    static FEATHER_NOINLINE std::uint64_t OpArrayLength(Vm::Dispatch* D, const Instruction* Ip, VmValue* R,
+                                                        const VmValue* K)
+    {
+        R[Ip->A] = VmValue::FromNumberRaw(static_cast<double>(R[Ip->BC.B].AsScriptObject()->Elements().Size));
+        FEATHER_TAIL_NEXT(Ip + 1);
+    }
+
+    static FEATHER_NOINLINE std::uint64_t OpIsBuiltinBuffer(Vm::Dispatch* D, const Instruction* Ip, VmValue* R,
+                                                            const VmValue* K)
+    {
+        const auto Self = R[Ip->BC.B];
+        if (Self.IsRaised()) [[unlikely]]
+            FEATHER_TAIL_SLOW(SlowIdRaiseRegB);
+        R[Ip->A] =
+            VmValue::FromBool(Self.IsNativeObject() && Self.NativeBox()->Memory == VmNativeBox::MemoryKind::Buffer);
+        FEATHER_TAIL_NEXT(Ip + 1);
+    }
+
+    static FEATHER_NOINLINE std::uint64_t OpCheckStringReceiver(Vm::Dispatch* D, const Instruction* Ip, VmValue* R,
+                                                                const VmValue* K)
+    {
+        const auto V = R[Ip->A];
+        if (V.IsRaised()) [[unlikely]]
+            FEATHER_TAIL_SLOW(SlowIdRaiseRegA);
+        if (!V.IsString()) [[unlikely]]
+            FEATHER_TAIL_SLOW(SlowIdNoMembers);
+        FEATHER_TAIL_NEXT(Ip + 1);
+    }
+
+    static FEATHER_NOINLINE std::uint64_t OpArrayAppend(Vm::Dispatch* D, const Instruction* Ip, VmValue* R,
+                                                        const VmValue* K)
+    {
+        D->Fetched = Ip;
+        const auto& I = *Ip;
+        auto& Array = *R[I.A].AsScriptObject();
+        auto Value = D->Checked(R[I.BC.B]);
+        if (!(I.Flags & Instruction::Proven) && !Array.AcceptsElement(Value))
+            RaiseErrorText(D, "invalid array element");
+        Array.CommitArrayAppend(Value);
+        FEATHER_TAIL_NEXT(Ip + 1);
+    }
+
+    static FEATHER_NOINLINE std::uint64_t OpConcatStrings(Vm::Dispatch* D, const Instruction* Ip, VmValue* R,
+                                                          const VmValue* K)
+    {
+        if (D->Machine.CollectionPending)
+        {
+            D->Fetched = Ip;
+            D->Current->SavedIp = Ip + 1;
+            D->Machine.CollectGarbageIfSafe();
+        }
+        const auto& I = *Ip;
+        R[I.A] = D->Machine.ConcatStrings(R + I.BC.B, I.BC.C);
+        FEATHER_TAIL_NEXT(Ip + 1);
+    }
+
+    static FEATHER_NOINLINE std::uint64_t OpStringByteAt(Vm::Dispatch* D, const Instruction* Ip, VmValue* R,
+                                                         const VmValue* K)
+    {
+        D->Fetched = Ip;
+        D->ReadStringByte(*Ip);
+        FEATHER_TAIL_NEXT(Ip + 1);
+    }
+
+    static FEATHER_NOINLINE bool ExecuteByteBuffer(Vm::Dispatch* D, const Instruction* Ip, VmValue* R)
+    {
+        D->Fetched = Ip;
+        const auto& I = *Ip;
+        const auto Code = I.Code;
+        auto Self = D->Checked(R[I.BC.B]);
+        auto* Buffer = Self.IsNativeObject() ? Self.NativeBox()->GetBuffer() : nullptr;
+        if (!Buffer && Code == Op::ByteBufferLength)
+        {
+            auto Lookup = I;
+            Lookup.Code = Op::GetField;
+            D->ResumeIp = Ip + 1;
+            D->MemberSlow(Lookup);
+            return true;
+        }
+        if (!Buffer)
+            D->Raise(Value::Error("value has no members"), DebugErrorOrigin::Operation);
+        if (Code == Op::ByteBufferLength)
+        {
+            R[I.A] = VmValue::FromNumberRaw(static_cast<double>(Buffer->Size));
+            return false;
+        }
+        auto Integer = [&](VmValue V, size_t Limit)
+        {
+            D->Checked(V);
+            double N = V.NumericValue();
+            if (!V.IsNumeric() || !(N >= 0 && N <= double(Limit)) || std::trunc(N) != N)
+                D->Raise(Value::Error("ByteBuffer integer out of range"), DebugErrorOrigin::FunctionReturn);
+            return size_t(N);
+        };
+        auto Index = Integer(R[I.BC.C], Buffer->Size);
+        if (Index == Buffer->Size)
+            D->Raise(Value::Error("ByteBuffer index out of bounds"), DebugErrorOrigin::FunctionReturn);
+        if (Code == Op::ByteBufferGet)
+            R[I.A] = VmValue::FromByte(static_cast<uint8_t>(Buffer->Data[Index]));
+        else
+        {
+            auto Byte = char(Integer(R[I.A], 255));
+            Buffer->Owner->WriteRange(Index, 1).front() = Byte;
+        }
+        return false;
+    }
+
+    static FEATHER_NOINLINE std::uint64_t OpByteBuffer(Vm::Dispatch* D, const Instruction* Ip, VmValue* R,
+                                                       const VmValue* K)
+    {
+        if (ExecuteByteBuffer(D, Ip, R))
+            FEATHER_TAIL_RESUME();
+        FEATHER_TAIL_NEXT(Ip + 1);
+    }
+
+    static FEATHER_NOINLINE std::uint64_t OpCallArrayMethod(Vm::Dispatch* D, const Instruction* Ip, VmValue* R,
+                                                            const VmValue* K)
+    {
+        D->Fetched = Ip;
+        const auto& I = *Ip;
+        {
+            auto* Window = R + I.BC.B;
+            auto& Array = *Window->AsScriptObject();
+            auto Result =
+                ScriptObject::ArrayMethod::Invoke(Array, ArrayMembers::Methods[I.BC.C], {Window + 1, I.Flags});
+            D->Store(I.A, Result);
+        }
+        FEATHER_TAIL_NEXT(Ip + 1);
+    }
+
+    static FEATHER_NOINLINE std::uint64_t OpCallBuiltin(Vm::Dispatch* D, const Instruction* Ip, VmValue* R,
+                                                        const VmValue* K)
+    {
+        if (D->Machine.CollectionPending)
+        {
+            D->Fetched = Ip;
+            D->Current->SavedIp = Ip + 1;
+            D->Machine.CollectGarbageIfSafe();
+        }
+        D->Fetched = Ip;
+        D->CallBuiltin(*Ip);
+        R = D->R;
+        FEATHER_TAIL_NEXT(Ip + 1);
+    }
+
+    static FEATHER_NOINLINE std::uint64_t SlowArrayAccess(Vm::Dispatch* D, const Instruction* Ip, VmValue* R,
+                                                          const VmValue* K)
+    {
+        D->Fetched = Ip;
+        const auto& I = *Ip;
+        auto& Array = *R[I.BC.B].AsScriptObject();
+        auto Key = D->Checked(R[I.BC.C]);
+        auto Index = Key.IsNumeric() ? Array.GetArrayIndex(Key.NumericValue()) : std::nullopt;
+        if (!Index)
+            RaiseErrorText(D, "invalid array index");
+        if (I.Code == Op::ArrayGet)
+            R[I.A] = D->Checked(Array.Elements().Get(*Index));
+        else if (I.Flags & Instruction::Proven)
+            Array.CommitArrayWrite(*Index, D->Checked(R[I.A]));
+        else
+            D->Checked(Array.SetArrayValue(*Index, R[I.A]));
+        FEATHER_TAIL_NEXT(Ip + 1);
+    }
+
+    static FEATHER_NOINLINE std::uint64_t OpArrayGet(Vm::Dispatch* D, const Instruction* Ip, VmValue* R,
+                                                     const VmValue* K)
+    {
+        const auto& I = *Ip;
+        auto& Array = *R[I.BC.B].AsScriptObject();
+        const auto Key = R[I.BC.C];
+        if (!Key.IsNumber()) [[unlikely]]
+            FEATHER_MUSTTAIL return SlowArrayAccess(D, Ip, R, K);
+        const double N = Key.AsNumber();
+        const auto Index = static_cast<std::size_t>(N);
+        if (N < 0 || Index >= Array.Elements().Size || static_cast<double>(Index) != N) [[unlikely]]
+            FEATHER_MUSTTAIL return SlowArrayAccess(D, Ip, R, K);
+        const auto V = Array.Elements().Get(Index);
+        if (V.IsRaised()) [[unlikely]]
+            FEATHER_MUSTTAIL return SlowArrayAccess(D, Ip, R, K);
+        R[I.A] = V;
+        FEATHER_TAIL_NEXT(Ip + 1);
+    }
+
+    static FEATHER_NOINLINE std::uint64_t OpArraySet(Vm::Dispatch* D, const Instruction* Ip, VmValue* R,
+                                                     const VmValue* K)
+    {
+        const auto& I = *Ip;
+        auto& Array = *R[I.BC.B].AsScriptObject();
+        const auto Key = R[I.BC.C];
+        const auto Val = R[I.A];
+        if (!(I.Flags & Instruction::Proven) || !Key.IsNumber() || Val.IsRaised()) [[unlikely]]
+            FEATHER_MUSTTAIL return SlowArrayAccess(D, Ip, R, K);
+        const double N = Key.AsNumber();
+        const auto Index = static_cast<std::size_t>(N);
+        if (N < 0 || Index >= Array.Elements().Size || static_cast<double>(Index) != N) [[unlikely]]
+            FEATHER_MUSTTAIL return SlowArrayAccess(D, Ip, R, K);
+        if (Array.NeedsWriteBarrier(Val) ||
+            (Array.Elements().StoreMask != Array.ElementMask &&
+             !(Array.Elements().StoreMask & TypeBit(Val.ValueTypeTag())))) [[unlikely]]
+            FEATHER_MUSTTAIL return SlowArrayAccess(D, Ip, R, K);
+        Array.Elements().Set(Index, Val);
+        FEATHER_TAIL_NEXT(Ip + 1);
+    }
+
+    static FEATHER_NOINLINE void ExecuteSlotAccess(Vm::Dispatch* D, const Instruction* Ip, VmValue* R)
+    {
+        D->Fetched = Ip;
+        const auto& I = *Ip;
+        const auto Receiver = R[I.BC.B];
+        if ((I.Flags & Instruction::CheckReceiver) && Receiver.IsNull())
+            RaiseErrorText(D, "value has no members", DebugErrorOrigin::Operation);
+        auto& Object = *Receiver.AsScriptObject();
+        const auto& Runtime = *D->Context;
+        if (I.Code == Op::LoadSlot || (I.Flags & Instruction::Proven))
+        {
+            auto Field = Runtime.Fields[I.BC.C];
+            if (Field.Offset == UINT32_MAX)
+                Field = Object.Shape->Locations[Runtime.Function->GetOwner()->FieldSlots[I.BC.C]];
+            if (I.Code == Op::LoadSlot)
+                R[I.A] = D->Checked(Object.ReadSlot(Field));
+            else
+                Object.WriteSlot(Field, R[I.A]);
+        }
+        else
+        {
+            const auto Slot = Runtime.Function->GetOwner()->FieldSlots[I.BC.C];
+            auto Value = D->Checked(R[I.A]);
+            D->Checked(Object.StoreClassSlot(Slot, Value));
+        }
+    }
+
+    static FEATHER_NOINLINE std::uint64_t SlowSlotAccess(Vm::Dispatch* D, const Instruction* Ip, VmValue* R,
+                                                         const VmValue* K)
+    {
+        ExecuteSlotAccess(D, Ip, R);
+        FEATHER_TAIL_NEXT(Ip + 1);
+    }
+
+    static FEATHER_NOINLINE std::uint64_t OpLoadSlot(Vm::Dispatch* D, const Instruction* Ip, VmValue* R,
+                                                     const VmValue* K)
+    {
+        const auto& I = *Ip;
+        const auto Receiver = R[I.BC.B];
+        if ((I.Flags & Instruction::CheckReceiver) && Receiver.IsNull()) [[unlikely]]
+            FEATHER_TAIL_SLOW(SlowIdNoMembers);
+        auto& Object = *Receiver.AsScriptObject();
+        auto Field = D->Context->Fields[I.BC.C];
+        if (Field.Offset == UINT32_MAX) [[unlikely]]
+            Field = Object.Shape->Locations[D->Context->Function->GetOwner()->FieldSlots[I.BC.C]];
+        const auto V = Object.ReadSlot(Field);
+        if (V.IsRaised()) [[unlikely]]
+            FEATHER_MUSTTAIL return SlowSlotAccess(D, Ip, R, K);
+        R[I.A] = V;
+        FEATHER_TAIL_NEXT(Ip + 1);
+    }
+
+    static FEATHER_NOINLINE std::uint64_t OpStoreSlot(Vm::Dispatch* D, const Instruction* Ip, VmValue* R,
+                                                      const VmValue* K)
+    {
+        const auto& I = *Ip;
+        const auto Receiver = R[I.BC.B];
+        if (!(I.Flags & Instruction::Proven)) [[unlikely]]
+            FEATHER_MUSTTAIL return SlowSlotAccess(D, Ip, R, K);
+        if ((I.Flags & Instruction::CheckReceiver) && Receiver.IsNull()) [[unlikely]]
+            FEATHER_TAIL_SLOW(SlowIdNoMembers);
+        auto& Object = *Receiver.AsScriptObject();
+        const auto Val = R[I.A];
+        if (Object.NeedsWriteBarrier(Val)) [[unlikely]]
+            FEATHER_MUSTTAIL return SlowSlotAccess(D, Ip, R, K);
+        auto Field = D->Context->Fields[I.BC.C];
+        if (Field.Offset == UINT32_MAX) [[unlikely]]
+            Field = Object.Shape->Locations[D->Context->Function->GetOwner()->FieldSlots[I.BC.C]];
+        WriteStorage(reinterpret_cast<std::byte*>(Object.Slots()) + Field.Offset, Field.Kind, Val);
+        FEATHER_TAIL_NEXT(Ip + 1);
+    }
+
+    template <Op Operation>
+    static FEATHER_NOINLINE std::uint64_t SlowArithmetic(Vm::Dispatch* D, const Instruction* Ip, VmValue* R,
+                                                         const VmValue* K)
+    {
+        constexpr bool Immediate = Operation == Op::AddConst || Operation == Op::SubConst || Operation == Op::MulConst;
+        D->Fetched = Ip;
+        const auto& I = *Ip;
+        D->ArithmeticSlow(I, R[I.BC.B], Immediate ? K[I.BC.C] : R[I.BC.C]);
+        FEATHER_TAIL_NEXT(Ip + 1);
+    }
+
+    template <Op Operation>
+    static FEATHER_NOINLINE std::uint64_t OpArithmetic(Vm::Dispatch* D, const Instruction* Ip, VmValue* R,
+                                                       const VmValue* K)
+    {
+        constexpr bool Immediate = Operation == Op::AddConst || Operation == Op::SubConst || Operation == Op::MulConst;
+        const auto& I = *Ip;
+        const auto Left = R[I.BC.B];
+        const auto Right = Immediate ? K[I.BC.C] : R[I.BC.C];
+        if (Left.IsNumber() && Right.IsNumber()) [[likely]]
+        {
+            R[I.A] = VmValue::FromNumber(ArithmeticResult(Operation, Left.AsNumber(), Right.AsNumber()));
+            FEATHER_TAIL_NEXT(Ip + 1);
+        }
+        FEATHER_MUSTTAIL return SlowArithmetic<Operation>(D, Ip, R, K);
+    }
+
+    template <bool Inclusive>
+    static FEATHER_NOINLINE std::uint64_t SlowLess(Vm::Dispatch* D, const Instruction* Ip, VmValue* R, const VmValue* K)
+    {
+        D->Fetched = Ip;
+        const auto& I = *Ip;
+        R[I.A] = VmValue::FromBool(D->LessSlow<Inclusive>(R[I.BC.B], R[I.BC.C]));
+        FEATHER_TAIL_NEXT(Ip + 1);
+    }
+
+    template <bool Inclusive>
+    static FEATHER_NOINLINE std::uint64_t OpLess(Vm::Dispatch* D, const Instruction* Ip, VmValue* R, const VmValue* K)
+    {
+        const auto& I = *Ip;
+        const auto Left = R[I.BC.B], Right = R[I.BC.C];
+        if (Left.IsNumber() && Right.IsNumber()) [[likely]]
+        {
+            R[I.A] = VmValue::FromBool(Inclusive ? Left.AsNumber() <= Right.AsNumber()
+                                                 : Left.AsNumber() < Right.AsNumber());
+            FEATHER_TAIL_NEXT(Ip + 1);
+        }
+        FEATHER_MUSTTAIL return SlowLess<Inclusive>(D, Ip, R, K);
+    }
+
+    template <bool Negated>
+    static FEATHER_NOINLINE std::uint64_t SlowEqual(Vm::Dispatch* D, const Instruction* Ip, VmValue* R,
+                                                    const VmValue* K)
+    {
+        D->Fetched = Ip;
+        const auto& I = *Ip;
+        const auto Left = D->Checked(R[I.BC.B]);
+        R[I.A] = VmValue::FromBool(Left.Equals(D->Checked(R[I.BC.C])) != Negated);
+        FEATHER_TAIL_NEXT(Ip + 1);
+    }
+
+    template <bool Negated>
+    static FEATHER_NOINLINE std::uint64_t OpEqual(Vm::Dispatch* D, const Instruction* Ip, VmValue* R, const VmValue* K)
+    {
+        const auto& I = *Ip;
+        const auto Left = R[I.BC.B], Right = R[I.BC.C];
+        if (Left.IsNumber() && Right.IsNumber())
+        {
+            R[I.A] = VmValue::FromBool((Left.AsNumber() == Right.AsNumber()) != Negated);
+            FEATHER_TAIL_NEXT(Ip + 1);
+        }
+        if (Left.IsBool() && Right.IsBool())
+        {
+            R[I.A] = VmValue::FromBool((Left.AsBool() == Right.AsBool()) != Negated);
+            FEATHER_TAIL_NEXT(Ip + 1);
+        }
+        FEATHER_MUSTTAIL return SlowEqual<Negated>(D, Ip, R, K);
+    }
+
+    template <bool ConstRight>
+    static FEATHER_NOINLINE std::uint64_t SlowBranchLess(Vm::Dispatch* D, const Instruction* Ip, VmValue* R,
+                                                         const VmValue* K)
+    {
+        D->Fetched = Ip;
+        const auto& I = *Ip;
+        const auto Right = ConstRight ? K[I.BC.B] : R[I.BC.B];
+        const bool Taken = I.Flags & Instruction::Inclusive ? D->LessSlow<true>(R[I.A], Right)
+                                                            : D->LessSlow<false>(R[I.A], Right);
+        const Instruction* Next = Ip + 1;
+        if (Taken != bool(I.Flags & Instruction::Invert))
+        {
+            const auto Delta = std::bit_cast<std::int16_t>(I.BC.C);
+            Next += Delta;
+            if (Delta < 0 && D->Machine.CollectionPending) [[unlikely]]
+                FEATHER_MUSTTAIL return GcPoll(D, Next, R, K);
+        }
+        FEATHER_TAIL_NEXT(Next);
+    }
+
+    template <bool ConstRight>
+    static FEATHER_NOINLINE std::uint64_t OpBranchLess(Vm::Dispatch* D, const Instruction* Ip, VmValue* R,
+                                                       const VmValue* K)
+    {
+        const auto& I = *Ip;
+        const auto Left = R[I.A];
+        const auto Right = ConstRight ? K[I.BC.B] : R[I.BC.B];
+        if (Left.IsNumber() && Right.IsNumber()) [[likely]]
+        {
+            const bool Taken = I.Flags & Instruction::Inclusive ? Left.AsNumber() <= Right.AsNumber()
+                                                                : Left.AsNumber() < Right.AsNumber();
+            const Instruction* Next = Ip + 1;
+            if (Taken != bool(I.Flags & Instruction::Invert))
+            {
+                const auto Delta = std::bit_cast<std::int16_t>(I.BC.C);
+                Next += Delta;
+                if (Delta < 0 && D->Machine.CollectionPending) [[unlikely]]
+                    FEATHER_MUSTTAIL return GcPoll(D, Next, R, K);
+            }
+            FEATHER_TAIL_NEXT(Next);
+        }
+        FEATHER_MUSTTAIL return SlowBranchLess<ConstRight>(D, Ip, R, K);
+    }
+
+    template <bool NotEqual>
+    static FEATHER_NOINLINE std::uint64_t SlowBranchEqual(Vm::Dispatch* D, const Instruction* Ip, VmValue* R,
+                                                          const VmValue* K)
+    {
+        D->Fetched = Ip;
+        const auto& I = *Ip;
+        const auto Left = D->Checked(R[I.A]);
+        const bool Equal = Left.Equals(D->Checked(R[I.BC.B]));
+        const Instruction* Next = Ip + 1;
+        if (Equal != (NotEqual != bool(I.Flags & Instruction::Invert)))
+        {
+            const auto Delta = std::bit_cast<std::int16_t>(I.BC.C);
+            Next += Delta;
+            if (Delta < 0 && D->Machine.CollectionPending) [[unlikely]]
+                FEATHER_MUSTTAIL return GcPoll(D, Next, R, K);
+        }
+        FEATHER_TAIL_NEXT(Next);
+    }
+
+    template <bool NotEqual>
+    static FEATHER_NOINLINE std::uint64_t OpBranchEqual(Vm::Dispatch* D, const Instruction* Ip, VmValue* R,
+                                                        const VmValue* K)
+    {
+        const auto& I = *Ip;
+        const auto Left = R[I.A], Right = R[I.BC.B];
+        bool Equal;
+        if (Left.IsBool() && Right.IsBool())
+            Equal = Left.AsBool() == Right.AsBool();
+        else if (Left.IsNumber() && Right.IsNumber())
+            Equal = Left.AsNumber() == Right.AsNumber();
+        else
+            FEATHER_MUSTTAIL return SlowBranchEqual<NotEqual>(D, Ip, R, K);
+        const Instruction* Next = Ip + 1;
+        if (Equal != (NotEqual != bool(I.Flags & Instruction::Invert)))
+        {
+            const auto Delta = std::bit_cast<std::int16_t>(I.BC.C);
+            Next += Delta;
+            if (Delta < 0 && D->Machine.CollectionPending) [[unlikely]]
+                FEATHER_MUSTTAIL return GcPoll(D, Next, R, K);
+        }
+        FEATHER_TAIL_NEXT(Next);
+    }
+
+    static FEATHER_NOINLINE std::uint64_t OpJump(Vm::Dispatch* D, const Instruction* Ip, VmValue* R, const VmValue* K)
+    {
+        const auto Delta = Ip->sBx;
+        const Instruction* Next = Ip + 1 + Delta;
+        if (Delta < 0 && D->Machine.CollectionPending) [[unlikely]]
+            FEATHER_MUSTTAIL return GcPoll(D, Next, R, K);
+        FEATHER_TAIL_NEXT(Next);
+    }
+
+    template <bool OnTrue>
+    static FEATHER_NOINLINE std::uint64_t OpJumpIf(Vm::Dispatch* D, const Instruction* Ip, VmValue* R, const VmValue* K)
+    {
+        const auto V = R[Ip->A];
+        if (V.IsRaised()) [[unlikely]]
+            FEATHER_TAIL_SLOW(SlowIdRaiseRegA);
+        const Instruction* Next = Ip + 1;
+        if (V.IsTruthy() == OnTrue)
+        {
+            const auto Delta = Ip->sBx;
+            Next += Delta;
+            if (Delta < 0 && D->Machine.CollectionPending) [[unlikely]]
+                FEATHER_MUSTTAIL return GcPoll(D, Next, R, K);
+        }
+        FEATHER_TAIL_NEXT(Next);
+    }
+
+    static FEATHER_NOINLINE std::uint64_t SlowIncBranch(Vm::Dispatch* D, const Instruction* Ip, VmValue* R,
+                                                        const VmValue* K)
+    {
+        D->Fetched = Ip;
+        const auto& I = *Ip;
+        auto& Counter = R[I.A];
+        if (!Counter.IsNumeric())
+        {
+            D->Checked(Counter);
+            RaiseErrorText(D, "invalid operands");
+        }
+        const double NextVal = Counter.NumericValue() + 1;
+        const Instruction* Next = Ip + 1;
+        if (NextVal < K[I.BC.B].NumericValue())
+        {
+            Counter = VmValue::FromNumberRaw(NextVal);
+            const auto Delta = std::bit_cast<std::int16_t>(I.BC.C);
+            Next += Delta;
+            if (Delta < 0 && D->Machine.CollectionPending) [[unlikely]]
+                FEATHER_MUSTTAIL return GcPoll(D, Next, R, K);
+        }
+        else
+            Counter = VmValue::FromNumber(NextVal);
+        FEATHER_TAIL_NEXT(Next);
+    }
+
+    static FEATHER_NOINLINE std::uint64_t OpIncrementBranchLessConst(Vm::Dispatch* D, const Instruction* Ip, VmValue* R,
+                                                                     const VmValue* K)
+    {
+        const auto& I = *Ip;
+        auto& Counter = R[I.A];
+        if (!Counter.IsNumber()) [[unlikely]]
+            FEATHER_MUSTTAIL return SlowIncBranch(D, Ip, R, K);
+        const double NextVal = Counter.AsNumber() + 1;
+        const Instruction* Next = Ip + 1;
+        if (NextVal < K[I.BC.B].NumericValue())
+        {
+            Counter = VmValue::FromNumberRaw(NextVal);
+            const auto Delta = std::bit_cast<std::int16_t>(I.BC.C);
+            Next += Delta;
+            if (Delta < 0 && D->Machine.CollectionPending) [[unlikely]]
+                FEATHER_MUSTTAIL return GcPoll(D, Next, R, K);
+        }
+        else
+            Counter = VmValue::FromNumber(NextVal);
+        FEATHER_TAIL_NEXT(Next);
+    }
+
+    static FEATHER_NOINLINE std::uint64_t SlowMinAssign(Vm::Dispatch* D, const Instruction* Ip, VmValue* R,
+                                                        const VmValue* K)
+    {
+        D->Fetched = Ip;
+        const auto& I = *Ip;
+        if (D->LessSlow<false>(R[I.BC.B], R[I.A]))
+            R[I.A] = R[I.BC.B];
+        FEATHER_TAIL_NEXT(Ip + 1);
+    }
+
+    static FEATHER_NOINLINE std::uint64_t OpMinAssign(Vm::Dispatch* D, const Instruction* Ip, VmValue* R,
+                                                      const VmValue* K)
+    {
+        const auto& I = *Ip;
+        auto& Best = R[I.A];
+        const auto Candidate = R[I.BC.B];
+        if (Best.IsNumber() && Candidate.IsNumber()) [[likely]]
+        {
+            if (Candidate.AsNumber() < Best.AsNumber())
+                Best = Candidate;
+            FEATHER_TAIL_NEXT(Ip + 1);
+        }
+        FEATHER_MUSTTAIL return SlowMinAssign(D, Ip, R, K);
+    }
+
+    static FEATHER_NOINLINE std::uint64_t OpCallDirect(Vm::Dispatch* D, const Instruction* Ip, VmValue*,
+                                                       const VmValue* K)
+    {
+        D->Fetched = Ip;
+        if (D->Machine.CollectionPending) [[unlikely]]
+        {
+            D->Current->SavedIp = Ip + 1;
+            D->Machine.CollectGarbageIfSafe();
+        }
+        const auto& I = *Ip;
+        D->EnterScript(I, *K[I.BC.B].NativeBox()->Script, {I.A, I.A, I.BC.C}, false);
+        FEATHER_TAIL_RESUME();
+    }
+
+    static FEATHER_NOINLINE std::uint64_t OpCallGeneric(Vm::Dispatch* D, const Instruction* Ip, VmValue* R,
+                                                        const VmValue* K)
+    {
+        D->Fetched = Ip;
+        const auto& I = *Ip;
+        const auto Window = ScriptCallWindow::Decode(I, R);
+        const auto Callable = D->CallTarget(I, Window);
+        if (Callable.IsNativeObject() && Callable.NativeBox()->Script)
+        {
+            if (D->Machine.CollectionPending) [[unlikely]]
+            {
+                D->Current->SavedIp = Ip + 1;
+                D->Machine.CollectGarbageIfSafe();
+            }
+            D->EnterScript(I, *Callable.NativeBox()->Script, Window, false);
+            FEATHER_TAIL_RESUME();
+        }
+        if (I.Code == Op::CallMethod && D->TryArrayAdd(I))
+            FEATHER_TAIL_NEXT(Ip + 1);
+        if (D->Machine.CollectionPending) [[unlikely]]
+        {
+            D->Current->SavedIp = Ip + 1;
+            D->Machine.CollectGarbageIfSafe();
+        }
+        const auto Base = D->Current->LocalsBase + Window.Base;
+        D->ResumeIp = Ip + 1;
+        const auto Action = I.Flags & Instruction::Discard ? Continuation::Discard : Continuation::Result;
+        D->CallSlow(I, Base, D->Current->LocalsBase + Window.First, Window.Count, Action, Callable);
+        if (D->Machine.CollectionPending) [[unlikely]]
+        {
+            D->Fetched = D->ResumeIp;
+            D->Current->SavedIp = D->ResumeIp + 1;
+            D->Machine.CollectGarbageIfSafe();
+        }
+        FEATHER_TAIL_RESUME();
+    }
+
+    static FEATHER_NOINLINE std::uint64_t OpReturn(Vm::Dispatch* D, const Instruction* Ip, VmValue*, const VmValue*)
+    {
+        D->Fetched = Ip;
+        auto Returned = D->ReturnValue(*Ip);
+        auto& Finished = D->Leave(Returned);
+        if (D->Frames.empty())
+        {
+            D->TailResult = D->FinishRun(Finished, Returned, D->TailOuterRun);
+            return 0;
+        }
+        FEATHER_TAIL_RESUME();
+    }
+
+    template <Op Operation>
+    static FEATHER_NOINLINE std::uint64_t SlowIndex(Vm::Dispatch* D, const Instruction* Ip, VmValue* R,
+                                                    const VmValue* K)
+    {
+        D->Fetched = Ip;
+        if (D->FastIndex<Operation>(*Ip, R))
+            FEATHER_TAIL_NEXT(Ip + 1);
+        D->ResumeIp = Ip + 1;
+        D->MemberSlow(*Ip);
+        FEATHER_TAIL_RESUME();
+    }
+
+    template <Op Operation>
+    static FEATHER_NOINLINE std::uint64_t OpIndex(Vm::Dispatch* D, const Instruction* Ip, VmValue* R, const VmValue* K)
+    {
+        const auto& I = *Ip;
+        const auto Receiver = R[I.BC.B];
+        const auto Key = R[I.BC.C];
+        if (!Receiver.IsScriptObject() || !Key.IsNumber()) [[unlikely]]
+            FEATHER_MUSTTAIL return SlowIndex<Operation>(D, Ip, R, K);
+        auto& Object = *Receiver.AsScriptObject();
+        if (!Object.IsArray()) [[unlikely]]
+            FEATHER_MUSTTAIL return SlowIndex<Operation>(D, Ip, R, K);
+        double Number = Key.AsNumber();
+        if constexpr (Operation == Op::GetIndexOffset)
+            Number += std::bit_cast<std::int8_t>(I.Flags);
+        const auto Index = static_cast<std::size_t>(Number);
+        if (Number < 0 || Index >= Object.Elements().Size || static_cast<double>(Index) != Number) [[unlikely]]
+            FEATHER_MUSTTAIL return SlowIndex<Operation>(D, Ip, R, K);
+        if constexpr (Operation == Op::SetIndex)
+        {
+            const auto Val = R[I.A];
+            if (Val.IsRaised() || Object.NeedsWriteBarrier(Val) ||
+                (Object.ElementMask != UINT8_MAX && !(Object.ElementMask & TypeBit(Val.ValueTypeTag()))) ||
+                (Object.Elements().StoreMask != Object.ElementMask &&
+                 !(Object.Elements().StoreMask & TypeBit(Val.ValueTypeTag())))) [[unlikely]]
+                FEATHER_MUSTTAIL return SlowIndex<Operation>(D, Ip, R, K);
+            Object.Elements().Set(Index, Val);
+        }
+        else
+        {
+            const auto V = Object.Elements().Get(Index);
+            if (V.IsRaised()) [[unlikely]]
+                FEATHER_MUSTTAIL return SlowIndex<Operation>(D, Ip, R, K);
+            R[I.A] = V;
+        }
+        FEATHER_TAIL_NEXT(Ip + 1);
+    }
+
+    static FEATHER_NOINLINE std::uint64_t SlowSetFieldBarrier(Vm::Dispatch* D, const Instruction* Ip, VmValue* R,
+                                                              const VmValue* K)
+    {
+        auto& Object = *R[Ip->BC.B].AsScriptObject();
+        Object.WriteBarrier(R[Ip->A]);
+        FEATHER_TAIL_NEXT(Ip + 1);
+    }
+
+    static FEATHER_NOINLINE std::uint64_t OpGetField(Vm::Dispatch* D, const Instruction* Ip, VmValue* R,
+                                                     const VmValue* K)
+    {
+        const auto& I = *Ip;
+        const auto Receiver = R[I.BC.B];
+        const auto& Fields = D->Context->ShapeCache;
+        if (Receiver.IsScriptObject() && !Fields.empty()) [[likely]]
+        {
+            const auto& Cache = Fields[static_cast<std::uint32_t>(Ip - D->Context->Code)];
+            auto& Object = *Receiver.AsScriptObject();
+            if (Cache.Shape && Object.Shape == Cache.Shape) [[likely]]
+            {
+                auto* Slot = reinterpret_cast<std::byte*>(Object.Slots()) + Cache.Index;
+                const auto V = ReadStorage(Slot, Cache.FieldKind);
+                if (V.IsRaised()) [[unlikely]]
+                    FEATHER_MUSTTAIL return SlowMember(D, Ip, R, K);
+                R[I.A] = V;
+                FEATHER_TAIL_NEXT(Ip + 1);
+            }
+        }
+        FEATHER_MUSTTAIL return SlowMember(D, Ip, R, K);
+    }
+
+    static FEATHER_NOINLINE std::uint64_t OpSetField(Vm::Dispatch* D, const Instruction* Ip, VmValue* R,
+                                                     const VmValue* K)
+    {
+        const auto& I = *Ip;
+        const auto Receiver = R[I.BC.B];
+        const auto& Fields = D->Context->ShapeCache;
+        if (Receiver.IsScriptObject() && !Fields.empty()) [[likely]]
+        {
+            const auto& Cache = Fields[static_cast<std::uint32_t>(Ip - D->Context->Code)];
+            auto& Object = *Receiver.AsScriptObject();
+            if (Cache.Shape && Object.Shape == Cache.Shape) [[likely]]
+            {
+                const auto Input = R[I.A];
+                const auto Type = Input.ValueTypeTag();
+                if (!Input.IsRaised() && (Cache.AcceptedTypes & TypeBit(Type))) [[likely]]
+                {
+                    auto* Slot = reinterpret_cast<std::byte*>(Object.Slots()) + Cache.Index;
+                    WriteStorage(Slot, Cache.FieldKind, Input);
+                    if (Object.NeedsWriteBarrier(Input)) [[unlikely]]
+                        FEATHER_MUSTTAIL return SlowSetFieldBarrier(D, Ip, R, K);
+                    FEATHER_TAIL_NEXT(Ip + 1);
+                }
+            }
+        }
+        FEATHER_MUSTTAIL return SlowMember(D, Ip, R, K);
+    }
+
+    static FEATHER_NOINLINE std::uint64_t OpResolveNative(Vm::Dispatch* D, const Instruction* Ip, VmValue* R,
+                                                          const VmValue* K)
+    {
+        D->Fetched = Ip;
+        const auto& I = *Ip;
+        auto Receiver = D->Checked(R[I.BC.B]);
+        auto& Site = D->Context->ExportSites[static_cast<std::uint32_t>(Ip - D->Context->Code)];
+        if (Receiver.IsNativeObject() && Site.Namespace.Bits != Receiver.Bits &&
+            NativeModuleBuilder::IsNamespace(*Receiver.AsNativeObject()))
+        {
+            if (auto* Member = Receiver.AsNativeObject()->FindDataMember(std::string(K[I.BC.C].AsString())))
+            {
+                auto Target = D->Machine.ImportValue(*Member);
+                if (!Target.IsRaised())
+                    Site = {Receiver, Target};
+            }
+        }
+        if (!Site.Namespace.IsNull() && Site.Namespace.Bits == Receiver.Bits)
+        {
+            R[I.A] = VmValue::Null();
+            R[I.A + 1] = Site.Callable;
+            FEATHER_TAIL_NEXT(Ip + 1);
+        }
+        auto Lookup = I;
+        Lookup.Code = Op::ResolveMethod;
+        D->ResumeIp = Ip + 1;
+        D->MemberSlow(Lookup);
+        FEATHER_TAIL_RESUME();
+    }
+
+    static FEATHER_NOINLINE std::uint64_t SlowLoadImport(Vm::Dispatch* D, const Instruction* Ip, VmValue*,
+                                                         const VmValue*)
+    {
+        D->Fetched = Ip;
+        D->Raise(Value::Error("module function is not initialized"));
+    }
+
+    static FEATHER_NOINLINE std::uint64_t OpLoadImport(Vm::Dispatch* D, const Instruction* Ip, VmValue* R,
+                                                       const VmValue* K)
+    {
+        const auto V = D->Context->Imports[Ip->Bx];
+        if (V.IsNull()) [[unlikely]]
+            FEATHER_TAIL_SLOW(SlowIdLoadImport);
+        R[Ip->A] = V;
+        FEATHER_TAIL_NEXT(Ip + 1);
+    }
+
+    static FEATHER_NOINLINE std::uint64_t OpResolveMethod(Vm::Dispatch* D, const Instruction* Ip, VmValue* R,
+                                                          const VmValue* K)
+    {
+        const auto& I = *Ip;
+        const auto Receiver = R[I.BC.B];
+        const auto& Methods = D->Context->MethodCache;
+        if (Receiver.IsScriptObject() && !Methods.empty()) [[likely]]
+        {
+            const auto& Cache = Methods[static_cast<std::uint32_t>(Ip - D->Context->Code)];
+            auto& Object = *Receiver.AsScriptObject();
+            VmValue Target;
+            if (Object.Shape)
+                Target = FindCachedMethod(Cache, Object.Shape);
+            else if (Object.IsArray())
+                Target = FindCachedMethod(Cache, &ArrayMethodReceiver);
+            if (!Target.IsNull()) [[likely]]
+            {
+                if (I.A + 1u != I.BC.B)
+                    R[I.A + 1] = Receiver;
+                R[I.A] = Target;
+                FEATHER_TAIL_NEXT(Ip + 1);
+            }
+        }
+        FEATHER_MUSTTAIL return SlowMember(D, Ip, R, K);
+    }
+
+    static constexpr std::array<Handler, 256> BuildTable() noexcept
+    {
+        std::array<Handler, 256> T{};
+        for (auto& Entry : T)
+            Entry = &SlowRare;
+        auto Set = [&](Op Code, Handler Fn) { T[static_cast<std::uint8_t>(Code)] = Fn; };
+        Set(Op::Move, &OpMove);
+        Set(Op::LoadConst, &OpLoadConst);
+        Set(Op::LoadNull, &OpLoadNull);
+        Set(Op::LoadBool, &OpLoadBool);
+        Set(Op::CheckType, &SlowCheckType);
+        Set(Op::Cast, &SlowCheckType);
+        Set(Op::GetGlobal, &OpGetGlobal);
+        Set(Op::Mod, &SlowNumericBinary);
+        Set(Op::BitAnd, &SlowNumericBinary);
+        Set(Op::BitOr, &SlowNumericBinary);
+        Set(Op::BitXor, &SlowNumericBinary);
+        Set(Op::ShiftLeft, &SlowNumericBinary);
+        Set(Op::ShiftRight, &SlowNumericBinary);
+        Set(Op::NumBin, &OpNumBin);
+        Set(Op::NumCmp, &OpNumCmp);
+        Set(Op::ArrayAppend, &OpArrayAppend);
+        Set(Op::IsBuiltinBuffer, &OpIsBuiltinBuffer);
+        Set(Op::ConcatStrings, &OpConcatStrings);
+        Set(Op::StringByteAt, &OpStringByteAt);
+        Set(Op::CheckStringReceiver, &OpCheckStringReceiver);
+        Set(Op::StringLength, &OpStringLength);
+        Set(Op::ByteBufferLength, &OpByteBuffer);
+        Set(Op::ByteBufferGet, &OpByteBuffer);
+        Set(Op::ByteBufferSet, &OpByteBuffer);
+        Set(Op::CallArrayMethod, &OpCallArrayMethod);
+        Set(Op::CallStringMethod, &OpCallBuiltin);
+        Set(Op::CallBufferMethod, &OpCallBuiltin);
+        Set(Op::ArrayLength, &OpArrayLength);
+        Set(Op::ArrayGet, &OpArrayGet);
+        Set(Op::ArraySet, &OpArraySet);
+        Set(Op::NumNeg, &OpNumNeg);
+        Set(Op::ByteToNum, &OpByteToNum);
+        Set(Op::CheckNonNull, &OpCheckNonNull);
+        Set(Op::LoadSlot, &OpLoadSlot);
+        Set(Op::StoreSlot, &OpStoreSlot);
+        Set(Op::Add, &OpArithmetic<Op::Add>);
+        Set(Op::Sub, &OpArithmetic<Op::Sub>);
+        Set(Op::Mul, &OpArithmetic<Op::Mul>);
+        Set(Op::Div, &OpArithmetic<Op::Div>);
+        Set(Op::AddConst, &OpArithmetic<Op::AddConst>);
+        Set(Op::SubConst, &OpArithmetic<Op::SubConst>);
+        Set(Op::MulConst, &OpArithmetic<Op::MulConst>);
+        Set(Op::LessEqual, &OpLess<true>);
+        Set(Op::Less, &OpLess<false>);
+        Set(Op::Equal, &OpEqual<false>);
+        Set(Op::NotEqual, &OpEqual<true>);
+        Set(Op::BranchLess, &OpBranchLess<false>);
+        Set(Op::BranchLessConst, &OpBranchLess<true>);
+        Set(Op::BranchEqual, &OpBranchEqual<false>);
+        Set(Op::BranchNotEqual, &OpBranchEqual<true>);
+        Set(Op::Jump, &OpJump);
+        Set(Op::JumpIfFalse, &OpJumpIf<false>);
+        Set(Op::JumpIfTrue, &OpJumpIf<true>);
+        Set(Op::CallDirect, &OpCallDirect);
+        Set(Op::CallScalar, &OpCallGeneric);
+        Set(Op::CallVirtual, &OpCallGeneric);
+        Set(Op::Call, &OpCallGeneric);
+        Set(Op::CallGlobal, &OpCallGeneric);
+        Set(Op::CallMethod, &OpCallGeneric);
+        Set(Op::ReturnNull, &OpReturn);
+        Set(Op::Return, &OpReturn);
+        Set(Op::MinAssign, &OpMinAssign);
+        Set(Op::IncrementBranchLessConst, &OpIncrementBranchLessConst);
+        Set(Op::GetIndexOffset, &OpIndex<Op::GetIndexOffset>);
+        Set(Op::GetIndex, &OpIndex<Op::GetIndex>);
+        Set(Op::SetIndex, &OpIndex<Op::SetIndex>);
+        Set(Op::GetField, &OpGetField);
+        Set(Op::SetField, &OpSetField);
+        Set(Op::ResolveNative, &OpResolveNative);
+        Set(Op::LoadImport, &OpLoadImport);
+        Set(Op::ResolveMethod, &OpResolveMethod);
+        return T;
+    }
+
+#undef FEATHER_TAIL_NEXT
+#undef FEATHER_TAIL_RESUME
+#undef FEATHER_TAIL_SLOW
+};
+
+const std::array<Vm::Dispatch::TailOps::Handler, 4> Vm::Dispatch::TailOps::SlowTable = {
+    &Vm::Dispatch::TailOps::SlowRaiseRegA,
+    &Vm::Dispatch::TailOps::SlowRaiseRegB,
+    &Vm::Dispatch::TailOps::SlowNoMembers,
+    &Vm::Dispatch::TailOps::SlowLoadImport,
+};
+
+const std::array<Vm::Dispatch::TailOps::Handler, 256> Vm::Dispatch::TailOps::Table =
+    Vm::Dispatch::TailOps::BuildTable();
+
+Value Vm::Dispatch::RunTailCall(bool OuterRun)
+{
+    TailOuterRun = OuterRun;
+    const Instruction* Ip = ResumeIp;
+    if (Machine.CollectionPending) [[unlikely]]
+    {
+        Fetched = Ip;
+        Current->SavedIp = Ip + 1;
+        Machine.CollectGarbageIfSafe();
+    }
+    TailOps::Table[static_cast<std::uint8_t>(Ip->Code)](this, Ip, R, Context->Constants);
+    return std::move(TailResult);
+}
+#endif
+
 template <bool SingleStep, bool UseNative> Value Vm::Dispatch::Run(bool OuterRun, FeatherStepResult* Step)
 {
     bool Stepped = false;
@@ -4958,6 +6104,13 @@ template <bool SingleStep, bool UseNative> Value Vm::Dispatch::Run(bool OuterRun
     const bool ObserveDispatch = !UnlimitedBudget || (Machine.DebugController && Machine.DebugCallbackSuppression == 0);
 #else
     const bool ObserveDispatch = !UnlimitedBudget;
+#endif
+#if FEATHER_HAS_MUSTTAIL
+    if constexpr (!SingleStep && !UseNative)
+    {
+        if (!ObserveDispatch)
+            return RunTailCall(OuterRun);
+    }
 #endif
     // A budget or debugger observes every instruction. Otherwise poll the VM's live collection flag directly.
     const bool& Poll = ObserveDispatch ? ObserveDispatch : Machine.CollectionPending;
@@ -4983,8 +6136,11 @@ ResumeFrame:
         if (UseNative && !Compiled)
             Compiled = Machine.Lifetime->Jit.Warm(*Context, &Machine.CollectionPending) != nullptr;
     };
-    if (Ip == Context->Code)
-        Warm();
+    if constexpr (UseNative)
+    {
+        if (Ip == Context->Code)
+            Warm();
+    }
 #endif
     auto* Registers = R;
     const auto* Constants = Context->Constants;
@@ -5005,22 +6161,25 @@ ResumeFrame:
         if (Poll) [[unlikely]]
             Observe(UnlimitedBudget);
 #if FEATHER_ENABLE_CODEGEN
-        if (Compiled && !Machine.CollectionPending && Runtime.NativeEntries[SitePc()])
+        if constexpr (UseNative)
         {
-            const auto Exit = RunNative(Activation, SitePc());
-            if (Exit == FEATHER_NATIVE_TRANSFER)
+            if (Compiled && !Machine.CollectionPending && Runtime.NativeEntries[SitePc()])
             {
-                if (Execution.NativeException)
-                    std::rethrow_exception(std::exchange(Execution.NativeException, {}));
-                ResumeCold = !NativeTail;
-                NativeTail = false;
-                goto ResumeFrame;
+                const auto Exit = RunNative(Activation, SitePc());
+                if (Exit == FEATHER_NATIVE_TRANSFER)
+                {
+                    if (Execution.NativeException)
+                        std::rethrow_exception(std::exchange(Execution.NativeException, {}));
+                    ResumeCold = !NativeTail;
+                    NativeTail = false;
+                    goto ResumeFrame;
+                }
+                Registers = R;
+                // Interpret the missed PC through normal dispatch so FastIndex and the VM site caches stay in play.
+                Fetched = Ip = Runtime.Code + Exit;
+                Current->SavedIp = Ip + 1;
+                Machine.MaybeCollectGarbage();
             }
-            Registers = R;
-            // Interpret the missed PC through normal dispatch so FastIndex and the VM site caches stay in play.
-            Fetched = Ip = Runtime.Code + Exit;
-            Current->SavedIp = Ip + 1;
-            Machine.MaybeCollectGarbage();
         }
     InterpretSite:
 #endif
@@ -5421,7 +6580,7 @@ ResumeFrame:
                     if (Cache.AcceptedTypes & TypeBit(Type))
                     {
                         WriteStorage(Slot, Cache.FieldKind, Checked(Input));
-                        if (Type == ValueType::Object)
+                        if (Type == ValueType::Object || Type == ValueType::String)
                             Object.WriteBarrier(Input);
                         break;
                     }
@@ -5499,8 +6658,11 @@ ResumeFrame:
             goto ResumeFrame;
         }
 #if FEATHER_ENABLE_JIT
-        if (Ip <= Fetched)
-            Warm();
+        if constexpr (UseNative)
+        {
+            if (Ip <= Fetched)
+                Warm();
+        }
 #endif
     }
 }

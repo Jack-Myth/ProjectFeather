@@ -14,6 +14,24 @@
 
 #include <unordered_set>
 
+// 跨编译器强制尾调用属性：支持 Clang / MSVC 14.50+ / GCC 15+；Debug 或不支持的编译器自动回退至 switch 分派。
+#if defined(NDEBUG) && defined(__has_cpp_attribute)
+#if defined(__clang__) && __has_cpp_attribute(clang::musttail)
+#define FEATHER_MUSTTAIL [[clang::musttail]]
+#define FEATHER_HAS_MUSTTAIL 1
+#elif defined(_MSC_VER) && __has_cpp_attribute(msvc::musttail)
+#define FEATHER_MUSTTAIL [[msvc::musttail]]
+#define FEATHER_HAS_MUSTTAIL 1
+#elif defined(__GNUC__) && __has_cpp_attribute(gnu::musttail)
+#define FEATHER_MUSTTAIL [[gnu::musttail]]
+#define FEATHER_HAS_MUSTTAIL 1
+#endif
+#endif
+#ifndef FEATHER_HAS_MUSTTAIL
+#define FEATHER_MUSTTAIL
+#define FEATHER_HAS_MUSTTAIL 0
+#endif
+
 namespace Feather
 {
 bool AcceptsReflectionType(std::string_view Type, const Value& Input);
