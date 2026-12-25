@@ -44,10 +44,12 @@ class NativeObject;
 // VM 内部字符串包装节点，缓存哈希、长度及延迟计算的 NUL 字节状态供 FFI 与哈希表快速访问。
 struct VmString
 {
-    std::shared_ptr<const std::string> Text;
-    const std::size_t Hash;
-    const std::size_t Length = Text->size();
+    mutable std::size_t Hash = 0;
+    const std::size_t Length;
+    const char* Data;
     bool Marked = false;
+    bool Old = false;
+    bool Interned = false;
     enum class NulState : uint8_t
     {
         Unknown,
@@ -55,12 +57,44 @@ struct VmString
         Present
     };
     mutable NulState Nul = NulState::Unknown;
-    const char* Data = Text->c_str();
 
-    bool HasNul() const
+    VmString(std::size_t Length, const char* Data, std::size_t Hash = 0) noexcept
+        : Hash(Hash), Length(Length), Data(Data)
+    {
+    }
+
+    static std::size_t ComputeHash(std::string_view Text) noexcept
+    {
+        const auto H = std::hash<std::string_view>{}(Text);
+        return H ? H : 1;
+    }
+
+    static std::size_t AllocationBytes(std::size_t Length) noexcept
+    {
+        return sizeof(VmString) + Length + 1;
+    }
+
+    std::size_t AllocationBytes() const noexcept
+    {
+        return AllocationBytes(Length);
+    }
+
+    std::string_view View() const noexcept
+    {
+        return {Data, Length};
+    }
+
+    std::size_t EnsureHash() const noexcept
+    {
+        if (Hash == 0)
+            Hash = ComputeHash(View());
+        return Hash;
+    }
+
+    bool HasNul() const noexcept
     {
         if (Nul == NulState::Unknown)
-            Nul = Text->find('\0') == std::string::npos ? NulState::Absent : NulState::Present;
+            Nul = std::memchr(Data, '\0', Length) == nullptr ? NulState::Absent : NulState::Present;
         return Nul == NulState::Present;
     }
 };
@@ -188,7 +222,7 @@ struct VmValue
     ScriptObject* AsScriptObject() const;
     VmString* StringBox() const;
     VmNativeBox* NativeBox() const;
-    const std::string& AsString() const;
+    std::string_view AsString() const;
     NativeObject* AsNativeObject() const;
     ValueType ValueTypeTag() const;
     bool IsTruthy() const;
@@ -331,9 +365,9 @@ inline VmNativeBox* VmValue::NativeBox() const
     return reinterpret_cast<VmNativeBox*>(Bits & Payload);
 }
 
-inline const std::string& VmValue::AsString() const
+inline std::string_view VmValue::AsString() const
 {
-    return *StringBox()->Text;
+    return StringBox()->View();
 }
 
 inline NativeObject* VmValue::AsNativeObject() const
@@ -375,7 +409,11 @@ inline bool VmValue::Equals(VmValue Other) const
             return true;
         auto* L = StringBox();
         auto* R = Other.StringBox();
-        return L->Length == R->Length && L->Hash == R->Hash && std::memcmp(L->Data, R->Data, L->Length) == 0;
+        if (L->Length != R->Length)
+            return false;
+        if (L->Hash && R->Hash && L->Hash != R->Hash)
+            return false;
+        return std::memcmp(L->Data, R->Data, L->Length) == 0;
     }
     if (IsNativeObject() && Other.IsNativeObject())
         return AsNativeObject() == Other.AsNativeObject();

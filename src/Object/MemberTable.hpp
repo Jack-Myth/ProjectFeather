@@ -44,26 +44,27 @@ struct ScriptObject::MemberTable
         return I;
     }
 
-    static bool SameString(const Bucket& B, const VmString& S) noexcept
+    static bool SameString(const Bucket& B, const VmString& S, std::size_t Hash) noexcept
     {
         if (!B.Key.IsString())
             return false;
         const auto* Stored = B.Key.StringBox();
-        return Stored == &S || (B.Hash == S.Hash && *Stored->Text == *S.Text);
+        return Stored == &S || (B.Hash == Hash && Stored->View() == S.View());
     }
 
     VmValue* FindString(const VmString& S) noexcept
     {
-        auto& B = Buckets[Probe(S.Hash, [&](const Bucket& B) { return SameString(B, S); })];
+        const auto Hash = S.EnsureHash();
+        auto& B = Buckets[Probe(Hash, [&](const Bucket& B) { return SameString(B, S, Hash); })];
         return B.Key.IsNull() ? nullptr : &B.Value;
     }
 
     static std::size_t HashOf(const LookupKey& K) noexcept
     {
         if (K.Box)
-            return K.Box->Hash;
+            return K.Box->EnsureHash();
         if (K.Type == ValueType::String)
-            return std::hash<std::string_view>{}(K.Text);
+            return VmString::ComputeHash(K.Text);
         // 将 IEEE-754 指数与尾数位充分混合到低位，以适配 2 的幂次桶掩码（-0.0 归一为 +0.0）。
         auto Bits = std::bit_cast<std::uint64_t>(K.Number == 0 ? 0.0 : K.Number);
         Bits = (Bits ^ (Bits >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
@@ -77,7 +78,7 @@ struct ScriptObject::MemberTable
                      [&](const Bucket& B)
                      {
                          if (K.Box)
-                             return SameString(B, *K.Box);
+                             return SameString(B, *K.Box, Hash);
                          if (B.Hash != Hash)
                              return false;
                          if (K.Type == ValueType::String)

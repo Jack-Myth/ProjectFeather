@@ -1720,7 +1720,19 @@ VmValue Vm::FindShortString(std::string_view Text) const
     return It == ShortStrings.end() ? VmValue{} : VmValue::FromString(It->second);
 }
 
-VmValue Vm::BoxString(std::string_view Text, const std::shared_ptr<const std::string>& Storage)
+VmString* Vm::AllocateString(std::size_t Length, std::size_t Hash)
+{
+    YoungStringHeap.reserve(YoungStringHeap.size() + 1);
+    void* Block = Pool.Allocate(VmString::AllocationBytes(Length));
+    auto* Buffer = reinterpret_cast<char*>(static_cast<VmString*>(Block) + 1);
+    Buffer[Length] = '\0';
+    auto* Box = ::new (Block) VmString(Length, Buffer, Hash);
+    YoungStringHeap.push_back(Box);
+    CheckStringPressure();
+    return Box;
+}
+
+VmValue Vm::BoxString(std::string_view Text)
 {
     if (Text.size() <= ShortStringLength)
     {
@@ -1728,23 +1740,22 @@ VmValue Vm::BoxString(std::string_view Text, const std::shared_ptr<const std::st
         if (!Hit.IsNull())
             return Hit;
     }
-    return NewString(Text, Storage);
+    return NewString(Text);
 }
 
-VmValue Vm::NewString(std::string_view Text, const std::shared_ptr<const std::string>& Storage)
+VmValue Vm::NewString(std::string_view Text, std::size_t Hash)
 {
-    const auto Hash = std::hash<std::string_view>{}(Text);
-    auto Stored = Storage ? Storage : std::make_shared<const std::string>(Text);
-    StringHeap.reserve(StringHeap.size() + 1);
-    void* Block = Pool.Allocate(sizeof(VmString));
-    auto* Box = ::new (Block) VmString(std::move(Stored), Hash);
+    auto* Box = AllocateString(Text.size(), Hash);
+    if (!Text.empty())
+        std::memcpy(const_cast<char*>(Box->Data), Text.data(), Text.size());
     auto Result = VmValue::FromString(Box);
-    StringHeap.push_back(Box);
-    CheckWrapperPressure();
     if (Text.size() == 1)
-        ByteStrings[static_cast<unsigned char>(Text.front())] = Result.StringBox();
+        ByteStrings[static_cast<unsigned char>(Text.front())] = Box;
     else if (Text.empty() || (Text.size() <= ShortStringLength && ShortStrings.size() < ShortStringCapacity))
-        ShortStrings.emplace(Result.AsString(), Result.StringBox());
+    {
+        ShortStrings.emplace(Box->View(), Box);
+        Box->Interned = true;
+    }
     return Result;
 }
 
@@ -1753,7 +1764,7 @@ template <class Word> VmValue Vm::ConcatStrings(const Word* Parts, size_t Count)
     size_t Total = 0, NonEmpty = 0, Last = 0;
     for (size_t I = 0; I < Count; ++I)
     {
-        auto Length = std::bit_cast<VmValue>(Parts[I]).AsString().size();
+        auto Length = std::bit_cast<VmValue>(Parts[I]).StringBox()->Length;
         if (!Length)
             continue;
         if (Length > SIZE_MAX - Total)
@@ -1772,16 +1783,27 @@ template <class Word> VmValue Vm::ConcatStrings(const Word* Parts, size_t Count)
         auto* Next = Buffer;
         for (size_t I = 0; I < Count; ++I)
         {
-            const auto& Text = std::bit_cast<VmValue>(Parts[I]).AsString();
-            Next = std::copy(Text.begin(), Text.end(), Next);
+            auto Text = std::bit_cast<VmValue>(Parts[I]).AsString();
+            if (!Text.empty())
+            {
+                std::memcpy(Next, Text.data(), Text.size());
+                Next += Text.size();
+            }
         }
         return BoxString(std::string_view(Buffer, Total));
     }
-    auto Joined = std::make_shared<std::string>();
-    Joined->reserve(Total);
+    auto* Box = AllocateString(Total);
+    auto* Next = const_cast<char*>(Box->Data);
     for (size_t I = 0; I < Count; ++I)
-        Joined->append(std::bit_cast<VmValue>(Parts[I]).AsString());
-    return BoxString(*Joined, Joined);
+    {
+        auto Text = std::bit_cast<VmValue>(Parts[I]).AsString();
+        if (!Text.empty())
+        {
+            std::memcpy(Next, Text.data(), Text.size());
+            Next += Text.size();
+        }
+    }
+    return VmValue::FromString(Box);
 }
 
 template <bool Allocate> VmValue Vm::ConcatStrings(VmString* L, VmString* R)
@@ -1790,24 +1812,22 @@ template <bool Allocate> VmValue Vm::ConcatStrings(VmString* L, VmString* R)
         return VmValue::FromString(R);
     if (!R->Length)
         return VmValue::FromString(L);
-    // The operands already carry their content hashes. A hit only compares identities.
-    auto& Entry = ShortConcats[(L->Hash * 31 + R->Hash) % ShortConcats.size()];
-    if (Entry.Left == L && Entry.Right == R)
-        return VmValue::FromString(Entry.Result);
-    const auto& Left = *L->Text;
-    const auto& Right = *R->Text;
-    if (Left.size() <= ShortStringLength && Right.size() <= ShortStringLength - Left.size())
+    if (L->Length <= ShortStringLength && R->Length <= ShortStringLength - L->Length)
     {
+        auto& Entry = ShortConcats[(L->EnsureHash() * 31 + R->EnsureHash()) % ShortConcats.size()];
+        if (Entry.Left == L && Entry.Right == R)
+            return VmValue::FromString(Entry.Result);
         char Buffer[ShortStringLength];
-        std::copy(Right.begin(), Right.end(), std::copy(Left.begin(), Left.end(), Buffer));
-        std::string_view Text(Buffer, Left.size() + Right.size());
+        std::memcpy(Buffer, L->Data, L->Length);
+        std::memcpy(Buffer + L->Length, R->Data, R->Length);
+        std::string_view Text(Buffer, L->Length + R->Length);
         auto Result = FindShortString(Text);
         if constexpr (Allocate)
         {
             if (Result.IsNull())
             {
                 const bool Intern = ShortStrings.size() < ShortStringCapacity;
-                Result = NewString(Text, {});
+                Result = NewString(Text);
                 if (!Intern)
                     return Result;
             }
@@ -1818,8 +1838,11 @@ template <bool Allocate> VmValue Vm::ConcatStrings(VmString* L, VmString* R)
     }
     if constexpr (!Allocate)
         return {};
-    auto Joined = std::make_shared<const std::string>(Left + Right);
-    return BoxString(*Joined, Joined);
+    auto* Box = AllocateString(L->Length + R->Length);
+    auto* Out = const_cast<char*>(Box->Data);
+    std::memcpy(Out, L->Data, L->Length);
+    std::memcpy(Out + L->Length, R->Data, R->Length);
+    return VmValue::FromString(Box);
 }
 
 VmValue Vm::MakeClosure(std::shared_ptr<FunctionObject> Function, std::span<const VmValue> Captures,
@@ -1843,7 +1866,7 @@ VmValue Vm::ImportValue(const Value& Input)
     case ValueType::Bool:
         return VmValue::FromBool(Input.Data.Boolean);
     case ValueType::String:
-        return BoxString(*Input.Data.Text, Input.Data.Text);
+        return BoxString(*Input.Data.Text);
     case ValueType::Object:
     {
         ValidateOwnedValue(Input);
@@ -1871,7 +1894,7 @@ Value Vm::ExportValue(VmValue Input)
     if (Input.IsString())
     {
         Value Result(ValueType::String);
-        std::construct_at(&Result.Data.Text, Input.StringBox()->Text);
+        std::construct_at(&Result.Data.Text, std::make_shared<const std::string>(Input.AsString()));
         return Result;
     }
     Value Result(ValueType::Object);
@@ -1898,11 +1921,10 @@ void Vm::RecycleObject::operator()(ScriptObject* Object) const noexcept
 
 Vm::~Vm()
 {
-    for (auto* Entry : StringHeap)
-    {
-        std::destroy_at(Entry);
-        Pool.Release(Entry, sizeof(VmString));
-    }
+    for (auto* Entry : YoungStringHeap)
+        Pool.Release(Entry, Entry->AllocationBytes());
+    for (auto* Entry : OldStringHeap)
+        Pool.Release(Entry, Entry->AllocationBytes());
 }
 
 #if FEATHER_ENABLE_AOT
@@ -3757,7 +3779,8 @@ FEATHER_NOINLINE void Vm::Dispatch::Rare(const Instruction& I)
         if (!Message.IsString())
             Store(I.A, Value::Error("Error expects a string"));
         else
-            R[I.A] = Machine.ImportValue(Value::FromObject(std::make_shared<ErrorObject>(Message.AsString())));
+            R[I.A] =
+                Machine.ImportValue(Value::FromObject(std::make_shared<ErrorObject>(std::string(Message.AsString()))));
         break;
     }
     case Op::Throw:
@@ -3775,8 +3798,8 @@ FEATHER_NOINLINE void Vm::Dispatch::Rare(const Instruction& I)
         auto& Site = Context->ForeignSites[I.BC.B];
         Site.Depth = &Machine.ActiveNativeCalls;
         ActiveRunGuard Guard(Machine.ActiveNativeCalls);
-        auto Result = Foreign::Invoke(Machine, Site, Context->Constants[I.BC.B].AsString(), {R + I.A + 1, I.BC.C},
-                                      I.Flags != 0, R[I.A]);
+        auto Result = Foreign::Invoke(Machine, Site, std::string(Context->Constants[I.BC.B].AsString()),
+                                      {R + I.A + 1, I.BC.C}, I.Flags != 0, R[I.A]);
         Checked(Result);
         break;
 #else
@@ -4249,12 +4272,13 @@ FEATHER_NOINLINE void Vm::Dispatch::MemberSlow(const Instruction& I)
                     Prepared(Hit);
                     return;
                 }
-                if (Class->HasMethod(Key.AsString()))
+                const std::string MethodName(Key.AsString());
+                if (Class->HasMethod(MethodName))
                 {
-                    auto Target = Machine.ImportValue(Class->FindMethod(Key.AsString()));
+                    auto Target = Machine.ImportValue(Class->FindMethod(MethodName));
                     // Registration is insert-only. A direct method is stable, while an
                     // inherited method could be shadowed by a later registration.
-                    if (Class->GetMethods().contains(Key.AsString()))
+                    if (Class->GetMethods().contains(MethodName))
                     {
                         CacheMethod(Entry, Class, Target);
                     }
@@ -4326,7 +4350,7 @@ FEATHER_NOINLINE void Vm::Dispatch::MemberSlow(const Instruction& I)
     }
     if (Owner && Key.IsString() && !Set)
     {
-        const auto& Name = Key.AsString();
+        const std::string Name(Key.AsString());
         const auto* Target = Method && (Virtual || !Name.starts_with("meta:"))
                                  ? Machine.FindSiteMethod(*Current, SitePc(), Object, Name)
                                  : Machine.FindScriptMethod(Object, Name);
@@ -4376,10 +4400,14 @@ FEATHER_NOINLINE void Vm::Dispatch::MemberSlow(const Instruction& I)
     }
     if (Owner)
     {
-        bool Known =
-            Set && Key.IsString() &&
-            (Object.GetFieldValue(Lookup) || Owner->Classes[Object.GetClassIndex()].Methods.contains(Key.AsString()) ||
-             Owner->Classes[Object.GetClassIndex()].StaticMethods.contains(Key.AsString()));
+        bool Known = false;
+        if (Set && Key.IsString())
+        {
+            const std::string KeyStr(Key.AsString());
+            Known = Object.GetFieldValue(Lookup).has_value() ||
+                    Owner->Classes[Object.GetClassIndex()].Methods.contains(KeyStr) ||
+                    Owner->Classes[Object.GetClassIndex()].StaticMethods.contains(KeyStr);
+        }
         if (!Known)
             if (auto* Fn = Machine.FindScriptMethod(Object, Set ? "meta:index_set" : "meta:index"))
             {
@@ -4682,10 +4710,13 @@ VmValue* Vm::Dispatch::FrameCall(const FunctionRuntime& Callee, ScriptCallWindow
     return nullptr;
 }
 
-template <class F> static uint64_t WithNativeRoots(FeatherNativeActivation* A, F Allocate) noexcept
+template <class F>
+static uint64_t WithNativeRoots(FeatherNativeActivation* A, const uint64_t* ExtraValues, uint32_t ExtraCount,
+                                F Allocate) noexcept
 {
     auto& E = A->Context->Execution;
-    auto Parent = std::exchange(E.NativeRoots, A->Roots);
+    FeatherRootSpan Extra{A->Roots, ExtraValues, ExtraCount};
+    auto Parent = std::exchange(E.NativeRoots, ExtraCount ? &Extra : A->Roots);
     uint64_t Result = UINT64_MAX;
     try
     {
@@ -4697,6 +4728,11 @@ template <class F> static uint64_t WithNativeRoots(FeatherNativeActivation* A, F
     }
     E.NativeRoots = Parent;
     return Result;
+}
+
+template <class F> static uint64_t WithNativeRoots(FeatherNativeActivation* A, F Allocate) noexcept
+{
+    return WithNativeRoots(A, nullptr, 0, std::move(Allocate));
 }
 
 static const VmValue* ActiveConstants(const FeatherNativeActivation* A)
@@ -4723,7 +4759,7 @@ uint64_t RuntimeBridge::TryNativeMember(FeatherNativeActivation* A, uint32_t Fun
         if (I.Flags)
             return UINT64_MAX;
     }
-    const auto* Member = Object->FindDataMember(Fn->Constants[I.BC.C].AsString());
+    const auto* Member = Object->FindDataMember(std::string(Fn->Constants[I.BC.C].AsString()));
     if (!Member || Member->IsError())
         return UINT64_MAX;
     return WithNativeRoots(A,
@@ -4746,7 +4782,7 @@ uint64_t RuntimeBridge::TryCallNative(FeatherNativeActivation* A, const uint64_t
     if (!Callable.IsNativeObject() || Callable.IsRaised() ||
         !Callable.AsNativeObject()->HasFlag(Object::Flag::ReplayableCall))
         return UINT64_MAX;
-    return WithNativeRoots(A,
+    return WithNativeRoots(A, Window, Count,
                            [&](Vm& Machine) -> uint64_t
                            {
                                Machine.MaybeCollectGarbage();
@@ -4769,7 +4805,7 @@ uint64_t RuntimeBridge::TryCallNative(FeatherNativeActivation* A, const uint64_t
 uint64_t RuntimeBridge::ConcatStrings(FeatherNativeActivation* A, const uint64_t* Parts, uint32_t Count) noexcept
 {
     return WithNativeRoots(
-        A,
+        A, Parts, Count,
         [&](Vm& Machine)
         {
             Machine.MaybeCollectGarbage();
@@ -4792,7 +4828,7 @@ uint64_t RuntimeBridge::Substring(FeatherNativeActivation* A, uint64_t Self, uin
         return UINT64_MAX;
     if (Bytes->size() == Text.StringBox()->Length)
         return Self;
-    return WithNativeRoots(A,
+    return WithNativeRoots(A, &Self, 1,
                            [&](Vm& Machine)
                            {
                                Machine.MaybeCollectGarbage();
@@ -5314,7 +5350,7 @@ ResumeFrame:
             if (Receiver.IsNativeObject() && Site.Namespace.Bits != Receiver.Bits &&
                 NativeModuleBuilder::IsNamespace(*Receiver.AsNativeObject()))
             {
-                if (auto* Member = Receiver.AsNativeObject()->FindDataMember(Constants[I.BC.C].AsString()))
+                if (auto* Member = Receiver.AsNativeObject()->FindDataMember(std::string(Constants[I.BC.C].AsString())))
                 {
                     auto Target = Machine.ImportValue(*Member);
                     if (!Target.IsRaised())

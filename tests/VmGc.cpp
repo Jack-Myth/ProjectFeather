@@ -111,7 +111,7 @@ try
             throw std::runtime_error(static_cast<ErrorObject*>(Result.AsObject())->GetMessage());
         if (Name == "Wrappers")
         {
-            Check(Counts == std::vector<size_t>{0} && Stats.MajorCollectionCount == 1 && Stats.CollectionCount == 1,
+            Check(Counts == std::vector<size_t>{0} && Stats.MinorCollectionCount == 1 && Stats.CollectionCount == 1,
                   "wrapper threshold");
             continue;
         }

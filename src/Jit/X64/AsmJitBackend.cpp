@@ -2675,15 +2675,16 @@ void Emitter::Emit(ValueId V)
     case K::WriteBarrier:
     {
         auto ValueTag = F.Nodes[N.Inputs[1]].Fact.Tag;
-        if (Bytecode::PrimitiveValueType(ValueTag))
+        if (Bytecode::PrimitiveValueType(ValueTag) && ValueTag != Bytecode::Kind::String)
             return;
         auto Skip = A.new_label();
-        if (ValueTag != Bytecode::Kind::NonNullClass)
+        if (ValueTag != Bytecode::Kind::NonNullClass && ValueTag != Bytecode::Kind::String)
         {
             Read(rax, Input(1));
             A.shr(rax, 48);
-            A.cmp(eax, unsigned(VmValue::ScriptTag >> 48));
-            A.jne(Skip);
+            A.sub(eax, unsigned(VmValue::ScriptTag >> 48));
+            A.cmp(eax, 1);
+            A.ja(Skip);
         }
         ObjectPointer(N.Inputs[0]);
         A.cmp(byte_ptr(r11, Layout::Age), unsigned(ScriptAge::Old));
@@ -3053,9 +3054,6 @@ void Emitter::Emit(ValueId V)
                 A.and_(r10, LiteralWord(VmValue::Payload));
                 A.mov(r11, qword_ptr(rax, Layout::StringLength));
                 A.cmp(r11, qword_ptr(r10, Layout::StringLength));
-                A.jne(Mixed);
-                A.mov(r11, qword_ptr(rax, Layout::StringHash));
-                A.cmp(r11, qword_ptr(r10, Layout::StringHash));
                 A.jne(Mixed);
                 Call(Abi->EqualStringBytes, 2);
                 A.jmp(Done);

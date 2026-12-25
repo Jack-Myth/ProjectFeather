@@ -10,6 +10,12 @@
 #include <variant>
 #include <vector>
 
+namespace Feather
+{
+class Vm;
+class Value;
+} // namespace Feather
+
 namespace Feather::Protocol
 {
 
@@ -127,10 +133,14 @@ private:
 
 // 解析 UTF-8 JSON 文本；格式非法时抛出异常。
 FEATHER_API Json ParseJson(std::string_view Input);
+// 直接将 UTF-8 JSON 文本流式解析为 VM 托管的脚本 Value（跳过 Protocol::Json 中间树）。
+FEATHER_API Value ParseJsonToScript(Vm& Machine, std::string_view Input);
 // 将 JSON 值编码为紧凑单行字符串。
 FEATHER_API std::string EncodeJson(const Json& Input);
 // 将 JSON 值编码为按指定空格数缩进的格式化字符串。
 FEATHER_API std::string EncodeJson(const Json& Input, unsigned Indent);
+// 直接将脚本 Value 流式序列化为 JSON 字符串（跳过 Protocol::Json 中间树，键按字典序输出）。
+FEATHER_API std::string EncodeScriptToJson(const Value& Input, unsigned Indent = 0);
 // 在 JSON 对象中按名称查找成员，未找到时返回 nullptr。
 FEATHER_API const Json* Find(const Json::Object& Object, std::string_view Name);
 // 将 JSON 数值安全提取为非负整数（用于协议字段校验），无效时抛出异常。

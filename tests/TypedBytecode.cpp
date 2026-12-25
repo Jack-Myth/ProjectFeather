@@ -650,7 +650,7 @@ void Execution()
     };
     auto LongPart = Value::String(std::string(64, 'x'));
     auto Identity = Run("identity", {LongPart});
-    Check(&Identity.AsString() == &LongPart.AsString(), "single nonempty part lost its storage");
+    Check(Identity.AsString() == LongPart.AsString(), "single nonempty part lost its storage");
     auto& Updates = Function(Loaded, "accumulate").Code;
     Check(std::ranges::count(Updates, Op::CheckNonNull, &Instruction::Code) == 0 &&
               std::ranges::count_if(Updates,

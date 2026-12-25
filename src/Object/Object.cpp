@@ -278,6 +278,7 @@ void ScriptObject::TransitionToDictionary()
     for (const auto& [Name, Slot] : Shape->FieldSlots)
     {
         auto Key = Name.Type == ValueType::String ? Owner->BoxString(Name.Text) : VmValue::FromNumber(Name.Number);
+        WriteBarrier(Key);
         Dictionary->Set(LookupKey(Key), Slots()[Slot], [&] { return Key; });
     }
     ReleaseSlots();
@@ -300,12 +301,12 @@ std::size_t ScriptObject::KeyHash::operator()(std::string_view Text) const
 
 bool ScriptObject::Key::operator==(const VmString& Other) const
 {
-    return *this == std::string_view(*Other.Text);
+    return *this == Other.View();
 }
 
 std::size_t ScriptObject::KeyHash::operator()(const VmString& Input) const
 {
-    return Input.Hash;
+    return Input.EnsureHash();
 }
 
 std::size_t ScriptObject::KeyHash::operator()(const Key& Input) const
@@ -492,11 +493,15 @@ void ScriptObject::SetDictionaryField(const LookupKey& Key, VmValue Input)
     Members()->Set(Key, Input,
                    [&]
                    {
+                       VmValue Materialized;
                        if (Key.Type != ValueType::String)
-                           return VmValue::FromNumber(Key.Number);
-                       if (Key.Box)
-                           return VmValue::FromString(Key.Box);
-                       return Key.Public ? Owner->ImportValue(*Key.Public) : Owner->BoxString(Key.Text);
+                           Materialized = VmValue::FromNumber(Key.Number);
+                       else if (Key.Box)
+                           Materialized = VmValue::FromString(Key.Box);
+                       else
+                           Materialized = Key.Public ? Owner->ImportValue(*Key.Public) : Owner->BoxString(Key.Text);
+                       WriteBarrier(Materialized);
+                       return Materialized;
                    });
 }
 

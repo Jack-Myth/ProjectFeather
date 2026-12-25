@@ -96,7 +96,8 @@ try
     std::cout << Probe->Counts[0] << " -> " << Probe->Counts[1] << " -> " << After << '\n';
     // Public string constructors validate UTF-8. Inject malformed storage at the VM
     // boundary to exercise the foreign transcoder's independent validation.
-    VmString Malformed{std::make_shared<const std::string>("\xed\xa0\x80"), 0};
+    static const char BadUtf8[] = "\xed\xa0\x80";
+    VmString Malformed(3, BadUtf8, 0);
     auto Invalid = Machine.Run(Program.Functions.at("CheckUtf16"), {Vm::ExportValue(VmValue::FromString(&Malformed))});
     if (!Invalid.IsError() ||
         static_cast<ErrorObject*>(Invalid.AsObject())->GetMessage() != "Strings: invalid UTF-8 string")

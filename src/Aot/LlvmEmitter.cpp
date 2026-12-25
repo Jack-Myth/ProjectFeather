@@ -1118,7 +1118,7 @@ struct FunctionEmitter
             return B.CreateICmpEQ(Field(L), Field(R));
         };
         Result->addIncoming(B.getFalse(), Distinct);
-        B.CreateCondBr(B.CreateAnd(SameField(Layout::StringLength), SameField(Layout::StringHash)), Bytes, Done);
+        B.CreateCondBr(SameField(Layout::StringLength), Bytes, Done);
         B.SetInsertPoint(Bytes);
         auto Match = Helper(offsetof(FeatherRuntimeAbi, EqualStringBytes), B.getInt32Ty(), {L, R});
         Result->addIncoming(B.CreateIsNotNull(Match), Bytes);
@@ -1935,13 +1935,22 @@ struct FunctionEmitter
         case K::WriteBarrier:
         {
             auto ValueTag = F.Nodes[N.Inputs[1]].Fact.Tag;
-            if (Bytecode::PrimitiveValueType(ValueTag))
+            if (Bytecode::PrimitiveValueType(ValueTag) && ValueTag != Bytecode::Kind::String)
                 return nullptr;
             auto Done = NewBlock(), Remember = NewBlock();
             auto OldOwner = B.CreateICmpEQ(Field(L, Layout::Age, B.getInt8Ty()), B.getInt8(unsigned(ScriptAge::Old)));
-            auto NeedsRemember = ValueTag == Bytecode::Kind::NonNullClass
-                                     ? OldOwner
-                                     : B.CreateAnd(Tagged(R, VmValue::ScriptTag), OldOwner);
+            V* NeedsRemember = nullptr;
+            if (ValueTag == Bytecode::Kind::NonNullClass || ValueTag == Bytecode::Kind::String)
+            {
+                NeedsRemember = OldOwner;
+            }
+            else
+            {
+                auto Shifted = B.CreateLShr(R, B.getInt64(48));
+                auto IsTracked = B.CreateICmpULE(B.CreateSub(Shifted, B.getInt64(VmValue::ScriptTag >> 48)),
+                                                 B.getInt64(1));
+                NeedsRemember = B.CreateAnd(IsTracked, OldOwner);
+            }
             B.CreateCondBr(NeedsRemember, Remember, Done, ColdWeights());
             B.SetInsertPoint(Remember);
             auto Head = Addr(Field(L, Layout::OwnerVm, P), Layout::RememberedHead);

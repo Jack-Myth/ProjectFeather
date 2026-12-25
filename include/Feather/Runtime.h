@@ -30,6 +30,10 @@
 
 namespace Feather
 {
+namespace Protocol
+{
+struct ScriptJsonCodec;
+}
 namespace Bytecode
 {
 struct VerifiedFunction;
@@ -409,6 +413,7 @@ private:
     friend struct ObjectShape;
     friend struct NativeObjectLayout;
     friend class Value;
+    friend struct Protocol::ScriptJsonCodec;
     ScriptObject(Vm* Owner, const TypeDescriptor* Type, ObjectShape* Shape) noexcept;
     ScriptObject(const ScriptObject&) = delete;
     ScriptObject& operator=(const ScriptObject&) = delete;
@@ -1442,13 +1447,15 @@ private:
     friend struct ObjectShape;
     friend class VmDebugContext;
     friend class MessageValueArchive;
+    friend struct Protocol::ScriptJsonCodec;
     VmValue MakeClosure(std::shared_ptr<FunctionObject>, std::span<const VmValue>, const TypeDescriptor* = nullptr);
     ScriptObject* AllocateScriptObject(const TypeDescriptor* Type, ObjectShape* Shape);
     static constexpr std::size_t ShortStringLength = 32;
     static constexpr std::size_t ShortStringCapacity = 4096;
-    VmValue BoxString(std::string_view Text, const std::shared_ptr<const std::string>& Storage = {});
+    VmString* AllocateString(std::size_t Length, std::size_t Hash = 0);
+    VmValue BoxString(std::string_view Text);
     VmValue FindShortString(std::string_view Text) const;
-    VmValue NewString(std::string_view Text, const std::shared_ptr<const std::string>& Storage);
+    VmValue NewString(std::string_view Text, std::size_t Hash = 0);
     template <class Word> VmValue ConcatStrings(const Word* Parts, size_t Count);
     template <bool Allocate> VmValue ConcatStrings(VmString* Left, VmString* Right);
     VmNativeBox* BoxNative(const std::shared_ptr<NativeObject>& Native, ModuleInstance* Instance = nullptr);
@@ -1468,7 +1475,13 @@ private:
 
     void CheckWrapperPressure()
     {
-        if (!GcSuppressionDepth && StringHeap.size() + NativeHeap.size() >= NextWrapperSweep)
+        if (!GcSuppressionDepth && OldStringHeap.size() + NativeHeap.size() >= NextWrapperSweep)
+            CollectionPending = true;
+    }
+
+    void CheckStringPressure()
+    {
+        if (!GcSuppressionDepth && YoungStringHeap.size() >= NextYoungStringSweep)
             CollectionPending = true;
     }
 
@@ -1586,7 +1599,9 @@ private:
     std::size_t NextMinorCollectionCount = 0;
     std::size_t ScriptObjectLimit;
     std::size_t InstructionsRemaining = 0;
-    std::vector<VmString*> StringHeap;
+    std::vector<VmString*> YoungStringHeap;
+    std::vector<VmString*> OldStringHeap;
+    std::size_t NextYoungStringSweep = 4096;
     // Both intern tables are weak. Single bytes need no hashing or string comparison.
     std::array<VmString*, 256> ByteStrings{};
     std::unordered_map<std::string_view, VmString*> ShortStrings;

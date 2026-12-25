@@ -33,8 +33,16 @@ void Vm::UpdateCollectionThresholds(Collection Kind)
         NextMajorCollectionCount = NextSweepSize(OldScriptHeap.size(), 2048);
         // 由包装器触发的回收也会扫描脚本堆；按存活脚本数给出一倍预算（封顶至新生代上限）。
         auto Growth = std::clamp(OldScriptHeap.size(), MinimumCollectionGrowth, MaximumNurseryAllowance);
-        NextWrapperSweep = NextSweepSize(StringHeap.size() + NativeHeap.size(), Growth);
+        NextWrapperSweep = NextSweepSize(OldStringHeap.size() + NativeHeap.size(), Growth);
         NextNativeRegistrySweep = NextSweepSize(NativeRegistry.size());
+        if (MajorCollectionCount == 0 && MinorCollectionCount == 0)
+            NextYoungStringSweep = MinimumCollectionGrowth;
+        else
+            NextYoungStringSweep = std::max(NextYoungStringSweep, NurseryAllowance);
+    }
+    else
+    {
+        NextYoungStringSweep = std::max(NextYoungStringSweep, NurseryAllowance);
     }
     // 只有当前幸存对象会在下次 Minor 中晋升；若其足以填满老年代预算，则在下次满槽时直接升级为 Major。
     MajorOnNurseryFull = GetScriptObjectCount() >= NextMajorCollectionCount;
@@ -44,14 +52,16 @@ void Vm::UpdateCollectionThresholds(Collection Kind)
 bool Vm::MajorCollectionDue() const
 {
     return GetScriptObjectCount() >= ScriptObjectLimit ||
-           (!GcSuppressionDepth && (StringHeap.size() + NativeHeap.size() >= NextWrapperSweep ||
+           (!GcSuppressionDepth && (OldStringHeap.size() + NativeHeap.size() >= NextWrapperSweep ||
                                     (MajorOnNurseryFull && YoungScriptHeap.size() >= NextMinorCollectionCount)));
 }
 
 void Vm::RefreshCollectionPending()
 {
     CollectionPending =
-        MajorCollectionDue() || (!GcSuppressionDepth && YoungScriptHeap.size() >= NextMinorCollectionCount);
+        MajorCollectionDue() ||
+        (!GcSuppressionDepth &&
+         (YoungScriptHeap.size() >= NextMinorCollectionCount || YoungStringHeap.size() >= NextYoungStringSweep));
 }
 
 // 写屏障慢路径：将写入了新生代引用的老年代对象头插至单向记忆集链表。
@@ -120,11 +130,13 @@ std::size_t Vm::CollectGarbageImpl(Collection Kind)
                 return;
             for (auto& Entry : Machine.YoungScriptHeap)
                 Entry->ClearMark();
+            for (auto* Entry : Machine.YoungStringHeap)
+                Entry->Marked = false;
             if (!Major)
                 return;
             for (auto& Entry : Machine.OldScriptHeap)
                 Entry->ClearMark();
-            for (auto& Entry : Machine.StringHeap)
+            for (auto* Entry : Machine.OldStringHeap)
                 Entry->Marked = false;
             for (auto& [_, Entry] : Machine.NativeHeap)
                 Entry.Marked = false;
@@ -171,10 +183,14 @@ std::size_t Vm::CollectGarbageImpl(Collection Kind)
     {
         if (Input.IsScriptObject())
             MarkScript(Input.AsScriptObject());
+        else if (Input.IsString())
+        {
+            auto* Box = Input.StringBox();
+            if (Major || !Box->Old)
+                Box->Marked = true;
+        }
         else if (!Major)
             return; // Minor GC 期间所有原生盒子均视为存活，并在下文统一作为跨代根扫描。
-        else if (Input.IsString())
-            Input.StringBox()->Marked = true;
         else if (Input.IsNativeObject())
         {
             auto* Box = Input.NativeBox();
@@ -358,7 +374,7 @@ std::size_t Vm::CollectGarbageImpl(Collection Kind)
 std::size_t Vm::Sweep(Collection Kind, std::size_t Promotions, std::span<ScriptObject* const> NextRemembered)
 {
     const bool Major = Kind == Collection::Major;
-    const bool WrapperPressure = StringHeap.size() + NativeHeap.size() >= NextWrapperSweep;
+    const bool WrapperPressure = OldStringHeap.size() + NativeHeap.size() >= NextWrapperSweep;
     // 清扫前预先为老年代晋升扩容，确保内存不足抛出异常时堆与记忆集仍保持一致状态。
     const auto Required = OldScriptHeap.size() + Promotions;
     if (Required > OldScriptHeap.capacity())
@@ -368,6 +384,7 @@ std::size_t Vm::Sweep(Collection Kind, std::size_t Promotions, std::span<ScriptO
     }
     const auto Before = GetScriptObjectCount();
     const auto YoungBefore = YoungScriptHeap.size();
+    auto DeadString = [&](const VmString* S) noexcept { return S && (Major || !S->Old) && !S->Marked; };
     if (Major)
     {
         std::erase_if(OldScriptHeap,
@@ -379,17 +396,14 @@ std::size_t Vm::Sweep(Collection Kind, std::size_t Promotions, std::span<ScriptO
                           return false;
                       });
         ShortConcats.fill({});
-        for (auto& Box : ByteStrings)
-            if (Box && !Box->Marked)
-                Box = nullptr;
-        std::erase_if(ShortStrings, [](const auto& Entry) { return !Entry.second->Marked; });
-        std::erase_if(StringHeap,
+        std::erase_if(OldStringHeap,
                       [&](VmString* Entry)
                       {
                           if (std::exchange(Entry->Marked, false))
                               return false;
-                          std::destroy_at(Entry);
-                          Pool.Release(Entry, sizeof(VmString));
+                          if (Entry->Interned)
+                              ShortStrings.erase(Entry->View());
+                          Pool.Release(Entry, Entry->AllocationBytes());
                           return true;
                       });
         std::erase_if(NativeHeap, [](auto& Entry) { return !std::exchange(Entry.second.Marked, false); });
@@ -397,8 +411,39 @@ std::size_t Vm::Sweep(Collection Kind, std::size_t Promotions, std::span<ScriptO
     }
     else
     {
+        for (auto& Entry : ShortConcats)
+            if (DeadString(Entry.Left) || DeadString(Entry.Right) || DeadString(Entry.Result))
+                Entry = {};
         for (auto* Object = RememberedHead; Object; Object = Object->RememberedNext)
             Object->Age = ScriptAge::Old;
+    }
+    for (auto& Box : ByteStrings)
+        if (DeadString(Box))
+            Box = nullptr;
+    const auto YoungStringsBefore = YoungStringHeap.size();
+    std::size_t SurvivingStrings = 0;
+    if (!YoungStringHeap.empty())
+    {
+        for (auto* Entry : YoungStringHeap)
+            SurvivingStrings += Entry->Marked;
+        if (OldStringHeap.size() + SurvivingStrings > OldStringHeap.capacity())
+            OldStringHeap.reserve(
+                std::max(OldStringHeap.size() + SurvivingStrings, NextSweepSize(OldStringHeap.size())));
+        for (auto* Entry : YoungStringHeap)
+        {
+            if (std::exchange(Entry->Marked, false))
+            {
+                Entry->Old = true;
+                OldStringHeap.push_back(Entry);
+            }
+            else
+            {
+                if (Entry->Interned)
+                    ShortStrings.erase(Entry->View());
+                Pool.Release(Entry, Entry->AllocationBytes());
+            }
+        }
+        YoungStringHeap.clear();
     }
     RememberedHead = nullptr;
     // 按分配顺序原地压缩新生代以维护 OwnsScript 所需的有序性，并完成 New->Survival->Old 的代际晋升。
@@ -435,8 +480,10 @@ std::size_t Vm::Sweep(Collection Kind, std::size_t Promotions, std::span<ScriptO
         const auto Survivors = YoungScriptHeap.size() + Promotions;
         if (Survivors > YoungBefore / 8)
             NurseryAllowance = std::min(MaximumNurseryAllowance, NurseryAllowance * 2);
-        else if (Survivors <= YoungBefore / 64)
+        else if (Survivors <= YoungBefore / 64 && YoungBefore >= NurseryAllowance / 2)
             NurseryAllowance = std::max(MinimumCollectionGrowth, NurseryAllowance / 2);
+        if (YoungStringsBefore >= NextYoungStringSweep)
+            NextYoungStringSweep = std::min(MaximumNurseryAllowance, NextYoungStringSweep * 2);
     }
     else if (WrapperPressure && Promotions >= NextMinorCollectionCount)
     {

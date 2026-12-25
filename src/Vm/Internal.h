@@ -18,10 +18,10 @@ namespace Feather
 {
 bool AcceptsReflectionType(std::string_view Type, const Value& Input);
 
-// 分代 GC 写屏障：当老年代（Old）对象写入指向脚本对象的引用时将其加入记忆集。
+// 分代 GC 写屏障：当老年代（Old）对象写入指向脚本对象或字符串的引用时将其加入记忆集。
 inline bool ScriptObject::NeedsWriteBarrier(VmValue Input) const noexcept
 {
-    return Input.IsScriptObject() && Age == ScriptAge::Old;
+    return (Input.IsScriptObject() || Input.IsString()) && Age == ScriptAge::Old;
 }
 
 inline void ScriptObject::WriteBarrier(VmValue Input) noexcept

@@ -536,8 +536,8 @@ int RunJitTests(int Count, char** Args)
                     Abi->ResumeDirect,
                 "runtime ABI");
         // A hash match must never stand in for content equality.
-        VmString Left{std::make_shared<const std::string>("ax"), 42};
-        VmString Right{std::make_shared<const std::string>("ay"), 42};
+        VmString Left(2, "ax", 42);
+        VmString Right(2, "ay", 42);
         auto L = VmValue::FromString(&Left), R = VmValue::FromString(&Right);
         Require(!L.Equals(R) && !Abi->EqualStringBytes(L.Bits, R.Bits), "string hash collision");
         auto Program = Compile(R"(

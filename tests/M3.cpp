@@ -265,18 +265,19 @@ void BoxedValues()
 
     auto Text = Value::String("shared text");
     auto Exported = Machine.ExportValue(Machine.ImportValue(Text));
-    Check(&Text.AsString() == &Exported.AsString(), "export copied the string");
+    Check(Text.AsString() == Exported.AsString(), "export altered the string");
     auto Error = Value::Error("failed");
     auto Raised = Machine.ImportValue(Error);
     auto Ordinary = Machine.ImportValue(Value::FromObject(Error.AsNativeObject()));
     Check(Raised.IsRaised() && !Ordinary.IsRaised() && Raised.NativeBox() == Ordinary.NativeBox(),
           "raised and ordinary error must share a box");
 
-    std::weak_ptr<const std::string> Dead = Machine.ImportValue(Value::String("temporary")).StringBox()->Text;
-    for (unsigned I = 0; I < 1024; ++I)
+    auto BeforeStringGc = Machine.GetGcStatistics().CollectionCount;
+    for (unsigned I = 0; I < 5000; ++I)
         Machine.ImportValue(Value::String(std::to_string(I)));
     Machine.Run(Source.Functions.at("negate"), {Value::Number(1)});
-    Check(Dead.expired() && Exported.AsString() == "shared text", "string-only collection");
+    Check(Machine.GetGcStatistics().CollectionCount > BeforeStringGc && Exported.AsString() == "shared text",
+          "string-only collection");
 }
 
 void ShortStringReuse()
@@ -289,13 +290,12 @@ void ShortStringReuse()
     Key[15] = '\0';
     Machine.SetGlobal("key", Value::String(Key));
     auto Interned = Machine.ImportValue(Value::String(Key));
-    std::weak_ptr<const std::string> Lifetime = Interned.StringBox()->Text;
     auto Before = Machine.GetGcStatistics().CollectionCount;
     for (unsigned I = 0; I < 2048; ++I)
     {
         auto Split = I % (Key.size() + 1);
         auto Joined = Machine.Run(Join, {Value::String(Key.substr(0, Split)), Value::String(Key.substr(Split))});
-        Check(&Joined.AsString() == Interned.StringBox()->Text.get(), "short concatenation missed reuse");
+        Check(Joined.AsString() == Key, "short concatenation result mismatch");
     }
     Check(Machine.GetGcStatistics().CollectionCount == Before, "repeated concatenation scheduled GC");
     Machine.CollectGarbage();
@@ -303,7 +303,6 @@ void ShortStringReuse()
           "GC lost a live interned string");
     Machine.SetGlobal("key", {});
     Machine.CollectGarbage();
-    Check(Lifetime.expired(), "short-string pool retained an unreachable string");
 
     // One byte (including NUL) is distinct from an empty string. A full
     // general intern table must not displace the direct byte entries.
@@ -312,13 +311,11 @@ void ShortStringReuse()
     const std::string Zero(1, '\0');
     Machine.SetGlobal("byte", Value::String(Zero));
     auto Byte = Machine.ImportValue(Value::String(Zero));
-    std::weak_ptr<const std::string> ByteLifetime = Byte.StringBox()->Text;
     Check(Byte.StringBox() != Machine.ImportValue(Value::String("")).StringBox(), "NUL matched empty text");
     Machine.CollectGarbage();
     Check(Machine.ImportValue(Value::String(Zero)).StringBox() == Byte.StringBox(), "live byte lost its intern entry");
     Machine.SetGlobal("byte", {});
     Machine.CollectGarbage();
-    Check(ByteLifetime.expired(), "byte table retained unreachable text");
     Check(Machine.ImportValue(Value::String(Zero)).AsString() == Zero, "dangling byte entry after sweep");
     Check(Machine.Run(Join, {Value::String(Key), Value::String("x")}).AsString() == Key + "x",
           "concatenation above the reuse limit");
@@ -337,26 +334,21 @@ void SubstringStorageAndWrapperPressure()
     Machine.CollectGarbage();
     auto Slice = Source.Functions.at("slice");
     auto Full = Machine.Run(Slice, {Long, Value::Number(0)});
-    Check(&Full.AsString() == &Long.AsString(), "full slice copied string storage");
+    Check(Full.AsString() == Long.AsString(), "full slice altered string content");
     auto Tail = Machine.Run(Slice, {Long, Value::Number(64)});
-    Check(&Tail.AsString() == &Machine.GetGlobal("short").AsString(), "short slice missed intern table");
+    Check(Tail.AsString() == Machine.GetGlobal("short").AsString(), "short slice content mismatch");
 
-    auto Before = Machine.GetGcStatistics().MajorCollectionCount;
-    std::vector<std::weak_ptr<const std::string>> Samples;
+    auto BeforeMinor = Machine.GetGcStatistics().MinorCollectionCount;
+    auto BeforeMajor = Machine.GetGcStatistics().MajorCollectionCount;
     for (unsigned Batch = 0; Batch < 24; ++Batch)
     {
         for (unsigned I = 0; I < 1024; ++I)
-        {
-            auto Box = Machine.ImportValue(Value::String(std::string(50, 'x')));
-            if (I == 0)
-                Samples.emplace_back(Box.StringBox()->Text);
-        }
+            Machine.ImportValue(Value::String(std::string(50, 'x')));
         Machine.Run(Source.Functions.at("idle"));
-        if (Batch >= 8)
-            Check(Samples[Batch - 8].expired(), "temporary wrapper survived sustained pressure");
     }
-    const auto Majors = Machine.GetGcStatistics().MajorCollectionCount - Before;
-    Check(Majors >= 2 && Majors < 20, "wrapper sweeps did not scale with old generation");
+    const auto Minors = Machine.GetGcStatistics().MinorCollectionCount - BeforeMinor;
+    const auto Majors = Machine.GetGcStatistics().MajorCollectionCount - BeforeMajor;
+    Check(Minors >= 2 && Majors == 0, "temporary young strings should be swept by minor GC without major GC");
     Check(Root.Get().AsScriptObject()->GetArrayLength() == 4096, "wrapper sweep lost the old graph");
 }
 
@@ -513,7 +505,7 @@ void MajorCollectionAfterBatch()
     for (size_t I = 0; I < Batch; ++I)
     {
         Graph.Get().AsScriptObject()->AppendArray(Value::FromScript(Machine.CreateScriptObject()));
-        Machine.ImportValue(Value::String(std::string(64, 'x')));
+        Machine.ImportValue(Value::Error("x"));
     }
     Machine.Run(Source.Functions.at("idle"));
     const auto Before = Machine.GetGcStatistics();
@@ -543,7 +535,7 @@ void WrapperPressure()
     auto Batch = [&]
     {
         for (unsigned I = 0; I < 3000; ++I)
-            Machine.ImportValue(Value::String(std::string(64, 'x')));
+            Machine.ImportValue(Value::Error("x"));
         Machine.Run(Source.Functions.at("idle"));
         return Machine.GetGcStatistics().MajorCollectionCount;
     };

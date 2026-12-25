@@ -73,6 +73,8 @@ extern "C"
             {
                 auto* L = Feather::VmValue{Left}.StringBox();
                 auto* R = Feather::VmValue{Right}.StringBox();
+                if (L->Hash && R->Hash && L->Hash != R->Hash)
+                    return 0;
                 return std::memcmp(L->Data, R->Data, L->Length) == 0;
             },
             Feather::RuntimeBridge::TryConcat,

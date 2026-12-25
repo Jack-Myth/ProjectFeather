@@ -483,11 +483,11 @@ public:
                         Require(V.IsString(), "FFI expected a string");
                         Require(!V.StringBox()->HasNul(), "embedded NUL in FFI string");
                         if (P.Base == Kind::Utf8)
-                            Slot.Argument.Put(V.AsString().c_str());
+                            Slot.Argument.Put(V.StringBox()->Data);
                         else
                         {
                             auto& Text = (*Wide)[I];
-                            Text = Utf16(V.AsString());
+                            Text = Utf16(std::string(V.AsString()));
                             Slot.Argument.Put(Text.c_str());
                         }
                     }

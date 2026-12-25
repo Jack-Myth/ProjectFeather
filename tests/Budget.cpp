@@ -633,7 +633,7 @@ public:
         Check(!Active.expired(), "function released across reentrant host call");
         // Native wrappers are swept by a major collection while this frame is still active.
         for (unsigned I = 0; I < 2048; ++I)
-            Machine.ImportValue(Value::String(std::to_string(I)));
+            Machine.ImportValue(Value::Error("x"));
         return Result;
     }
 
