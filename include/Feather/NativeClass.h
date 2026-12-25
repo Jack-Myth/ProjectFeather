@@ -201,6 +201,9 @@ public:
     }
 
     void StaticMethod(std::string Name, NativeSignature Signature, NativeBinding::Callback Body);
+    void StaticMethod(std::string Name, NativeBinding Binding);
+    template <class R, class... A>
+    void FastStaticMethod(std::string Name, R (*Entry)(A...) noexcept, std::vector<std::string> Parameters = {});
 
     const auto& GetStaticMethods() const
     {
@@ -373,6 +376,12 @@ NativeBinding NativeBinding::Scalar(R (*Entry)(A...) noexcept, std::vector<std::
                         }};
         return Binding;
     }(std::index_sequence_for<A...>{});
+}
+
+template <class R, class... A>
+void NativeClassBase::FastStaticMethod(std::string Name, R (*Entry)(A...) noexcept, std::vector<std::string> Parameters)
+{
+    StaticMethod(std::move(Name), NativeBinding::Scalar(Entry, std::move(Parameters)));
 }
 
 // 原生类实例的公共基类标记。

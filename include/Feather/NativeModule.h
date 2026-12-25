@@ -172,6 +172,24 @@ public:
                 { Key.In(Machine).StaticMethod(Name, Sig, Body); });
         }
 
+        void StaticMethod(std::string Name, NativeBinding Binding)
+        {
+            auto Sig = Binding.GetSignature();
+            Sig.Validate();
+            if (Name.empty() || Registry.HasNested(Key.Id.Name, Name) || Schema.Methods.contains(Name) ||
+                Schema.Fields.contains(Name) || !Schema.StaticMethods.emplace(Name, Sig).second)
+                throw std::invalid_argument("invalid static method: " + Name);
+            Registry.Schema.Installers.push_back(
+                [Key = Key, Name = std::move(Name), Binding = std::move(Binding)](Vm& Machine, NativeModuleBuilder&)
+                { Key.In(Machine).StaticMethod(Name, Binding); });
+        }
+
+        template <class R, class... A>
+        void FastStaticMethod(std::string Name, R (*Entry)(A...) noexcept, std::vector<std::string> Parameters = {})
+        {
+            StaticMethod(std::move(Name), NativeBinding::Scalar(Entry, std::move(Parameters)));
+        }
+
         template <auto F> void Method(std::string Name, std::vector<std::string> Names = {})
         {
             using Traits = NativeDetail::Member<decltype(F)>;

@@ -83,6 +83,39 @@ inline void TestFastNative(Vm& Machine, uint32_t (*RunNative)(const FunctionRunt
     NativeModuleBuilder Different(Machine, NativeModuleGuid{{0x77}}, "different");
     Different.AddFunction("Select", NativeBinding::Scalar(+[]() noexcept { return true; }, {}));
     Check(Invoke(Different.Build(), false, 3).IsError());
+
+    struct FastStaticHost
+    {
+    };
+    auto& FastClass = Machine.CreateNativeObjectType<NativeClass<FastStaticHost>>(NativeModuleGuid{{0x78}}, "FastStatic");
+    FastClass.FastStaticMethod(
+        "Select",
+        +[](bool Pick, double X, double A, bool B, double C, double D) noexcept
+        {
+            ++Calls;
+            if (Active->GetNativeCallDepth() != 1 || A != 3 || B || C != 5 || D != 7)
+                return 99.0;
+            return Pick ? X : std::bit_cast<double>(PayloadNaN);
+        },
+        {"pick", "x", "a", "b", "c", "d"});
+    auto ClassRoot = Machine.AddToRoot(FastClass.ClassValue());
+    auto StaticRes = Invoke(ClassRoot.Get(), true, 12.5);
+    if (StaticRes.IsError() || Bits(StaticRes) != std::bit_cast<uint64_t>(12.5))
+        throw std::runtime_error("fast static invoke mismatch");
+    if (RunNative)
+    {
+        std::vector<VmValue> Slots(Fn.RegisterCount);
+        Slots[0] = Machine.ImportValue(ClassRoot.Get());
+        Slots[1] = VmValue::FromBool(true);
+        Slots[2] = VmValue::FromNumber(42.25);
+        auto BeforeStatic = Calls;
+        auto Exit = RunNative(Fn, Slots.data());
+        if (!(Exit < Fn.Body->Code.size() && Fn.Code[Exit].Code == Op::Return && Calls == BeforeStatic + 1))
+            throw std::runtime_error("fast static RunNative exit=" + std::to_string(Exit) +
+                                     " calls=" + std::to_string(Calls - BeforeStatic));
+        if (Slots[Fn.Code[Exit].A].Bits != VmValue::FromNumber(42.25).Bits)
+            throw std::runtime_error("fast static RunNative value mismatch");
+    }
 }
 
 inline bool IsNumericInstruction(const Instruction& I, Op Operation)

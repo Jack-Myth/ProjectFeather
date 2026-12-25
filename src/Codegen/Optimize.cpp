@@ -916,15 +916,19 @@ void SpecializeScriptReads(FunctionIR& IR)
     RebuildLinks(IR);
 }
 
-// 将后接 GuardNumber 的受守卫动态字段读取特化为直接返回 F64 并外包 Box，以便在读取点提前发现类型失配。
+// 将后接 GuardNumber 或数值型 GuardType（如 `p.x as number`）的受守卫动态字段读取特化为直接返回 F64 并外包 Box，
+// 以便跳过 4 路存储分发并在读取点提前发现类型失配。
 void SpecializeNumericFieldReads(FunctionIR& IR)
 {
     for (auto& B : IR.Blocks)
     {
         std::set<ValueId> Numbers;
         for (auto V : B.Code)
-            if (IR.Nodes[V].Op == K::GuardNumber)
-                Numbers.insert(IR.Nodes[V].Inputs[0]);
+        {
+            const auto& N = IR.Nodes[V];
+            if (N.Op == K::GuardNumber || (N.Op == K::GuardType && N.Fact.Tag == Bytecode::Kind::Number))
+                Numbers.insert(N.Inputs[0]);
+        }
         if (Numbers.empty())
             continue;
         Values Code;
@@ -2691,6 +2695,51 @@ void EliminateBoundScalarLookups(FunctionIR& IR)
     if (std::ranges::any_of(Drop, std::identity{}))
         RemoveNodes(IR, Drop);
 }
+
+// 消除同接收者同一 GuardShape 上已被支配的冗余动态字段 CheckStore：
+// 1. 已被同 ShapeSite 的 LoadDynField.f64 证明接受 Number；
+// 2. 已被同 ShapeSite 且同原始类型契约的更早 CheckStore 支配。
+void EliminateRedundantCheckStores(FunctionIR& IR)
+{
+    std::vector<ValueId> Checks, NumericReads;
+    for (ValueId V = 0; V < IR.Nodes.size(); ++V)
+    {
+        const auto& N = IR.Nodes[V];
+        if (!N.Guarded || N.Inputs.empty() || IR.Nodes[N.Inputs[0]].Op != K::GuardShape)
+            continue;
+        if (N.Op == K::LoadDynField && N.Type == Repr::F64)
+            NumericReads.push_back(V);
+        else if (N.Op == K::CheckStore && N.Inputs.size() == 2 && InstructionOf(IR, N).Code == Op::SetField &&
+                 Bytecode::PrimitiveValueType(IR.Nodes[N.Inputs[1]].Fact.Tag).has_value())
+            Checks.push_back(V);
+    }
+    if (Checks.empty())
+        return;
+    Scope S(IR);
+    std::vector<bool> Drop(IR.Nodes.size());
+    for (ValueId V : Checks)
+    {
+        const auto& N = IR.Nodes[V];
+        const ValueId Shape = N.Inputs[0];
+        const auto ValTag = IR.Nodes[N.Inputs[1]].Fact.Tag;
+        if (ValTag == Bytecode::Kind::Number &&
+            std::ranges::any_of(NumericReads, [&](ValueId R)
+                                { return IR.Nodes[R].Inputs[0] == Shape && S.Before(R, V); }))
+        {
+            Drop[V] = true;
+            continue;
+        }
+        if (std::ranges::any_of(Checks, [&](ValueId D)
+                                {
+                                    return D != V && !Drop[D] && IR.Nodes[D].Inputs[0] == Shape &&
+                                           IR.Nodes[D].Inputs[1] != NoId &&
+                                           IR.Nodes[IR.Nodes[D].Inputs[1]].Fact.Tag == ValTag && S.Before(D, V);
+                                }))
+            Drop[V] = true;
+    }
+    if (std::ranges::any_of(Drop, std::identity{}))
+        RemoveNodes(IR, Drop);
+}
 } // namespace
 
 void ForwardValues(FunctionIR& IR, const std::vector<std::pair<ValueId, ValueId>>& Copies)
@@ -2865,6 +2914,7 @@ IrOptimizationStats OptimizeIr(FunctionIR& IR, const IrProfile& Profile, const I
     NumberValues(IR, true);
     Canonicalize(IR);
     EliminateBoundScalarLookups(IR);
+    EliminateRedundantCheckStores(IR);
     PackIr(IR, true);
     LowerRecoveryPhis(IR);
     PackIr(IR, true);

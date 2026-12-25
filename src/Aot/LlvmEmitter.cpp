@@ -42,12 +42,14 @@ llvm::Type* WorkerType(IR& B, std::string_view Type)
         return B.getDoubleTy();
     if (Type == "bool")
         return B.getInt1Ty();
+    if (Type == "byte")
+        return B.getInt8Ty();
     return B.getInt64Ty();
 }
 
 V* UnboxScalar(IR& B, V* Bits, llvm::Type* T)
 {
-    return T->isIntegerTy(1) ? B.CreateTrunc(Bits, T) : B.CreateBitCast(Bits, T);
+    return (T->isIntegerTy(1) || T->isIntegerTy(8)) ? B.CreateTrunc(Bits, T) : B.CreateBitCast(Bits, T);
 }
 
 // The double here carries the bits of a valid boxed number. Arithmetic results
@@ -56,6 +58,8 @@ V* ScalarBits(IR& B, V* Scalar)
 {
     if (Scalar->getType()->isIntegerTy(1))
         return B.CreateOr(B.CreateZExt(Scalar, B.getInt64Ty()), B.getInt64(VmValue::BoolTag));
+    if (Scalar->getType()->isIntegerTy(8))
+        return B.CreateOr(B.CreateZExt(Scalar, B.getInt64Ty()), B.getInt64(VmValue::ByteTag));
     return B.CreateBitCast(Scalar, B.getInt64Ty());
 }
 
@@ -592,9 +596,10 @@ struct FunctionEmitter
         {
             auto& State = F.States[S];
             const unsigned Count = BodyOf(F, State.Function).ParameterCount;
+            const bool HasEnvArg = Entry.arg_size() == 3u + BodyOf(F, F.Function).ParameterCount;
+            V* EnvArg = (State.Caller == NoId && HasEnvArg) ? Environment() : llvm::ConstantPointerNull::get(B.getPtrTy());
             auto Buffer = Helper(offsetof(FeatherRuntimeAbi, BeginDirectExit), B.getPtrTy(),
-                                 {Arg(4), B.getInt32(State.Function), B.getInt32(State.Pc),
-                                  State.Caller == NoId ? Environment() : llvm::ConstantPointerNull::get(B.getPtrTy())});
+                                 {Arg(4), B.getInt32(State.Function), B.getInt32(State.Pc), EnvArg});
             Continue(B.CreateIsNotNull(Buffer), Transfer);
             for (unsigned J = 0; J < Count; ++J)
             {
@@ -871,9 +876,12 @@ struct FunctionEmitter
         auto Worker = DirectEntries[N.Target];
         for (auto V : Actual)
             Args.push_back(UnboxScalar(B, Box(V), Worker->getArg(unsigned(Args.size()))->getType()));
-        auto Callable =
-            Target.CaptureCount ? Box(N.Inputs.front()) : Load(Cell(Arg(5), N.Target), B.getInt64Ty(), ImmutableTag);
-        Args.push_back(Object(Callable));
+        if (Worker->arg_size() == 3u + Target.ParameterCount)
+        {
+            auto Callable = Target.CaptureCount ? Box(N.Inputs.front())
+                                                : Load(Cell(Arg(5), N.Target), B.getInt64Ty(), ImmutableTag);
+            Args.push_back(Object(Callable));
+        }
         auto Parent = ModuleMayCollect[N.Target] ? PushRoots(N) : nullptr;
         auto Call = B.CreateCall(Worker, Args);
         Call->setCallingConv(llvm::CallingConv::Fast);
@@ -1049,7 +1057,8 @@ struct FunctionEmitter
         std::vector<V*> Args{DirectContext, WorkerBudget(N)};
         for (auto Id : N.Inputs)
             Args.push_back(UnboxScalar(B, Box(Id), Worker->getArg(unsigned(Args.size()))->getType()));
-        Args.push_back(Object(Expected));
+        if (Worker->arg_size() == 3u + N.Inputs.size())
+            Args.push_back(Object(Expected));
         auto Parent = ModuleMayCollect[TargetId] ? PushRoots(N) : nullptr;
         auto Call = B.CreateCall(Worker, Args);
         Call->setCallingConv(llvm::CallingConv::Fast);
@@ -2757,13 +2766,15 @@ std::vector<bool> CollectionSummary(const Graphs& Functions, const std::vector<l
     return Collects;
 }
 
-// 为支持直调的函数声明 FastCC 类型化 worker（标量参数/返回值免装箱，返回 {Value, i1} 以编码反优化状态）
-llvm::Function* CreateWorker(llvm::Module& M, IR& B, const FunctionPrototype& Body, const std::string& Name)
+// 为支持直调的函数声明 FastCC 类型化 worker（标量参数/返回值免装箱，返回 {Value, i1} 以编码反优化状态；
+// 无闭包且无开放类型环境的函数省略尾随 Callable 指针以减少寄存器与栈槽占用）。
+llvm::Function* CreateWorker(llvm::Module& M, IR& B, const FunctionPrototype& Body, bool HasEnv, const std::string& Name)
 {
     std::vector<llvm::Type*> Args{B.getPtrTy(), B.getInt32Ty()};
     for (unsigned J = 0; J < Body.ParameterCount; ++J)
         Args.push_back(WorkerType(B, Body.ParameterTypes[J]));
-    Args.push_back(B.getPtrTy());
+    if (HasEnv)
+        Args.push_back(B.getPtrTy());
     auto Result = WorkerType(B, Body.ReturnType);
     if (Result != B.getInt64Ty())
         Result = llvm::StructType::get(Result, B.getInt1Ty());
@@ -2826,7 +2837,8 @@ llvm::Function* BoxedAdapter(llvm::Function& Worker, IR& B, const Module& Owner,
     for (unsigned J = 0; J < Body.ParameterCount; ++J)
         Args.push_back(UnboxScalar(B, Adapter->getArg(First + J), Worker.getArg(2 + J)->getType()));
     // Replayable callbacks have no closure and cannot execute environment-sensitive operations.
-    Args.push_back(Callable ? static_cast<V*>(Adapter->getArg(2)) : llvm::ConstantPointerNull::get(B.getPtrTy()));
+    if (Worker.arg_size() == 3u + Body.ParameterCount)
+        Args.push_back(Callable ? static_cast<V*>(Adapter->getArg(2)) : llvm::ConstantPointerNull::get(B.getPtrTy()));
     auto Call = B.CreateCall(&Worker, Args);
     Call->setCallingConv(llvm::CallingConv::Fast);
     B.CreateRet(Call->getType()->isStructTy()
@@ -2919,7 +2931,8 @@ void EmitDirectEntryBridge(llvm::Function& Fresh, llvm::Function& Worker, IR& B,
         auto Raw = B.CreateLoad(U64, B.CreateGEP(U64, Fresh.getArg(2), B.getInt64(J)));
         Args.push_back(UnboxScalar(B, Raw, Worker.getArg(2 + J)->getType()));
     }
-    Args.push_back(llvm::ConstantPointerNull::get(P));
+    if (Worker.arg_size() == 3u + Body.ParameterCount)
+        Args.push_back(llvm::ConstantPointerNull::get(P));
 
     auto Call = B.CreateCall(&Worker, Args);
     Call->setCallingConv(llvm::CallingConv::Fast);
@@ -3017,7 +3030,10 @@ void BuildModule(llvm::Module& M, const CompiledProgram& Program, std::string_vi
             continue;
         Functions[N] = Graph(N, false);
         if (HasDirectEntry(*Owner, N))
-            Workers[N] = CreateWorker(M, B, *Owner->Constants[N].Function, Name(N));
+        {
+            const auto& Body = *Owner->Constants[N].Function;
+            Workers[N] = CreateWorker(M, B, Body, Body.CaptureCount || NeedsDirectEnvironment(*Functions[N]), Name(N));
+        }
     }
     const auto MayCollect = CollectionSummary(Functions, Workers);
     std::vector<C*> Table;

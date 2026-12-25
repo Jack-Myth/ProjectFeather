@@ -1424,6 +1424,19 @@ class ClassAnalysis {
                 if (Call && Qualified && M.Ast->Static && M.Owner == BaseName(Instance)) {
                     N.ReceiverApplication = MethodApplication(M, Instance);
                 }
+                if (Call && Qualified && M.Ast->Static && T.Ast->NativeModule && !Member->FactoryType) {
+                    const auto& Decl = *M.Ast;
+                    auto Scalar = [](const std::string& S) { return S == "number" || S == "bool"; };
+                    auto Count = static_cast<unsigned>(Decl.ParameterTypes.size());
+                    if (Decl.NativeParameters && Decl.RestType.empty() &&
+                        Count <= NativeScalarAbi::MaxArguments && Count + 1 == N.Children.size() &&
+                        Scalar(Decl.ReturnType) && std::ranges::all_of(Decl.ParameterTypes, Scalar)) {
+                        unsigned Mask = Decl.ReturnType == "bool";
+                        for (unsigned J = 0; J < Count; ++J)
+                            Mask |= unsigned(Decl.ParameterTypes[J] == "bool") << (J + 1);
+                        N.ScalarAbi = NativeScalarAbi::Encode(Count, Mask);
+                    }
+                }
                 if (Call && !Qualified) {
                     auto Receiver = std::move(Member->Children[0]);
                     const auto& Access = Program.Classes[T.Index].Access;

@@ -302,6 +302,11 @@ public:
                     return ObjectType::Host;
                 }
 
+                const FastNativeTarget* GetFastNativeTarget() const noexcept override
+                {
+                    return Binding.FastTarget();
+                }
+
                 bool IsCallable() const override
                 {
                     return true;
@@ -355,6 +360,13 @@ void NativeClassBase::StaticMethod(std::string Name, NativeSignature Sig, Native
 {
     if (Name.empty() || Methods.contains(Name) || Fields.contains(Name) ||
         !StaticMethods.try_emplace(Name, std::move(Sig), std::move(Body)).second)
+        throw std::invalid_argument("duplicate static method: " + Name);
+}
+
+void NativeClassBase::StaticMethod(std::string Name, NativeBinding Binding)
+{
+    if (Name.empty() || Methods.contains(Name) || Fields.contains(Name) ||
+        !StaticMethods.try_emplace(Name, std::move(Binding)).second)
         throw std::invalid_argument("duplicate static method: " + Name);
 }
 

@@ -6101,6 +6101,31 @@ struct Vm::Dispatch::TailOps
         FEATHER_MUSTTAIL return SlowMember(D, Ip, R, K);
     }
 
+    static FEATHER_NOINLINE void ResolveNativeSlow(Vm::Dispatch* D, VmValue Receiver, VmValue Key,
+                                                   Codegen::ExportSite& Site)
+    {
+        auto* Native = Receiver.AsNativeObject();
+        if (NativeModuleBuilder::IsNamespace(*Native))
+        {
+            if (auto* Member = Native->FindDataMember(std::string(Key.AsString())))
+            {
+                auto Target = D->Machine.ImportValue(*Member);
+                if (!Target.IsRaised())
+                    Site = {Receiver, Target};
+            }
+        }
+        else if (Native->GetRepresentedClass() != nullptr)
+        {
+            auto Member = Native->GetMember(Value::String(std::string(Key.AsString())));
+            if (!Member.IsError())
+            {
+                auto Target = D->Machine.ImportValue(Member);
+                if (!Target.IsRaised())
+                    Site = {Receiver, Target};
+            }
+        }
+    }
+
     static FEATHER_NOINLINE std::uint64_t OpResolveNative(Vm::Dispatch* D, const Instruction* Ip, VmValue* R,
                                                           const VmValue* K)
     {
@@ -6108,16 +6133,8 @@ struct Vm::Dispatch::TailOps
         const auto& I = *Ip;
         auto Receiver = D->Checked(R[I.BC.B]);
         auto& Site = D->Context->ExportSites[static_cast<std::uint32_t>(Ip - D->Context->Code)];
-        if (Receiver.IsNativeObject() && Site.Namespace.Bits != Receiver.Bits &&
-            NativeModuleBuilder::IsNamespace(*Receiver.AsNativeObject()))
-        {
-            if (auto* Member = Receiver.AsNativeObject()->FindDataMember(std::string(K[I.BC.C].AsString())))
-            {
-                auto Target = D->Machine.ImportValue(*Member);
-                if (!Target.IsRaised())
-                    Site = {Receiver, Target};
-            }
-        }
+        if (Receiver.IsNativeObject() && Site.Namespace.Bits != Receiver.Bits)
+            ResolveNativeSlow(D, Receiver, K[I.BC.C], Site);
         if (!Site.Namespace.IsNull() && Site.Namespace.Bits == Receiver.Bits)
         {
             R[I.A] = VmValue::Null();
@@ -6785,14 +6802,27 @@ ResumeFrame:
         {
             auto Receiver = Checked(Registers[I.BC.B]);
             auto& Site = Runtime.ExportSites[SitePc()];
-            if (Receiver.IsNativeObject() && Site.Namespace.Bits != Receiver.Bits &&
-                NativeModuleBuilder::IsNamespace(*Receiver.AsNativeObject()))
+            if (Receiver.IsNativeObject() && Site.Namespace.Bits != Receiver.Bits)
             {
-                if (auto* Member = Receiver.AsNativeObject()->FindDataMember(std::string(Constants[I.BC.C].AsString())))
+                auto* Native = Receiver.AsNativeObject();
+                if (NativeModuleBuilder::IsNamespace(*Native))
                 {
-                    auto Target = Machine.ImportValue(*Member);
-                    if (!Target.IsRaised())
-                        Site = {Receiver, Target};
+                    if (auto* Member = Native->FindDataMember(std::string(Constants[I.BC.C].AsString())))
+                    {
+                        auto Target = Machine.ImportValue(*Member);
+                        if (!Target.IsRaised())
+                            Site = {Receiver, Target};
+                    }
+                }
+                else if (Native->GetRepresentedClass() != nullptr)
+                {
+                    auto Member = Native->GetMember(Value::String(std::string(Constants[I.BC.C].AsString())));
+                    if (!Member.IsError())
+                    {
+                        auto Target = Machine.ImportValue(Member);
+                        if (!Target.IsRaised())
+                            Site = {Receiver, Target};
+                    }
                 }
             }
             if (!Site.Namespace.IsNull() && Site.Namespace.Bits == Receiver.Bits)
