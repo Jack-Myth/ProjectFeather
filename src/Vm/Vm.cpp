@@ -51,6 +51,7 @@ struct VmLifetime
 {
     TypeBindings Types;
     std::vector<Codegen::ForeignSite> ForeignSites;
+    std::unordered_map<std::string, VmValue> NativeNamespaces;
 #if FEATHER_ENABLE_AOT
     bool HasAot = false;
 #endif
@@ -1414,7 +1415,74 @@ void Vm::BindImport(const Module& Importer, const std::string& Alias, VmValue Va
             NativeModuleBuilder::LinkEnums(*Value.AsNativeObject(), Importer, Alias);
         }
         if (NativeModuleBuilder::IsNamespace(*Value.AsNativeObject()))
+        {
             PrebindTypes(Importer);
+            ModuleInstance* Inst = (&Importer == Program.get()) ? nullptr : ModuleByProgram.at(&Importer).get();
+            (Inst ? Inst->NativeNamespaces : Lifetime->NativeNamespaces)[Alias] = Value;
+            auto BindExports = [&](FunctionRuntime& Runtime)
+            {
+                auto It = Importer.Bindings.find(Alias);
+                if (It == Importer.Bindings.end() || It->second.Kind != BindingKind::Import)
+                    return;
+                const auto& Code = Runtime.Body->Code;
+                std::vector<bool> IsAlias(Runtime.Body->MaxRegisters);
+                for (unsigned Pc = 0; Pc < Code.size(); ++Pc)
+                {
+                    const auto& I = Code[Pc];
+                    const auto& D = Bytecode::Describe(I.Code);
+                    if (I.Code == Op::GetGlobal)
+                    {
+                        IsAlias[I.A] = Importer.Constants[I.Bx].Text == Alias;
+                        continue;
+                    }
+                    if (I.Code == Op::ResolveNative && IsAlias[I.BC.B])
+                    {
+                        const auto& MemberName = Importer.Constants[I.BC.C].Text;
+                        if (auto* Member = Value.AsNativeObject()->FindDataMember(MemberName))
+                        {
+                            auto Target = ImportValue(*Member);
+                            if (!Target.IsRaised())
+                            {
+                                auto& Site = Runtime.ExportSites[Pc];
+                                Site.Namespace = Value;
+                                Site.Callable = Target;
+                                if (Target.IsNativeObject() && Target.NativeBox()->FastNative)
+                                {
+                                    const auto* Fast = Target.NativeBox()->FastNative;
+                                    for (unsigned Next = Pc + 1; Next < Code.size(); ++Next)
+                                    {
+                                        const auto& N = Code[Next];
+                                        if (N.Code == Op::CallScalar && N.A == I.A)
+                                        {
+                                            if (Fast->Signature == N.BC.B)
+                                                Site.FastEntry = Fast->Entry;
+                                            break;
+                                        }
+                                        if (Bytecode::Describe(N.Code).Control != Bytecode::Flow::Next)
+                                            break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (D.Control != Bytecode::Flow::Next)
+                        std::ranges::fill(IsAlias, false);
+                    else if (D.A == Bytecode::Role::Destination)
+                        IsAlias[I.A] = false;
+                    else if (D.A == Bytecode::Role::PairDestination)
+                    {
+                        IsAlias[I.A] = false;
+                        if (I.A + 1u < IsAlias.size())
+                            IsAlias[I.A + 1u] = false;
+                    }
+                }
+            };
+            for (VmValue CVal : (Inst ? Inst->ConstantValues : ConstantValues))
+                if (CVal.IsNativeObject())
+                    if (auto* Fn = FunctionObject::FromObject(CVal.AsNativeObject());
+                        Fn && Fn->GetOwner().get() == &Importer && !Fn->Runtime.ExportSites.empty())
+                        BindExports(Fn->Runtime);
+        }
         return;
     }
     auto Found = LoadedModules.find(Namespace->GetModuleId());
@@ -1651,7 +1719,69 @@ VmNativeBox* Vm::BoxNative(const std::shared_ptr<NativeObject>& Native, ModuleIn
                     Runtime.ForeignSites = Sites.data();
                 }
                 if (std::ranges::any_of(Runtime.Body->Code, [](auto I) { return I.Code == Op::ResolveNative; }))
+                {
                     Runtime.ExportSites.resize(Runtime.Body->Code.size());
+                    const auto& Importer = *Fn->GetOwner();
+                    const auto& Namespaces = Instance ? Instance->NativeNamespaces : Lifetime->NativeNamespaces;
+                    for (const auto& [Alias, Ns] : Namespaces)
+                    {
+                        auto It = Importer.Bindings.find(Alias);
+                        if (It == Importer.Bindings.end() || It->second.Kind != BindingKind::Import)
+                            continue;
+                        const auto& Code = Runtime.Body->Code;
+                        std::vector<bool> IsAlias(Runtime.Body->MaxRegisters);
+                        for (unsigned Pc = 0; Pc < Code.size(); ++Pc)
+                        {
+                            const auto& I = Code[Pc];
+                            const auto& D = Bytecode::Describe(I.Code);
+                            if (I.Code == Op::GetGlobal)
+                            {
+                                IsAlias[I.A] = Importer.Constants[I.Bx].Text == Alias;
+                                continue;
+                            }
+                            if (I.Code == Op::ResolveNative && IsAlias[I.BC.B])
+                            {
+                                const auto& MemberName = Importer.Constants[I.BC.C].Text;
+                                if (auto* Member = Ns.AsNativeObject()->FindDataMember(MemberName))
+                                {
+                                    auto Target = ImportValue(*Member);
+                                    if (!Target.IsRaised())
+                                    {
+                                        auto& Site = Runtime.ExportSites[Pc];
+                                        Site.Namespace = Ns;
+                                        Site.Callable = Target;
+                                        if (Target.IsNativeObject() && Target.NativeBox()->FastNative)
+                                        {
+                                            const auto* Fast = Target.NativeBox()->FastNative;
+                                            for (unsigned Next = Pc + 1; Next < Code.size(); ++Next)
+                                            {
+                                                const auto& N = Code[Next];
+                                                if (N.Code == Op::CallScalar && N.A == I.A)
+                                                {
+                                                    if (Fast->Signature == N.BC.B)
+                                                        Site.FastEntry = Fast->Entry;
+                                                    break;
+                                                }
+                                                if (Bytecode::Describe(N.Code).Control != Bytecode::Flow::Next)
+                                                    break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if (D.Control != Bytecode::Flow::Next)
+                                std::ranges::fill(IsAlias, false);
+                            else if (D.A == Bytecode::Role::Destination)
+                                IsAlias[I.A] = false;
+                            else if (D.A == Bytecode::Role::PairDestination)
+                            {
+                                IsAlias[I.A] = false;
+                                if (I.A + 1u < IsAlias.size())
+                                    IsAlias[I.A + 1u] = false;
+                            }
+                        }
+                    }
+                }
 #if FEATHER_ENABLE_CODEGEN
                 for (unsigned J = 0; J < Runtime.Body->Defaults.size(); ++J)
                 {

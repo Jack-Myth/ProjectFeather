@@ -114,6 +114,7 @@ enum class IrOp
     ResolveForeign,
     LoadImport,
     LoadExport,
+    ResolveScalar,
     CallScalar,
     GuardBool,
     GuardClosure,
@@ -303,6 +304,8 @@ struct IrSite
 // InlineEnter 校验真实帧深度预算与被调入口契约。未命中时物化 BeforeOp 并回退执行一次原始 VM 指令。
 using IrProfile = std::map<std::pair<unsigned, unsigned>, IrSite>;
 // 基于静态字节码绑定生成可移植站点预测（所有命中仍需运行时守卫保障）。
+FEATHER_API std::vector<unsigned> PredictMethodTargets(const Module& Owner, uint16_t OwnerClass, std::string_view Name,
+                                                       size_t Limit = 4);
 FEATHER_API IrProfile PredictIrSites(const Module& Owner);
 FEATHER_API FunctionIR BuildIr(std::shared_ptr<const Module> Owner, unsigned Function,
                                const Bytecode::VerifiedFunction& Verified, const IrProfile& Profile = {},

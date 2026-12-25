@@ -64,7 +64,7 @@ struct Builder
             N.Binding = Site->Identity;
         N.Effects = RequiredEffects(N, I());
         N.Memory = AddressOf(Op);
-        if (N.Effects & (MayThrow | MayGC | MayDeopt | MayCall))
+        if ((N.Effects & (MayThrow | MayGC | MayDeopt | MayCall)) && !(Op == K::CallScalar && !(N.Effects & MayDeopt)))
             N.State = Snapshot();
         IR.Nodes.push_back(std::move(N));
         IR.Blocks[Block].Code.push_back(Id);
@@ -445,7 +445,29 @@ struct Builder
         }
         case Op::CallScalar:
         {
-            std::vector<ValueId> Args{Read(A), Read(A + 1)};
+            std::vector<ValueId> Args;
+            auto First = Read(A), Second = Read(A + 1);
+            bool BoundImport = false;
+            if (IR.Nodes[First].Op == K::Null && IR.Nodes[Second].Op == K::LoadExport)
+            {
+                const auto& ExportNode = IR.Nodes[Second];
+                if (!ExportNode.Inputs.empty() && IR.Nodes[ExportNode.Inputs[0]].Op == K::LoadGlobal)
+                {
+                    const auto& GlobalNode = IR.Nodes[ExportNode.Inputs[0]];
+                    const auto& Alias = IR.Owner->Constants[GlobalNode.Key].Text;
+                    auto It = IR.Owner->Bindings.find(Alias);
+                    if (It != IR.Owner->Bindings.end() && It->second.Kind == BindingKind::Import)
+                    {
+                        Args.push_back(Emit(K::ResolveScalar, Repr::Ptr, {}, ExportNode.Pc));
+                        BoundImport = true;
+                    }
+                }
+            }
+            if (!BoundImport)
+            {
+                Args.push_back(First);
+                Args.push_back(Second);
+            }
             for (unsigned J = 0; J < C; ++J)
             {
                 unsigned Reg = A + 2 + J;
@@ -1089,6 +1111,38 @@ bool CanCallDirect(const FunctionIR& F, const IrNode& N)
     return (FunctionCall || N.Guarded) && Target.ParameterCount == CallArguments(F, N).size();
 }
 
+std::vector<unsigned> PredictMethodTargets(const Module& Owner, uint16_t OwnerClass, std::string_view Name,
+                                           size_t Limit)
+{
+    if (OwnerClass >= Owner.Classes.size() || Limit == 0)
+        return {};
+    const auto& Base = Owner.Classes[OwnerClass];
+    std::vector<unsigned> Targets;
+    for (size_t Id = 0; Id < Owner.Classes.size(); ++Id)
+    {
+        const auto& C = Owner.Classes[Id];
+        if (Id != OwnerClass && std::ranges::find(C.Supertypes, Base.Name) == C.Supertypes.end())
+            continue;
+        if (C.Interface)
+            continue;
+        if (C.PartialImport)
+            return {};
+        auto It = C.Methods.find(std::string(Name));
+        if (It == C.Methods.end())
+            continue;
+        unsigned Target = It->second;
+        if (Target >= Owner.Constants.size() || Owner.Constants[Target].Type != Constant::Kind::Function)
+            return {};
+        if (std::ranges::find(Targets, Target) == Targets.end())
+        {
+            if (Targets.size() >= Limit)
+                return {};
+            Targets.push_back(Target);
+        }
+    }
+    return Targets;
+}
+
 // 扫描冻结模块中的类方法与字节码指令，生成可移植的静态 IrProfile 站点预测。
 IrProfile PredictIrSites(const Module& Owner)
 {
@@ -1129,9 +1183,16 @@ IrProfile PredictIrSites(const Module& Owner)
                 Profile[Site] = {IrSite::Kind::Number, Identity};
             if (I.Code == Op::CallVirtual)
             {
-                auto It = Methods.find(Owner.MethodRefs[I.BC.B].Name);
-                if (It != Methods.end() && It->second != NoId)
-                    Profile[Site] = {IrSite::Kind::Callable, Identity, It->second};
+                const auto& Ref = Owner.MethodRefs[I.BC.B];
+                const auto& OwnerClass = Owner.Classes[Ref.Owner];
+                const bool OpenGeneric = OwnerClass.Signature && !OwnerClass.Signature->Parameters.empty() &&
+                                         (!Ref.Application || !Owner.IsClosedType(*Ref.Application));
+                if (!OpenGeneric)
+                {
+                    auto Targets = PredictMethodTargets(Owner, Ref.Owner, Ref.Name, 1);
+                    if (Targets.size() == 1)
+                        Profile[Site] = {IrSite::Kind::Callable, Identity, Targets[0]};
+                }
             }
             if (I.Code == Op::ResolveMethod)
                 MethodNames[I.A] = I.BC.C;

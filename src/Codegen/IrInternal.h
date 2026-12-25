@@ -46,6 +46,15 @@ bool Invalidates(const FunctionIR&, const IrNode& Write, const IrNode& Read);
 bool MemoryAvailable(const FunctionIR&, BlockId Def, unsigned After, BlockId Use, unsigned Before, const IrNode& Read);
 const char* IrName(IrOp);
 
+// 判断静态事实是否为精确的 Array<dynamic> 契约（Array<T> 在类型系统中不变，因此其底层存储恒为 Boxed 且接受任意普通值）。
+inline bool IsDynamicArray(const Module& Owner, Bytecode::Fact Receiver)
+{
+    if (Receiver.Tag != Bytecode::Kind::Contract)
+        return false;
+    const auto& T = Owner.Types.at(Receiver.Id);
+    return T.Kind == TypeKind::Apply && Owner.Types.at(T.Children.at(1)).Kind == TypeKind::Dynamic;
+}
+
 // 根据接收者的静态数组契约推导紧凑存储布局；无法确定时退回 Runtime。
 inline ArrayLayout ArrayStorageFor(const Module& Owner, Bytecode::Fact Receiver)
 {
@@ -55,7 +64,7 @@ inline ArrayLayout ArrayStorageFor(const Module& Owner, Bytecode::Fact Receiver)
     if (T.Kind != TypeKind::Apply)
         return ArrayLayout::Runtime;
     const auto& E = Owner.Types.at(T.Children.at(1));
-    if (E.Kind == TypeKind::TypeParam || E.Kind == TypeKind::Dynamic)
+    if (E.Kind == TypeKind::TypeParam)
         return ArrayLayout::Runtime;
     return E.Kind == TypeKind::Primitive ? PrimitiveStorage(E.Name) : ArrayLayout::Boxed;
 }

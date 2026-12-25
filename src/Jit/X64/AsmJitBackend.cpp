@@ -6,6 +6,7 @@
 #include "LinearScan.h"
 #include "Unwind.h"
 #include "../../Codegen/BoxedType.hpp"
+#include "../../Codegen/IrInternal.h"
 #include "../../Codegen/ObjectLayout.h"
 #include <algorithm>
 #include <bit>
@@ -192,7 +193,8 @@ struct Emitter
             if (N.Op == K::RuntimeOp)
                 Capacity = std::max(Capacity, unsigned(N.Roots.size() + N.Inputs.size()));
             if (N.Op == K::CallScalar)
-                Outgoing = std::max(Outgoing, unsigned(N.Inputs.size() - 2));
+                Outgoing =
+                    std::max(Outgoing, unsigned(N.Inputs.size() - (F.Nodes[N.Inputs[0]].Type == Repr::Ptr ? 1 : 2)));
             if (Indirect(N) || CanCallDirect(F, N))
                 Outgoing = std::max(Outgoing, 2 + unsigned(N.Inputs.size()));
             if (N.Op == K::ConcatStrings)
@@ -1926,24 +1928,41 @@ void Emitter::Emit(ValueId V)
         A.mov(rax, qword_ptr(r10, offsetof(Codegen::ExportSite, Callable)));
         break;
     }
+    case K::ResolveScalar:
+    {
+        auto& Site = Fn(N.Function).ExportSites.at(Key);
+        A.mov(rax, reinterpret_cast<uintptr_t>(&Site.FastEntry));
+        A.mov(rax, qword_ptr(rax));
+        A.test(rax, rax);
+        A.jz(Miss());
+        break;
+    }
     case K::CallScalar:
     {
-        CheckFlag(Miss());
-        Left();
-        A.cmp(rax, LiteralWord(VmValue::NullTag));
-        A.jne(Miss());
-        Read(rax, Input(1));
-        GuardRange(VmValue::NativeTag, VmValue::RaisedTag, Miss());
-        A.and_(rax, LiteralWord(VmValue::Payload));
-        A.mov(r11, qword_ptr(rax, Layout::FastNative));
-        A.test(r11, r11);
-        A.jz(Miss());
-        A.cmp(word_ptr(r11, offsetof(FastNativeTarget, Signature)), Key);
-        A.jne(Miss());
+        const bool Bound = F.Nodes[N.Inputs[0]].Type == Repr::Ptr;
+        if (Bound)
+        {
+            Read(r11, Input(0));
+        }
+        else
+        {
+            CheckFlag(Miss());
+            Left();
+            A.cmp(rax, LiteralWord(VmValue::NullTag));
+            A.jne(Miss());
+            Read(rax, Input(1));
+            GuardRange(VmValue::NativeTag, VmValue::RaisedTag, Miss());
+            A.and_(rax, LiteralWord(VmValue::Payload));
+            A.mov(r11, qword_ptr(rax, Layout::FastNative));
+            A.test(r11, r11);
+            A.jz(Miss());
+            A.cmp(word_ptr(r11, offsetof(FastNativeTarget, Signature)), Key);
+            A.jne(Miss());
+        }
         CArguments Layout;
         std::vector<Copy> Moves;
         SaveVolatile(true, true);
-        for (unsigned J = 2; J < N.Inputs.size(); ++J)
+        for (unsigned J = Bound ? 1 : 2; J < N.Inputs.size(); ++J)
         {
             auto Arg = Layout.Next(F.Nodes[N.Inputs[J]].Type == Repr::F64);
             if (Arg.Location == CArgument::Bank::Stack)
@@ -1963,7 +1982,10 @@ void Emitter::Emit(ValueId V)
         auto Depth = reinterpret_cast<uintptr_t>(Fn(N.Function).Sites.NativeDepth);
         A.mov(r10, Depth);
         A.inc(dword_ptr(r10));
-        A.call(qword_ptr(r11, offsetof(FastNativeTarget, Entry)));
+        if (Bound)
+            A.call(r11);
+        else
+            A.call(qword_ptr(r11, offsetof(FastNativeTarget, Entry)));
         A.mov(r10, Depth);
         A.dec(dword_ptr(r10));
         if (N.Type == Repr::F64)
@@ -2520,6 +2542,15 @@ void Emitter::Emit(ValueId V)
             A.jne(Miss());
         }
         bool Field = I.Code == Op::SetField || I.Code == Op::StoreSlot;
+        if (!Field && Codegen::IsDynamicArray(*F.Owner, F.Nodes[N.Inputs[0]].Fact))
+        {
+            if (!Bytecode::PlainValue(F.Nodes[N.Inputs[1]].Fact.Tag))
+            {
+                Read(rax, Input(1));
+                GuardRange(0, VmValue::RaisedTag, Miss());
+            }
+            return;
+        }
         auto Accepted = A.new_label();
         if (Field)
         {

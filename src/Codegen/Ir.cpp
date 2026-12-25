@@ -119,6 +119,7 @@ const char* IrName(K O)
                                             "ResolveForeign",
                                             "LoadImport",
                                             "LoadExport",
+                                            "ResolveScalar",
                                             "CallScalar",
                                             "GuardBool",
                                             "GuardClosure",
@@ -249,7 +250,9 @@ unsigned RequiredEffects(const IrNode& N, const Instruction& I)
     case K::CheckReturn:
         return MayThrow;
     case K::CallScalar:
-        return MayCall | MayDeopt;
+        return N.Inputs.size() == 1u + I.BC.C ? MayCall : (MayCall | MayDeopt);
+    case K::ResolveScalar:
+        return MayDeopt;
     case K::GuardAllocation:
     case K::GuardBool:
     case K::LoadExport:
@@ -862,20 +865,35 @@ void Signature(const FunctionIR& IR, const IrNode& N)
                     (IR.Nodes.at(N.Inputs[0]).Op == K::RuntimeOp || IR.Nodes.at(N.Inputs[0]).Op == K::CallForeign),
                 "projection");
         break;
+    case K::ResolveScalar:
+        Match(R::Ptr, {});
+        break;
     case K::CallScalar:
     {
         const auto& I = InstructionOf(IR, N);
-        Require(I.Code == Op::CallScalar && N.Key == I.BC.B && N.Inputs.size() == 2u + I.BC.C,
+        const bool Bound = N.Inputs.size() == 1u + I.BC.C;
+        Require(I.Code == Op::CallScalar && N.Key == I.BC.B && (Bound || N.Inputs.size() == 2u + I.BC.C),
                 "native scalar signature");
         auto Scalar = [&](unsigned J)
         {
             return NativeScalarAbi::IsBool(I.BC.B, J) ? R::Bool : R::F64;
         };
-        Require(N.Type == Scalar(0) && IR.Nodes.at(N.Inputs[0]).Type == R::Boxed &&
-                    IR.Nodes.at(N.Inputs[1]).Type == R::Boxed,
-                "native scalar target");
+        if (Bound)
+        {
+            const auto& Target = IR.Nodes.at(N.Inputs[0]);
+            Require(N.Type == Scalar(0) && Target.Type == R::Ptr &&
+                        (Target.Op == K::ResolveScalar || Target.Op == K::Phi),
+                    "native scalar bound entry");
+        }
+        else
+        {
+            Require(N.Type == Scalar(0) && IR.Nodes.at(N.Inputs[0]).Type == R::Boxed &&
+                        IR.Nodes.at(N.Inputs[1]).Type == R::Boxed,
+                    "native scalar target");
+        }
+        const unsigned FirstArg = Bound ? 1u : 2u;
         for (unsigned J = 0; J < I.BC.C; ++J)
-            Require(IR.Nodes.at(N.Inputs[2 + J]).Type == Scalar(J + 1), "native scalar argument");
+            Require(IR.Nodes.at(N.Inputs[FirstArg + J]).Type == Scalar(J + 1), "native scalar argument");
         break;
     }
     case K::ResolveForeign:
@@ -935,7 +953,7 @@ std::vector<std::vector<ValueId>> RootMaps(const FunctionIR& IR)
         if (V == NoId)
             return;
         auto& N = IR.Nodes.at(V);
-        if (N.Type == Repr::Ptr && N.Op != K::ResolveForeign && N.Op != K::Phi)
+        if (N.Type == Repr::Ptr && N.Op != K::ResolveForeign && N.Op != K::ResolveScalar && N.Op != K::Phi)
             V = N.Inputs.at(0); // 内部存储指针需保持其所属数组/容器对象存活。
         auto& Owner = IR.Nodes[V];
         using T = Bytecode::Kind;
@@ -1242,7 +1260,8 @@ void VerifyIr(const FunctionIR& IR)
                             IR.Nodes[N.Previous].Inputs == N.Inputs,
                         "missing callable guard");
             }
-            Require(!N.Speculative || N.Op == K::GuardNonNull || N.Op == K::GuardBounds || N.Op == K::ResolveForeign,
+            Require(!N.Speculative || N.Op == K::GuardNonNull || N.Op == K::GuardBounds || N.Op == K::ResolveForeign ||
+                        N.Op == K::ResolveScalar,
                     "speculative opcode");
             if (N.Op == K::CallDirect || N.Op == K::GuardCallable || N.Op == K::InlineEnter)
                 BodyOf(IR, N.Target);
@@ -1267,7 +1286,8 @@ void VerifyIr(const FunctionIR& IR)
                                 Class.Supertypes.end(),
                         "wrong slot layout");
             }
-            if (N.State != NoId || N.Effects & (MayDeopt | MayThrow | MayGC | MayCall))
+            const bool BoundScalar = N.Op == K::CallScalar && !(N.Effects & MayDeopt);
+            if (N.State != NoId || ((N.Effects & (MayDeopt | MayThrow | MayGC | MayCall)) && !BoundScalar))
             {
                 State(N.State, P, Phase::BeforeOp);
                 Require(IR.States[N.State].Pc == N.Pc && IR.States[N.State].Function == N.Function,
@@ -1380,7 +1400,9 @@ void VerifyIr(const FunctionIR& IR)
                 if (Phi.Type == Repr::Ptr)
                 {
                     const auto& A = IR.Nodes[E.Args[J]];
-                    Require((A.Op == K::ResolveForeign || A.Op == K::Phi) && A.Key == Phi.Key, "foreign entry phi");
+                    Require((A.Op == K::ResolveForeign || A.Op == K::ResolveScalar || A.Op == K::Phi) &&
+                                A.Key == Phi.Key,
+                            "foreign entry phi");
                 }
                 const auto& Input = IR.Nodes[E.Args[J]];
                 if (Implies(*IR.Owner, Input, Phi.Fact))

@@ -424,6 +424,7 @@ struct ModuleInstance
 {
     TypeBindings Types;
     std::vector<Codegen::ForeignSite> ForeignSites;
+    std::unordered_map<std::string, VmValue> NativeNamespaces;
     enum class State
     {
         Loaded,

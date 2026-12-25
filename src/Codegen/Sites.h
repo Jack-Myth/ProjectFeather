@@ -76,6 +76,7 @@ struct ForeignSite
 struct ExportSite
 {
     VmValue Namespace, Callable;
+    void* FastEntry = nullptr; // 导入期预绑定的不可变标量原生函数入口（未命中/动态路径为 nullptr）。
 };
 
 // 传递给 JIT / AOT 编译函数的只读站点聚合视图，集中提供常量、导入、全局、IC 缓存与直调入口。

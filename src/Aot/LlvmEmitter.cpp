@@ -7,6 +7,7 @@
 #include "Linker.h"
 #include "../Bytecode/Instruction.h"
 #include "../Codegen/Ir.h"
+#include "../Codegen/IrInternal.h"
 #include "../Codegen/ObjectLayout.h"
 #include "../Codegen/BoxedType.hpp"
 #include <algorithm>
@@ -1042,9 +1043,24 @@ struct FunctionEmitter
         return At(Target, offsetof(MethodEntry, Target), B.getInt64Ty());
     }
 
+    V* DirectCallWorker(const IrNode& N, unsigned TargetId, V* Expected)
+    {
+        auto Worker = DirectEntries[TargetId];
+        std::vector<V*> Args{DirectContext, WorkerBudget(N)};
+        for (auto Id : N.Inputs)
+            Args.push_back(UnboxScalar(B, Box(Id), Worker->getArg(unsigned(Args.size()))->getType()));
+        Args.push_back(Object(Expected));
+        auto Parent = ModuleMayCollect[TargetId] ? PushRoots(N) : nullptr;
+        auto Call = B.CreateCall(Worker, Args);
+        Call->setCallingConv(llvm::CallingConv::Fast);
+        PopRoots(Parent);
+        return FinishDirect(N, Call);
+    }
+
     V* Virtual(const IrNode& N)
     {
-        if (InstructionOf(F, N).Flags & Instruction::Tail)
+        const auto& I = InstructionOf(F, N);
+        if (I.Flags & Instruction::Tail)
             return Step(N);
         auto Slow = NewBlock("virtual.slow"), Done = NewBlock();
         auto Self = Box(N.Inputs.front());
@@ -1052,7 +1068,33 @@ struct FunctionEmitter
         auto Shape = Field(Self, Layout::Shape, B.getPtrTy());
         Continue(B.CreateIsNotNull(Shape), Slow);
         auto Target = CachedMethod(N, Shape, Slow);
-        auto Result = llvm::PHINode::Create(B.getInt64Ty(), 2, "virtual.result", Done);
+
+        std::vector<unsigned> Candidates;
+        const auto& Ref = F.Owner->MethodRefs[I.BC.B];
+        for (unsigned TargetId : PredictMethodTargets(*F.Owner, Ref.Owner, Ref.Name, PicEntries))
+        {
+            if (TargetId >= DirectEntries.size() || !DirectEntries[TargetId])
+                continue;
+            const auto& Body = BodyOf(F, TargetId);
+            if (Body.CaptureCount || Body.ParameterCount != N.Inputs.size() || Body.Code.size() > 32)
+                continue;
+            if (!(I.Flags & Instruction::ArgumentsProven) && Body.NeedsParameterCheck())
+                continue;
+            Candidates.push_back(TargetId);
+        }
+
+        auto Result = llvm::PHINode::Create(B.getInt64Ty(), unsigned(Candidates.size()) + 2, "virtual.result", Done);
+        for (unsigned TargetId : Candidates)
+        {
+            auto Expected = Load(Cell(Arg(5), TargetId), B.getInt64Ty(), ImmutableTag);
+            auto Match = NewBlock("virtual.direct"), Next = NewBlock("virtual.next");
+            B.CreateCondBr(B.CreateICmpEQ(Target, Expected), Match, Next);
+            B.SetInsertPoint(Match);
+            auto Bits = DirectCallWorker(N, TargetId, Expected);
+            Result->addIncoming(Bits, B.GetInsertBlock());
+            B.CreateBr(Done);
+            B.SetInsertPoint(Next);
+        }
         auto Bits = CallScriptValue(N, Target, 0, Slow);
         Result->addIncoming(Bits, B.GetInsertBlock());
         B.CreateBr(Done);
@@ -1786,7 +1828,7 @@ struct FunctionEmitter
             if (!Bytecode::PlainValue(Fact))
                 Guard(B.CreateICmpULT(R, B.getInt64(VmValue::RaisedTag)));
             const bool FieldStore = I.Code == Op::SetField || I.Code == Op::StoreSlot;
-            if (!FieldStore && DynamicArrays.contains(L))
+            if (!FieldStore && (DynamicArrays.contains(L) || IsDynamicArray(*F.Owner, F.Nodes[N.Inputs[0]].Fact)))
                 return nullptr;
             auto Site = FieldStore ? Cache(I.Code == Op::StoreSlot ? N : F.Nodes[N.Inputs[0]]) : nullptr;
             if (I.Code == Op::StoreSlot)
@@ -2002,15 +2044,21 @@ struct FunctionEmitter
             {
                 auto Cache = Addr(At(Sites(N.Function), offsetof(SiteView, Methods), P), N.Pc * sizeof(MethodSite));
                 auto Shape = Field(L, Layout::Shape, P);
+                auto Hit0 = B.CreateAnd(B.CreateICmpEQ(Shape, At(Cache, offsetof(MethodEntry, Receiver), P)),
+                                        B.CreateICmpEQ(Expected, At(Cache, offsetof(MethodEntry, Target), U64)));
+                auto Slow = NewBlock("guard.pic"), Done = NewBlock();
+                B.CreateCondBr(Hit0, Done, Slow, llvm::MDBuilder(B.getContext()).createBranchWeights(1024, 1));
+                B.SetInsertPoint(Slow);
                 V* Hit = B.getFalse();
-                for (unsigned J = 0; J < PicEntries; ++J)
+                for (unsigned J = 1; J < PicEntries; ++J)
                 {
                     auto E = Addr(Cache, J * sizeof(MethodEntry));
                     Hit = B.CreateOr(Hit,
                                      B.CreateAnd(B.CreateICmpEQ(Shape, At(E, offsetof(MethodEntry, Receiver), P)),
                                                  B.CreateICmpEQ(Expected, At(E, offsetof(MethodEntry, Target), U64))));
                 }
-                Guard(Hit);
+                B.CreateCondBr(Hit, Done, ExitBlock(N.State));
+                B.SetInsertPoint(Done);
             }
             else
             {
@@ -2050,18 +2098,35 @@ struct FunctionEmitter
         case K::GuardBool:
             Guard(Tagged(L, VmValue::BoolTag));
             return L;
+        case K::ResolveScalar:
+        {
+            auto SitesBase = At(Sites(N.Function), offsetof(SiteView, ExportSites), P);
+            auto Site = Addr(SitesBase, sizeof(ExportSite) * Key);
+            auto Target = At(Site, offsetof(ExportSite, FastEntry), P);
+            Guard(B.CreateIsNotNull(Target));
+            return Target;
+        }
         case K::CallScalar:
         {
-            Guard(B.CreateAnd(ClearFlag(), B.CreateAnd(B.CreateICmpEQ(L, B.getInt64(VmValue::NullTag)),
-                                                       Tagged(R, VmValue::NativeTag))));
-            auto Target = Field(R, Layout::FastNative, P);
-            Guard(B.CreateIsNotNull(Target));
-            Guard(
-                B.CreateICmpEQ(At(Target, offsetof(FastNativeTarget, Signature), B.getInt16Ty()), B.getInt16(I.BC.B)));
-            auto EntryPoint = At(Target, offsetof(FastNativeTarget, Entry), P);
+            const bool Bound = F.Nodes[N.Inputs[0]].Type == Repr::Ptr;
+            V* EntryPoint = nullptr;
+            if (Bound)
+            {
+                EntryPoint = L;
+            }
+            else
+            {
+                Guard(B.CreateAnd(ClearFlag(), B.CreateAnd(B.CreateICmpEQ(L, B.getInt64(VmValue::NullTag)),
+                                                           Tagged(R, VmValue::NativeTag))));
+                auto Target = Field(R, Layout::FastNative, P);
+                Guard(B.CreateIsNotNull(Target));
+                Guard(B.CreateICmpEQ(At(Target, offsetof(FastNativeTarget, Signature), B.getInt16Ty()),
+                                     B.getInt16(I.BC.B)));
+                EntryPoint = At(Target, offsetof(FastNativeTarget, Entry), P);
+            }
             std::vector<V*> Args;
             std::vector<llvm::Type*> Types;
-            for (size_t J = 2; J < N.Inputs.size(); ++J)
+            for (size_t J = Bound ? 1 : 2; J < N.Inputs.size(); ++J)
             {
                 auto Arg = Values[N.Inputs[J]];
                 Args.push_back(Arg);

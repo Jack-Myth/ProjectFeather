@@ -542,8 +542,33 @@ void Inline(FunctionIR& IR, const IrProfile& Profile, const InlineOptions& Optio
                 continue;
             auto N = IR.Nodes[CallId];
             auto Exact = ExactMethod(IR, N, Incoming);
-            const auto CallOp = InstructionOf(IR, N).Code;
-            if ((CallOp == Op::CallVirtual || CallOp == Op::CallMethod) && Exact == NoId)
+            const auto& CallInst = InstructionOf(IR, N);
+            const auto CallOp = CallInst.Code;
+            bool GuardedLeafVirtual = false;
+            if (CallOp == Op::CallVirtual && N.Op == K::CallDirect && N.Guarded && Exact == NoId)
+            {
+                const auto& Ref = IR.Owner->MethodRefs[CallInst.BC.B];
+                const auto& OwnerClass = IR.Owner->Classes[Ref.Owner];
+                const bool OpenGeneric = OwnerClass.Signature && !OwnerClass.Signature->Parameters.empty() &&
+                                         (!Ref.Application || !IR.Owner->IsClosedType(*Ref.Application));
+                if (!OpenGeneric)
+                {
+                    auto Targets = PredictMethodTargets(*IR.Owner, Ref.Owner, Ref.Name, 1);
+                    if (Targets.size() == 1 && Targets[0] == N.Target)
+                    {
+                        const auto& Callee = BodyOf(IR, N.Target);
+                        auto IsCall = [](const Instruction& Op)
+                        {
+                            return Op.Code == Feather::Op::Call || Op.Code == Feather::Op::CallDirect ||
+                                   Op.Code == Feather::Op::CallVirtual || Op.Code == Feather::Op::CallMethod ||
+                                   Op.Code == Feather::Op::CallGlobal || Op.Code == Feather::Op::MakeClosure;
+                        };
+                        GuardedLeafVirtual =
+                            IR.Nodes.size() <= 250 && Callee.Code.size() <= 32 && std::ranges::none_of(Callee.Code, IsCall);
+                    }
+                }
+            }
+            if ((CallOp == Op::CallVirtual || CallOp == Op::CallMethod) && Exact == NoId && !GuardedLeafVirtual)
                 continue;
             if (Exact != NoId)
             {
@@ -1121,7 +1146,7 @@ void Hoist(FunctionIR& IR, IrOptimizationStats& Stats)
             {
                 Values Code;
                 for (auto V : IR.Blocks[B].Code)
-                    if (IR.Nodes[V].Op == K::ResolveForeign)
+                    if (IR.Nodes[V].Op == K::ResolveForeign || IR.Nodes[V].Op == K::ResolveScalar)
                         Code.push_back(V);
                 for (auto V : Code)
                 {
@@ -1215,8 +1240,8 @@ void Hoist(FunctionIR& IR, IrOptimizationStats& Stats)
                               if (std::ranges::any_of(N.Inputs, [&](auto A) { return Variant.contains(A); }))
                                   return false;
                               // 投机外提的守卫失败时仅物化循环入口状态，由原始字节码按正常顺序决定是否及何时抛出异常。
-                              if ((N.Op == K::GuardNonNull || N.Op == K::ResolveForeign) && !N.Speculative &&
-                                  EntryState != NoId && C.Exceptions.empty())
+                              if ((N.Op == K::GuardNonNull || N.Op == K::ResolveForeign || N.Op == K::ResolveScalar) &&
+                                  !N.Speculative && EntryState != NoId && C.Exceptions.empty())
                               {
                                   auto S = IR.States[EntryState];
                                   if (S.Function != N.Function || S.Caller != IR.States[N.State].Caller)
@@ -2514,6 +2539,158 @@ void SimplifyBounds(FunctionIR& IR, const IntegerRanges& Exact)
     Drop.resize(IR.Nodes.size());
     RemoveNodes(IR, Drop);
 }
+
+// 当 ResolveScalar 对应的 LoadExport（及其输入 LoadGlobal）无其他外部使用者时，
+// 消除已冗余的全局/导出表查表与守卫（包括循环外提后被支配，以及同基本块内无副作用紧邻两种情况）。
+void EliminateBoundScalarLookups(FunctionIR& IR)
+{
+    std::vector<ValueId> Resolvers;
+    for (ValueId V = 0; V < IR.Nodes.size(); ++V)
+        if (IR.Nodes[V].Op == K::ResolveScalar)
+            Resolvers.push_back(V);
+    if (Resolvers.empty())
+        return;
+    Scope S(IR);
+    std::vector<unsigned> Uses(IR.Nodes.size());
+    std::vector<unsigned> StateUses(IR.Nodes.size());
+    auto CountState = [&](StateId Sid, int Delta)
+    {
+        for (; Sid != NoId; Sid = IR.States[Sid].Caller)
+        {
+            for (const auto& Slot : IR.States[Sid].Slots)
+            {
+                if (Slot.Value != NoId)
+                    StateUses[Slot.Value] += Delta;
+                if (Slot.Present != NoId)
+                    StateUses[Slot.Present] += Delta;
+            }
+            for (auto A : IR.States[Sid].Arguments)
+                if (A != NoId)
+                    StateUses[A] += Delta;
+        }
+    };
+    for (ValueId V = 0; V < IR.Nodes.size(); ++V)
+    {
+        const auto& N = IR.Nodes[V];
+        for (auto A : N.Inputs)
+            ++Uses[A];
+        CountState(N.State, 1);
+        CountState(N.Committed, 1);
+    }
+    for (const auto& B : IR.Blocks)
+    {
+        if (B.End.Input != NoId)
+            ++Uses[B.End.Input];
+        CountState(B.End.State, 1);
+        for (const auto& E : B.End.Edges)
+        {
+            for (auto A : E.Args)
+                ++Uses[A];
+            CountState(E.State, 1);
+        }
+        for (const auto& E : B.Exceptions)
+            CountState(E.State, 1);
+    }
+    auto SideEffectFreeBetween = [&](BlockId B, unsigned FirstOrder, unsigned LastOrder)
+    {
+        const auto& Code = IR.Blocks[B].Code;
+        for (unsigned I = FirstOrder; I + 1 < LastOrder; ++I)
+        {
+            const auto& Mid = IR.Nodes[Code[I]];
+            if (Mid.Effects & (MayThrow | MayGC | MayCall | MayWrite | MayDeopt))
+                return false;
+        }
+        return true;
+    };
+    std::vector<bool> Drop(IR.Nodes.size());
+    for (ValueId E = 0; E < IR.Nodes.size(); ++E)
+    {
+        const auto& N = IR.Nodes[E];
+        if (N.Op != K::LoadExport || Uses[E] != 0)
+            continue;
+        CountState(N.State, -1);
+        bool Dominated = std::ranges::any_of(Resolvers, [&](ValueId R)
+                                             {
+                                                 const auto& RN = IR.Nodes[R];
+                                                 return RN.Function == N.Function && RN.Key == N.Pc && S.Before(R, E);
+                                             });
+        if (Dominated && StateUses[E] == 0)
+        {
+            Drop[E] = true;
+            if (!N.Inputs.empty())
+            {
+                ValueId G = N.Inputs[0];
+                --Uses[G];
+                if (IR.Nodes[G].Op == K::LoadGlobal && Uses[G] == 0)
+                {
+                    CountState(IR.Nodes[G].State, -1);
+                    if (StateUses[G] == 0 &&
+                        std::ranges::any_of(Resolvers, [&](ValueId R)
+                                            {
+                                                const auto& RN = IR.Nodes[R];
+                                                return RN.Function == N.Function && RN.Key == N.Pc && S.Before(R, G);
+                                            }))
+                        Drop[G] = true;
+                    else
+                        CountState(IR.Nodes[G].State, 1);
+                }
+            }
+            continue;
+        }
+        // 非循环路径：若同基本块内存在对应 ResolveScalar 且与 LoadGlobal/LoadExport 间无副作用，
+        // 将 ResolveScalar 的 deopt 状态回退到 LoadGlobal 之前，从而彻底消除死查表与冗余 deopt 点。
+        if (!N.Inputs.empty())
+        {
+            ValueId G = N.Inputs[0];
+            auto It = std::ranges::find_if(Resolvers, [&](ValueId R)
+                                           {
+                                               const auto& RN = IR.Nodes[R];
+                                               return RN.Function == N.Function && RN.Key == N.Pc &&
+                                                      S.Loc[R].Block == S.Loc[E].Block &&
+                                                      S.Loc[R].Index > S.Loc[E].Index && RN.State != NoId &&
+                                                      SideEffectFreeBetween(S.Loc[E].Block, S.Loc[E].Index,
+                                                                            S.Loc[R].Index);
+                                           });
+            if (It != Resolvers.end())
+            {
+                ValueId R = *It;
+                StateId OldState = IR.Nodes[R].State;
+                bool CanDropG = IR.Nodes[G].Op == K::LoadGlobal && Uses[G] == 1 &&
+                                S.Loc[G].Block == S.Loc[E].Block && S.Loc[G].Index < S.Loc[E].Index &&
+                                IR.Nodes[G].State != NoId &&
+                                SideEffectFreeBetween(S.Loc[E].Block, S.Loc[G].Index, S.Loc[E].Index);
+                StateId TargetState = CanDropG ? IR.Nodes[G].State : N.State;
+                if (TargetState != NoId && IR.States[TargetState].Function == IR.Nodes[R].Function)
+                {
+                    CountState(OldState, -1);
+                    CountState(TargetState, 1);
+                    if (StateUses[E] == 0)
+                    {
+                        IR.Nodes[R].State = TargetState;
+                        IR.Nodes[R].Pc = IR.States[TargetState].Pc;
+                        IR.Nodes[R].Speculative = true;
+                        Drop[E] = true;
+                        --Uses[G];
+                        if (CanDropG)
+                        {
+                            CountState(IR.Nodes[G].State, -1);
+                            if (StateUses[G] == 0)
+                                Drop[G] = true;
+                            else
+                                CountState(IR.Nodes[G].State, 1);
+                        }
+                        continue;
+                    }
+                    CountState(TargetState, -1);
+                    CountState(OldState, 1);
+                }
+            }
+        }
+        CountState(N.State, 1);
+    }
+    if (std::ranges::any_of(Drop, std::identity{}))
+        RemoveNodes(IR, Drop);
+}
 } // namespace
 
 void ForwardValues(FunctionIR& IR, const std::vector<std::pair<ValueId, ValueId>>& Copies)
@@ -2687,6 +2864,7 @@ IrOptimizationStats OptimizeIr(FunctionIR& IR, const IrProfile& Profile, const I
     NumberValues(IR, false);
     NumberValues(IR, true);
     Canonicalize(IR);
+    EliminateBoundScalarLookups(IR);
     PackIr(IR, true);
     LowerRecoveryPhis(IR);
     PackIr(IR, true);
