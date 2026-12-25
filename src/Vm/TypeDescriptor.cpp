@@ -50,7 +50,7 @@ const TypeDescriptor* Vm::DeclarationType(const Module& Module, std::string_view
                 throw std::invalid_argument("unbound native type " + C->Name);
             Retain();
             NativeDeclarations.try_emplace(Native, Owner, static_cast<std::uint32_t>(C - Owner->Classes.begin()));
-            return &*Descriptors.insert({TypeKind::DeclRef, C->DefinitionName, nullptr, Native}).first;
+            return InternDescriptor({TypeKind::DeclRef, C->DefinitionName, nullptr, Native});
         }
         bool Enum = std::ranges::find(Owner->Enums, Name, &EnumLayout::Name) != Owner->Enums.end();
         const auto& Links = Owner->GetTypeLinks(Enum);
@@ -63,7 +63,7 @@ const TypeDescriptor* Vm::DeclarationType(const Module& Module, std::string_view
             TypeDescriptor T{TypeKind::DeclRef, std::string(Name), Identity};
             if (C != Owner->Classes.end())
                 T.ClassIndex = static_cast<uint32_t>(C - Owner->Classes.begin());
-            return &*Descriptors.insert(std::move(T)).first;
+            return InternDescriptor(std::move(T));
         }
         Dependency = Link->second.first.lock();
         if (!Dependency)
@@ -83,7 +83,7 @@ void TypeBindings::Reset()
         G.AcceptedInstance = nullptr;
         if (!IsLocalContract(*G.Owner, G.Id))
         {
-            G.Environment = G.Expected = G.ArrayApplication = nullptr;
+            G.Environment = G.Expected = G.ArrayApplication = G.ParamOwner = nullptr;
             G.InstanceShape = nullptr;
             G.Scalars = {};
         }
@@ -94,12 +94,26 @@ void TypeBindings::Reset()
 void Vm::PrebindTypes(const Module& Owner)
 {
     // 原生声明可能在 VM 创建后才注册；导入声明则在 BindImport 建立链接后才获得身份。
-    const auto& Guards = BindingsFor(Owner)->Guards;
-    for (const auto& G : Guards)
+    auto& Guards = BindingsFor(Owner)->Guards;
+    for (auto& G : Guards)
     {
-        if (G.Open || G.Expected)
-            continue;
         const auto& E = Owner.Types[G.Id];
+        if (G.Open)
+        {
+            if (!G.ParamOwner && E.Kind == TypeKind::Apply && E.Children.size() == 2 &&
+                Owner.Types[E.Children[1]].Kind == TypeKind::TypeParam)
+            {
+                const auto& ParamName = Owner.Types[E.Children[1]].Name;
+                auto C = std::ranges::find(Owner.Classes, ParamName, &Feather::ClassLayout::Name);
+                if (C != Owner.Classes.end() &&
+                    (!C->NativeModule || FindNativeObjectType({*C->NativeModule, C->DefinitionName})) &&
+                    (C->NativeModule || C->ImportAlias.empty() || Owner.GetTypeLinks(false).contains(ParamName)))
+                    G.ParamOwner = DeclarationType(Owner, ParamName);
+            }
+            continue;
+        }
+        if (G.Expected)
+            continue;
         if (std::ranges::any_of(E.Children, [&](TypeId Child) { return !Guards[Child].Expected; }))
             continue;
         if (E.Kind == TypeKind::DeclRef)
@@ -152,6 +166,13 @@ const TypeDescriptor* Vm::BindType(const Module& Owner, TypeId Id, const TypeDes
     }
     else
         Bound = ResolveType(Owner, Id, nullptr);
+    if (G.Open && !G.ParamOwner)
+    {
+        const auto& E = Owner.Types[Id];
+        if (E.Kind == TypeKind::Apply && E.Children.size() == 2 &&
+            Owner.Types[E.Children[1]].Kind == TypeKind::TypeParam)
+            G.ParamOwner = DeclarationType(Owner, Owner.Types[E.Children[1]].Name);
+    }
     G.Environment = Environment;
     G.Expected = Bound;
     G.ArrayApplication = nullptr;
@@ -173,13 +194,13 @@ const TypeDescriptor* Vm::ResolveType(const Module& Owner, TypeId Id, const Type
         auto* Base = DeclarationType(Owner, E.Name);
         auto* Projected = Environment ? ProjectType(*Environment, *Base) : nullptr;
         if (!Projected || Projected->Kind != TypeKind::Apply)
-            return &*Descriptors.insert({TypeKind::Dynamic, "dynamic"}).first;
+            return InternDescriptor({TypeKind::Dynamic, "dynamic"});
         return Projected->Children.at(1u + E.Parameter);
     }
     TypeDescriptor T{E.Kind, E.Name};
     for (auto Child : E.Children)
         T.Children.push_back(BindType(Owner, Child, Environment));
-    return &*Descriptors.insert(std::move(T)).first;
+    return InternDescriptor(std::move(T));
 }
 
 // 将具体实参类型（Actual）沿类继承链或接口实现列表投影到目标基类型（Base），用于泛型实参提取与子类型检查。

@@ -129,6 +129,8 @@ struct ObjectShape
     const FieldLocation* Locations = nullptr;
     // 指向 VM 稳定存储的 ClassLayouts 表项，生命周期覆盖所有类实例。
     const Vm::ClassLayout* Class = nullptr;
+    // 方法内联缓存键：脚本类所有泛型实例化共享同一声明类身份，开放对象使用自身 Shape 指针。
+    const void* MethodKey = this;
     std::unordered_map<ScriptObject::Key, std::uint32_t, ScriptObject::KeyHash, std::equal_to<>> FieldSlots;
     std::unordered_map<ScriptObject::Key, ObjectShape*, ScriptObject::KeyHash, std::equal_to<>> Transitions;
 };

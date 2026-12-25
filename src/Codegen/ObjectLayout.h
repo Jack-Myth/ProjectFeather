@@ -19,6 +19,7 @@ struct NativeObjectLayout
 
     static constexpr int Shape = offsetof(ScriptObject, Shape);
     static constexpr int Locations = offsetof(ObjectShape, Locations);
+    static constexpr int MethodKey = offsetof(ObjectShape, MethodKey);
     static constexpr int InlineFields = sizeof(ScriptObject);
     static constexpr int ExternalCapacity = offsetof(ScriptObject, ExternalCapacity);
     static constexpr int OwnerVm = offsetof(ScriptObject, Owner);
@@ -61,6 +62,9 @@ struct NativeObjectLayout
 
     static constexpr int ScalarFirst = offsetof(Codegen::TypeGuard, Scalars) + offsetof(Codegen::BoxedTypeRange, First);
     static constexpr int ScalarLimit = offsetof(Codegen::TypeGuard, Scalars) + offsetof(Codegen::BoxedTypeRange, Limit);
+    static constexpr int GuardParamOwner = offsetof(Codegen::TypeGuard, ParamOwner);
+    static constexpr int TypeChildData = offsetof(TypeDescriptor, ChildData);
+    static constexpr int TypeChildCount = offsetof(TypeDescriptor, ChildCount);
 
     // FNC（AOT 产物）会内嵌上述字段偏移，绑定任何入口前必须通过该 FNV-1a 指纹校验布局一致。
     static constexpr uint64_t Fingerprint()
@@ -69,6 +73,7 @@ struct NativeObjectLayout
         uint64_t Hash = 14695981039346656037ull;
         for (int Offset : {Shape,
                            Locations,
+                           MethodKey,
                            ExternalCapacity,
                            InlineFields,
                            OwnerVm,
@@ -106,6 +111,9 @@ struct NativeObjectLayout
                            ClosureEnvironment,
                            ScalarFirst,
                            ScalarLimit,
+                           GuardParamOwner,
+                           TypeChildData,
+                           TypeChildCount,
                            int(sizeof(Guard)),
                            int(offsetof(Guard, Environment)),
                            int(offsetof(Guard, Expected)),

@@ -30,7 +30,7 @@ typedef struct FeatherFrame FeatherFrame;
 
     enum
     {
-        FeatherRuntimeAbiVersion = 41
+        FeatherRuntimeAbiVersion = 42
     };
 
 #define FEATHER_NATIVE_TRANSFER UINT32_MAX

@@ -959,7 +959,22 @@ struct TypeDescriptor
     std::vector<const TypeDescriptor*> Children;
     // 在声明模块中解析得到的类索引；泛型应用指向其基类索引。
     std::uint32_t ClassIndex = UINT32_MAX;
-    auto operator<=>(const TypeDescriptor&) const = default;
+    // 驻留后指向 Children.data() 与 Children.size() 的只读标准布局视图，供 JIT/AOT 无缓存读取泛型实参。
+    mutable const TypeDescriptor* const* ChildData = nullptr;
+    mutable std::uint32_t ChildCount = 0;
+
+    auto operator<=>(const TypeDescriptor& Other) const
+    {
+        return std::tie(Kind, Name, Owner, Native, Children, ClassIndex) <=>
+               std::tie(Other.Kind, Other.Name, Other.Owner, Other.Native, Other.Children, Other.ClassIndex);
+    }
+
+    bool operator==(const TypeDescriptor& Other) const
+    {
+        return std::tie(Kind, Name, Owner, Native, Children, ClassIndex) ==
+               std::tie(Other.Kind, Other.Name, Other.Owner, Other.Native, Other.Children, Other.ClassIndex);
+    }
+
     FEATHER_API std::string Text() const;
 
     const TypeDescriptor& Base() const
@@ -1569,6 +1584,16 @@ private:
     void PrebindTypes(const Module& Owner);
     void InvalidateTypeBindings();
     const TypeDescriptor* ResolveType(const Module& Owner, TypeId Id, const TypeDescriptor* Environment);
+    const TypeDescriptor* InternDescriptor(TypeDescriptor Input)
+    {
+        auto [It, Inserted] = Descriptors.insert(std::move(Input));
+        if (Inserted)
+        {
+            It->ChildData = It->Children.data();
+            It->ChildCount = static_cast<std::uint32_t>(It->Children.size());
+        }
+        return &*It;
+    }
     std::set<TypeDescriptor> Descriptors;
     std::unordered_map<const Module*, std::shared_ptr<const Module>> TypeOwners;
     using NativeTypeEntry = std::pair<std::weak_ptr<NativeObject>, const TypeDescriptor*>;

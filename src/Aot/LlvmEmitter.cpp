@@ -1076,7 +1076,8 @@ struct FunctionEmitter
         Continue(Tagged(Self, VmValue::ScriptTag), Slow);
         auto Shape = Field(Self, Layout::Shape, B.getPtrTy());
         Continue(B.CreateIsNotNull(Shape), Slow);
-        auto Target = CachedMethod(N, Shape, Slow);
+        auto Key = Load(Addr(Shape, Layout::MethodKey), B.getPtrTy(), ImmutableTag);
+        auto Target = CachedMethod(N, Key, Slow);
 
         std::vector<unsigned> Candidates;
         const auto& Ref = F.Owner->MethodRefs[I.BC.B];
@@ -1657,9 +1658,60 @@ struct FunctionEmitter
                      Done = NewBlock();
                 bool Open = !F.Owner->IsClosedType(static_cast<TypeId>(Key));
                 V* Hidden = llvm::ConstantPointerNull::get(P);
+                const bool OpenArrayParam =
+                    Open && T.Kind == TypeKind::Apply && T.Children.size() == 2 &&
+                    F.Owner->Types[T.Children[1]].Kind == TypeKind::TypeParam &&
+                    (F.Owner->Types[T.Children[0]].Kind == TypeKind::DeclRef ||
+                     F.Owner->Types[T.Children[0]].Kind == TypeKind::Primitive) &&
+                    F.Owner->Types[T.Children[0]].Name == "Array" &&
+                    std::ranges::find(F.Owner->Classes, "Array", &ClassLayout::Name) == F.Owner->Classes.end() &&
+                    std::ranges::find(F.Owner->Enums, "Array", &EnumLayout::Name) == F.Owner->Enums.end();
                 if (Open)
                 {
                     Hidden = HiddenEnvironment(N);
+                    if (OpenArrayParam)
+                    {
+                        auto Fallback = NewBlock("array.guard.fallback");
+                        auto Start = B.GetInsertBlock();
+                        V* Env = Hidden;
+                        if (R)
+                        {
+                            auto RecvCheck = NewBlock(), RecvType = NewBlock(), HaveEnv = NewBlock();
+                            B.CreateCondBr(B.CreateIsNotNull(Hidden), HaveEnv, RecvCheck);
+                            B.SetInsertPoint(RecvCheck);
+                            B.CreateCondBr(Tagged(R, VmValue::ScriptTag), RecvType, Fallback);
+                            B.SetInsertPoint(RecvType);
+                            auto RT = Field(R, Layout::InstanceType, P);
+                            B.CreateBr(HaveEnv);
+                            B.SetInsertPoint(HaveEnv);
+                            auto Phi = B.CreatePHI(P, 2);
+                            Phi->addIncoming(Hidden, Start);
+                            Phi->addIncoming(RT, RecvType);
+                            Env = Phi;
+                        }
+                        auto ParamIdx = F.Owner->Types[T.Children[1]].Parameter;
+                        auto ParamOwner = At(Site, Layout::GuardParamOwner, P);
+                        auto CheckEnv = NewBlock(), CheckBase = NewBlock(), CheckVal = NewBlock();
+                        B.CreateCondBr(B.CreateAnd(B.CreateIsNotNull(Env), B.CreateIsNotNull(ParamOwner)), CheckEnv,
+                                       Fallback);
+                        B.SetInsertPoint(CheckEnv);
+                        auto EnvCount = Load(Addr(Env, Layout::TypeChildCount), B.getInt32Ty(), ImmutableTag);
+                        B.CreateCondBr(B.CreateICmpUGT(EnvCount, B.getInt32(1u + ParamIdx)), CheckBase, Fallback);
+                        B.SetInsertPoint(CheckBase);
+                        auto EnvChildren = Load(Addr(Env, Layout::TypeChildData), P, ImmutableTag);
+                        auto EnvBase = Load(EnvChildren, P, ImmutableTag);
+                        B.CreateCondBr(B.CreateICmpEQ(EnvBase, ParamOwner), CheckVal, Fallback);
+                        B.SetInsertPoint(CheckVal);
+                        auto CheckElem = NewBlock();
+                        B.CreateCondBr(B.CreateAnd(Tagged(L, VmValue::ScriptTag), IsArray(L)), CheckElem, Slow);
+                        B.SetInsertPoint(CheckElem);
+                        auto ArrType = Field(L, Layout::InstanceType, P);
+                        auto ArrChildren = Load(Addr(ArrType, Layout::TypeChildData), P, ImmutableTag);
+                        auto ArrElem = Load(Addr(ArrChildren, sizeof(void*)), P, ImmutableTag);
+                        auto WantElem = Load(Addr(EnvChildren, (1u + ParamIdx) * sizeof(void*)), P, ImmutableTag);
+                        B.CreateCondBr(B.CreateICmpEQ(ArrElem, WantElem), Done, Slow);
+                        B.SetInsertPoint(Fallback);
+                    }
                     ProbeEnvironment(B, Site, Hidden, R, Slow);
                 }
                 auto Expected = At(Site, offsetof(TypeGuard, Expected), P);
@@ -2023,6 +2075,22 @@ struct FunctionEmitter
                 auto Checked = NewBlock(), Primitive = NewBlock();
                 B.CreateCondBr(B.CreateIsNull(Mask), Checked, Primitive);
                 B.SetInsertPoint(Checked);
+                auto CallHelper = NewBlock("array.store.slow");
+                if (!Known)
+                {
+                    auto ExactCheck = NewBlock("array.store.exact");
+                    B.CreateCondBr(Tagged(R, VmValue::ScriptTag), ExactCheck, CallHelper);
+                    B.SetInsertPoint(ExactCheck);
+                    auto ArrType = Field(L, Layout::InstanceType, P);
+                    auto ValType = Field(R, Layout::InstanceType, P);
+                    auto ArrChildren = Load(Addr(ArrType, Layout::TypeChildData), P, ImmutableTag);
+                    auto ElemType = Load(Addr(ArrChildren, sizeof(void*)), P, ImmutableTag);
+                    B.CreateCondBr(B.CreateAnd(B.CreateIsNotNull(ValType), B.CreateICmpEQ(ValType, ElemType)), Done,
+                                   CallHelper);
+                }
+                else
+                    B.CreateBr(CallHelper);
+                B.SetInsertPoint(CallHelper);
                 Guard(B.CreateIsNotNull(
                     Helper(offsetof(FeatherRuntimeAbi, AcceptsArrayElement), B.getInt32Ty(), {Object(L), R})));
                 B.CreateBr(Done);
@@ -2215,7 +2283,8 @@ struct FunctionEmitter
             {
                 auto Cache = Addr(At(Sites(N.Function), offsetof(SiteView, Methods), P), N.Pc * sizeof(MethodSite));
                 auto Shape = Field(L, Layout::Shape, P);
-                auto Hit0 = B.CreateAnd(B.CreateICmpEQ(Shape, At(Cache, offsetof(MethodEntry, Receiver), P)),
+                auto Key = Load(Addr(Shape, Layout::MethodKey), P, ImmutableTag);
+                auto Hit0 = B.CreateAnd(B.CreateICmpEQ(Key, At(Cache, offsetof(MethodEntry, Receiver), P)),
                                         B.CreateICmpEQ(Expected, At(Cache, offsetof(MethodEntry, Target), U64)));
                 auto Slow = NewBlock("guard.pic"), Done = NewBlock();
                 B.CreateCondBr(Hit0, Done, Slow, llvm::MDBuilder(B.getContext()).createBranchWeights(1024, 1));
@@ -2225,7 +2294,7 @@ struct FunctionEmitter
                 {
                     auto E = Addr(Cache, J * sizeof(MethodEntry));
                     Hit = B.CreateOr(Hit,
-                                     B.CreateAnd(B.CreateICmpEQ(Shape, At(E, offsetof(MethodEntry, Receiver), P)),
+                                     B.CreateAnd(B.CreateICmpEQ(Key, At(E, offsetof(MethodEntry, Receiver), P)),
                                                  B.CreateICmpEQ(Expected, At(E, offsetof(MethodEntry, Target), U64))));
                 }
                 B.CreateCondBr(Hit, Done, ExitBlock(N.State));
@@ -2390,10 +2459,19 @@ struct FunctionEmitter
                 B.CreateBr(Done);
                 B.SetInsertPoint(Script);
                 auto Shape = Field(L, Layout::Shape, P);
-                Guard(B.CreateOr(B.CreateIsNotNull(Shape), IsArray(L)));
+                auto HasShape = B.CreateIsNotNull(Shape);
+                Guard(B.CreateOr(HasShape, IsArray(L)));
                 auto View = Sites(N.Function);
-                auto Key =
-                    B.CreateSelect(B.CreateIsNotNull(Shape), Shape, At(View, offsetof(SiteView, ArrayReceiver), P));
+                auto Shaped = NewBlock(), Array = NewBlock(), Ready = NewBlock();
+                auto Key = llvm::PHINode::Create(P, 2, "method.key", Ready);
+                B.CreateCondBr(HasShape, Shaped, Array);
+                B.SetInsertPoint(Shaped);
+                Key->addIncoming(Load(Addr(Shape, Layout::MethodKey), P, ImmutableTag), B.GetInsertBlock());
+                B.CreateBr(Ready);
+                B.SetInsertPoint(Array);
+                Key->addIncoming(At(View, offsetof(SiteView, ArrayReceiver), P), B.GetInsertBlock());
+                B.CreateBr(Ready);
+                B.SetInsertPoint(Ready);
                 auto Target = CachedMethod(N, Key, ExitBlock(N.State));
                 Head->addIncoming(Target, B.GetInsertBlock());
                 Self->addIncoming(L, B.GetInsertBlock());

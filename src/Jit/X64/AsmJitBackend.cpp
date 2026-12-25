@@ -1082,6 +1082,7 @@ struct Emitter
             A.mov(r11, qword_ptr(r11, Layout::Shape));
             A.test(r11, r11);
             A.jz(Slow);
+            A.mov(r11, qword_ptr(r11, Layout::MethodKey));
             CachedMethod(N, Slow);
         }
         if (Signature != NoId)
@@ -2758,6 +2759,7 @@ void Emitter::Emit(ValueId V)
         {
             ObjectPointer(N.Inputs.front());
             A.mov(r10, qword_ptr(r11, Layout::Shape));
+            A.mov(r10, qword_ptr(r10, Layout::MethodKey));
             auto& Method = Fn(N.Function).MethodCache.at(N.Pc);
             auto Hit = A.new_label();
             A.mov(r11, reinterpret_cast<uintptr_t>(&Method));
@@ -2966,9 +2968,12 @@ void Emitter::Emit(ValueId V)
             Left();
             ScriptObject(Miss());
             A.mov(r11, qword_ptr(r10, Layout::Shape));
-            auto KeyReady = A.new_label();
+            auto KeyReady = A.new_label(), TryArray = A.new_label();
             A.test(r11, r11);
-            A.jnz(KeyReady);
+            A.jz(TryArray);
+            A.mov(r11, qword_ptr(r11, Layout::MethodKey));
+            A.jmp(KeyReady);
+            A.bind(TryArray);
             A.test(byte_ptr(r10, Layout::State), ScriptIndexed);
             A.je(Miss());
             A.mov(r11, reinterpret_cast<uintptr_t>(Fn(N.Function).Sites.ArrayReceiver));

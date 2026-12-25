@@ -57,6 +57,7 @@ struct TypeGuard
     const TypeDescriptor* Environment = nullptr;
     const ObjectShape* InstanceShape = nullptr;
     const TypeDescriptor* ArrayApplication = nullptr; // Array<Expected>，首次分配时延迟填充。
+    const TypeDescriptor* ParamOwner = nullptr;       // 开放 Array<T> 守卫对应的泛型声明类，供无抖动结构化校验。
     uint16_t Id = 0;
     bool Open = false;
     Vm* Machine = nullptr;

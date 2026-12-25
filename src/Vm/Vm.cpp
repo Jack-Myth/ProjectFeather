@@ -2592,10 +2592,10 @@ ScriptObject* Vm::CreateInstance(const std::shared_ptr<const Module>& Owner, std
         const auto& S = Owner->Classes[Index].Signature;
         if (S && !S->Parameters.empty())
         {
-            auto* Dynamic = &*Descriptors.insert({TypeKind::Dynamic, "dynamic"}).first;
+            auto* Dynamic = InternDescriptor({TypeKind::Dynamic, "dynamic"});
             TypeDescriptor Applied{TypeKind::Apply, {}, nullptr, nullptr, {Base}};
             Applied.Children.resize(1 + S->Parameters.size(), Dynamic);
-            InstanceType = &*Descriptors.insert(std::move(Applied)).first;
+            InstanceType = InternDescriptor(std::move(Applied));
         }
     }
     auto Interned = Descriptors.find(*InstanceType);
@@ -2647,6 +2647,7 @@ ScriptObject* Vm::CreateInstance(const std::shared_ptr<const Module>& Owner, std
         for (const auto& [I, Slots] : Owner->BoundClasses[Index].Interfaces)
             New.Interfaces.emplace(DeclarationType(*Owner, Owner->Classes[I].Name), Slots);
         New.Shape->Class = &Layout;
+        New.Shape->MethodKey = &InstanceType->Base();
         Layout = std::move(New);
     }
     return AllocateInstance(Layout);
@@ -2727,7 +2728,7 @@ const TypeDescriptor* Vm::PrimitiveDescriptor(ValueType Type)
     default:
         throw std::invalid_argument("expected primitive type");
     }
-    return &*Descriptors.insert({TypeKind::Primitive, Name}).first;
+    return InternDescriptor({TypeKind::Primitive, Name});
 }
 
 const TypeDescriptor* Vm::NativeDescriptor(const NativeTypeId& Type)
@@ -2735,17 +2736,17 @@ const TypeDescriptor* Vm::NativeDescriptor(const NativeTypeId& Type)
     auto* Native = FindNativeObjectType(Type);
     if (!Native)
         throw std::invalid_argument("unknown native type");
-    return &*Descriptors.insert({TypeKind::DeclRef, Type.Name, nullptr, Native}).first;
+    return InternDescriptor({TypeKind::DeclRef, Type.Name, nullptr, Native});
 }
 
 ScriptObject* Vm::CreateArray(const TypeDescriptor* Element)
 {
     if (!Element)
-        Element = &*Descriptors.insert({TypeKind::Dynamic, "dynamic"}).first;
+        Element = InternDescriptor({TypeKind::Dynamic, "dynamic"});
     else if (auto It = Descriptors.find(*Element); It == Descriptors.end() || &*It != Element)
         throw std::invalid_argument("array element descriptor belongs to another VM");
-    auto* Base = &*Descriptors.insert({TypeKind::DeclRef, "Array"}).first;
-    auto* Application = &*Descriptors.insert({TypeKind::Apply, {}, nullptr, nullptr, {Base, Element}}).first;
+    auto* Base = InternDescriptor({TypeKind::DeclRef, "Array"});
+    auto* Application = InternDescriptor({TypeKind::Apply, {}, nullptr, nullptr, {Base, Element}});
     return AllocateArray(*Application);
 }
 
@@ -3455,7 +3456,7 @@ const VmValue* Vm::FindSiteMethod(const Frame& Current, std::size_t Pc, const Sc
     auto& Entry = Cache[Pc];
     auto* Method = FindScriptMethod(Receiver, Name);
     if (Method && Method->NativeBox()->Script->Rooted)
-        CacheMethod(Entry, Receiver.Shape, *Method);
+        CacheMethod(Entry, Receiver.Shape->MethodKey, *Method);
     return Method;
 }
 
@@ -4726,7 +4727,7 @@ VmValue Vm::Dispatch::CallTarget(const Instruction& I, ScriptCallWindow Window)
         auto* Cache = Context->MethodCache.empty() ? nullptr : &Context->MethodCache[SitePc()];
         if (Cache && Object.Shape)
         {
-            auto Target = FindCachedMethod(*Cache, Object.Shape);
+            auto Target = FindCachedMethod(*Cache, Object.Shape->MethodKey);
             if (!Target.IsNull())
                 return Target;
         }
@@ -4747,7 +4748,7 @@ VmValue Vm::Dispatch::CallTarget(const Instruction& I, ScriptCallWindow Window)
         auto Target = (Owner == Machine.Program.get() ? Machine.ConstantValues
                                                       : Machine.ModuleByProgram.at(Owner)->ConstantValues)[Fn];
         if (Cache && Object.Shape)
-            CacheMethod(*Cache, Object.Shape, Target);
+            CacheMethod(*Cache, Object.Shape->MethodKey, Target);
         return Target;
     }
     if (I.Code == Op::CallGlobal)
@@ -6177,7 +6178,7 @@ struct Vm::Dispatch::TailOps
             auto& Object = *Receiver.AsScriptObject();
             VmValue Target;
             if (Object.Shape)
-                Target = FindCachedMethod(Cache, Object.Shape);
+                Target = FindCachedMethod(Cache, Object.Shape->MethodKey);
             else if (Object.IsArray())
                 Target = FindCachedMethod(Cache, &ArrayMethodReceiver);
             if (!Target.IsNull()) [[likely]]
@@ -6853,7 +6854,7 @@ ResumeFrame:
                 VmValue Target;
                 if (Object.Shape)
                 {
-                    Target = FindCachedMethod(Cache, Object.Shape);
+                    Target = FindCachedMethod(Cache, Object.Shape->MethodKey);
                 }
                 else if (Object.IsArray())
                     Target = FindCachedMethod(Cache, &ArrayMethodReceiver);

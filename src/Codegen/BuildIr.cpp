@@ -1184,15 +1184,9 @@ IrProfile PredictIrSites(const Module& Owner)
             if (I.Code == Op::CallVirtual)
             {
                 const auto& Ref = Owner.MethodRefs[I.BC.B];
-                const auto& OwnerClass = Owner.Classes[Ref.Owner];
-                const bool OpenGeneric = OwnerClass.Signature && !OwnerClass.Signature->Parameters.empty() &&
-                                         (!Ref.Application || !Owner.IsClosedType(*Ref.Application));
-                if (!OpenGeneric)
-                {
-                    auto Targets = PredictMethodTargets(Owner, Ref.Owner, Ref.Name, 1);
-                    if (Targets.size() == 1)
-                        Profile[Site] = {IrSite::Kind::Callable, Identity, Targets[0]};
-                }
+                auto Targets = PredictMethodTargets(Owner, Ref.Owner, Ref.Name, 1);
+                if (Targets.size() == 1)
+                    Profile[Site] = {IrSite::Kind::Callable, Identity, Targets[0]};
             }
             if (I.Code == Op::ResolveMethod)
                 MethodNames[I.A] = I.BC.C;

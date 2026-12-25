@@ -316,7 +316,7 @@ private:
                     throw std::invalid_argument("invalid message type arity");
             }
         }
-        return &*Target.Descriptors.insert(std::move(T)).first;
+        return Target.InternDescriptor(std::move(T));
     }
 
     Value ReadDeclaration(Vm& Target)

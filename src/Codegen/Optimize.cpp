@@ -548,24 +548,18 @@ void Inline(FunctionIR& IR, const IrProfile& Profile, const InlineOptions& Optio
             if (CallOp == Op::CallVirtual && N.Op == K::CallDirect && N.Guarded && Exact == NoId)
             {
                 const auto& Ref = IR.Owner->MethodRefs[CallInst.BC.B];
-                const auto& OwnerClass = IR.Owner->Classes[Ref.Owner];
-                const bool OpenGeneric = OwnerClass.Signature && !OwnerClass.Signature->Parameters.empty() &&
-                                         (!Ref.Application || !IR.Owner->IsClosedType(*Ref.Application));
-                if (!OpenGeneric)
+                auto Targets = PredictMethodTargets(*IR.Owner, Ref.Owner, Ref.Name, 1);
+                if (Targets.size() == 1 && Targets[0] == N.Target)
                 {
-                    auto Targets = PredictMethodTargets(*IR.Owner, Ref.Owner, Ref.Name, 1);
-                    if (Targets.size() == 1 && Targets[0] == N.Target)
+                    const auto& Callee = BodyOf(IR, N.Target);
+                    auto IsCall = [](const Instruction& Op)
                     {
-                        const auto& Callee = BodyOf(IR, N.Target);
-                        auto IsCall = [](const Instruction& Op)
-                        {
-                            return Op.Code == Feather::Op::Call || Op.Code == Feather::Op::CallDirect ||
-                                   Op.Code == Feather::Op::CallVirtual || Op.Code == Feather::Op::CallMethod ||
-                                   Op.Code == Feather::Op::CallGlobal || Op.Code == Feather::Op::MakeClosure;
-                        };
-                        GuardedLeafVirtual =
-                            IR.Nodes.size() <= 250 && Callee.Code.size() <= 32 && std::ranges::none_of(Callee.Code, IsCall);
-                    }
+                        return Op.Code == Feather::Op::Call || Op.Code == Feather::Op::CallDirect ||
+                               Op.Code == Feather::Op::CallVirtual || Op.Code == Feather::Op::CallMethod ||
+                               Op.Code == Feather::Op::CallGlobal || Op.Code == Feather::Op::MakeClosure;
+                    };
+                    GuardedLeafVirtual =
+                        IR.Nodes.size() <= 250 && Callee.Code.size() <= 32 && std::ranges::none_of(Callee.Code, IsCall);
                 }
             }
             if ((CallOp == Op::CallVirtual || CallOp == Op::CallMethod) && Exact == NoId && !GuardedLeafVirtual)
