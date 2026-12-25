@@ -897,6 +897,204 @@ void FatalAllocationPath()
     }
     throw std::runtime_error("allocation limit did not reach fatal host path");
 }
+
+void BlockExternalResourcesAcrossGenerations()
+{
+    auto Source = Compile("def idle() { return 0; }");
+    Vm Machine(Source.Program);
+    auto TriggerMinor = [&]
+    {
+        const auto Before = Machine.GetGcStatistics();
+        while (Machine.GetScriptObjectCount() < Before.NextCollectionObjectCount)
+            Machine.CreateScriptObject();
+        Machine.Run(Source.Functions.at("idle"));
+        Check(Machine.GetGcStatistics().MinorCollectionCount > Before.MinorCollectionCount,
+              "expected automatic minor GC");
+    };
+    auto Root = Machine.AddToRoot(Value::FromScript(Machine.CreateArray()));
+
+    // 1) Inline Array -> External Array, 2) Open Object -> External Slots, 3) Open Object -> Dictionary.
+    auto* ExtArr = Machine.CreateArray();
+    for (int I = 0; I < 96; ++I)
+        ExtArr->AppendArray(Value::Number(I * 3));
+    auto* ExtObj = Machine.CreateScriptObject();
+    for (int I = 0; I < 16; ++I)
+        ExtObj->SetRaw(Value::String("f" + std::to_string(I)), Value::Number(I + 100));
+    auto* DictObj = Machine.CreateScriptObject();
+    for (int I = 0; I < 80; ++I)
+        DictObj->SetRaw(Value::String("k" + std::to_string(I)), Value::Number(I * 7));
+
+    Root.Get().AsScriptObject()->AppendArray(Value::FromScript(ExtArr));
+    Root.Get().AsScriptObject()->AppendArray(Value::FromScript(ExtObj));
+    Root.Get().AsScriptObject()->AppendArray(Value::FromScript(DictObj));
+
+    // Also create dead external-resource objects in the same nursery blocks to verify dead-object sweep.
+    for (int I = 0; I < 64; ++I)
+    {
+        auto* DeadArr = Machine.CreateArray();
+        for (int J = 0; J < 40; ++J)
+            DeadArr->AppendArray(Value::Number(J));
+        auto* DeadDict = Machine.CreateScriptObject();
+        for (int J = 0; J < 48; ++J)
+            DeadDict->SetRaw(Value::String("d" + std::to_string(J)), Value::Number(J));
+    }
+
+    auto VerifyPayload = [&]()
+    {
+        Check(ExtArr->GetArrayLength() == 96 && ExtArr->GetArrayElement(95).AsNumber() == 285,
+              "external array payload corrupted across GC");
+        Check(ExtObj->GetRaw(Value::String("f15")).value().AsNumber() == 115,
+              "external slots object corrupted across GC");
+        Check(DictObj->GetRaw(Value::String("k79")).value().AsNumber() == 553,
+              "dictionary object corrupted across GC");
+    };
+
+    // New -> Survival -> Old -> Major GC.
+    TriggerMinor();
+    VerifyPayload();
+    TriggerMinor();
+    VerifyPayload();
+    Machine.CollectGarbage();
+    VerifyPayload();
+
+    // Drop roots and collect so external buffers/dictionaries are reclaimed cleanly without double-free.
+    Root.Reset();
+    Machine.CollectGarbage();
+    Check(Machine.GetScriptObjectCount() == 0, "external-resource objects leaked after major GC");
+}
+
+void DirtyRootClosureAndNativeVisibility()
+{
+    auto Compiled = Compile(R"(
+        def idle() { return 0; }
+        def makeClosure(seed: number): () -> number {
+            var box = [seed, seed + 1];
+            var tag = "y" + "o" + "u" + "n" + "g";
+            return @[box, tag](): number {
+                if (tag == "young") { return box[0] + box[1]; }
+                return -1;
+            };
+        }
+        def callClosure(fn: () -> number): number { return fn(); }
+    )");
+    Vm Machine(Compiled.Program);
+    Check(!Compiled.Initialize(Machine).IsError(), "closure dirty-root init failed");
+    auto TriggerMinor = [&]
+    {
+        const auto Before = Machine.GetGcStatistics();
+        while (Machine.GetScriptObjectCount() < Before.NextCollectionObjectCount)
+            Machine.CreateScriptObject();
+        Machine.Run(Compiled.Functions.at("idle"));
+        Check(Machine.GetGcStatistics().MinorCollectionCount > Before.MinorCollectionCount,
+              "expected automatic minor GC");
+    };
+
+    // Promote a container to Old generation first.
+    auto OldHolder = Machine.AddToRoot(Value::FromScript(Machine.CreateArray()));
+    TriggerMinor();
+    TriggerMinor();
+
+    // Create a young closure capturing a young array + young concatenated string, store into OldHolder.
+    auto Closure = Machine.Run(Compiled.Functions.at("makeClosure"), {Value::Number(20)});
+    Check(!Closure.IsError(), "makeClosure failed");
+    OldHolder.Get().AsScriptObject()->AppendArray(Closure);
+
+    // Also attach a young ScriptObject and young string to a NativeObject AFTER registration.
+    auto Host = std::make_shared<HostNative>();
+    Machine.RegisterNativeObject(Host);
+    auto HostValue = Machine.AddToRoot(Value::FromObject(Host));
+    TriggerMinor();
+    auto* YoungObj = Machine.CreateScriptObject();
+    YoungObj->SetRaw(Value::String("v"), Value::Number(777));
+    auto YoungObjVal = Value::FromScript(YoungObj);
+    Host->SetGcVisibleMember("youngObj", YoungObjVal);
+    Host->SetGcVisibleMember("youngStr", Value::String("short_y"));
+
+    // Run two Minor GCs so everything must survive New -> Survival -> Old via dirty/native roots.
+    TriggerMinor();
+    TriggerMinor();
+
+    auto Out = Machine.Run(Compiled.Functions.at("callClosure"),
+                           {OldHolder.Get().AsScriptObject()->GetArrayElement(0)});
+    Check(!Out.IsError() && Out.AsNumber() == 41, "young closure captures lost across minor GC");
+    Machine.ValidateOwnedValue(YoungObjVal);
+    Check(YoungObj->GetRaw(Value::String("v")).value().AsNumber() == 777,
+          "late NativeObject GC-visible member lost across minor GC");
+    HostValue.Reset();
+}
+
+void StaleBorrowedPointerAfterBlockReuseAndTrim()
+{
+    auto Source = Compile("def idle() { return 0; }");
+    Vm Machine(Source.Program);
+    auto TriggerMinor = [&]
+    {
+        const auto Before = Machine.GetGcStatistics();
+        while (Machine.GetScriptObjectCount() < Before.NextCollectionObjectCount)
+            Machine.CreateScriptObject();
+        Machine.Run(Source.Functions.at("idle"));
+    };
+
+    // Phase 1: Fill several 16KB blocks, record an unrooted raw pointer, sweep & reuse blocks.
+    ScriptObject* Stale = nullptr;
+    for (int I = 0; I < 1200; ++I)
+    {
+        auto* Obj = Machine.CreateScriptObject();
+        if (I == 10)
+            Stale = Obj;
+    }
+    auto StaleVal = Value::FromScript(Stale);
+    Machine.ValidateOwnedValue(StaleVal);
+    TriggerMinor();
+    Reject([&] { Machine.ValidateOwnedValue(StaleVal); }, "reclaimed object still reported as owned");
+
+    // Reallocate to reuse the exact recycled nursery block slots with new AllocationIds.
+    auto Live = Machine.AddToRoot(Value::FromScript(Machine.CreateArray()));
+    for (int I = 0; I < 1200; ++I)
+        Live.Get().AsScriptObject()->AppendArray(Value::FromScript(Machine.CreateScriptObject()));
+    Reject([&] { Machine.ValidateOwnedValue(StaleVal); }, "stale pointer aliased recycled slot");
+    Live.Reset();
+    Machine.CollectGarbage();
+
+    // Phase 2: Allocate a large spike (> 100 blocks), drop all, then run multiple light Minor GCs
+    // so adaptive FreeBlocks trimming destroys blocks back to the OS.
+    ScriptObject* TrimmedStale = nullptr;
+    for (int I = 0; I < 40000; ++I)
+    {
+        auto* Obj = Machine.CreateScriptObject();
+        if (I == 35000)
+            TrimmedStale = Obj;
+    }
+    auto TrimmedStaleVal = Value::FromScript(TrimmedStale);
+    auto Survivor = Machine.AddToRoot(Value::FromScript(Machine.CreateScriptObject()));
+    Survivor.Get().AsScriptObject()->SetRaw(Value::String("ok"), Value::Number(99));
+    for (int I = 0; I < 10; ++I)
+        TriggerMinor();
+    // ValidateOwnedValue must safely reject without dereferencing freed OS memory.
+    Reject([&] { Machine.ValidateOwnedValue(TrimmedStaleVal); }, "trimmed block pointer still reported as owned");
+    Machine.ValidateOwnedValue(Survivor.Get());
+    Check(Survivor.Get().AsScriptObject()->GetRaw(Value::String("ok")).value().AsNumber() == 99,
+          "survivor corrupted after adaptive FreeBlocks trimming");
+}
+
+void SmallObjectLimitFastPathClamping()
+{
+    auto Compiled = Compile(R"(
+        def churn(n: number): number {
+            var last: Array<number> = [];
+            for (var i = 0; i < n; i += 1) {
+                last = [i];
+            }
+            return last[0];
+        }
+    )");
+    // Limit smaller than a single 16KB nursery block (~250 ScriptObjects).
+    Vm Limited(Compiled.Program, 80);
+    Check(!Compiled.Initialize(Limited).IsError(), "small-limit init failed");
+    auto Res = Limited.Run(Compiled.Functions.at("churn"), {Value::Number(500)});
+    Check(!Res.IsError() && Res.AsNumber() == 499, "small ScriptObjectLimit failed to trigger GC cleanly");
+    Check(Limited.GetScriptObjectCount() <= 80, "small ScriptObjectLimit exceeded");
+}
 } // namespace
 
 int RunM3Tests(int, char**)
@@ -927,6 +1125,10 @@ int RunM3Tests(int, char**)
             SparseRegisterRoots(JitMode::Eager, Both);
 #endif
         FatalAllocationPath();
+        BlockExternalResourcesAcrossGenerations();
+        DirtyRootClosureAndNativeVisibility();
+        StaleBorrowedPointerAfterBlockReuseAndTrim();
+        SmallObjectLimitFastPathClamping();
         NativeRegistryChurn();
         BoxedValues();
         ShortStringReuse();

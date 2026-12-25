@@ -24,6 +24,7 @@ struct RuntimeBridge
     static uint64_t MaterializeClosure(FeatherNativeActivation*, uint32_t, const uint64_t*, const void*) noexcept;
     static uint64_t ClosurePrototype(FeatherNativeActivation*, uint32_t, uint32_t, uint32_t, const void*,
                                      uint64_t) noexcept;
+    static uint64_t LookupVirtual(FeatherNativeActivation*, uint32_t, uint32_t, uint64_t) noexcept;
     static void SetStorageHint(ScriptObject&, uint32_t);
     static void CacheSlot(const FunctionRuntime&, unsigned, ScriptObject&, unsigned, VmValue);
     static uint32_t AcceptsArrayElement(ScriptObject*, uint64_t) noexcept;

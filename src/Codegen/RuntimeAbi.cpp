@@ -125,7 +125,8 @@ extern "C"
             Feather::RuntimeBridge::WorkerOp,
             Feather::RuntimeBridge::Poll,
             Feather::RuntimeBridge::MaterializeClosure,
-            Feather::RuntimeBridge::ClosurePrototype};
+            Feather::RuntimeBridge::ClosurePrototype,
+            Feather::RuntimeBridge::LookupVirtual};
         return &Abi;
     }
 }

@@ -325,6 +325,83 @@ int RunGenericsTests(int Count, char** Args)
                 var xs:Array<string>=array();
                 return xs as Array<number>;
             }
+            interface Named { def Label(): string; }
+            interface Tagged { def Tag(): number; }
+            class EnemyBoss : Enemy, Named {
+                var title: string = "boss";
+                def Label(): string { return this.title; }
+            }
+            class NamedTag : Named {
+                def Label(): string { return "tag"; }
+            }
+            class PolyBase<T> : Tagged {
+                var storage: dynamic = null;
+                def PolyBase() {
+                    var arr: Array<T> = [];
+                    this.storage = arr;
+                }
+                def Tag(): number { return 1; }
+                def Push(x: T): void {
+                    (this.storage as Array<T>).Add(x);
+                }
+                def StoreAt(idx: number, x: T): void {
+                    (this.storage as Array<T>)[idx] = x;
+                }
+                def StoreRaw(idx: number, x: dynamic): void {
+                    var raw: Array = this.storage as Array<T>;
+                    raw[idx] = x;
+                }
+                def Peek(idx: number): T {
+                    return (this.storage as Array<T>)[idx];
+                }
+            }
+            class PolySub : PolyBase<Enemy> {
+                override def Tag(): number { return 2; }
+            }
+            def callTagIface(b: Tagged): number { return b.Tag(); }
+            def callTagEnemy(b: PolyBase<Enemy>): number { return b.Tag(); }
+            def phaseAPolymorphicDispatch(): bool {
+                var bn = PolyBase<number>();
+                var bs = PolyBase<string>();
+                var be = PolyBase<Enemy>();
+                var sub = PolySub();
+                var named = PolyBase<Named>();
+
+                bn.Push(10);
+                bs.Push("hi");
+                be.Push(Enemy());
+                sub.Push(Enemy());
+                named.Push(EnemyBoss());
+
+                // Polymorphic callsite mixing multiple generic instantiations + subclass override.
+                var sum = 0;
+                for (var i = 0; i < 20; i += 1) {
+                    sum += callTagIface(bn) + callTagIface(bs) + callTagIface(be) + callTagIface(sub) + callTagIface(named);
+                    sum += callTagEnemy(be) + callTagEnemy(sub);
+                }
+                if (sum != 20 * (1 + 1 + 1 + 2 + 1 + 1 + 2)) { return false; }
+
+                // Inherited generic method on concrete subclass PolySub (this.InstanceType is PolySub, not Apply).
+                sub.Push(EnemyBoss());
+                sub.StoreAt(0, EnemyBoss());
+                sub.StoreAt(1, null);
+                if (!(sub.Peek(0) is EnemyBoss) || sub.Peek(1) != null) { return false; }
+
+                // Exact-class, covariant subclass, null, interface, and invalid stores via CheckStore.
+                be.StoreAt(0, Enemy());
+                be.StoreAt(0, EnemyBoss());
+                be.StoreAt(0, null);
+                named.StoreAt(0, NamedTag());
+                named.StoreAt(0, EnemyBoss());
+                named.StoreAt(0, null);
+
+                var errs = 0;
+                try { be.StoreRaw(0, "bad"); } catch (e) { errs += 1; }
+                try { sub.StoreRaw(0, Box<number>()); } catch (e) { errs += 1; }
+                try { named.StoreRaw(0, Enemy()); } catch (e) { errs += 1; }
+                try { bn.StoreRaw(0, "bad"); } catch (e) { errs += 1; }
+                return errs == 4 && bn.Peek(0) == 10 && bs.Peek(0) == "hi";
+            }
         )",
                          Resolve);
         unsigned Instances = 0;
@@ -449,6 +526,9 @@ int RunGenericsTests(int Count, char** Args)
             throw std::runtime_error("unchecked erased method result");
         if (!Machine.Run(Image.Functions.at("corrupted"), {}).IsError())
             throw std::runtime_error("invalid empty array cast");
+        auto PhaseA = Machine.Run(Image.Functions.at("phaseAPolymorphicDispatch"), {});
+        if (PhaseA.IsError() || !PhaseA.Equals(Value::Bool(true)))
+            throw std::runtime_error("phase A polymorphic generic dispatch or CheckStore contract failed");
         return 0;
     }
     catch (const std::exception& E)

@@ -1069,15 +1069,28 @@ struct FunctionEmitter
     V* Virtual(const IrNode& N)
     {
         const auto& I = InstructionOf(F, N);
-        if (I.Flags & Instruction::Tail)
-            return Step(N);
         auto Slow = NewBlock("virtual.slow"), Done = NewBlock();
         auto Self = Box(N.Inputs.front());
         Continue(Tagged(Self, VmValue::ScriptTag), Slow);
         auto Shape = Field(Self, Layout::Shape, B.getPtrTy());
         Continue(B.CreateIsNotNull(Shape), Slow);
         auto Key = Load(Addr(Shape, Layout::MethodKey), B.getPtrTy(), ImmutableTag);
-        auto Target = CachedMethod(N, Key, Slow);
+        auto Lookup = NewBlock("virtual.lookup"), Resolved = NewBlock("virtual.resolved");
+        auto Cached = CachedMethod(N, Key, Lookup);
+        auto CachedFrom = B.GetInsertBlock();
+        B.CreateBr(Resolved);
+
+        B.SetInsertPoint(Lookup);
+        auto LookedUp = Helper(offsetof(FeatherRuntimeAbi, LookupVirtual), B.getInt64Ty(),
+                               {Arg(4), B.getInt32(N.Function), B.getInt32(N.Pc), Self});
+        Continue(B.CreateICmpNE(LookedUp, B.getInt64(UINT64_MAX)), Slow);
+        auto LookupFrom = B.GetInsertBlock();
+        B.CreateBr(Resolved);
+
+        B.SetInsertPoint(Resolved);
+        auto Target = B.CreatePHI(B.getInt64Ty(), 2, "virtual.target");
+        Target->addIncoming(Cached, CachedFrom);
+        Target->addIncoming(LookedUp, LookupFrom);
 
         std::vector<unsigned> Candidates;
         const auto& Ref = F.Owner->MethodRefs[I.BC.B];

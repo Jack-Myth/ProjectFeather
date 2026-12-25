@@ -3832,6 +3832,7 @@ struct Vm::Dispatch : NativeContext
     }
 
     FEATHER_FORCEINLINE VmValue CallTarget(const Instruction& I, ScriptCallWindow Window);
+    uint64_t LookupVirtualTarget(const FunctionRuntime& Fn, unsigned Pc, ScriptObject& Object);
     VmValue ReturnValue(const Instruction& I);
     FEATHER_FORCEINLINE Frame& Leave(VmValue Result);
 #if FEATHER_ENABLE_CODEGEN
@@ -4820,6 +4821,40 @@ FEATHER_NOINLINE Value Vm::Dispatch::FinishRun(Frame& Finished, VmValue Result, 
 #endif
     }
     return Machine.ExportValue(Result);
+}
+
+uint64_t Vm::Dispatch::LookupVirtualTarget(const FunctionRuntime& Fn, unsigned Pc, ScriptObject& Object)
+{
+    if (Pc >= Fn.Body->Code.size() || Fn.Code[Pc].Code != Op::CallVirtual)
+        return UINT64_MAX;
+    const auto& I = Fn.Code[Pc];
+    const auto& Caller = *Fn.Function->GetOwner();
+    auto Slot = Caller.MethodSlots[I.BC.B];
+    const auto& Ref = Caller.MethodRefs[I.BC.B];
+    auto* Owner = Object.GetClassModule();
+    if (!Owner)
+        return UINT64_MAX;
+    const auto& Layout = Owner->BoundClasses[Object.GetClassIndex()];
+    if (Caller.Classes[Ref.Owner].Interface)
+    {
+        auto Local = Owner == &Caller ? Layout.Interfaces.find(Ref.Owner) : Layout.Interfaces.end();
+        if (Local != Layout.Interfaces.end())
+            Slot = Local->second.at(Slot);
+        else
+        {
+            auto* Interface = Machine.DeclarationType(Caller, Caller.Classes[Ref.Owner].Name);
+            auto It = Object.Shape->Class->Interfaces.find(Interface);
+            if (It == Object.Shape->Class->Interfaces.end())
+                return UINT64_MAX;
+            Slot = It->second.at(Slot);
+        }
+    }
+    auto TargetId = Layout.Targets.at(Slot);
+    auto Target = (Owner == Machine.Program.get() ? Machine.ConstantValues
+                                                  : Machine.ModuleByProgram.at(Owner)->ConstantValues)[TargetId];
+    if (!Fn.MethodCache.empty())
+        CacheMethod(Fn.MethodCache[Pc], Object.Shape->MethodKey, Target);
+    return Target.Bits;
 }
 
 VmValue Vm::Dispatch::CallTarget(const Instruction& I, ScriptCallWindow Window)
@@ -7346,6 +7381,32 @@ uint32_t RuntimeBridge::AcceptsParameter(FeatherNativeActivation* A, uint32_t Fu
     catch (...)
     {
         return 0;
+    }
+}
+
+uint64_t RuntimeBridge::LookupVirtual(FeatherNativeActivation* A, uint32_t Function, uint32_t Pc,
+                                      uint64_t Receiver) noexcept
+{
+    if (!A || !A->Context || !A->Constants)
+        return UINT64_MAX;
+    auto& D = *static_cast<Vm::Dispatch*>(A->Context);
+    const auto& Entry = ActiveConstants(A)[Function];
+    if (!Entry.IsNativeObject() || !Entry.NativeBox()->Script)
+        return UINT64_MAX;
+    const auto& Fn = *Entry.NativeBox()->Script;
+    VmValue Self{Receiver};
+    if (!Self.IsScriptObject())
+        return UINT64_MAX;
+    auto& Object = *Self.AsScriptObject();
+    if (!Object.Shape)
+        return UINT64_MAX;
+    try
+    {
+        return D.LookupVirtualTarget(Fn, Pc, Object);
+    }
+    catch (...)
+    {
+        return UINT64_MAX;
     }
 }
 

@@ -30,7 +30,7 @@ typedef struct FeatherFrame FeatherFrame;
 
     enum
     {
-        FeatherRuntimeAbiVersion = 43
+        FeatherRuntimeAbiVersion = 44
     };
 
 #define FEATHER_NATIVE_TRANSFER UINT32_MAX
@@ -147,6 +147,8 @@ typedef struct FeatherFrame FeatherFrame;
                                        const void* Environment);
         uint64_t (*ClosurePrototype)(FeatherNativeActivation*, uint32_t Function, uint32_t Pc, uint32_t Target,
                                      const void* Hidden, uint64_t Self);
+        // 超多态虚调用 PIC 未命中时的轻量查表回退，不触发 GC 或进入脚本；失败返回 UINT64_MAX。
+        uint64_t (*LookupVirtual)(FeatherNativeActivation*, uint32_t Function, uint32_t Pc, uint64_t Receiver);
     } FeatherRuntimeAbi;
 
     FEATHER_API const FeatherRuntimeAbi* FeatherGetRuntimeAbi(void);

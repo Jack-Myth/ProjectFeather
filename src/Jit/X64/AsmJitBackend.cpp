@@ -1064,7 +1064,14 @@ struct Emitter
             A.cmp(r11, qword_ptr(r10, J * sizeof(MethodEntry) + offsetof(MethodEntry, Receiver)));
             A.je(Hit);
         }
-        A.jmp(Slow);
+        Box(N.Inputs.front());
+        Arg(3, rax);
+        ActivationArg();
+        ImmArg(1, N.Function);
+        ImmArg(2, N.Pc);
+        Call(Abi->LookupVirtual, 4);
+        A.cmp(rax, -1);
+        A.je(Slow);
         A.bind(Hit);
     }
 
@@ -1180,7 +1187,7 @@ struct Emitter
         }
         const bool Virtual = N.Op == K::CallVirtual;
         const bool Dynamic = Indirect(N);
-        if ((Virtual && (InstructionOf(F, N).Flags & Instruction::Tail)) || (!Dynamic && !CanCallDirect(F, N)))
+        if (!Dynamic && !CanCallDirect(F, N))
         {
             Step(V);
             return;
