@@ -63,6 +63,7 @@ struct TypeGuard;
 }
 struct ObjectShape;
 struct TypeDescriptor;
+class ClosureObject;
 
 // 128 位原生模块全局唯一标识。
 struct NativeModuleGuid
@@ -1439,9 +1440,19 @@ public:
     std::size_t CollectGarbage();
     GcStatistics GetGcStatistics() const;
 
+    std::size_t GetYoungObjectCount() const noexcept
+    {
+        return YoungScriptHeap.size() + Nursery.AllocatedObjects + SurvivalBlockObjectCount;
+    }
+
+    std::size_t GetOldObjectCount() const noexcept
+    {
+        return OldScriptHeap.size() + OldBlockObjectCount;
+    }
+
     std::size_t GetScriptObjectCount() const
     {
-        return YoungScriptHeap.size() + OldScriptHeap.size();
+        return GetYoungObjectCount() + GetOldObjectCount();
     }
 
     // 可选的宿主侧浅层归属校验，确认脚本对象、函数及带类型原生对象属于当前 VM。
@@ -1509,6 +1520,21 @@ private:
 
     void SyncYoungFastLimit() noexcept
     {
+        const auto Young = GetYoungObjectCount();
+        const auto Total = GetScriptObjectCount();
+        if (CollectionPending || !Nursery.Current || Young >= NextMinorCollectionCount || Total >= ScriptObjectLimit)
+            Nursery.FastLimit = nullptr;
+        else
+        {
+            const std::size_t RemYoung = NextMinorCollectionCount - Young;
+            const std::size_t RemLimit = ScriptObjectLimit - Total;
+            const std::size_t Rem = std::min(RemYoung, RemLimit);
+            const std::size_t MaxObjectsInBlock = NurseryBlock::BlockBytes / sizeof(ScriptObject);
+            if (Rem > MaxObjectsInBlock)
+                Nursery.FastLimit = Nursery.Current->End;
+            else
+                Nursery.FastLimit = std::min(Nursery.Current->End, Nursery.Cursor + Rem * sizeof(ScriptObject));
+        }
         if (CollectionPending || NextMinorCollectionCount == 0)
             YoungScriptHeap.FastLimit = YoungScriptHeap.Data;
         else
@@ -1681,9 +1707,83 @@ private:
         }
     };
 
+    // 16KB 对齐的块式非移动内存块：支持线性 bump-pointer 分配、位运算 O(1) 块定位与全死块 O(1) 批量回收。
+    struct alignas(64) NurseryBlock
+    {
+        static constexpr std::size_t BlockBytes = 16384;
+        static constexpr std::size_t Mask = ~(BlockBytes - 1);
+        static constexpr std::size_t HeaderBytes = 128;
+        static constexpr std::size_t MaxObjectBytes = 4096;
+
+        std::byte* Cursor = nullptr;
+        std::byte* End = nullptr;
+        std::uint32_t LiveCount = 0;
+        std::uint8_t Generation = 0; // 0 = Young, 1 = Survival, 2 = Old
+        std::vector<ScriptObject*> Externals;
+
+        std::byte* Start() noexcept
+        {
+            return reinterpret_cast<std::byte*>(this) + HeaderBytes;
+        }
+
+        const std::byte* Start() const noexcept
+        {
+            return reinterpret_cast<const std::byte*>(this) + HeaderBytes;
+        }
+
+        void Reset() noexcept
+        {
+            Cursor = Start();
+            End = reinterpret_cast<std::byte*>(this) + BlockBytes;
+            LiveCount = 0;
+            Generation = 0;
+            Externals.clear();
+        }
+
+        static NurseryBlock* FromObject(ScriptObject* Object) noexcept
+        {
+            return reinterpret_cast<NurseryBlock*>(reinterpret_cast<std::uintptr_t>(Object) & Mask);
+        }
+
+        static const NurseryBlock* FromObject(const ScriptObject* Object) noexcept
+        {
+            return reinterpret_cast<const NurseryBlock*>(reinterpret_cast<std::uintptr_t>(Object) & Mask);
+        }
+
+        void RegisterExternal(ScriptObject* Object)
+        {
+            if (!(Object->State & ScriptHasExternal))
+            {
+                Object->State |= ScriptHasExternal;
+                Externals.push_back(Object);
+            }
+        }
+    };
+
+    // 标准布局块式新生代线性分配器：暴露 Cursor / FastLimit / AllocatedObjects 供 AOT 单次比较分配。
+    struct NurseryAllocator
+    {
+        std::byte* Cursor = nullptr;
+        std::byte* FastLimit = nullptr;
+        NurseryBlock* Current = nullptr;
+        std::size_t AllocatedObjects = 0;
+    };
+
+    NurseryBlock* AcquireNurseryBlock();
+    static void DestroyNurseryBlock(NurseryBlock* Block) noexcept;
+    void ReleaseBlockObjectExternal(ScriptObject* Object) noexcept;
+
     using GenerationHeap = std::vector<std::unique_ptr<ScriptObject, RecycleObject>>;
+    NurseryAllocator Nursery;
     YoungHeap YoungScriptHeap;
     GenerationHeap OldScriptHeap;
+    std::vector<NurseryBlock*> YoungBlocks;
+    std::vector<NurseryBlock*> SurvivalBlocks;
+    std::vector<NurseryBlock*> OldBlocks;
+    std::vector<NurseryBlock*> FreeBlocks;
+    std::unordered_set<const NurseryBlock*> BlockRegistry;
+    std::size_t SurvivalBlockObjectCount = 0;
+    std::size_t OldBlockObjectCount = 0;
     friend struct NativeObjectLayout;
     void* ScriptObjectVptr = nullptr;
     ScriptObject* RememberedHead = nullptr;
@@ -1830,6 +1930,9 @@ private:
 #endif
     std::unordered_map<std::uint64_t, Value> HostRoots;
     std::vector<std::weak_ptr<NativeObject>> NativeRegistry;
+    std::vector<std::weak_ptr<NativeObject>> GeneralNativeObjects;
+    std::vector<ClosureObject*> YoungClosures;
+    std::vector<VmString*> YoungConstantStrings;
     std::size_t NextNativeRegistrySweep = 0;
     std::shared_ptr<VmLifetime> Lifetime;
     std::uint64_t NextRootToken = 1;

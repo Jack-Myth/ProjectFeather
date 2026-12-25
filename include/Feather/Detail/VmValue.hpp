@@ -14,11 +14,14 @@
 namespace Feather
 {
 
-// 脚本对象状态位标志（数组标记与 GC 标记）。
+// 脚本对象状态位标志（数组标记、GC 标记、块式新生代及外部资源标记）。
 enum ScriptFlag : std::uint8_t
 {
     ScriptIndexed = 1,
-    ScriptMarked = 2
+    ScriptMarked = 2,
+    ScriptInBlock = 4,
+    ScriptDead = 8,
+    ScriptHasExternal = 16
 };
 // 分代 GC 对象年龄状态：将 Old 与 Remembered 区分开，便于原生写屏障通过单字节判断未记录的老年代对象。
 enum class ScriptAge : std::uint8_t

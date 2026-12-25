@@ -35,17 +35,15 @@ struct NativeObjectLayout
     static constexpr int Capacity = sizeof(ScriptObject) + offsetof(Storage, Capacity);
     static constexpr int Kind = sizeof(ScriptObject) + offsetof(Storage, Kind);
     static constexpr int ArrayInline = sizeof(ScriptObject) + offsetof(Storage, Inline);
-    static constexpr int ArrayAllocBin =
-        static_cast<int>(((sizeof(ScriptObject) + sizeof(Storage) + Vm::StoragePool::Unit - 1) / Vm::StoragePool::Unit) -
-                         1);
+    static constexpr int ArrayAllocBytes =
+        static_cast<int>((sizeof(ScriptObject) + sizeof(Storage) + 7u) & ~std::size_t(7));
     static constexpr int RememberedNext = offsetof(ScriptObject, RememberedNext);
     static constexpr int RememberedHead = offsetof(Vm, RememberedHead);
     static constexpr int VmVptr = offsetof(Vm, ScriptObjectVptr);
-    static constexpr int VmYoungEnd = offsetof(Vm, YoungScriptHeap) + offsetof(Vm::YoungHeap, End);
-    static constexpr int VmYoungFastLimit = offsetof(Vm, YoungScriptHeap) + offsetof(Vm::YoungHeap, FastLimit);
+    static constexpr int VmNurseryCursor = offsetof(Vm, Nursery) + offsetof(Vm::NurseryAllocator, Cursor);
+    static constexpr int VmNurseryFastLimit = offsetof(Vm, Nursery) + offsetof(Vm::NurseryAllocator, FastLimit);
+    static constexpr int VmNurseryAllocated = offsetof(Vm, Nursery) + offsetof(Vm::NurseryAllocator, AllocatedObjects);
     static constexpr int VmTotalAllocated = offsetof(Vm, TotalAllocatedScriptObjects);
-    static constexpr int VmPoolFree = offsetof(Vm, Pool) + offsetof(Vm::StoragePool, Free);
-    static constexpr unsigned PoolMaxBins = static_cast<unsigned>(Vm::StoragePool::MaxBytes / Vm::StoragePool::Unit);
     static constexpr int StringHash = offsetof(VmString, Hash);
     static constexpr int StringLength = offsetof(VmString, Length);
     static constexpr int StringNul = offsetof(VmString, Nul);
@@ -88,14 +86,14 @@ struct NativeObjectLayout
                            Capacity,
                            Kind,
                            ArrayInline,
-                           ArrayAllocBin,
+                           ArrayAllocBytes,
                            RememberedNext,
                            RememberedHead,
                            VmVptr,
-                           VmYoungEnd,
-                           VmYoungFastLimit,
+                           VmNurseryCursor,
+                           VmNurseryFastLimit,
+                           VmNurseryAllocated,
                            VmTotalAllocated,
-                           VmPoolFree,
                            StringHash,
                            StringLength,
                            StringNul,

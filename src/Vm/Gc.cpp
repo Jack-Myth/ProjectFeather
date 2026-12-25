@@ -27,12 +27,12 @@ void Vm::UpdateCollectionThresholds(Collection Kind)
 {
     // 新生代分配上限同时受全局 ScriptObjectLimit 约束，触顶时会调度一次全堆回收。
     NextMinorCollectionCount =
-        YoungScriptHeap.size() + std::min(NurseryAllowance, ScriptObjectLimit - GetScriptObjectCount());
+        GetYoungObjectCount() + std::min(NurseryAllowance, ScriptObjectLimit - GetScriptObjectCount());
     if (Kind == Collection::Major)
     {
-        NextMajorCollectionCount = NextSweepSize(OldScriptHeap.size(), 2048);
+        NextMajorCollectionCount = NextSweepSize(GetOldObjectCount(), 2048);
         // 由包装器触发的回收也会扫描脚本堆；按存活脚本数给出一倍预算（封顶至新生代上限）。
-        auto Growth = std::clamp(OldScriptHeap.size(), MinimumCollectionGrowth, MaximumNurseryAllowance);
+        auto Growth = std::clamp(GetOldObjectCount(), MinimumCollectionGrowth, MaximumNurseryAllowance);
         NextWrapperSweep = NextSweepSize(OldStringHeap.size() + NativeHeap.size(), Growth);
         NextNativeRegistrySweep = NextSweepSize(NativeRegistry.size());
         if (MajorCollectionCount == 0 && MinorCollectionCount == 0)
@@ -53,7 +53,7 @@ bool Vm::MajorCollectionDue() const
 {
     return GetScriptObjectCount() >= ScriptObjectLimit ||
            (!GcSuppressionDepth && (OldStringHeap.size() + NativeHeap.size() >= NextWrapperSweep ||
-                                    (MajorOnNurseryFull && YoungScriptHeap.size() >= NextMinorCollectionCount)));
+                                    (MajorOnNurseryFull && GetYoungObjectCount() >= NextMinorCollectionCount)));
 }
 
 void Vm::RefreshCollectionPending()
@@ -61,7 +61,7 @@ void Vm::RefreshCollectionPending()
     CollectionPending =
         MajorCollectionDue() ||
         (!GcSuppressionDepth &&
-         (YoungScriptHeap.size() >= NextMinorCollectionCount || YoungStringHeap.size() >= NextYoungStringSweep));
+         (GetYoungObjectCount() >= NextMinorCollectionCount || YoungStringHeap.size() >= NextYoungStringSweep));
     SyncYoungFastLimit();
 }
 
@@ -83,8 +83,12 @@ void Vm::RegisterNativeObject(const std::shared_ptr<NativeObject>& Input)
     {
         std::erase_if(NativeInstanceTypes, [](const auto& E) { return E.second.first.expired(); });
         std::erase_if(NativeRegistry, [](const auto& Entry) { return Entry.expired(); });
+        std::erase_if(GeneralNativeObjects, [](const auto& Entry) { return Entry.expired(); });
         NextNativeRegistrySweep = NextSweepSize(NativeRegistry.size());
     }
+    if (!FunctionObject::FromObject(Input.get()) && !ClosureObject::FromObject(Input.get()) &&
+        !NativeHeap.contains(Input.get()))
+        GeneralNativeObjects.push_back(Input);
     NativeRegistry.push_back(Input);
 }
 
@@ -118,6 +122,9 @@ std::size_t Vm::CollectGarbage()
 std::size_t Vm::CollectGarbageImpl(Collection Kind)
 {
     const bool Major = Kind == Collection::Major;
+    if (Nursery.Current)
+        Nursery.Current->Cursor = Nursery.Cursor;
+    Nursery.FastLimit = nullptr;
 
     struct MarkReset
     {
@@ -129,12 +136,30 @@ std::size_t Vm::CollectGarbageImpl(Collection Kind)
         {
             if (Exceptions == std::uncaught_exceptions())
                 return;
+            auto ClearBlocks = [](std::vector<NurseryBlock*>& List)
+            {
+                for (auto* Block : List)
+                {
+                    Block->LiveCount = 0;
+                    for (std::byte* P = Block->Start(); P < Block->Cursor;)
+                    {
+                        auto* Obj = reinterpret_cast<ScriptObject*>(P);
+                        const auto Step = (Obj->AllocationSize() + 7u) & ~std::size_t(7);
+                        if (!(Obj->State & ScriptDead))
+                            Obj->ClearMark();
+                        P += Step;
+                    }
+                }
+            };
+            ClearBlocks(Machine.YoungBlocks);
+            ClearBlocks(Machine.SurvivalBlocks);
             for (auto& Entry : Machine.YoungScriptHeap)
                 Entry->ClearMark();
             for (auto* Entry : Machine.YoungStringHeap)
                 Entry->Marked = false;
             if (!Major)
                 return;
+            ClearBlocks(Machine.OldBlocks);
             for (auto& Entry : Machine.OldScriptHeap)
                 Entry->ClearMark();
             for (auto* Entry : Machine.OldStringHeap)
@@ -159,6 +184,8 @@ std::size_t Vm::CollectGarbageImpl(Collection Kind)
         if ((Input->State & ScriptMarked) || (!Major && Input->Age >= ScriptAge::Old))
             return;
         Input->State |= ScriptMarked;
+        if (Input->State & ScriptInBlock)
+            ++NurseryBlock::FromObject(Input)->LiveCount;
         Promotions += Major ? Input->Age < ScriptAge::Old : Input->Age == ScriptAge::Survival;
         ScriptWork.push_back(Input);
     };
@@ -202,31 +229,57 @@ std::size_t Vm::CollectGarbageImpl(Collection Kind)
                 NativeWork.push_back(Box->Object);
         }
     };
-    for (auto Builtin : {BuiltinImport, BuiltinTypeModule, BuiltinArray, BuiltinByteBuffer, BuiltinVmModule})
-        MarkValue(Builtin);
-    for (const auto& Entry : ConstantValues)
-        MarkValue(Entry);
-    for (auto Entry : Program->FunctionImports)
-        MarkValue(Entry);
-    for (const auto& [_, Layout] : ClassLayouts)
+    if (Major)
     {
-        if (!Layout.Shape)
-            continue;
-        for (auto Offset : Layout.Shape->Layout->TracedOffsets)
-            MarkValue(Layout.Defaults[Offset / sizeof(VmValue)]);
+        for (auto Builtin : {BuiltinImport, BuiltinTypeModule, BuiltinArray, BuiltinByteBuffer, BuiltinVmModule})
+            MarkValue(Builtin);
+        for (const auto& Entry : ConstantValues)
+            MarkValue(Entry);
+        for (auto Entry : Program->FunctionImports)
+            MarkValue(Entry);
+        for (const auto& [_, Layout] : ClassLayouts)
+        {
+            if (!Layout.Shape)
+                continue;
+            for (auto Offset : Layout.Shape->Layout->TracedOffsets)
+                MarkValue(Layout.Defaults[Offset / sizeof(VmValue)]);
+        }
+        for (const auto& [_, Entry] : Globals)
+            MarkValue(Entry);
+        for (const auto& [_, Instance] : LoadedModules)
+        {
+            for (const auto& Entry : Instance->ConstantValues)
+                MarkValue(Entry);
+            for (auto Entry : Instance->Program->FunctionImports)
+                MarkValue(Entry);
+            for (const auto& [__, Entry] : Instance->Globals)
+                MarkValue(Entry);
+            MarkValue(Instance->InitializationError);
+            MarkValue(Instance->Namespace);
+        }
     }
-    for (const auto& [_, Entry] : Globals)
-        MarkValue(Entry);
-    for (const auto& [_, Instance] : LoadedModules)
+    else
     {
-        for (const auto& Entry : Instance->ConstantValues)
+        auto KeepStr = YoungConstantStrings.begin();
+        for (auto* S : YoungConstantStrings)
+        {
+            if (S->Age < 2)
+            {
+                S->Marked = true;
+                if (S->Age == 0)
+                    *KeepStr++ = S;
+            }
+        }
+        YoungConstantStrings.erase(KeepStr, YoungConstantStrings.end());
+        for (const auto& [_, Entry] : Globals)
             MarkValue(Entry);
-        for (auto Entry : Instance->Program->FunctionImports)
-            MarkValue(Entry);
-        for (const auto& [__, Entry] : Instance->Globals)
-            MarkValue(Entry);
-        MarkValue(Instance->InitializationError);
-        MarkValue(Instance->Namespace);
+        for (const auto& [_, Instance] : LoadedModules)
+        {
+            for (const auto& [__, Entry] : Instance->Globals)
+                MarkValue(Entry);
+            MarkValue(Instance->InitializationError);
+            MarkValue(Instance->Namespace);
+        }
     }
     for (const auto& [_, Entry] : HostRoots)
         MarkPublic(Entry);
@@ -288,14 +341,17 @@ std::size_t Vm::CollectGarbageImpl(Collection Kind)
         // Values 保持高水位容量；清零死尾部以便后续栈帧安全复用。
         FrameStack::Clear(State->Values, Frames.empty() ? 0 : Frames.back().Extent(), State->Values.size());
     }
-    for (const auto& Entry : NativeRegistry)
+    if (Major)
     {
-        auto Native = Entry.lock();
-        if (!Native)
-            continue;
-        // 扣除 NativeHeap 盒子自身持有的强引用后，若引用计数仍大于阈值，说明宿主外部仍持有该原生对象根。
-        if (Native.use_count() > (NativeHeap.contains(Native.get()) ? 2 : 1) && SeenNative.insert(Native.get()).second)
-            NativeWork.push_back(std::move(Native));
+        for (const auto& Entry : NativeRegistry)
+        {
+            auto Native = Entry.lock();
+            if (!Native)
+                continue;
+            // 扣除 NativeHeap 盒子自身持有的强引用后，若引用计数仍大于阈值，说明宿主外部仍持有该原生对象根。
+            if (Native.use_count() > (NativeHeap.contains(Native.get()) ? 2 : 1) && SeenNative.insert(Native.get()).second)
+                NativeWork.push_back(std::move(Native));
+        }
     }
     std::pmr::vector<ScriptObject*> NextRemembered(&Scratch);
     auto TraceChildren = [&](ScriptObject* Object)
@@ -321,12 +377,27 @@ std::size_t Vm::CollectGarbageImpl(Collection Kind)
     };
     if (!Major)
     {
-        // 老年代脚本对象可能是原生盒子的唯一所有者，其可变宿主成员/闭包/缓存仍可能引用新生代脚本对象。
-        for (const auto& [_, Box] : NativeHeap)
-            if ((Box.Object->HasFlag(Object::Flag::Closure) || Box.Object->GcVisibleMembers ||
-                 (Box.Script && (!Box.Script->MethodCache.empty() || !Box.Script->ExportSites.empty()))) &&
-                SeenNative.insert(Box.Object.get()).second)
-                NativeWork.push_back(Box.Object);
+        auto KeepClosure = YoungClosures.begin();
+        for (auto* Closure : YoungClosures)
+        {
+            bool HasNew = false;
+            for (auto Capture : Closure->Captures())
+            {
+                MarkValue(Capture);
+                if ((Capture.IsScriptObject() && Capture.AsScriptObject()->Age == ScriptAge::New) ||
+                    (Capture.IsString() && Capture.StringBox()->Age == 0))
+                    HasNew = true;
+            }
+            if (HasNew)
+                *KeepClosure++ = Closure;
+        }
+        YoungClosures.erase(KeepClosure, YoungClosures.end());
+        for (const auto& Entry : GeneralNativeObjects)
+        {
+            auto Native = Entry.lock();
+            if (Native && Native->GcVisibleMembers && SeenNative.insert(Native.get()).second)
+                NativeWork.push_back(std::move(Native));
+        }
         for (auto* Object = RememberedHead; Object; Object = Object->RememberedNext)
             TraceChildren(Object);
     }
@@ -385,7 +456,7 @@ std::size_t Vm::Sweep(Collection Kind, std::size_t Promotions, std::span<ScriptO
         OldScriptHeap.reserve(Capacity);
     }
     const auto Before = GetScriptObjectCount();
-    const auto YoungBefore = YoungScriptHeap.size();
+    const auto YoungBefore = GetYoungObjectCount();
     auto DeadString = [&](const VmString* S) noexcept { return S && (Major || S->Age < 2) && !S->Marked; };
     if (Major)
     {
@@ -410,6 +481,9 @@ std::size_t Vm::Sweep(Collection Kind, std::size_t Promotions, std::span<ScriptO
                       });
         std::erase_if(NativeHeap, [](auto& Entry) { return !std::exchange(Entry.second.Marked, false); });
         std::erase_if(NativeRegistry, [](const auto& Entry) { return Entry.expired(); });
+        std::erase_if(GeneralNativeObjects, [](const auto& Entry) { return Entry.expired(); });
+        YoungClosures.clear();
+        YoungConstantStrings.clear();
     }
     else
     {
@@ -463,7 +537,87 @@ std::size_t Vm::Sweep(Collection Kind, std::size_t Promotions, std::span<ScriptO
         YoungStringHeap.erase(KeepString, YoungStringHeap.end());
     }
     RememberedHead = nullptr;
-    // 按分配顺序原地压缩新生代以维护 OwnsScript 所需的有序性，并完成 New->Survival->Old 的代际晋升。
+    auto SweepBlocks = [&](std::vector<NurseryBlock*>& List, std::vector<NurseryBlock*>& Dest, ScriptAge TargetAge,
+                           std::size_t& DestCount)
+    {
+        for (std::size_t I = List.size(); I > 0; --I)
+        {
+            auto* Block = List[I - 1];
+            if (Block->LiveCount == 0)
+            {
+                for (auto* Ext : Block->Externals)
+                    ReleaseBlockObjectExternal(Ext);
+                BlockRegistry.erase(Block);
+                if (FreeBlocks.size() < 1024)
+                {
+                    Block->Reset();
+                    FreeBlocks.push_back(Block);
+                }
+                else
+                    DestroyNurseryBlock(Block);
+                continue;
+            }
+            for (std::byte* P = Block->Start(); P < Block->Cursor;)
+            {
+                auto* Obj = reinterpret_cast<ScriptObject*>(P);
+                const auto Step = (Obj->AllocationSize() + 7u) & ~std::size_t(7);
+                if (!(Obj->State & ScriptDead))
+                {
+                    if (Obj->ClearMark())
+                    {
+                        Obj->Age = TargetAge;
+                        ++DestCount;
+                    }
+                    else if (Obj->State & ScriptHasExternal)
+                        ReleaseBlockObjectExternal(Obj);
+                    else
+                        Obj->State = ScriptInBlock | ScriptDead | (Obj->State & ScriptIndexed);
+                }
+                P += Step;
+            }
+            if (!Block->Externals.empty())
+                std::erase_if(Block->Externals, [](ScriptObject* E) { return (E->State & ScriptDead) != 0; });
+            Block->LiveCount = 0;
+            Block->Generation = TargetAge == ScriptAge::Old ? 2 : 1;
+            Dest.push_back(Block);
+        }
+    };
+    const std::size_t UsedYoungBlocks = YoungBlocks.size() + SurvivalBlocks.size();
+    if (Major)
+    {
+        std::vector<NurseryBlock*> NextOld;
+        NextOld.reserve(OldBlocks.size() + SurvivalBlocks.size() + YoungBlocks.size());
+        OldBlockObjectCount = 0;
+        SurvivalBlockObjectCount = 0;
+        SweepBlocks(OldBlocks, NextOld, ScriptAge::Old, OldBlockObjectCount);
+        SweepBlocks(SurvivalBlocks, NextOld, ScriptAge::Old, OldBlockObjectCount);
+        SweepBlocks(YoungBlocks, NextOld, ScriptAge::Old, OldBlockObjectCount);
+        OldBlocks = std::move(NextOld);
+        SurvivalBlocks.clear();
+        YoungBlocks.clear();
+    }
+    else
+    {
+        std::vector<NurseryBlock*> NextSurvival;
+        SurvivalBlockObjectCount = 0;
+        SweepBlocks(SurvivalBlocks, OldBlocks, ScriptAge::Old, OldBlockObjectCount);
+        SweepBlocks(YoungBlocks, NextSurvival, ScriptAge::Survival, SurvivalBlockObjectCount);
+        SurvivalBlocks = std::move(NextSurvival);
+        YoungBlocks.clear();
+    }
+    const std::size_t TargetFree = std::clamp<std::size_t>(UsedYoungBlocks, 16, 1024);
+    if (FreeBlocks.size() > TargetFree)
+    {
+        const std::size_t Trim = (FreeBlocks.size() - TargetFree + 1) / 2;
+        for (std::size_t I = 0; I < Trim; ++I)
+            DestroyNurseryBlock(FreeBlocks[I]);
+        FreeBlocks.erase(FreeBlocks.begin(), FreeBlocks.begin() + static_cast<std::ptrdiff_t>(Trim));
+    }
+    Nursery.Current = nullptr;
+    Nursery.Cursor = nullptr;
+    Nursery.FastLimit = nullptr;
+    Nursery.AllocatedObjects = 0;
+    // 按分配顺序原地压缩大对象新生代以维护 OwnsScript 所需的有序性，并完成 New->Survival->Old 的代际晋升。
     auto Keep = YoungScriptHeap.begin();
     for (ScriptObject* Object : YoungScriptHeap)
     {
@@ -495,7 +649,7 @@ std::size_t Vm::Sweep(Collection Kind, std::size_t Promotions, std::span<ScriptO
     if (!Major)
     {
         // 根据存活率自适应缩放新生代配额，在高低阈值之间保持稳定以避免震荡。
-        const auto Survivors = YoungScriptHeap.size() + Promotions;
+        const auto Survivors = GetYoungObjectCount() + Promotions;
         if (Survivors > YoungBefore / 8)
             NurseryAllowance = std::min(MaximumNurseryAllowance, NurseryAllowance * 2);
         else if (Survivors <= YoungBefore / 64 && YoungBefore >= NurseryAllowance / 2)
@@ -520,7 +674,7 @@ GcStatistics Vm::GetGcStatistics() const
 {
     GcStatistics Result;
     Result.ScriptObjectCount = GetScriptObjectCount();
-    Result.OldScriptObjectCount = OldScriptHeap.size();
+    Result.OldScriptObjectCount = GetOldObjectCount();
     for (auto* Object = RememberedHead; Object; Object = Object->RememberedNext)
         ++Result.RememberedObjectCount;
     auto CountObject = [&](const auto& Script)
@@ -544,6 +698,24 @@ GcStatistics Vm::GetGcStatistics() const
                                                                             sizeof(ScriptObject::MemberTable::Bucket);
         }
     };
+    auto CountBlocks = [&](const std::vector<NurseryBlock*>& List)
+    {
+        for (const auto* Block : List)
+        {
+            const auto* Limit = Block == Nursery.Current ? Nursery.Cursor : Block->Cursor;
+            for (const std::byte* P = Block->Start(); P < Limit;)
+            {
+                const auto* Obj = reinterpret_cast<const ScriptObject*>(P);
+                const auto Step = (Obj->AllocationSize() + 7u) & ~std::size_t(7);
+                if (!(Obj->State & ScriptDead))
+                    CountObject(Obj);
+                P += Step;
+            }
+        }
+    };
+    CountBlocks(YoungBlocks);
+    CountBlocks(SurvivalBlocks);
+    CountBlocks(OldBlocks);
     std::ranges::for_each(YoungScriptHeap, CountObject);
     std::ranges::for_each(OldScriptHeap, CountObject);
     Result.MinorCollectionCount = MinorCollectionCount;
@@ -551,7 +723,7 @@ GcStatistics Vm::GetGcStatistics() const
     Result.CollectionCount = MinorCollectionCount + MajorCollectionCount;
     Result.TotalAllocatedScriptObjects = TotalAllocatedScriptObjects;
     Result.TotalCollectedScriptObjects = TotalCollectedScriptObjects;
-    Result.NextCollectionObjectCount = OldScriptHeap.size() + NextMinorCollectionCount;
+    Result.NextCollectionObjectCount = GetOldObjectCount() + NextMinorCollectionCount;
     Result.NativeRegistryEntries = NativeRegistry.size();
     return Result;
 }

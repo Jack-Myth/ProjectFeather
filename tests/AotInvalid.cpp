@@ -3,7 +3,7 @@
 
 extern "C" FEATHER_NATIVE_EXPORT const FeatherAotHeader* FeatherAotQueryModule()
 {
-    static_assert(FeatherRuntimeAbiVersion == 42 && Feather::Aot::FormatVersion == 18);
+    static_assert(FeatherRuntimeAbiVersion == 43 && Feather::Aot::FormatVersion == 18);
     static constexpr FeatherAotModule Placeholder{};
     static constexpr FeatherAotHeader WrongAbi{Feather::Aot::Magic,
                                                Feather::Aot::FormatVersion,

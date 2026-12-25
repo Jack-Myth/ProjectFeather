@@ -1664,8 +1664,13 @@ void Vm::BindConstants(const std::shared_ptr<const Module>& Owner, bool Rooted, 
             Values.push_back(VmValue::FromByte(Item.ByteValue));
             break;
         case Constant::Kind::String:
-            Values.push_back(ImportValue(Value::String(Item.Text)));
+        {
+            auto V = ImportValue(Value::String(Item.Text));
+            if (V.IsString() && V.StringBox()->Age < 2)
+                YoungConstantStrings.push_back(V.StringBox());
+            Values.push_back(V);
             break;
+        }
         case Constant::Kind::Function:
         {
             auto Function = std::make_shared<FunctionObject>(Owner, static_cast<uint32_t>(Values.size()), Rooted);
@@ -1697,6 +1702,8 @@ VmNativeBox* Vm::BoxNative(const std::shared_ptr<NativeObject>& Native, ModuleIn
     auto [It, Inserted] = NativeHeap.try_emplace(Native.get(), Native);
     if (Inserted)
     {
+        if (!FunctionObject::FromObject(Native.get()) && !ClosureObject::FromObject(Native.get()))
+            GeneralNativeObjects.push_back(Native);
         It->second.FastNative = Native->GetFastNativeTarget();
         if (auto* Buffer = BufferMembers::Storage(Native.get()))
         {
@@ -1790,7 +1797,10 @@ VmNativeBox* Vm::BoxNative(const std::shared_ptr<NativeObject>& Native, ModuleIn
                         continue;
                     if (Runtime.StringDefaults.empty())
                         Runtime.StringDefaults.resize(Runtime.Body->ParameterCount);
-                    Runtime.StringDefaults[J] = ImportValue(*D);
+                    auto DefaultStr = ImportValue(*D);
+                    if (DefaultStr.IsString() && DefaultStr.StringBox()->Age < 2)
+                        YoungConstantStrings.push_back(DefaultStr.StringBox());
+                    Runtime.StringDefaults[J] = DefaultStr;
                 }
                 Runtime.Sites.StringDefaults = Runtime.StringDefaults.data();
                 Runtime.Sites.NativeDepth = &ActiveNativeCalls;
@@ -2001,8 +2011,19 @@ VmValue Vm::MakeClosure(std::shared_ptr<FunctionObject> Function, std::span<cons
                         const TypeDescriptor* Env)
 {
     auto Closure = std::make_shared<ClosureObject>(std::move(Function), Captures, Env);
+    auto* Raw = Closure.get();
     RegisterNativeObject(Closure);
-    return ImportValue(Value::FromObject(std::move(Closure)));
+    auto Boxed = ImportValue(Value::FromObject(std::move(Closure)));
+    for (auto V : Captures)
+    {
+        if ((V.IsScriptObject() && V.AsScriptObject()->Age < ScriptAge::Old) ||
+            (V.IsString() && V.StringBox()->Age < 2))
+        {
+            YoungClosures.push_back(Raw);
+            break;
+        }
+    }
+    return Boxed;
 }
 
 VmValue Vm::ImportValue(const Value& Input)
@@ -2071,8 +2092,60 @@ void Vm::RecycleObject::operator()(ScriptObject* Object) const noexcept
     Pool.Release(Object, Bytes);
 }
 
+Vm::NurseryBlock* Vm::AcquireNurseryBlock()
+{
+    static_assert(sizeof(NurseryBlock) <= NurseryBlock::HeaderBytes);
+    NurseryBlock* Block = nullptr;
+    if (!FreeBlocks.empty())
+    {
+        Block = FreeBlocks.back();
+        FreeBlocks.pop_back();
+    }
+    else
+    {
+        auto* Raw = ::operator new(NurseryBlock::BlockBytes, std::align_val_t{NurseryBlock::BlockBytes});
+        Block = ::new (Raw) NurseryBlock();
+    }
+    Block->Reset();
+    YoungBlocks.push_back(Block);
+    BlockRegistry.insert(Block);
+    Nursery.Current = Block;
+    Nursery.Cursor = Block->Cursor;
+    return Block;
+}
+
+void Vm::DestroyNurseryBlock(NurseryBlock* Block) noexcept
+{
+    std::destroy_at(Block);
+    ::operator delete(Block, std::align_val_t{NurseryBlock::BlockBytes});
+}
+
+void Vm::ReleaseBlockObjectExternal(ScriptObject* Object) noexcept
+{
+    if (Object->State & ScriptDead)
+        return;
+    const std::uint8_t Indexed = Object->State & ScriptIndexed;
+    std::destroy_at(Object);
+    Object->State = ScriptInBlock | ScriptDead | Indexed;
+}
+
 Vm::~Vm()
 {
+    auto FreeBlockList = [&](std::vector<NurseryBlock*>& List, bool Active)
+    {
+        for (auto* Block : List)
+        {
+            if (Active)
+                for (auto* Ext : Block->Externals)
+                    ReleaseBlockObjectExternal(Ext);
+            DestroyNurseryBlock(Block);
+        }
+        List.clear();
+    };
+    FreeBlockList(YoungBlocks, true);
+    FreeBlockList(SurvivalBlocks, true);
+    FreeBlockList(OldBlocks, true);
+    FreeBlockList(FreeBlocks, false);
     for (auto* Entry : YoungStringHeap)
         Pool.Release(Entry, Entry->AllocationBytes());
     for (auto* Entry : OldStringHeap)
@@ -2556,15 +2629,37 @@ ScriptObject* Vm::AllocateScriptObject(const TypeDescriptor* Type, ObjectShape* 
         if (GetScriptObjectCount() >= ScriptObjectLimit)
             throw std::bad_alloc();
     }
-    auto* Block =
-        Pool.Allocate(Shape ? Shape->AllocationBytes : sizeof(ScriptObject) + sizeof(ScriptObject::ArrayStorage));
+    const std::size_t RawBytes =
+        Shape ? Shape->AllocationBytes : sizeof(ScriptObject) + sizeof(ScriptObject::ArrayStorage);
+    const std::size_t AlignedBytes = (RawBytes + 7u) & ~std::size_t(7);
+    if (AlignedBytes <= NurseryBlock::MaxObjectBytes)
+    {
+        if (!Nursery.Current || Nursery.Cursor + AlignedBytes > Nursery.Current->End)
+        {
+            if (Nursery.Current)
+                Nursery.Current->Cursor = Nursery.Cursor;
+            AcquireNurseryBlock();
+        }
+        auto* Ptr = Nursery.Cursor;
+        Nursery.Cursor = Ptr + AlignedBytes;
+        auto* Result = ::new (Ptr) ScriptObject(this, Type, Shape);
+        Result->State |= ScriptInBlock;
+        ++Nursery.AllocatedObjects;
+        ++TotalAllocatedScriptObjects;
+        if (GetYoungObjectCount() >= NextMinorCollectionCount &&
+            (!GcSuppressionDepth || GetScriptObjectCount() >= ScriptObjectLimit))
+            CollectionPending = true;
+        SyncYoungFastLimit();
+        return Result;
+    }
+    auto* Block = Pool.Allocate(RawBytes);
     std::unique_ptr<ScriptObject, RecycleObject> NewObject(::new (Block) ScriptObject(this, Type, Shape));
     auto* Result = NewObject.get();
     auto* PrevLimit = YoungScriptHeap.Limit;
     YoungScriptHeap.push_back(Result);
     NewObject.release();
     ++TotalAllocatedScriptObjects;
-    if (YoungScriptHeap.size() >= NextMinorCollectionCount &&
+    if (GetYoungObjectCount() >= NextMinorCollectionCount &&
         (!GcSuppressionDepth || GetScriptObjectCount() >= ScriptObjectLimit))
         CollectionPending = true;
     if (YoungScriptHeap.Limit != PrevLimit || CollectionPending)
@@ -2641,8 +2736,10 @@ ScriptObject* Vm::CreateInstance(const std::shared_ptr<const Module>& Owner, std
                 throw std::invalid_argument("invalid default for " + Owner->Classes[Index].Name + "." + Fields[I].Name);
             New.Shape->FieldSlots.emplace(ScriptObject::Key{ValueType::String, Fields[I].Name, 0}, I);
             auto Field = New.Shape->Layout->Locations[I];
-            WriteStorage(reinterpret_cast<std::byte*>(New.Defaults.data()) + Field.Offset, Field.Kind,
-                         ImportValue(Default));
+            auto Imported = ImportValue(Default);
+            if (Imported.IsString() && Imported.StringBox()->Age < 2)
+                YoungConstantStrings.push_back(Imported.StringBox());
+            WriteStorage(reinterpret_cast<std::byte*>(New.Defaults.data()) + Field.Offset, Field.Kind, Imported);
         }
         for (const auto& [I, Slots] : Owner->BoundClasses[Index].Interfaces)
             New.Interfaces.emplace(DeclarationType(*Owner, Owner->Classes[I].Name), Slots);
@@ -2688,7 +2785,7 @@ ScriptObject* Vm::AllocateInstance(const ClassLayout& Layout, bool WarmOnly)
     // Native workers have unpublished frame homes. Defer a compound allocation
     // if a collection could occur before its last array is attached.
     auto Arrays = Layout.ArrayDefaults.size();
-    bool MayCollect = Arrays && (CollectionPending || YoungScriptHeap.size() + Arrays >= NextMinorCollectionCount);
+    bool MayCollect = Arrays && (CollectionPending || GetYoungObjectCount() + Arrays >= NextMinorCollectionCount);
     if (WarmOnly && MayCollect)
         return nullptr;
     auto* Instance = AllocateScriptObject(Layout.Type, Layout.Shape.get());
@@ -2757,9 +2854,20 @@ ScriptObject* Vm::AllocateArray(const TypeDescriptor& Application)
 
 bool Vm::OwnsScript(const Value& Input) const
 {
-    // Stable compaction keeps the heap in allocation order. Validate borrowed host
-    // references without dereferencing a collected object or accepting a recycled address.
+    // 先按 16KB 对齐块表 O(1) 校验块内脚本对象，再回退至大对象有序堆二分查找。
     const auto& Reference = Input.Data.Script;
+    const auto Addr = reinterpret_cast<std::uintptr_t>(Reference.Pointer);
+    if ((Addr & 7u) == 0)
+    {
+        auto* Block = reinterpret_cast<const NurseryBlock*>(Addr & NurseryBlock::Mask);
+        if (BlockRegistry.contains(Block))
+        {
+            const auto* Ptr = reinterpret_cast<const std::byte*>(Reference.Pointer);
+            const auto* Limit = Block == Nursery.Current ? Nursery.Cursor : Block->Cursor;
+            return Ptr >= Block->Start() && Ptr < Limit && !(Reference.Pointer->State & ScriptDead) &&
+                   Reference.Pointer->AllocationId == Reference.AllocationId;
+        }
+    }
     auto Search = [&](const auto& Heap) -> bool
     {
         auto Raw = [](const auto& Entry) noexcept -> const ScriptObject*
@@ -3671,13 +3779,13 @@ struct Vm::Dispatch : NativeContext
         auto* Object = Machine.CreateInstance(Owner, Index);
         Site = Object->Shape->Class;
 #if FEATHER_ENABLE_CODEGEN
-        if (!Fn.FastAllocations.empty() && Site && Site->ArrayDefaults.empty() && Site->Shape &&
-            Site->Shape->AllocationBytes <= Vm::StoragePool::MaxBytes)
+        if (!Fn.FastAllocations.empty() && Site && Site->ArrayDefaults.empty() && Site->Shape)
         {
-            const auto BlockBytes = Vm::StoragePool::AllocationSize(Site->Shape->AllocationBytes);
-            Fn.FastAllocations[Pc] = {Site->Type, Site->Shape.get(), Site->Defaults.data(),
-                                      static_cast<uint32_t>(Site->Defaults.size() * sizeof(VmValue)),
-                                      static_cast<uint32_t>(BlockBytes / Vm::StoragePool::Unit - 1)};
+            const auto AllocBytes = (Site->Shape->AllocationBytes + 7u) & ~std::size_t(7);
+            if (AllocBytes <= Vm::NurseryBlock::MaxObjectBytes)
+                Fn.FastAllocations[Pc] = {Site->Type, Site->Shape.get(), Site->Defaults.data(),
+                                          static_cast<uint32_t>(Site->Defaults.size() * sizeof(VmValue)),
+                                          static_cast<uint32_t>(AllocBytes)};
         }
 #endif
         return Object;

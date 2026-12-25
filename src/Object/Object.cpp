@@ -225,6 +225,8 @@ void ScriptObject::ReserveArray(std::size_t Capacity)
         std::memcpy(Buffer, E.Data, E.Size * Stride);
     if (!E.IsInline())
         Owner->Pool.Release(E.Data, E.Capacity * Stride);
+    else if (State & ScriptInBlock)
+        Vm::NurseryBlock::FromObject(this)->RegisterExternal(this);
     E.Data = Buffer;
     E.Capacity = Capacity;
 }
@@ -263,6 +265,8 @@ void ScriptObject::ReserveSlots(std::size_t Count)
     ReleaseSlots();
     ::new (this + 1) VmValue*(Storage);
     ExternalCapacity = static_cast<std::uint32_t>(Capacity);
+    if (State & ScriptInBlock)
+        Vm::NurseryBlock::FromObject(this)->RegisterExternal(this);
 }
 
 void ScriptObject::ReleaseSlots() noexcept
@@ -285,6 +289,8 @@ void ScriptObject::TransitionToDictionary()
     ::new (this + 1) ScriptObject::Dictionary(std::move(Dictionary));
     ExternalCapacity = 0;
     Shape = nullptr;
+    if (State & ScriptInBlock)
+        Vm::NurseryBlock::FromObject(this)->RegisterExternal(this);
 }
 
 bool ScriptObject::Key::operator==(const Key& Other) const

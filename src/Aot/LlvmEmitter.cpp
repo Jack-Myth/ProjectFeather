@@ -1417,8 +1417,7 @@ struct FunctionEmitter
         Fn->setDoesNotThrow();
         Fn->addFnAttr("no-builtin-memcpy");
         auto* EntryBB = llvm::BasicBlock::Create(B.getContext(), "entry", Fn);
-        auto* CheckYoungBB = llvm::BasicBlock::Create(B.getContext(), "check.young", Fn);
-        auto* PopFreeBB = llvm::BasicBlock::Create(B.getContext(), "pop.free", Fn);
+        auto* CheckBumpBB = llvm::BasicBlock::Create(B.getContext(), "check.bump", Fn);
         auto* InitBB = llvm::BasicBlock::Create(B.getContext(), "init", Fn);
         auto* CopyBB = llvm::BasicBlock::Create(B.getContext(), "copy", Fn);
         auto* DoneBB = llvm::BasicBlock::Create(B.getContext(), "done", Fn);
@@ -1429,26 +1428,20 @@ struct FunctionEmitter
         auto* SitePtr = Fn->getArg(1);
         auto PtrAt = [&](V* Base, int Offset) { return HB.CreateInBoundsGEP(U8, Base, HB.getInt64(Offset)); };
 
-        auto* Bin = HB.CreateLoad(U32, PtrAt(SitePtr, int(offsetof(AllocationSite, BinIndex))));
-        HB.CreateCondBr(HB.CreateICmpULT(Bin, HB.getInt32(Layout::PoolMaxBins)), CheckYoungBB, MissBB, HotW);
+        auto* AllocBytes32 = HB.CreateLoad(U32, PtrAt(SitePtr, int(offsetof(AllocationSite, AllocBytes))));
+        HB.CreateCondBr(HB.CreateICmpNE(AllocBytes32, HB.getInt32(0)), CheckBumpBB, MissBB, HotW);
 
-        HB.SetInsertPoint(CheckYoungBB);
-        auto* YEndPtr = PtrAt(VmPtr, Layout::VmYoungEnd);
-        auto* YEnd = HB.CreateLoad(P, YEndPtr);
-        auto* YLim = HB.CreateLoad(P, PtrAt(VmPtr, Layout::VmYoungFastLimit));
-        HB.CreateCondBr(HB.CreateICmpULT(YEnd, YLim), PopFreeBB, MissBB, HotW);
-
-        HB.SetInsertPoint(PopFreeBB);
-        auto* FreeBase = PtrAt(VmPtr, Layout::VmPoolFree);
-        auto* HeadPtr = HB.CreateInBoundsGEP(P, FreeBase, HB.CreateZExt(Bin, U64));
-        auto* Blk = HB.CreateLoad(P, HeadPtr);
-        HB.CreateCondBr(HB.CreateIsNotNull(Blk), InitBB, MissBB, HotW);
+        HB.SetInsertPoint(CheckBumpBB);
+        auto* CursorPtr = PtrAt(VmPtr, Layout::VmNurseryCursor);
+        auto* Blk = HB.CreateLoad(P, CursorPtr);
+        auto* NextCursor = HB.CreateGEP(U8, Blk, HB.CreateZExt(AllocBytes32, U64));
+        auto* FastLimit = HB.CreateLoad(P, PtrAt(VmPtr, Layout::VmNurseryFastLimit));
+        HB.CreateCondBr(HB.CreateICmpULE(NextCursor, FastLimit), InitBB, MissBB, HotW);
 
         HB.SetInsertPoint(InitBB);
-        auto* NextBlk = HB.CreateLoad(P, Blk);
-        HB.CreateStore(NextBlk, HeadPtr);
-        HB.CreateStore(Blk, YEnd);
-        HB.CreateStore(HB.CreateInBoundsGEP(P, YEnd, HB.getInt64(1)), YEndPtr);
+        HB.CreateStore(NextCursor, CursorPtr);
+        auto* AllocCountPtr = PtrAt(VmPtr, Layout::VmNurseryAllocated);
+        HB.CreateStore(HB.CreateAdd(HB.CreateLoad(U64, AllocCountPtr), HB.getInt64(1)), AllocCountPtr);
         auto* TotalPtr = PtrAt(VmPtr, Layout::VmTotalAllocated);
         auto* Id = HB.CreateLoad(U64, TotalPtr);
         HB.CreateStore(HB.CreateAdd(Id, HB.getInt64(1)), TotalPtr);
@@ -1462,7 +1455,7 @@ struct FunctionEmitter
                        PtrAt(Blk, Layout::Shape));
         HB.CreateStore(llvm::ConstantPointerNull::get(P), PtrAt(Blk, Layout::RememberedNext));
         HB.CreateStore(HB.getInt32(0), PtrAt(Blk, Layout::ExternalCapacity));
-        HB.CreateStore(HB.getInt8(0), PtrAt(Blk, Layout::State));
+        HB.CreateStore(HB.getInt8(ScriptInBlock), PtrAt(Blk, Layout::State));
         HB.CreateStore(HB.getInt8(0), PtrAt(Blk, Layout::Age));
         HB.CreateStore(HB.getInt8(0), PtrAt(Blk, Layout::ElementMask));
 
@@ -1503,8 +1496,7 @@ struct FunctionEmitter
         Fn->setDoesNotThrow();
         Fn->addFnAttr("no-builtin-memcpy");
         auto* EntryBB = llvm::BasicBlock::Create(B.getContext(), "entry", Fn);
-        auto* CheckYoungBB = llvm::BasicBlock::Create(B.getContext(), "check.young", Fn);
-        auto* PopFreeBB = llvm::BasicBlock::Create(B.getContext(), "pop.free", Fn);
+        auto* CheckBumpBB = llvm::BasicBlock::Create(B.getContext(), "check.bump", Fn);
         auto* InitBB = llvm::BasicBlock::Create(B.getContext(), "init", Fn);
         auto* MissBB = llvm::BasicBlock::Create(B.getContext(), "miss", Fn);
         IR HB(EntryBB);
@@ -1518,24 +1510,19 @@ struct FunctionEmitter
         auto PtrAt = [&](V* Base, int Offset) { return HB.CreateInBoundsGEP(U8, Base, HB.getInt64(Offset)); };
 
         auto* App = HB.CreateLoad(P, PtrAt(GuardPtr, int(offsetof(TypeGuard, ArrayApplication))));
-        HB.CreateCondBr(HB.CreateIsNotNull(App), CheckYoungBB, MissBB, HotW);
+        HB.CreateCondBr(HB.CreateIsNotNull(App), CheckBumpBB, MissBB, HotW);
 
-        HB.SetInsertPoint(CheckYoungBB);
-        auto* YEndPtr = PtrAt(VmPtr, Layout::VmYoungEnd);
-        auto* YEnd = HB.CreateLoad(P, YEndPtr);
-        auto* YLim = HB.CreateLoad(P, PtrAt(VmPtr, Layout::VmYoungFastLimit));
-        HB.CreateCondBr(HB.CreateICmpULT(YEnd, YLim), PopFreeBB, MissBB, HotW);
-
-        HB.SetInsertPoint(PopFreeBB);
-        auto* HeadPtr = PtrAt(VmPtr, Layout::VmPoolFree + Layout::ArrayAllocBin * int(sizeof(void*)));
-        auto* Blk = HB.CreateLoad(P, HeadPtr);
-        HB.CreateCondBr(HB.CreateIsNotNull(Blk), InitBB, MissBB, HotW);
+        HB.SetInsertPoint(CheckBumpBB);
+        auto* CursorPtr = PtrAt(VmPtr, Layout::VmNurseryCursor);
+        auto* Blk = HB.CreateLoad(P, CursorPtr);
+        auto* NextCursor = HB.CreateGEP(U8, Blk, HB.getInt64(Layout::ArrayAllocBytes));
+        auto* FastLimit = HB.CreateLoad(P, PtrAt(VmPtr, Layout::VmNurseryFastLimit));
+        HB.CreateCondBr(HB.CreateICmpULE(NextCursor, FastLimit), InitBB, MissBB, HotW);
 
         HB.SetInsertPoint(InitBB);
-        auto* NextBlk = HB.CreateLoad(P, Blk);
-        HB.CreateStore(NextBlk, HeadPtr);
-        HB.CreateStore(Blk, YEnd);
-        HB.CreateStore(HB.CreateInBoundsGEP(P, YEnd, HB.getInt64(1)), YEndPtr);
+        HB.CreateStore(NextCursor, CursorPtr);
+        auto* AllocCountPtr = PtrAt(VmPtr, Layout::VmNurseryAllocated);
+        HB.CreateStore(HB.CreateAdd(HB.CreateLoad(U64, AllocCountPtr), HB.getInt64(1)), AllocCountPtr);
         auto* TotalPtr = PtrAt(VmPtr, Layout::VmTotalAllocated);
         auto* Id = HB.CreateLoad(U64, TotalPtr);
         HB.CreateStore(HB.CreateAdd(Id, HB.getInt64(1)), TotalPtr);
@@ -1547,7 +1534,7 @@ struct FunctionEmitter
         HB.CreateStore(llvm::ConstantPointerNull::get(P), PtrAt(Blk, Layout::Shape));
         HB.CreateStore(llvm::ConstantPointerNull::get(P), PtrAt(Blk, Layout::RememberedNext));
         HB.CreateStore(HB.getInt32(0), PtrAt(Blk, Layout::ExternalCapacity));
-        HB.CreateStore(HB.getInt8(ScriptIndexed), PtrAt(Blk, Layout::State));
+        HB.CreateStore(HB.getInt8(ScriptIndexed | ScriptInBlock), PtrAt(Blk, Layout::State));
         HB.CreateStore(HB.getInt8(0), PtrAt(Blk, Layout::Age));
         HB.CreateStore(ElemMaskVal, PtrAt(Blk, Layout::ElementMask));
 

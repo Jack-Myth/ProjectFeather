@@ -80,14 +80,14 @@ struct ExportSite
     void* FastEntry = nullptr; // 导入期预绑定的不可变标量原生函数入口（未命中/动态路径为 nullptr）。
 };
 
-// 封闭类 NewInstance 的预热分配站点缓存，供 AOT 快路径直接从 StoragePool 弹出并初始化字段默认值。
+// 封闭类 NewInstance 的预热分配站点缓存，供 AOT 快路径直接从块式新生代线性分配并初始化字段默认值。
 struct AllocationSite
 {
     const TypeDescriptor* Type = nullptr;
     ObjectShape* Shape = nullptr;
     const VmValue* Defaults = nullptr;
     uint32_t DefaultBytes = 0;
-    uint32_t BinIndex = UINT32_MAX; // StoragePool::Free 桶下标；不可走快路径（含默认数组或 >512B）时为 UINT32_MAX。
+    uint32_t AllocBytes = 0; // 对齐后的对象分配字节数；不可走块式快路径（含默认数组或超大对象）时为 0。
 };
 
 // 传递给 JIT / AOT 编译函数的只读站点聚合视图，集中提供常量、导入、全局、IC 缓存与直调入口。
