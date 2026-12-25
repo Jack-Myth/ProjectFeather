@@ -62,6 +62,7 @@ void Vm::RefreshCollectionPending()
         MajorCollectionDue() ||
         (!GcSuppressionDepth &&
          (YoungScriptHeap.size() >= NextMinorCollectionCount || YoungStringHeap.size() >= NextYoungStringSweep));
+    SyncYoungFastLimit();
 }
 
 // 写屏障慢路径：将写入了新生代引用的老年代对象头插至单向记忆集链表。
@@ -464,24 +465,25 @@ std::size_t Vm::Sweep(Collection Kind, std::size_t Promotions, std::span<ScriptO
     RememberedHead = nullptr;
     // 按分配顺序原地压缩新生代以维护 OwnsScript 所需的有序性，并完成 New->Survival->Old 的代际晋升。
     auto Keep = YoungScriptHeap.begin();
-    for (auto& Object : YoungScriptHeap)
+    for (ScriptObject* Object : YoungScriptHeap)
     {
         if (!Object->ClearMark())
+        {
+            RecycleObject{}(Object);
             continue;
+        }
         if (Major || Object->Age == ScriptAge::Survival)
         {
             Object->Age = ScriptAge::Old;
-            OldScriptHeap.push_back(std::move(Object));
+            OldScriptHeap.push_back(std::unique_ptr<ScriptObject, RecycleObject>(Object));
         }
         else
         {
             Object->Age = ScriptAge::Survival;
-            if (&Object != &*Keep)
-                *Keep = std::move(Object);
-            ++Keep;
+            *Keep++ = Object;
         }
     }
-    YoungScriptHeap.erase(Keep, YoungScriptHeap.end());
+    YoungScriptHeap.truncate(Keep);
     for (auto* Object : NextRemembered)
         Remember(Object);
     const auto Collected = Before - GetScriptObjectCount();

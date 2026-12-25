@@ -1392,6 +1392,168 @@ struct FunctionEmitter
     }
 
     // 将单条 SSA IR 节点翻译为对应的 LLVM IR 值
+    llvm::Function* GetAllocInstanceHelper()
+    {
+        auto* M = Entry.getParent();
+        if (auto* Existing = M->getFunction("__feather.alloc.instance"))
+            return Existing;
+        auto* P = B.getPtrTy();
+        auto* U64 = B.getInt64Ty();
+        auto* U32 = B.getInt32Ty();
+        auto* U8 = B.getInt8Ty();
+        auto* Fn = llvm::Function::Create(llvm::FunctionType::get(U64, {P, P}, false),
+                                          llvm::GlobalValue::InternalLinkage, "__feather.alloc.instance", M);
+        Fn->setCallingConv(llvm::CallingConv::Fast);
+        Fn->setDoesNotThrow();
+        Fn->addFnAttr("no-builtin-memcpy");
+        auto* EntryBB = llvm::BasicBlock::Create(B.getContext(), "entry", Fn);
+        auto* CheckYoungBB = llvm::BasicBlock::Create(B.getContext(), "check.young", Fn);
+        auto* PopFreeBB = llvm::BasicBlock::Create(B.getContext(), "pop.free", Fn);
+        auto* InitBB = llvm::BasicBlock::Create(B.getContext(), "init", Fn);
+        auto* CopyBB = llvm::BasicBlock::Create(B.getContext(), "copy", Fn);
+        auto* DoneBB = llvm::BasicBlock::Create(B.getContext(), "done", Fn);
+        auto* MissBB = llvm::BasicBlock::Create(B.getContext(), "miss", Fn);
+        IR HB(EntryBB);
+        auto HotW = llvm::MDBuilder(B.getContext()).createBranchWeights(1024, 1);
+        auto* VmPtr = Fn->getArg(0);
+        auto* SitePtr = Fn->getArg(1);
+        auto PtrAt = [&](V* Base, int Offset) { return HB.CreateInBoundsGEP(U8, Base, HB.getInt64(Offset)); };
+
+        auto* Bin = HB.CreateLoad(U32, PtrAt(SitePtr, int(offsetof(AllocationSite, BinIndex))));
+        HB.CreateCondBr(HB.CreateICmpULT(Bin, HB.getInt32(Layout::PoolMaxBins)), CheckYoungBB, MissBB, HotW);
+
+        HB.SetInsertPoint(CheckYoungBB);
+        auto* YEndPtr = PtrAt(VmPtr, Layout::VmYoungEnd);
+        auto* YEnd = HB.CreateLoad(P, YEndPtr);
+        auto* YLim = HB.CreateLoad(P, PtrAt(VmPtr, Layout::VmYoungFastLimit));
+        HB.CreateCondBr(HB.CreateICmpULT(YEnd, YLim), PopFreeBB, MissBB, HotW);
+
+        HB.SetInsertPoint(PopFreeBB);
+        auto* FreeBase = PtrAt(VmPtr, Layout::VmPoolFree);
+        auto* HeadPtr = HB.CreateInBoundsGEP(P, FreeBase, HB.CreateZExt(Bin, U64));
+        auto* Blk = HB.CreateLoad(P, HeadPtr);
+        HB.CreateCondBr(HB.CreateIsNotNull(Blk), InitBB, MissBB, HotW);
+
+        HB.SetInsertPoint(InitBB);
+        auto* NextBlk = HB.CreateLoad(P, Blk);
+        HB.CreateStore(NextBlk, HeadPtr);
+        HB.CreateStore(Blk, YEnd);
+        HB.CreateStore(HB.CreateInBoundsGEP(P, YEnd, HB.getInt64(1)), YEndPtr);
+        auto* TotalPtr = PtrAt(VmPtr, Layout::VmTotalAllocated);
+        auto* Id = HB.CreateLoad(U64, TotalPtr);
+        HB.CreateStore(HB.CreateAdd(Id, HB.getInt64(1)), TotalPtr);
+
+        HB.CreateStore(HB.CreateLoad(P, PtrAt(VmPtr, Layout::VmVptr)), Blk);
+        HB.CreateStore(VmPtr, PtrAt(Blk, Layout::OwnerVm));
+        HB.CreateStore(Id, PtrAt(Blk, Layout::AllocationId));
+        HB.CreateStore(HB.CreateLoad(P, PtrAt(SitePtr, int(offsetof(AllocationSite, Type)))),
+                       PtrAt(Blk, Layout::InstanceType));
+        HB.CreateStore(HB.CreateLoad(P, PtrAt(SitePtr, int(offsetof(AllocationSite, Shape)))),
+                       PtrAt(Blk, Layout::Shape));
+        HB.CreateStore(llvm::ConstantPointerNull::get(P), PtrAt(Blk, Layout::RememberedNext));
+        HB.CreateStore(HB.getInt32(0), PtrAt(Blk, Layout::ExternalCapacity));
+        HB.CreateStore(HB.getInt8(0), PtrAt(Blk, Layout::State));
+        HB.CreateStore(HB.getInt8(0), PtrAt(Blk, Layout::Age));
+        HB.CreateStore(HB.getInt8(0), PtrAt(Blk, Layout::ElementMask));
+
+        auto* DefBytes = HB.CreateLoad(U32, PtrAt(SitePtr, int(offsetof(AllocationSite, DefaultBytes))));
+        auto* Words = HB.CreateZExt(HB.CreateLShr(DefBytes, HB.getInt32(3)), U64);
+        auto* Defs = HB.CreateLoad(P, PtrAt(SitePtr, int(offsetof(AllocationSite, Defaults))));
+        auto* Dst = PtrAt(Blk, Layout::InlineFields);
+        HB.CreateCondBr(HB.CreateICmpNE(Words, HB.getInt64(0)), CopyBB, DoneBB);
+
+        HB.SetInsertPoint(CopyBB);
+        auto* Idx = HB.CreatePHI(U64, 2);
+        Idx->addIncoming(HB.getInt64(0), InitBB);
+        auto* Val = HB.CreateLoad(U64, HB.CreateInBoundsGEP(U64, Defs, Idx));
+        HB.CreateStore(Val, HB.CreateInBoundsGEP(U64, Dst, Idx));
+        auto* NextIdx = HB.CreateAdd(Idx, HB.getInt64(1), "", true, true);
+        Idx->addIncoming(NextIdx, CopyBB);
+        HB.CreateCondBr(HB.CreateICmpULT(NextIdx, Words), CopyBB, DoneBB);
+
+        HB.SetInsertPoint(DoneBB);
+        HB.CreateRet(HB.CreateOr(HB.CreatePtrToInt(Blk, U64), HB.getInt64(VmValue::ScriptTag)));
+
+        HB.SetInsertPoint(MissBB);
+        HB.CreateRet(HB.getInt64(UINT64_MAX));
+        return Fn;
+    }
+
+    llvm::Function* GetAllocArrayHelper()
+    {
+        auto* M = Entry.getParent();
+        if (auto* Existing = M->getFunction("__feather.alloc.array"))
+            return Existing;
+        auto* P = B.getPtrTy();
+        auto* U64 = B.getInt64Ty();
+        auto* U8 = B.getInt8Ty();
+        auto* Fn = llvm::Function::Create(llvm::FunctionType::get(U64, {P, P, U8, U8, U8, U64}, false),
+                                          llvm::GlobalValue::InternalLinkage, "__feather.alloc.array", M);
+        Fn->setCallingConv(llvm::CallingConv::Fast);
+        Fn->setDoesNotThrow();
+        Fn->addFnAttr("no-builtin-memcpy");
+        auto* EntryBB = llvm::BasicBlock::Create(B.getContext(), "entry", Fn);
+        auto* CheckYoungBB = llvm::BasicBlock::Create(B.getContext(), "check.young", Fn);
+        auto* PopFreeBB = llvm::BasicBlock::Create(B.getContext(), "pop.free", Fn);
+        auto* InitBB = llvm::BasicBlock::Create(B.getContext(), "init", Fn);
+        auto* MissBB = llvm::BasicBlock::Create(B.getContext(), "miss", Fn);
+        IR HB(EntryBB);
+        auto HotW = llvm::MDBuilder(B.getContext()).createBranchWeights(1024, 1);
+        auto* VmPtr = Fn->getArg(0);
+        auto* GuardPtr = Fn->getArg(1);
+        auto* KindVal = Fn->getArg(2);
+        auto* StoreMaskVal = Fn->getArg(3);
+        auto* ElemMaskVal = Fn->getArg(4);
+        auto* CapVal = Fn->getArg(5);
+        auto PtrAt = [&](V* Base, int Offset) { return HB.CreateInBoundsGEP(U8, Base, HB.getInt64(Offset)); };
+
+        auto* App = HB.CreateLoad(P, PtrAt(GuardPtr, int(offsetof(TypeGuard, ArrayApplication))));
+        HB.CreateCondBr(HB.CreateIsNotNull(App), CheckYoungBB, MissBB, HotW);
+
+        HB.SetInsertPoint(CheckYoungBB);
+        auto* YEndPtr = PtrAt(VmPtr, Layout::VmYoungEnd);
+        auto* YEnd = HB.CreateLoad(P, YEndPtr);
+        auto* YLim = HB.CreateLoad(P, PtrAt(VmPtr, Layout::VmYoungFastLimit));
+        HB.CreateCondBr(HB.CreateICmpULT(YEnd, YLim), PopFreeBB, MissBB, HotW);
+
+        HB.SetInsertPoint(PopFreeBB);
+        auto* HeadPtr = PtrAt(VmPtr, Layout::VmPoolFree + Layout::ArrayAllocBin * int(sizeof(void*)));
+        auto* Blk = HB.CreateLoad(P, HeadPtr);
+        HB.CreateCondBr(HB.CreateIsNotNull(Blk), InitBB, MissBB, HotW);
+
+        HB.SetInsertPoint(InitBB);
+        auto* NextBlk = HB.CreateLoad(P, Blk);
+        HB.CreateStore(NextBlk, HeadPtr);
+        HB.CreateStore(Blk, YEnd);
+        HB.CreateStore(HB.CreateInBoundsGEP(P, YEnd, HB.getInt64(1)), YEndPtr);
+        auto* TotalPtr = PtrAt(VmPtr, Layout::VmTotalAllocated);
+        auto* Id = HB.CreateLoad(U64, TotalPtr);
+        HB.CreateStore(HB.CreateAdd(Id, HB.getInt64(1)), TotalPtr);
+
+        HB.CreateStore(HB.CreateLoad(P, PtrAt(VmPtr, Layout::VmVptr)), Blk);
+        HB.CreateStore(VmPtr, PtrAt(Blk, Layout::OwnerVm));
+        HB.CreateStore(Id, PtrAt(Blk, Layout::AllocationId));
+        HB.CreateStore(App, PtrAt(Blk, Layout::InstanceType));
+        HB.CreateStore(llvm::ConstantPointerNull::get(P), PtrAt(Blk, Layout::Shape));
+        HB.CreateStore(llvm::ConstantPointerNull::get(P), PtrAt(Blk, Layout::RememberedNext));
+        HB.CreateStore(HB.getInt32(0), PtrAt(Blk, Layout::ExternalCapacity));
+        HB.CreateStore(HB.getInt8(ScriptIndexed), PtrAt(Blk, Layout::State));
+        HB.CreateStore(HB.getInt8(0), PtrAt(Blk, Layout::Age));
+        HB.CreateStore(ElemMaskVal, PtrAt(Blk, Layout::ElementMask));
+
+        HB.CreateStore(PtrAt(Blk, Layout::ArrayInline), PtrAt(Blk, Layout::Data));
+        HB.CreateStore(HB.getInt64(0), PtrAt(Blk, Layout::Count));
+        HB.CreateStore(CapVal, PtrAt(Blk, Layout::Capacity));
+        HB.CreateStore(KindVal, PtrAt(Blk, Layout::Kind));
+        HB.CreateStore(StoreMaskVal, PtrAt(Blk, Layout::StoreMask));
+
+        HB.CreateRet(HB.CreateOr(HB.CreatePtrToInt(Blk, U64), HB.getInt64(VmValue::ScriptTag)));
+
+        HB.SetInsertPoint(MissBB);
+        HB.CreateRet(HB.getInt64(UINT64_MAX));
+        return Fn;
+    }
+
     V* Emit(const IrNode& N)
     {
         const auto& I = InstructionOf(F, N);
@@ -2257,8 +2419,49 @@ struct FunctionEmitter
             V* Env = nullptr;
             if (I.Code == Op::NewInstance)
             {
-                Bits = Helper(offsetof(FeatherRuntimeAbi, TryNewInstance), U64,
-                              {Arg(4), B.getInt32(N.Function), B.getInt32(N.Pc)});
+                auto* View = Sites(N.Function);
+                auto* VmPtr = At(View, offsetof(SiteView, Machine), P);
+                auto* AllocBase = At(View, offsetof(SiteView, Allocations), P);
+                auto* Site = Addr(AllocBase, N.Pc * sizeof(AllocationSite));
+                auto* Call = B.CreateCall(GetAllocInstanceHelper(), {VmPtr, Site});
+                Call->setCallingConv(llvm::CallingConv::Fast);
+                Bits = Call;
+            }
+            else if (I.Code == Op::NewArray && F.Owner->IsClosedType(I.Bx))
+            {
+                const auto& E = F.Owner->Types.at(I.Bx);
+                StorageKind Knd = N.Elements != ArrayLayout::Runtime
+                                      ? N.Elements
+                                      : (E.Kind == TypeKind::Primitive ? PrimitiveStorage(E.Name) : StorageKind::Boxed);
+                uint8_t ElemMask = 0;
+                if (E.Kind == TypeKind::Dynamic)
+                    ElemMask = UINT8_MAX;
+                else if (E.Kind == TypeKind::Primitive)
+                {
+                    if (E.Name == "number")
+                        ElemMask = TypeBit(ValueType::Number);
+                    else if (E.Name == "bool")
+                        ElemMask = TypeBit(ValueType::Bool);
+                    else if (E.Name == "byte")
+                        ElemMask = TypeBit(ValueType::Byte);
+                    else if (E.Name == "string")
+                        ElemMask = TypeBit(ValueType::String);
+                    else if (E.Name == "null")
+                        ElemMask = TypeBit(ValueType::Null);
+                }
+                uint8_t StoreMask = Knd == StorageKind::Float64 ? TypeBit(ValueType::Number)
+                                    : Knd == StorageKind::Bool8 ? TypeBit(ValueType::Bool)
+                                    : Knd == StorageKind::Byte8 ? TypeBit(ValueType::Byte)
+                                                                : ElemMask;
+                uint64_t Cap = (4u * sizeof(VmValue)) / StorageWidth(Knd);
+                auto* View = Sites(N.Function);
+                auto* VmPtr = At(View, offsetof(SiteView, Machine), P);
+                auto* Guard = Addr(At(View, offsetof(SiteView, Types), P), I.Bx * sizeof(TypeGuard));
+                auto* Call = B.CreateCall(GetAllocArrayHelper(),
+                                          {VmPtr, Guard, B.getInt8(uint8_t(Knd)), B.getInt8(StoreMask),
+                                           B.getInt8(ElemMask), B.getInt64(Cap)});
+                Call->setCallingConv(llvm::CallingConv::Fast);
+                Bits = Call;
             }
             else
             {

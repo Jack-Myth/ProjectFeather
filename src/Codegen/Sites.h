@@ -79,6 +79,16 @@ struct ExportSite
     void* FastEntry = nullptr; // 导入期预绑定的不可变标量原生函数入口（未命中/动态路径为 nullptr）。
 };
 
+// 封闭类 NewInstance 的预热分配站点缓存，供 AOT 快路径直接从 StoragePool 弹出并初始化字段默认值。
+struct AllocationSite
+{
+    const TypeDescriptor* Type = nullptr;
+    ObjectShape* Shape = nullptr;
+    const VmValue* Defaults = nullptr;
+    uint32_t DefaultBytes = 0;
+    uint32_t BinIndex = UINT32_MAX; // StoragePool::Free 桶下标；不可走快路径（含默认数组或 >512B）时为 UINT32_MAX。
+};
+
 // 传递给 JIT / AOT 编译函数的只读站点聚合视图，集中提供常量、导入、全局、IC 缓存与直调入口。
 struct SiteView
 {
@@ -99,11 +109,14 @@ struct SiteView
     TypeGuard* Types = nullptr;
     const void* ArrayReceiver = nullptr;
     const VmValue* StringDefaults = nullptr;
+    void* Machine = nullptr;
+    const AllocationSite* Allocations = nullptr;
     const Jit::NativeFunction* Native = nullptr; // JIT 编译完成该目标后发布。
 };
 
 static_assert(offsetof(MethodEntry, Receiver) == 0 && offsetof(MethodEntry, Target) == 8);
 static_assert(offsetof(MethodSite, Entries) == 0 && sizeof(MethodSite) == 16 * PicEntries);
+static_assert(std::is_standard_layout_v<AllocationSite>);
 static_assert(std::is_standard_layout_v<TypeGuard>);
 static_assert(std::is_standard_layout_v<SiteView>);
 } // namespace Codegen

@@ -1795,6 +1795,7 @@ VmNativeBox* Vm::BoxNative(const std::shared_ptr<NativeObject>& Native, ModuleIn
                 Runtime.Sites.StringDefaults = Runtime.StringDefaults.data();
                 Runtime.Sites.NativeDepth = &ActiveNativeCalls;
                 Runtime.Sites.ExportSites = Runtime.ExportSites.data();
+                Runtime.Sites.Machine = this;
 #endif
                 Runtime.TypeGuards = (Instance ? Instance->Types : Lifetime->Types).Guards.data();
                 Runtime.BindParameterGuards();
@@ -2355,6 +2356,12 @@ Vm::Vm(std::shared_ptr<Module> Input, std::size_t MaxScriptObjects, std::size_t 
     SourceProgram = Input;
     Shapes.push_back(std::make_unique<ObjectShape>());
     RootShape = Shapes.front().get();
+    {
+        alignas(ScriptObject) std::byte Probe[sizeof(ScriptObject) + ScriptObject::InlineSlotCount * sizeof(VmValue)];
+        auto* Prototype = ::new (Probe) ScriptObject(this, nullptr, RootShape);
+        std::memcpy(&ScriptObjectVptr, Prototype, sizeof(void*));
+        Prototype->~ScriptObject();
+    }
     UpdateCollectionThresholds(Collection::Major);
     HostFunctionType = &CreateNativeObjectType<HostFunctionObjectType>(CoreBuiltinsGuid);
     auto& ImportType = CreateNativeObjectType<NativeSingletonType>(CoreBuiltinsGuid, "Import");
@@ -2514,6 +2521,33 @@ std::string Vm::GetActiveModuleId() const
     return Instance ? Instance->Id : std::string{};
 }
 
+Vm::YoungHeap::~YoungHeap()
+{
+    for (ScriptObject* Object : *this)
+        RecycleObject{}(Object);
+    std::free(Data);
+}
+
+void Vm::YoungHeap::push_back(ScriptObject* Object)
+{
+    if (End == Limit)
+    {
+        const std::size_t OldSize = static_cast<std::size_t>(End - Data);
+        const std::size_t OldCap = static_cast<std::size_t>(Limit - Data);
+        const std::size_t NewCap = std::max<std::size_t>(256, OldCap * 2);
+        auto* NewData = static_cast<ScriptObject**>(std::malloc(NewCap * sizeof(ScriptObject*)));
+        if (!NewData)
+            throw std::bad_alloc();
+        if (OldSize)
+            std::memcpy(NewData, Data, OldSize * sizeof(ScriptObject*));
+        std::free(Data);
+        Data = NewData;
+        End = NewData + OldSize;
+        Limit = NewData + NewCap;
+    }
+    *End++ = Object;
+}
+
 ScriptObject* Vm::AllocateScriptObject(const TypeDescriptor* Type, ObjectShape* Shape)
 {
     if (CollectionPending)
@@ -2526,11 +2560,15 @@ ScriptObject* Vm::AllocateScriptObject(const TypeDescriptor* Type, ObjectShape* 
         Pool.Allocate(Shape ? Shape->AllocationBytes : sizeof(ScriptObject) + sizeof(ScriptObject::ArrayStorage));
     std::unique_ptr<ScriptObject, RecycleObject> NewObject(::new (Block) ScriptObject(this, Type, Shape));
     auto* Result = NewObject.get();
-    YoungScriptHeap.push_back(std::move(NewObject));
+    auto* PrevLimit = YoungScriptHeap.Limit;
+    YoungScriptHeap.push_back(Result);
+    NewObject.release();
     ++TotalAllocatedScriptObjects;
     if (YoungScriptHeap.size() >= NextMinorCollectionCount &&
         (!GcSuppressionDepth || GetScriptObjectCount() >= ScriptObjectLimit))
         CollectionPending = true;
+    if (YoungScriptHeap.Limit != PrevLimit || CollectionPending)
+        SyncYoungFastLimit();
     return Result;
 }
 
@@ -2721,23 +2759,31 @@ bool Vm::OwnsScript(const Value& Input) const
     // Stable compaction keeps the heap in allocation order. Validate borrowed host
     // references without dereferencing a collected object or accepting a recycled address.
     const auto& Reference = Input.Data.Script;
-    const auto& Heap = !OldScriptHeap.empty() && Reference.AllocationId <= OldScriptHeap.back()->AllocationId
-                           ? OldScriptHeap
-                           : YoungScriptHeap;
-    if (Heap.empty() || Reference.AllocationId > Heap.back()->AllocationId)
-        return false;
-    // Objects allocated together have consecutive IDs. Check their position
-    // from the end first; an earlier sweep may have left gaps farther back.
-    const auto Distance = Heap.back()->AllocationId - Reference.AllocationId;
-    if (Distance < Heap.size())
+    auto Search = [&](const auto& Heap) -> bool
     {
-        const auto& Candidate = Heap[Heap.size() - 1 - Distance];
-        if (Candidate->AllocationId == Reference.AllocationId)
-            return Candidate.get() == Reference.Pointer;
-    }
-    auto It = std::lower_bound(Heap.begin(), Heap.end(), Reference.AllocationId,
-                               [](const auto& Object, std::size_t Id) { return Object->AllocationId < Id; });
-    return It != Heap.end() && (*It)->AllocationId == Reference.AllocationId && It->get() == Reference.Pointer;
+        auto Raw = [](const auto& Entry) noexcept -> const ScriptObject*
+        {
+            if constexpr (std::is_pointer_v<std::decay_t<decltype(Entry)>>)
+                return Entry;
+            else
+                return Entry.get();
+        };
+        if (Heap.empty() || Reference.AllocationId > Raw(Heap.back())->AllocationId)
+            return false;
+        const auto Distance = Raw(Heap.back())->AllocationId - Reference.AllocationId;
+        if (Distance < Heap.size())
+        {
+            const auto* Candidate = Raw(Heap[Heap.size() - 1 - Distance]);
+            if (Candidate->AllocationId == Reference.AllocationId)
+                return Candidate == Reference.Pointer;
+        }
+        auto It = std::lower_bound(Heap.begin(), Heap.end(), Reference.AllocationId,
+                                   [&](const auto& Object, std::size_t Id) { return Raw(Object)->AllocationId < Id; });
+        return It != Heap.end() && Raw(*It)->AllocationId == Reference.AllocationId && Raw(*It) == Reference.Pointer;
+    };
+    if (!OldScriptHeap.empty() && Reference.AllocationId <= OldScriptHeap.back()->AllocationId)
+        return Search(OldScriptHeap);
+    return Search(YoungScriptHeap);
 }
 
 Value Vm::GetGlobal(const std::string& Name) const
@@ -3357,6 +3403,10 @@ void FunctionRuntime::BindSsaSites() const
             if (MethodCache.empty())
                 MethodCache.resize(Count);
             break;
+        case Op::NewInstance:
+            if (FastAllocations.empty())
+                FastAllocations.resize(Count);
+            break;
         default:
             break;
         }
@@ -3373,6 +3423,7 @@ void FunctionRuntime::BindSsaSites() const
     Sites.Methods = MethodCache.data();
     Sites.Types = TypeGuards;
     Sites.ArrayReceiver = &ArrayMethodReceiver;
+    Sites.Allocations = FastAllocations.data();
 }
 
 #endif
@@ -3618,6 +3669,16 @@ struct Vm::Dispatch : NativeContext
         }
         auto* Object = Machine.CreateInstance(Owner, Index);
         Site = Object->Shape->Class;
+#if FEATHER_ENABLE_CODEGEN
+        if (!Fn.FastAllocations.empty() && Site && Site->ArrayDefaults.empty() && Site->Shape &&
+            Site->Shape->AllocationBytes <= Vm::StoragePool::MaxBytes)
+        {
+            const auto BlockBytes = Vm::StoragePool::AllocationSize(Site->Shape->AllocationBytes);
+            Fn.FastAllocations[Pc] = {Site->Type, Site->Shape.get(), Site->Defaults.data(),
+                                      static_cast<uint32_t>(Site->Defaults.size() * sizeof(VmValue)),
+                                      static_cast<uint32_t>(BlockBytes / Vm::StoragePool::Unit - 1)};
+        }
+#endif
         return Object;
     }
 

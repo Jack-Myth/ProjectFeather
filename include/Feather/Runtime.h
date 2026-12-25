@@ -1477,13 +1477,31 @@ private:
     void CheckWrapperPressure()
     {
         if (!GcSuppressionDepth && OldStringHeap.size() + NativeHeap.size() >= NextWrapperSweep)
+        {
             CollectionPending = true;
+            SyncYoungFastLimit();
+        }
     }
 
     void CheckStringPressure()
     {
         if (!GcSuppressionDepth && YoungStringHeap.size() >= NextYoungStringSweep)
+        {
             CollectionPending = true;
+            SyncYoungFastLimit();
+        }
+    }
+
+    void SyncYoungFastLimit() noexcept
+    {
+        if (CollectionPending || NextMinorCollectionCount == 0)
+            YoungScriptHeap.FastLimit = YoungScriptHeap.Data;
+        else
+        {
+            const std::size_t Cap = static_cast<std::size_t>(YoungScriptHeap.Limit - YoungScriptHeap.Data);
+            const std::size_t MaxBeforeTrigger = NextMinorCollectionCount - 1;
+            YoungScriptHeap.FastLimit = YoungScriptHeap.Data + std::min(Cap, MaxBeforeTrigger);
+        }
     }
 
     Value RunGcSuppressed(const Value& Callable);
@@ -1586,9 +1604,63 @@ private:
         void operator()(ScriptObject* Object) const noexcept;
     };
 
+    // 标准布局新生代指针表：暴露 End / FastLimit 供 AOT 分配快路径做单次指针比较与直接写入。
+    struct YoungHeap
+    {
+        ScriptObject** Data = nullptr;
+        ScriptObject** End = nullptr;
+        ScriptObject** Limit = nullptr;
+        ScriptObject** FastLimit = nullptr;
+
+        YoungHeap() = default;
+        YoungHeap(const YoungHeap&) = delete;
+        YoungHeap& operator=(const YoungHeap&) = delete;
+        ~YoungHeap();
+
+        std::size_t size() const noexcept
+        {
+            return static_cast<std::size_t>(End - Data);
+        }
+        bool empty() const noexcept
+        {
+            return End == Data;
+        }
+        ScriptObject** begin() noexcept
+        {
+            return Data;
+        }
+        ScriptObject** end() noexcept
+        {
+            return End;
+        }
+        ScriptObject* const* begin() const noexcept
+        {
+            return Data;
+        }
+        ScriptObject* const* end() const noexcept
+        {
+            return End;
+        }
+        ScriptObject* back() const noexcept
+        {
+            return *(End - 1);
+        }
+        ScriptObject* operator[](std::size_t Index) const noexcept
+        {
+            return Data[Index];
+        }
+        void push_back(ScriptObject* Object);
+        void truncate(ScriptObject** NewEnd) noexcept
+        {
+            End = NewEnd;
+        }
+    };
+
     using GenerationHeap = std::vector<std::unique_ptr<ScriptObject, RecycleObject>>;
-    GenerationHeap YoungScriptHeap, OldScriptHeap;
+    YoungHeap YoungScriptHeap;
+    GenerationHeap OldScriptHeap;
     friend struct NativeObjectLayout;
+    void* ScriptObjectVptr = nullptr;
     ScriptObject* RememberedHead = nullptr;
     // Hot allocation, GC and dispatch state packed right after RememberedHead.
     bool CollectionPending = false, MajorOnNurseryFull = false;

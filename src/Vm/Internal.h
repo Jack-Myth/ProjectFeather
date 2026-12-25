@@ -230,6 +230,7 @@ struct FunctionRuntime
     mutable std::vector<VmValue*> GlobalCache;
     mutable std::vector<const Vm::ClassLayout*> Allocations;
 #if FEATHER_ENABLE_CODEGEN
+    mutable std::vector<Codegen::AllocationSite> FastAllocations;
     mutable Codegen::SiteView Sites;
     void BindSsaSites() const;
 #endif
