@@ -123,7 +123,12 @@ std::size_t Vm::CollectGarbageImpl(Collection Kind)
 {
     const bool Major = Kind == Collection::Major;
     if (Nursery.Current)
-        Nursery.Current->Cursor = Nursery.Cursor;
+    {
+        if (Nursery.Current->Generation == 2)
+            Nursery.Current->CommitActiveHole(Nursery.Cursor);
+        else
+            Nursery.Current->Cursor = Nursery.Cursor;
+    }
     Nursery.FastLimit = nullptr;
 
     struct MarkReset
@@ -141,14 +146,12 @@ std::size_t Vm::CollectGarbageImpl(Collection Kind)
                 for (auto* Block : List)
                 {
                     Block->LiveCount = 0;
-                    for (std::byte* P = Block->Start(); P < Block->Cursor;)
-                    {
-                        auto* Obj = reinterpret_cast<ScriptObject*>(P);
-                        const auto Step = (Obj->AllocationSize() + 7u) & ~std::size_t(7);
-                        if (!(Obj->State & ScriptDead))
-                            Obj->ClearMark();
-                        P += Step;
-                    }
+                    Block->ForEachObject(nullptr,
+                                         [](ScriptObject* Obj)
+                                         {
+                                             if (!(Obj->State & ScriptDead))
+                                                 Obj->ClearMark();
+                                         });
                 }
             };
             ClearBlocks(Machine.YoungBlocks);
@@ -158,14 +161,21 @@ std::size_t Vm::CollectGarbageImpl(Collection Kind)
             for (auto* Entry : Machine.YoungStringHeap)
                 Entry->Marked = false;
             if (!Major)
-                return;
-            ClearBlocks(Machine.OldBlocks);
-            for (auto& Entry : Machine.OldScriptHeap)
-                Entry->ClearMark();
-            for (auto* Entry : Machine.OldStringHeap)
-                Entry->Marked = false;
-            for (auto& [_, Entry] : Machine.NativeHeap)
-                Entry.Marked = false;
+                ClearBlocks(Machine.ActiveRecycledBlocks);
+            else
+            {
+                ClearBlocks(Machine.OldBlocks);
+                for (auto& Entry : Machine.OldScriptHeap)
+                    Entry->ClearMark();
+                for (auto* Entry : Machine.OldStringHeap)
+                    Entry->Marked = false;
+                for (auto& [_, Entry] : Machine.NativeHeap)
+                    Entry.Marked = false;
+            }
+            Machine.Nursery.Current = nullptr;
+            Machine.Nursery.Cursor = nullptr;
+            Machine.Nursery.ActiveEnd = nullptr;
+            Machine.Nursery.FastLimit = nullptr;
         }
     } Reset{*this, Major};
 
@@ -537,6 +547,135 @@ std::size_t Vm::Sweep(Collection Kind, std::size_t Promotions, std::span<ScriptO
         YoungStringHeap.erase(KeepString, YoungStringHeap.end());
     }
     RememberedHead = nullptr;
+    auto SweepBlockCoalescing = [&](NurseryBlock* Block, bool MinorRecycled, std::size_t& RemainingYoung)
+    {
+        std::vector<NurseryBlock::Hole> NewHoles;
+        std::uint32_t NewFreeBytes = 0;
+        std::byte* NewCursor = Block->Cursor;
+        std::byte* DeadStart = nullptr;
+        std::byte* DeadEnd = nullptr;
+        bool DeadContainsHole = false;
+        auto FlushDeadRun = [&](bool AtEnd)
+        {
+            if (!DeadStart)
+                return;
+            const std::size_t RunBytes = static_cast<std::size_t>(DeadEnd - DeadStart);
+            if (AtEnd && DeadEnd == Block->Cursor)
+            {
+                const std::size_t TailBytes = static_cast<std::size_t>(Block->End - DeadStart);
+                if (TailBytes >= NurseryBlock::MinHoleBytes)
+                {
+                    NewHoles.push_back({DeadStart, Block->End});
+                    NewFreeBytes += static_cast<std::uint32_t>(TailBytes);
+                    NewCursor = Block->End;
+                }
+                else
+                {
+                    NewCursor = DeadStart;
+                }
+            }
+            else if (DeadContainsHole || RunBytes >= NurseryBlock::MinHoleBytes)
+            {
+                NewHoles.push_back({DeadStart, DeadEnd});
+                if (RunBytes >= NurseryBlock::MinHoleBytes)
+                    NewFreeBytes += static_cast<std::uint32_t>(RunBytes);
+            }
+            DeadStart = nullptr;
+            DeadEnd = nullptr;
+            DeadContainsHole = false;
+        };
+        std::size_t HoleIdx = 0;
+        const std::size_t HoleCount = Block->Holes.size();
+        for (std::byte* P = Block->Start(); P < Block->Cursor;)
+        {
+            if (HoleIdx < HoleCount && P >= Block->Holes[HoleIdx].Start)
+            {
+                const auto& H = Block->Holes[HoleIdx++];
+                if (H.End > H.Start)
+                {
+                    if (!DeadStart)
+                        DeadStart = H.Start;
+                    DeadEnd = H.End;
+                    DeadContainsHole = true;
+                }
+                P = H.End;
+                continue;
+            }
+            auto* Obj = reinterpret_cast<ScriptObject*>(P);
+            const auto Step = (Obj->AllocationSize() + 7u) & ~std::size_t(7);
+            bool Alive = false;
+            if (!(Obj->State & ScriptDead))
+            {
+                if (MinorRecycled && Obj->Age >= ScriptAge::Old)
+                {
+                    Alive = true;
+                }
+                else if (Obj->ClearMark())
+                {
+                    Alive = true;
+                    if (MinorRecycled)
+                    {
+                        if (Obj->Age == ScriptAge::Survival)
+                        {
+                            Obj->Age = ScriptAge::Old;
+                            ++OldBlockObjectCount;
+                        }
+                        else
+                        {
+                            Obj->Age = ScriptAge::Survival;
+                            ++SurvivalBlockObjectCount;
+                            ++RemainingYoung;
+                        }
+                    }
+                    else
+                    {
+                        Obj->Age = ScriptAge::Old;
+                        ++OldBlockObjectCount;
+                    }
+                }
+                else if (Obj->State & ScriptHasExternal)
+                {
+                    ReleaseBlockObjectExternal(Obj);
+                }
+                else
+                {
+                    Obj->State = ScriptInBlock | ScriptDead | (Obj->State & ScriptIndexed);
+                }
+            }
+            if (Alive)
+            {
+                FlushDeadRun(false);
+            }
+            else
+            {
+                if (!DeadStart)
+                    DeadStart = P;
+                DeadEnd = P + Step;
+            }
+            P += Step;
+        }
+        FlushDeadRun(true);
+        if (Block->End - NewCursor >= static_cast<std::ptrdiff_t>(NurseryBlock::MinHoleBytes))
+        {
+            const std::size_t TailBytes = static_cast<std::size_t>(Block->End - NewCursor);
+            NewHoles.push_back({NewCursor, Block->End});
+            NewFreeBytes += static_cast<std::uint32_t>(TailBytes);
+            NewCursor = Block->End;
+        }
+        if (!Block->Externals.empty())
+            std::erase_if(Block->Externals, [](ScriptObject* E) { return (E->State & ScriptDead) != 0; });
+        Block->Cursor = NewCursor;
+        Block->Holes = std::move(NewHoles);
+        Block->FreeBytes = NewFreeBytes;
+        Block->ActiveHoleIndex = Block->Holes.size();
+        Block->LiveCount = 0;
+        Block->Generation = 2;
+        if (!Block->InRecyclableList && Block->FreeBytes >= NurseryBlock::MinRecyclableBytes)
+        {
+            Block->InRecyclableList = true;
+            RecyclableBlocks.push_back(Block);
+        }
+    };
     auto SweepBlocks = [&](std::vector<NurseryBlock*>& List, std::vector<NurseryBlock*>& Dest, ScriptAge TargetAge,
                            std::size_t& DestCount)
     {
@@ -557,34 +696,43 @@ std::size_t Vm::Sweep(Collection Kind, std::size_t Promotions, std::span<ScriptO
                     DestroyNurseryBlock(Block);
                 continue;
             }
-            for (std::byte* P = Block->Start(); P < Block->Cursor;)
+            if (TargetAge == ScriptAge::Old)
             {
-                auto* Obj = reinterpret_cast<ScriptObject*>(P);
-                const auto Step = (Obj->AllocationSize() + 7u) & ~std::size_t(7);
-                if (!(Obj->State & ScriptDead))
-                {
-                    if (Obj->ClearMark())
-                    {
-                        Obj->Age = TargetAge;
-                        ++DestCount;
-                    }
-                    else if (Obj->State & ScriptHasExternal)
-                        ReleaseBlockObjectExternal(Obj);
-                    else
-                        Obj->State = ScriptInBlock | ScriptDead | (Obj->State & ScriptIndexed);
-                }
-                P += Step;
+                std::size_t IgnoredYoung = 0;
+                Block->HasYoung = false;
+                Block->InRecyclableList = false;
+                SweepBlockCoalescing(Block, false, IgnoredYoung);
+                Dest.push_back(Block);
+                continue;
             }
+            Block->ForEachObject(nullptr,
+                                 [&](ScriptObject* Obj)
+                                 {
+                                     if (!(Obj->State & ScriptDead))
+                                     {
+                                         if (Obj->ClearMark())
+                                         {
+                                             Obj->Age = TargetAge;
+                                             ++DestCount;
+                                         }
+                                         else if (Obj->State & ScriptHasExternal)
+                                             ReleaseBlockObjectExternal(Obj);
+                                         else
+                                             Obj->State = ScriptInBlock | ScriptDead | (Obj->State & ScriptIndexed);
+                                     }
+                                 });
             if (!Block->Externals.empty())
                 std::erase_if(Block->Externals, [](ScriptObject* E) { return (E->State & ScriptDead) != 0; });
             Block->LiveCount = 0;
-            Block->Generation = TargetAge == ScriptAge::Old ? 2 : 1;
+            Block->Generation = 1;
             Dest.push_back(Block);
         }
     };
     const std::size_t UsedYoungBlocks = YoungBlocks.size() + SurvivalBlocks.size();
     if (Major)
     {
+        RecyclableBlocks.clear();
+        ActiveRecycledBlocks.clear();
         std::vector<NurseryBlock*> NextOld;
         NextOld.reserve(OldBlocks.size() + SurvivalBlocks.size() + YoungBlocks.size());
         OldBlockObjectCount = 0;
@@ -604,6 +752,20 @@ std::size_t Vm::Sweep(Collection Kind, std::size_t Promotions, std::span<ScriptO
         SweepBlocks(YoungBlocks, NextSurvival, ScriptAge::Survival, SurvivalBlockObjectCount);
         SurvivalBlocks = std::move(NextSurvival);
         YoungBlocks.clear();
+        if (!ActiveRecycledBlocks.empty())
+        {
+            std::vector<NurseryBlock*> NextActiveRecycled;
+            for (auto* Block : ActiveRecycledBlocks)
+            {
+                std::size_t RemainingYoung = 0;
+                SweepBlockCoalescing(Block, true, RemainingYoung);
+                if (RemainingYoung > 0)
+                    NextActiveRecycled.push_back(Block);
+                else
+                    Block->HasYoung = false;
+            }
+            ActiveRecycledBlocks = std::move(NextActiveRecycled);
+        }
     }
     const std::size_t TargetFree = std::clamp<std::size_t>(UsedYoungBlocks, 16, 1024);
     if (FreeBlocks.size() > TargetFree)
@@ -615,6 +777,7 @@ std::size_t Vm::Sweep(Collection Kind, std::size_t Promotions, std::span<ScriptO
     }
     Nursery.Current = nullptr;
     Nursery.Cursor = nullptr;
+    Nursery.ActiveEnd = nullptr;
     Nursery.FastLimit = nullptr;
     Nursery.AllocatedObjects = 0;
     // 按分配顺序原地压缩大对象新生代以维护 OwnsScript 所需的有序性，并完成 New->Survival->Old 的代际晋升。
@@ -702,15 +865,13 @@ GcStatistics Vm::GetGcStatistics() const
     {
         for (const auto* Block : List)
         {
-            const auto* Limit = Block == Nursery.Current ? Nursery.Cursor : Block->Cursor;
-            for (const std::byte* P = Block->Start(); P < Limit;)
-            {
-                const auto* Obj = reinterpret_cast<const ScriptObject*>(P);
-                const auto Step = (Obj->AllocationSize() + 7u) & ~std::size_t(7);
-                if (!(Obj->State & ScriptDead))
-                    CountObject(Obj);
-                P += Step;
-            }
+            const std::byte* ActiveCursor = Block == Nursery.Current ? Nursery.Cursor : nullptr;
+            Block->ForEachObject(ActiveCursor,
+                                 [&](const ScriptObject* Obj)
+                                 {
+                                     if (!(Obj->State & ScriptDead))
+                                         CountObject(Obj);
+                                 });
         }
     };
     CountBlocks(YoungBlocks);

@@ -2129,7 +2129,63 @@ Vm::NurseryBlock* Vm::AcquireNurseryBlock()
     BlockRegistry.insert(Block);
     Nursery.Current = Block;
     Nursery.Cursor = Block->Cursor;
+    Nursery.ActiveEnd = Block->End;
     return Block;
+}
+
+void Vm::AcquireNurserySpace(std::size_t AlignedBytes)
+{
+    if (Nursery.Current)
+    {
+        auto* Cur = Nursery.Current;
+        if (Cur->Generation == 2)
+        {
+            if (Cur->ActiveHoleIndex < Cur->Holes.size())
+            {
+                Cur->Holes[Cur->ActiveHoleIndex].Start = Nursery.Cursor;
+                for (std::size_t I = Cur->ActiveHoleIndex + 1; I < Cur->Holes.size(); ++I)
+                {
+                    const auto& H = Cur->Holes[I];
+                    if (static_cast<std::size_t>(H.End - H.Start) >= AlignedBytes)
+                    {
+                        Cur->ActiveHoleIndex = I;
+                        Nursery.Cursor = H.Start;
+                        Nursery.ActiveEnd = H.End;
+                        return;
+                    }
+                }
+                Cur->ActiveHoleIndex = Cur->Holes.size();
+            }
+        }
+        else
+        {
+            Cur->Cursor = Nursery.Cursor;
+        }
+    }
+    while (!RecyclableBlocks.empty())
+    {
+        auto* Block = RecyclableBlocks.back();
+        RecyclableBlocks.pop_back();
+        Block->InRecyclableList = false;
+        for (std::size_t I = 0; I < Block->Holes.size(); ++I)
+        {
+            const auto& H = Block->Holes[I];
+            if (static_cast<std::size_t>(H.End - H.Start) >= AlignedBytes)
+            {
+                Block->ActiveHoleIndex = I;
+                if (!Block->HasYoung)
+                {
+                    Block->HasYoung = true;
+                    ActiveRecycledBlocks.push_back(Block);
+                }
+                Nursery.Current = Block;
+                Nursery.Cursor = H.Start;
+                Nursery.ActiveEnd = H.End;
+                return;
+            }
+        }
+    }
+    AcquireNurseryBlock();
 }
 
 void Vm::DestroyNurseryBlock(NurseryBlock* Block) noexcept
@@ -2652,12 +2708,8 @@ ScriptObject* Vm::AllocateScriptObject(const TypeDescriptor* Type, ObjectShape* 
     const std::size_t AlignedBytes = (RawBytes + 7u) & ~std::size_t(7);
     if (AlignedBytes <= NurseryBlock::MaxObjectBytes)
     {
-        if (!Nursery.Current || Nursery.Cursor + AlignedBytes > Nursery.Current->End)
-        {
-            if (Nursery.Current)
-                Nursery.Current->Cursor = Nursery.Cursor;
-            AcquireNurseryBlock();
-        }
+        if (!Nursery.Current || Nursery.Cursor + AlignedBytes > Nursery.ActiveEnd)
+            AcquireNurserySpace(AlignedBytes);
         auto* Ptr = Nursery.Cursor;
         Nursery.Cursor = Ptr + AlignedBytes;
         auto* Result = ::new (Ptr) ScriptObject(this, Type, Shape);
@@ -2903,8 +2955,23 @@ bool Vm::OwnsScript(const Value& Input) const
         if (BlockRegistry.contains(Block))
         {
             const auto* Ptr = reinterpret_cast<const std::byte*>(Reference.Pointer);
-            const auto* Limit = Block == Nursery.Current ? Nursery.Cursor : Block->Cursor;
-            return Ptr >= Block->Start() && Ptr < Limit && !(Reference.Pointer->State & ScriptDead) &&
+            const auto* Limit = Block == Nursery.Current && Block->Generation != 2 ? Nursery.Cursor : Block->Cursor;
+            if (Ptr < Block->Start() || Ptr >= Limit)
+                return false;
+            if (!Block->Holes.empty())
+            {
+                for (std::size_t I = 0; I < Block->Holes.size(); ++I)
+                {
+                    const auto& H = Block->Holes[I];
+                    const auto* GapStart =
+                        (Block == Nursery.Current && Block->Generation == 2 && I == Block->ActiveHoleIndex)
+                            ? Nursery.Cursor
+                            : H.Start;
+                    if (Ptr >= GapStart && Ptr < H.End)
+                        return false;
+                }
+            }
+            return !(Reference.Pointer->State & ScriptDead) &&
                    Reference.Pointer->AllocationId == Reference.AllocationId;
         }
     }

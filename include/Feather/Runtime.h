@@ -1552,9 +1552,9 @@ private:
             const std::size_t Rem = std::min(RemYoung, RemLimit);
             const std::size_t MaxObjectsInBlock = NurseryBlock::BlockBytes / sizeof(ScriptObject);
             if (Rem > MaxObjectsInBlock)
-                Nursery.FastLimit = Nursery.Current->End;
+                Nursery.FastLimit = Nursery.ActiveEnd;
             else
-                Nursery.FastLimit = std::min(Nursery.Current->End, Nursery.Cursor + Rem * sizeof(ScriptObject));
+                Nursery.FastLimit = std::min(Nursery.ActiveEnd, Nursery.Cursor + Rem * sizeof(ScriptObject));
         }
         if (CollectionPending || NextMinorCollectionCount == 0)
             YoungScriptHeap.FastLimit = YoungScriptHeap.Data;
@@ -1777,19 +1777,32 @@ private:
         }
     };
 
-    // 16KB 对齐的块式非移动内存块：支持线性 bump-pointer 分配、位运算 O(1) 块定位与全死块 O(1) 批量回收。
+    // 16KB 对齐的块式非移动内存块：支持线性 bump-pointer 分配、位运算 O(1) 块定位、全死块 O(1) 批量回收与块内死洞复用。
     struct alignas(64) NurseryBlock
     {
         static constexpr std::size_t BlockBytes = 16384;
         static constexpr std::size_t Mask = ~(BlockBytes - 1);
         static constexpr std::size_t HeaderBytes = 128;
         static constexpr std::size_t MaxObjectBytes = 4096;
+        static constexpr std::size_t MinHoleBytes = 256;
+        static constexpr std::size_t MinRecyclableBytes = 4096;
+
+        struct Hole
+        {
+            std::byte* Start;
+            std::byte* End;
+        };
 
         std::byte* Cursor = nullptr;
         std::byte* End = nullptr;
         std::uint32_t LiveCount = 0;
+        std::uint32_t FreeBytes = 0;
         std::uint8_t Generation = 0; // 0 = Young, 1 = Survival, 2 = Old
+        bool HasYoung = false;
+        bool InRecyclableList = false;
+        std::size_t ActiveHoleIndex = 0;
         std::vector<ScriptObject*> Externals;
+        std::vector<Hole> Holes;
 
         std::byte* Start() noexcept
         {
@@ -1806,8 +1819,76 @@ private:
             Cursor = Start();
             End = reinterpret_cast<std::byte*>(this) + BlockBytes;
             LiveCount = 0;
+            FreeBytes = 0;
             Generation = 0;
+            HasYoung = false;
+            InRecyclableList = false;
+            ActiveHoleIndex = 0;
             Externals.clear();
+            Holes.clear();
+        }
+
+        void CommitActiveHole(std::byte* ActiveCursor) noexcept
+        {
+            if (ActiveHoleIndex < Holes.size())
+            {
+                Holes[ActiveHoleIndex].Start = ActiveCursor;
+                ActiveHoleIndex = Holes.size();
+            }
+        }
+
+        template <class Fn> void ForEachObject(std::byte* ActiveCursor, Fn&& Visitor)
+        {
+            const std::byte* const Limit = ActiveCursor && Generation != 2 ? ActiveCursor : Cursor;
+            std::size_t HoleIdx = 0;
+            const std::size_t HoleCount = Holes.size();
+            std::byte* P = Start();
+            while (P < Limit)
+            {
+                if (HoleIdx < HoleCount)
+                {
+                    const auto& H = Holes[HoleIdx];
+                    const std::byte* GapStart =
+                        (ActiveCursor && Generation == 2 && HoleIdx == ActiveHoleIndex) ? ActiveCursor : H.Start;
+                    if (P >= GapStart)
+                    {
+                        P = H.End;
+                        ++HoleIdx;
+                        continue;
+                    }
+                }
+                auto* Obj = reinterpret_cast<ScriptObject*>(P);
+                const auto Step = (Obj->AllocationSize() + 7u) & ~std::size_t(7);
+                Visitor(Obj);
+                P += Step;
+            }
+        }
+
+        template <class Fn> void ForEachObject(const std::byte* ActiveCursor, Fn&& Visitor) const
+        {
+            const std::byte* const Limit = ActiveCursor && Generation != 2 ? ActiveCursor : Cursor;
+            std::size_t HoleIdx = 0;
+            const std::size_t HoleCount = Holes.size();
+            const std::byte* P = Start();
+            while (P < Limit)
+            {
+                if (HoleIdx < HoleCount)
+                {
+                    const auto& H = Holes[HoleIdx];
+                    const std::byte* GapStart =
+                        (ActiveCursor && Generation == 2 && HoleIdx == ActiveHoleIndex) ? ActiveCursor : H.Start;
+                    if (P >= GapStart)
+                    {
+                        P = H.End;
+                        ++HoleIdx;
+                        continue;
+                    }
+                }
+                const auto* Obj = reinterpret_cast<const ScriptObject*>(P);
+                const auto Step = (Obj->AllocationSize() + 7u) & ~std::size_t(7);
+                Visitor(Obj);
+                P += Step;
+            }
         }
 
         static NurseryBlock* FromObject(ScriptObject* Object) noexcept
@@ -1837,9 +1918,11 @@ private:
         std::byte* FastLimit = nullptr;
         NurseryBlock* Current = nullptr;
         std::size_t AllocatedObjects = 0;
+        std::byte* ActiveEnd = nullptr;
     };
 
     NurseryBlock* AcquireNurseryBlock();
+    void AcquireNurserySpace(std::size_t AlignedBytes);
     static void DestroyNurseryBlock(NurseryBlock* Block) noexcept;
     void ReleaseBlockObjectExternal(ScriptObject* Object) noexcept;
 
@@ -1850,6 +1933,8 @@ private:
     std::vector<NurseryBlock*> YoungBlocks;
     std::vector<NurseryBlock*> SurvivalBlocks;
     std::vector<NurseryBlock*> OldBlocks;
+    std::vector<NurseryBlock*> RecyclableBlocks;
+    std::vector<NurseryBlock*> ActiveRecycledBlocks;
     std::vector<NurseryBlock*> FreeBlocks;
     std::unordered_set<const NurseryBlock*> BlockRegistry;
     std::size_t SurvivalBlockObjectCount = 0;
