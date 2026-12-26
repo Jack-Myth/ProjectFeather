@@ -127,6 +127,192 @@ std::string PrimitiveText(const Value& Input)
     }
 }
 
+// 高性能可变 UTF-8 字符串构建器，避免循环 `+` 拼接导致的 O(N^2) 拷贝。
+struct StringBuilderData
+{
+    std::string Buffer;
+};
+
+inline bool AppendVmValue(std::string& Out, VmValue V) noexcept
+{
+    if (V.IsRaised())
+        return false;
+    try
+    {
+        if (V.IsString())
+        {
+            const auto* S = V.StringBox();
+            Out.append(S->Data, S->Length);
+            return true;
+        }
+        if (V.IsNumber())
+        {
+            char Buf[64];
+            auto Res = std::to_chars(Buf, Buf + sizeof Buf, V.AsNumber());
+            if (Res.ec != std::errc{})
+                return false;
+            Out.append(Buf, static_cast<std::size_t>(Res.ptr - Buf));
+            return true;
+        }
+        if (V.IsBool())
+        {
+            const char* Text = V.AsBool() ? "true" : "false";
+            Out.append(Text, V.AsBool() ? 4 : 5);
+            return true;
+        }
+        if (V.IsByte())
+        {
+            char Buf[8];
+            auto Res = std::to_chars(Buf, Buf + sizeof Buf, static_cast<unsigned>(V.AsByte()));
+            if (Res.ec != std::errc{})
+                return false;
+            Out.append(Buf, static_cast<std::size_t>(Res.ptr - Buf));
+            return true;
+        }
+        if (V.IsNull())
+        {
+            Out.append("null", 4);
+            return true;
+        }
+    }
+    catch (...)
+    {
+        return false;
+    }
+    return false;
+}
+
+bool RawSbAppend(Vm&, const VmValue* Args, std::size_t Count, VmValue& Out) noexcept
+{
+    if (Count != 2)
+        return false;
+    auto* S = NativeClass<StringBuilderData>::FastGet(Args[0]);
+    if (!S || !AppendVmValue(S->Buffer, Args[1]))
+        return false;
+    Out = Args[0];
+    return true;
+}
+
+bool RawSbAppendLine(Vm&, const VmValue* Args, std::size_t Count, VmValue& Out) noexcept
+{
+    if (Count != 1 && Count != 2)
+        return false;
+    auto* S = NativeClass<StringBuilderData>::FastGet(Args[0]);
+    if (!S)
+        return false;
+    const auto Before = S->Buffer.size();
+    try
+    {
+        if (Count == 2 && !AppendVmValue(S->Buffer, Args[1]))
+        {
+            S->Buffer.resize(Before);
+            return false;
+        }
+        S->Buffer.push_back('\n');
+    }
+    catch (...)
+    {
+        S->Buffer.resize(Before);
+        return false;
+    }
+    Out = Args[0];
+    return true;
+}
+
+bool RawSbAppendRepeat(Vm&, const VmValue* Args, std::size_t Count, VmValue& Out) noexcept
+{
+    if (Count != 3 || !Args[1].IsString() || !Args[2].IsNumber())
+        return false;
+    auto* S = NativeClass<StringBuilderData>::FastGet(Args[0]);
+    if (!S)
+        return false;
+    double N = Args[2].AsNumber();
+    if (!(N >= 0 && N <= 16777216.0 && std::trunc(N) == N))
+        return false;
+    const auto Repeat = static_cast<std::size_t>(N);
+    const auto* Piece = Args[1].StringBox();
+    if (Repeat == 0 || Piece->Length == 0)
+    {
+        Out = Args[0];
+        return true;
+    }
+    if (Piece->Length > (S->Buffer.max_size() - S->Buffer.size()) / Repeat)
+        return false;
+    try
+    {
+        S->Buffer.reserve(S->Buffer.size() + Piece->Length * Repeat);
+        for (std::size_t I = 0; I < Repeat; ++I)
+            S->Buffer.append(Piece->Data, Piece->Length);
+    }
+    catch (...)
+    {
+        return false;
+    }
+    Out = Args[0];
+    return true;
+}
+
+bool RawSbReserve(Vm&, const VmValue* Args, std::size_t Count, VmValue& Out) noexcept
+{
+    if (Count != 2 || !Args[1].IsNumber())
+        return false;
+    auto* S = NativeClass<StringBuilderData>::FastGet(Args[0]);
+    double N = Args[1].AsNumber();
+    if (!S || !(N >= 0 && N <= 67108864.0 && std::trunc(N) == N))
+        return false;
+    try
+    {
+        S->Buffer.reserve(static_cast<std::size_t>(N));
+    }
+    catch (...)
+    {
+        return false;
+    }
+    Out = VmValue::Null();
+    return true;
+}
+
+bool RawSbClear(Vm&, const VmValue* Args, std::size_t Count, VmValue& Out) noexcept
+{
+    if (Count != 1)
+        return false;
+    auto* S = NativeClass<StringBuilderData>::FastGet(Args[0]);
+    if (!S)
+        return false;
+    S->Buffer.clear();
+    Out = VmValue::Null();
+    return true;
+}
+
+bool RawSbIsEmpty(Vm&, const VmValue* Args, std::size_t Count, VmValue& Out) noexcept
+{
+    if (Count != 1)
+        return false;
+    auto* S = NativeClass<StringBuilderData>::FastGet(Args[0]);
+    if (!S)
+        return false;
+    Out = VmValue::FromBool(S->Buffer.empty());
+    return true;
+}
+
+bool RawSbToString(Vm& Machine, const VmValue* Args, std::size_t Count, VmValue& Out) noexcept
+{
+    if (Count != 1)
+        return false;
+    auto* S = NativeClass<StringBuilderData>::FastGet(Args[0]);
+    if (!S)
+        return false;
+    try
+    {
+        Out = Machine.ImportValue(Value::String(S->Buffer));
+        return true;
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
 // 位置模板格式化（支持 {} 自动递增、{N} 显式索引与 {{ / }} 转义）。
 Value Format(NativeCallFrame& Frame)
 {
@@ -288,6 +474,96 @@ void ExportText(NativeRegistry& Module)
                             return Value::String(after ? value.substr(at + delimiter.size()) : value.substr(0, at));
                         });
     }
+
+    auto Sb = Module.Class<StringBuilderData>("StringBuilder");
+    auto SbType = Sb.Key.Id;
+    Sb.StaticMethod(
+        "Create", {SbType, {{"capacity", T::Number, Value::Number(0)}}},
+        [Key = Sb.Key](NativeCallFrame& Frame)
+        {
+            double Cap = Frame.ArgumentOrDefault(0).AsNumber();
+            if (!(Cap >= 0 && Cap <= 67108864.0 && std::trunc(Cap) == Cap))
+                return Value::Error("StringBuilder.Create expects a non-negative integer capacity");
+            StringBuilderData Data;
+            if (Cap > 0)
+                Data.Buffer.reserve(static_cast<std::size_t>(Cap));
+            return Key.In(Frame.Machine()).New(std::move(Data));
+        });
+    Sb.Property("Length", T::Number,
+                [](const StringBuilderData& S) { return Value::Number(static_cast<double>(S.Buffer.size())); });
+    Sb.Property("Capacity", T::Number,
+                [](const StringBuilderData& S) { return Value::Number(static_cast<double>(S.Buffer.capacity())); });
+    Sb.Method(
+        "Append", {SbType, {{"value", T::Dynamic}}},
+        [Key = Sb.Key](NativeCallFrame& Frame)
+        {
+            auto& S = Key.In(Frame.Machine()).Get(Frame.Receiver());
+            const auto& V = Frame.Argument(0);
+            S.Buffer.append(V.GetType() == ValueType::String ? V.AsString() : PrimitiveText(V));
+            return Frame.Receiver();
+        },
+        NativeCallMode::Replayable, &RawSbAppend);
+    Sb.Method(
+        "AppendLine", {SbType, {{"value", T::Dynamic, Value::String("")}}},
+        [Key = Sb.Key](NativeCallFrame& Frame)
+        {
+            auto& S = Key.In(Frame.Machine()).Get(Frame.Receiver());
+            const auto& V = Frame.ArgumentOrDefault(0);
+            S.Buffer.append(V.GetType() == ValueType::String ? V.AsString() : PrimitiveText(V));
+            S.Buffer.push_back('\n');
+            return Frame.Receiver();
+        },
+        NativeCallMode::Replayable, &RawSbAppendLine);
+    Sb.Method(
+        "AppendRepeat", {SbType, {{"text", T::String}, {"count", T::Number}}},
+        [Key = Sb.Key](NativeCallFrame& Frame)
+        {
+            auto& S = Key.In(Frame.Machine()).Get(Frame.Receiver());
+            const auto& Piece = Frame.Argument(0).AsString();
+            double N = Frame.Argument(1).AsNumber();
+            if (!(N >= 0 && N <= 16777216.0 && std::trunc(N) == N))
+                return Value::Error("StringBuilder.AppendRepeat expects a non-negative integer count");
+            const auto Repeat = static_cast<std::size_t>(N);
+            if (Repeat > 0 && !Piece.empty())
+            {
+                if (Piece.size() > (S.Buffer.max_size() - S.Buffer.size()) / Repeat)
+                    return Value::Error("StringBuilder length overflow");
+                S.Buffer.reserve(S.Buffer.size() + Piece.size() * Repeat);
+                for (std::size_t I = 0; I < Repeat; ++I)
+                    S.Buffer.append(Piece);
+            }
+            return Frame.Receiver();
+        },
+        NativeCallMode::Replayable, &RawSbAppendRepeat);
+    Sb.Method(
+        "Reserve", {T::Void, {{"capacity", T::Number}}},
+        [Key = Sb.Key](NativeCallFrame& Frame)
+        {
+            double Cap = Frame.Argument(0).AsNumber();
+            if (!(Cap >= 0 && Cap <= 67108864.0 && std::trunc(Cap) == Cap))
+                return Value::Error("StringBuilder.Reserve expects a non-negative integer capacity");
+            Key.In(Frame.Machine()).Get(Frame.Receiver()).Buffer.reserve(static_cast<std::size_t>(Cap));
+            return Value{};
+        },
+        NativeCallMode::Replayable, &RawSbReserve);
+    Sb.Method(
+        "Clear", {T::Void, {}},
+        [Key = Sb.Key](NativeCallFrame& Frame)
+        {
+            Key.In(Frame.Machine()).Get(Frame.Receiver()).Buffer.clear();
+            return Value{};
+        },
+        NativeCallMode::Replayable, &RawSbClear);
+    Sb.Method(
+        "IsEmpty", {T::Bool, {}},
+        [Key = Sb.Key](NativeCallFrame& Frame)
+        { return Value::Bool(Key.In(Frame.Machine()).Get(Frame.Receiver()).Buffer.empty()); },
+        NativeCallMode::Replayable, &RawSbIsEmpty);
+    Sb.Method(
+        "ToString", {T::String, {}},
+        [Key = Sb.Key](NativeCallFrame& Frame)
+        { return Value::String(Key.In(Frame.Machine()).Get(Frame.Receiver()).Buffer); },
+        NativeCallMode::Replayable, &RawSbToString);
 }
 } // namespace
 

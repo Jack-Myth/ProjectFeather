@@ -1198,6 +1198,17 @@ public:
             Receiver.ClearArray();
             return {};
         }
+        if (Action == Operation::Join)
+        {
+            std::string_view Sep;
+            if (!Args.empty())
+            {
+                if (!Args[0].IsString())
+                    return Error("expected string separator");
+                Sep = Args[0].StringBox()->View();
+            }
+            return Receiver.Owner->ImportValue(Receiver.JoinArrayStrings(Sep));
+        }
         auto Input = Args.front();
         if (Action == Operation::Reserve || Action == Operation::SetLength)
         {

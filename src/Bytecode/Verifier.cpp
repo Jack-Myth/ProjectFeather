@@ -1640,6 +1640,7 @@ BuiltinEffects DescribeBuiltin(const Instruction& I)
         case A::Reserve:
             return {{.Elements = true}, true, false};
         case A::Slice:
+        case A::Join:
             return {{}, true, true};
         case A::SetLength:
             // Implicit defaults never invoke host code. Explicit elements may

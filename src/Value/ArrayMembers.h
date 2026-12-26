@@ -16,7 +16,8 @@ enum class Operation
     SetLength,
     Slice,
     Contains,
-    IndexOf
+    IndexOf,
+    Join
 };
 
 // 数组内置方法描述：包含必填/总参数数、泛型占位类型签名及写操作元素类型检查判定。
@@ -51,6 +52,7 @@ inline constexpr Method Methods[] = {
     {Operation::Slice, "Slice", 1, 2, {"number", "number"}, "Array<T>"},
     {Operation::Contains, "Contains", 1, 1, {"T"}, "bool"},
     {Operation::IndexOf, "IndexOf", 1, 1, {"T"}, "number"},
+    {Operation::Join, "Join", 0, 1, {"string"}, "string"},
 };
 
 inline const Method* Find(std::string_view Name)
