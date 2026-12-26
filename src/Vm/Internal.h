@@ -131,6 +131,11 @@ struct ObjectShape
     const Vm::ClassLayout* Class = nullptr;
     // 方法内联缓存键：脚本类所有泛型实例化共享同一声明类身份，开放对象使用自身 Shape 指针。
     const void* MethodKey = this;
+    // 静态冻结的虚方法表与接口方法表，供 JIT / AOT / 解释器做零哈希 O(1) 虚调用与超多态接口分发。
+    const VmValue* VTable = nullptr;
+    const Vm::InterfaceTableEntry* Interfaces = nullptr;
+    std::uint32_t VTableSize = 0;
+    std::uint32_t InterfaceCount = 0;
     std::unordered_map<ScriptObject::Key, std::uint32_t, ScriptObject::KeyHash, std::equal_to<>> FieldSlots;
     std::unordered_map<ScriptObject::Key, ObjectShape*, ScriptObject::KeyHash, std::equal_to<>> Transitions;
 };
@@ -415,6 +420,7 @@ private:
 struct TypeBindings
 {
     std::vector<Codegen::TypeGuard> Guards;
+    std::vector<const TypeDescriptor*> MethodInterfaces;
     std::set<std::pair<const TypeDescriptor*, const TypeDescriptor*>> InstanceProofs;
     std::map<std::pair<TypeId, const TypeDescriptor*>, const TypeDescriptor*> Substitutions;
     void Reset();

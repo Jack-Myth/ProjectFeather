@@ -1242,6 +1242,11 @@ public:
         return FieldSlots.at(Ref);
     }
 
+    unsigned MethodSlot(unsigned Ref) const
+    {
+        return MethodSlots.at(Ref);
+    }
+
     static std::uint64_t Fingerprint(std::span<const std::uint8_t> Bytes);
     bool Accepts(std::string_view Type, const Value& Input) const;
 
@@ -1605,6 +1610,12 @@ private:
     std::vector<VmValue> ConstantValues;
     std::vector<std::unique_ptr<ObjectShape>> Shapes;
 
+    struct InterfaceTableEntry
+    {
+        const TypeDescriptor* Interface = nullptr;
+        const VmValue* Methods = nullptr;
+    };
+
     struct ClassLayout
     {
         const TypeDescriptor* Type;
@@ -1616,6 +1627,9 @@ private:
         std::unique_ptr<FieldStorageLayout> ResolvedStorage;
         std::vector<const TypeDescriptor*> Fields;
         std::map<const TypeDescriptor*, std::vector<unsigned>> Interfaces;
+        std::vector<VmValue> VTable;
+        std::vector<VmValue> InterfaceMethodPool;
+        std::vector<InterfaceTableEntry> InterfaceTable;
     };
 
     ScriptObject* AllocateArray(const TypeDescriptor& Application);

@@ -78,6 +78,7 @@ void TypeBindings::Reset()
 {
     Substitutions.clear();
     InstanceProofs.clear();
+    std::ranges::fill(MethodInterfaces, nullptr);
     for (auto& G : Guards)
     {
         G.AcceptedInstance = nullptr;
@@ -94,7 +95,19 @@ void TypeBindings::Reset()
 void Vm::PrebindTypes(const Module& Owner)
 {
     // 原生声明可能在 VM 创建后才注册；导入声明则在 BindImport 建立链接后才获得身份。
-    auto& Guards = BindingsFor(Owner)->Guards;
+    auto* Bindings = BindingsFor(Owner);
+    if (Bindings->MethodInterfaces.size() != Owner.MethodRefs.size())
+        Bindings->MethodInterfaces.assign(Owner.MethodRefs.size(), nullptr);
+    for (std::size_t I = 0; I < Owner.MethodRefs.size(); ++I)
+    {
+        if (Bindings->MethodInterfaces[I])
+            continue;
+        const auto& C = Owner.Classes[Owner.MethodRefs[I].Owner];
+        if (C.Interface && (!C.NativeModule || FindNativeObjectType({*C.NativeModule, C.DefinitionName})) &&
+            (C.NativeModule || C.ImportAlias.empty() || Owner.GetTypeLinks(false).contains(C.Name)))
+            Bindings->MethodInterfaces[I] = DeclarationType(Owner, C.Name);
+    }
+    auto& Guards = Bindings->Guards;
     for (auto& G : Guards)
     {
         const auto& E = Owner.Types[G.Id];

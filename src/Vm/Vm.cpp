@@ -1648,6 +1648,7 @@ void Vm::BindConstants(const std::shared_ptr<const Module>& Owner, bool Rooted, 
         Types.Guards.push_back(
             {.Id = Id, .Open = !Owner->IsClosedType(Id), .Machine = this, .Owner = Owner.get(), .Bindings = &Types});
     }
+    Types.MethodInterfaces.assign(Owner->MethodRefs.size(), nullptr);
     auto& Values = Instance ? Instance->ConstantValues : ConstantValues;
     Values.reserve(Owner->Constants.size());
     for (const auto& Item : Owner->Constants)
@@ -1809,7 +1810,11 @@ VmNativeBox* Vm::BoxNative(const std::shared_ptr<NativeObject>& Native, ModuleIn
                 Runtime.Sites.ExportSites = Runtime.ExportSites.data();
                 Runtime.Sites.Machine = this;
 #endif
-                Runtime.TypeGuards = (Instance ? Instance->Types : Lifetime->Types).Guards.data();
+                auto& Bindings = Instance ? Instance->Types : Lifetime->Types;
+                Runtime.TypeGuards = Bindings.Guards.data();
+#if FEATHER_ENABLE_CODEGEN
+                Runtime.Sites.MethodInterfaces = Bindings.MethodInterfaces.data();
+#endif
                 Runtime.BindParameterGuards();
                 Runtime.Instance = Instance;
                 Runtime.Fields = Fn->GetOwner()->FieldLocations.data();
@@ -2743,8 +2748,30 @@ ScriptObject* Vm::CreateInstance(const std::shared_ptr<const Module>& Owner, std
                 YoungConstantStrings.push_back(Imported.StringBox());
             WriteStorage(reinterpret_cast<std::byte*>(New.Defaults.data()) + Field.Offset, Field.Kind, Imported);
         }
+        const auto& ModuleConstants =
+            Owner.get() == Program.get() ? ConstantValues : ModuleByProgram.at(Owner.get())->ConstantValues;
+        const auto& Targets = Owner->BoundClasses[Index].Targets;
+        New.VTable.reserve(Targets.size());
+        for (auto TargetId : Targets)
+            New.VTable.push_back(TargetId < ModuleConstants.size() ? ModuleConstants[TargetId] : VmValue{});
+        std::size_t TotalInterfaceSlots = 0;
         for (const auto& [I, Slots] : Owner->BoundClasses[Index].Interfaces)
-            New.Interfaces.emplace(DeclarationType(*Owner, Owner->Classes[I].Name), Slots);
+            TotalInterfaceSlots += Slots.size();
+        New.InterfaceMethodPool.reserve(TotalInterfaceSlots);
+        New.InterfaceTable.reserve(Owner->BoundClasses[Index].Interfaces.size());
+        for (const auto& [I, Slots] : Owner->BoundClasses[Index].Interfaces)
+        {
+            auto* Iface = DeclarationType(*Owner, Owner->Classes[I].Name);
+            New.Interfaces.emplace(Iface, Slots);
+            const auto Offset = New.InterfaceMethodPool.size();
+            for (auto Slot : Slots)
+                New.InterfaceMethodPool.push_back(Slot < New.VTable.size() ? New.VTable[Slot] : VmValue{});
+            New.InterfaceTable.push_back({Iface, New.InterfaceMethodPool.data() + Offset});
+        }
+        New.Shape->VTable = New.VTable.data();
+        New.Shape->VTableSize = static_cast<std::uint32_t>(New.VTable.size());
+        New.Shape->Interfaces = New.InterfaceTable.data();
+        New.Shape->InterfaceCount = static_cast<std::uint32_t>(New.InterfaceTable.size());
         New.Shape->Class = &Layout;
         New.Shape->MethodKey = &InstanceType->Base();
         Layout = std::move(New);
@@ -5318,7 +5345,14 @@ uint64_t* RuntimeBridge::LookupStringSlot(FeatherNativeActivation* Activation, u
     if (!Obj.IsScriptObject() || !K.IsString() || Activation->Context->Machine.CollectionPending)
         return nullptr;
     auto* Object = Obj.AsScriptObject();
-    if (!Object->IsDictionary() || !Object->Members()->FixedExports.empty())
+    if (!Object->IsDictionary())
+    {
+        if (!Object->Shape || Object->Shape->Locations || Object->InstanceType)
+            return nullptr;
+        auto Found = Object->Shape->FieldSlots.find(K.StringBox()->View());
+        return Found != Object->Shape->FieldSlots.end() ? &Object->Slots()[Found->second].Bits : nullptr;
+    }
+    if (!Object->Members()->FixedExports.empty())
         return nullptr;
     auto* Slot = Object->Members()->FindString(*K.StringBox());
     return Slot ? &Slot->Bits : nullptr;

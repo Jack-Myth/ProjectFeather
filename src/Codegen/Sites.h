@@ -107,6 +107,7 @@ struct SiteView
     VmValue* const* Globals = nullptr;
     const ShapeSite* Shapes = nullptr;
     const MethodSite* Methods = nullptr;
+    const TypeDescriptor* const* MethodInterfaces = nullptr;
     TypeGuard* Types = nullptr;
     const void* ArrayReceiver = nullptr;
     const VmValue* StringDefaults = nullptr;

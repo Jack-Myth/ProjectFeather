@@ -1085,12 +1085,62 @@ struct Emitter
         const auto Signature = ProvenCallSignature(F, N);
         if (Virtual)
         {
+            const auto& I = InstructionOf(F, N);
+            const auto& Ref = F.Owner->MethodRefs[I.BC.B];
+            const auto Slot = F.Owner->MethodSlot(I.BC.B);
             ObjectPointer(N.Inputs.front());
             A.mov(r11, qword_ptr(r11, Layout::Shape));
             A.test(r11, r11);
             A.jz(Slow);
-            A.mov(r11, qword_ptr(r11, Layout::MethodKey));
-            CachedMethod(N, Slow);
+            if (!F.Owner->Classes[Ref.Owner].Interface)
+            {
+                // 单继承类虚调用：直接从冻结 VTable[Slot] 确定性 O(1) 取目标，零 PIC、零循环。
+                A.mov(r10, qword_ptr(r11, Layout::ShapeVTable));
+                A.test(r10, r10);
+                A.jz(Slow);
+                A.cmp(dword_ptr(r11, Layout::ShapeVTableSize), Slot);
+                A.jbe(Slow);
+                A.mov(rax, qword_ptr(r10, int32_t(Slot * sizeof(VmValue))));
+            }
+            else if (const auto* ExpectedIface =
+                         Fn(N.Function).Sites.MethodInterfaces ? Fn(N.Function).Sites.MethodInterfaces[I.BC.B] : nullptr)
+            {
+                // 接口调用：在原生码内扫描 ObjectShape 扁平 itable（通常 1~3 项），零哈希、零 C++ 往返。
+                auto Loop = A.new_label(), Found = A.new_label(), Fallback = A.new_label(), Done = A.new_label();
+                A.mov(eax, dword_ptr(r11, Layout::ShapeInterfaceCount));
+                A.test(eax, eax);
+                A.jz(Fallback);
+                A.shl(rax, 4);
+                A.mov(r10, qword_ptr(r11, Layout::ShapeInterfaces));
+                A.add(rax, r10);
+                A.mov(r11, reinterpret_cast<uintptr_t>(ExpectedIface));
+                A.bind(Loop);
+                A.cmp(qword_ptr(r10, Layout::ITableInterface), r11);
+                A.je(Found);
+                A.add(r10, Layout::ITableStride);
+                A.cmp(r10, rax);
+                A.jb(Loop);
+                A.jmp(Fallback);
+                A.bind(Found);
+                A.mov(r10, qword_ptr(r10, Layout::ITableMethods));
+                A.mov(rax, qword_ptr(r10, int32_t(Slot * sizeof(VmValue))));
+                A.jmp(Done);
+                A.bind(Fallback);
+                Box(N.Inputs.front());
+                Arg(3, rax);
+                ActivationArg();
+                ImmArg(1, N.Function);
+                ImmArg(2, N.Pc);
+                Call(Abi->LookupVirtual, 4);
+                A.cmp(rax, -1);
+                A.je(Slow);
+                A.bind(Done);
+            }
+            else
+            {
+                A.mov(r11, qword_ptr(r11, Layout::MethodKey));
+                CachedMethod(N, Slow);
+            }
         }
         if (Signature != NoId)
         {

@@ -1069,31 +1069,78 @@ struct FunctionEmitter
     V* Virtual(const IrNode& N)
     {
         const auto& I = InstructionOf(F, N);
+        const auto& Ref = F.Owner->MethodRefs[I.BC.B];
+        const auto Slot = F.Owner->MethodSlot(I.BC.B);
+        const bool IsInterface = F.Owner->Classes[Ref.Owner].Interface;
+        auto P = B.getPtrTy();
+        auto U64 = B.getInt64Ty(), I32 = B.getInt32Ty();
         auto Slow = NewBlock("virtual.slow"), Done = NewBlock();
         auto Self = Box(N.Inputs.front());
         Continue(Tagged(Self, VmValue::ScriptTag), Slow);
-        auto Shape = Field(Self, Layout::Shape, B.getPtrTy());
+        auto Shape = Field(Self, Layout::Shape, P);
         Continue(B.CreateIsNotNull(Shape), Slow);
-        auto Key = Load(Addr(Shape, Layout::MethodKey), B.getPtrTy(), ImmutableTag);
-        auto Lookup = NewBlock("virtual.lookup"), Resolved = NewBlock("virtual.resolved");
-        auto Cached = CachedMethod(N, Key, Lookup);
-        auto CachedFrom = B.GetInsertBlock();
-        B.CreateBr(Resolved);
 
-        B.SetInsertPoint(Lookup);
-        auto LookedUp = Helper(offsetof(FeatherRuntimeAbi, LookupVirtual), B.getInt64Ty(),
-                               {Arg(4), B.getInt32(N.Function), B.getInt32(N.Pc), Self});
-        Continue(B.CreateICmpNE(LookedUp, B.getInt64(UINT64_MAX)), Slow);
-        auto LookupFrom = B.GetInsertBlock();
-        B.CreateBr(Resolved);
+        V* Target = nullptr;
+        if (!IsInterface)
+        {
+            // 单继承类虚调用：直接按静态槽位从冻结 VTable[Slot] O(1) 取目标。
+            auto VTable = Load(Addr(Shape, Layout::ShapeVTable), P, ImmutableTag);
+            Continue(B.CreateIsNotNull(VTable), Slow);
+            auto VTableSize = Load(Addr(Shape, Layout::ShapeVTableSize), I32, ImmutableTag);
+            Continue(B.CreateICmpULT(B.getInt32(Slot), VTableSize), Slow);
+            Target = Load(Addr(VTable, Slot * sizeof(VmValue)), U64, ImmutableTag);
+        }
+        else
+        {
+            // 接口调用：在原生码内扫描 ObjectShape 扁平 itable，超多态时仍 0 次 C++ 往返。
+            auto Lookup = NewBlock("virtual.lookup"), Resolved = NewBlock("virtual.resolved");
+            auto IfaceArr = At(Sites(N.Function), offsetof(SiteView, MethodInterfaces), P);
+            auto ExpectedIface = Load(Addr(IfaceArr, I.BC.B * sizeof(void*)), P, ImmutableTag);
+            auto CheckCount = NewBlock("itable.check");
+            B.CreateCondBr(B.CreateIsNotNull(ExpectedIface), CheckCount, Lookup);
 
-        B.SetInsertPoint(Resolved);
-        auto Target = B.CreatePHI(B.getInt64Ty(), 2, "virtual.target");
-        Target->addIncoming(Cached, CachedFrom);
-        Target->addIncoming(LookedUp, LookupFrom);
+            B.SetInsertPoint(CheckCount);
+            auto Count = Load(Addr(Shape, Layout::ShapeInterfaceCount), I32, ImmutableTag);
+            auto Entries = Load(Addr(Shape, Layout::ShapeInterfaces), P, ImmutableTag);
+            auto LoopHead = NewBlock("itable.loop"), LoopNext = NewBlock("itable.next"),
+                 Found = NewBlock("itable.found");
+            auto CheckFrom = B.GetInsertBlock();
+            B.CreateCondBr(B.CreateICmpNE(Count, B.getInt32(0)), LoopHead, Lookup);
+
+            B.SetInsertPoint(LoopHead);
+            auto Idx = B.CreatePHI(I32, 2, "itable.i");
+            Idx->addIncoming(B.getInt32(0), CheckFrom);
+            auto Offset = B.CreateMul(B.CreateZExt(Idx, U64), B.getInt64(Layout::ITableStride));
+            auto Entry = B.CreateGEP(B.getInt8Ty(), Entries, Offset);
+            auto EntryIface = Load(Addr(Entry, Layout::ITableInterface), P, ImmutableTag);
+            B.CreateCondBr(B.CreateICmpEQ(EntryIface, ExpectedIface), Found, LoopNext);
+
+            B.SetInsertPoint(LoopNext);
+            auto NextIdx = B.CreateAdd(Idx, B.getInt32(1));
+            Idx->addIncoming(NextIdx, LoopNext);
+            B.CreateCondBr(B.CreateICmpULT(NextIdx, Count), LoopHead, Lookup);
+
+            B.SetInsertPoint(Found);
+            auto Methods = Load(Addr(Entry, Layout::ITableMethods), P, ImmutableTag);
+            auto ITableTarget = Load(Addr(Methods, Slot * sizeof(VmValue)), U64, ImmutableTag);
+            auto FoundFrom = B.GetInsertBlock();
+            B.CreateBr(Resolved);
+
+            B.SetInsertPoint(Lookup);
+            auto LookedUp = Helper(offsetof(FeatherRuntimeAbi, LookupVirtual), U64,
+                                   {Arg(4), B.getInt32(N.Function), B.getInt32(N.Pc), Self});
+            Continue(B.CreateICmpNE(LookedUp, B.getInt64(UINT64_MAX)), Slow);
+            auto LookupFrom = B.GetInsertBlock();
+            B.CreateBr(Resolved);
+
+            B.SetInsertPoint(Resolved);
+            auto Phi = B.CreatePHI(U64, 2, "virtual.target");
+            Phi->addIncoming(ITableTarget, FoundFrom);
+            Phi->addIncoming(LookedUp, LookupFrom);
+            Target = Phi;
+        }
 
         std::vector<unsigned> Candidates;
-        const auto& Ref = F.Owner->MethodRefs[I.BC.B];
         for (unsigned TargetId : PredictMethodTargets(*F.Owner, Ref.Owner, Ref.Name, PicEntries))
         {
             if (TargetId >= DirectEntries.size() || !DirectEntries[TargetId])

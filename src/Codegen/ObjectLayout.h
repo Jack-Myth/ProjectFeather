@@ -20,6 +20,13 @@ struct NativeObjectLayout
     static constexpr int Shape = offsetof(ScriptObject, Shape);
     static constexpr int Locations = offsetof(ObjectShape, Locations);
     static constexpr int MethodKey = offsetof(ObjectShape, MethodKey);
+    static constexpr int ShapeVTable = offsetof(ObjectShape, VTable);
+    static constexpr int ShapeVTableSize = offsetof(ObjectShape, VTableSize);
+    static constexpr int ShapeInterfaces = offsetof(ObjectShape, Interfaces);
+    static constexpr int ShapeInterfaceCount = offsetof(ObjectShape, InterfaceCount);
+    static constexpr int ITableInterface = offsetof(Vm::InterfaceTableEntry, Interface);
+    static constexpr int ITableMethods = offsetof(Vm::InterfaceTableEntry, Methods);
+    static constexpr int ITableStride = sizeof(Vm::InterfaceTableEntry);
     static constexpr int InlineFields = sizeof(ScriptObject);
     static constexpr int ExternalCapacity = offsetof(ScriptObject, ExternalCapacity);
     static constexpr int OwnerVm = offsetof(ScriptObject, Owner);
@@ -72,6 +79,13 @@ struct NativeObjectLayout
         for (int Offset : {Shape,
                            Locations,
                            MethodKey,
+                           ShapeVTable,
+                           ShapeVTableSize,
+                           ShapeInterfaces,
+                           ShapeInterfaceCount,
+                           ITableInterface,
+                           ITableMethods,
+                           ITableStride,
                            ExternalCapacity,
                            InlineFields,
                            OwnerVm,
