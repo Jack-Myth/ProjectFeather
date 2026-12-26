@@ -190,7 +190,8 @@ public:
             StaticMethod(std::move(Name), NativeBinding::Scalar(Entry, std::move(Parameters)));
         }
 
-        template <auto F> void Method(std::string Name, std::vector<std::string> Names = {})
+        template <auto F>
+        void Method(std::string Name, std::vector<std::string> Names = {}, NativeCallMode Mode = NativeCallMode::Framed)
         {
             using Traits = NativeDetail::Member<decltype(F)>;
             using Args = typename Traits::Args;
@@ -200,16 +201,18 @@ public:
             {
                 Method<F>(std::move(Name),
                           NativeSignature{NativeDetail::Type<typename Traits::Result>(),
-                                          {{Names[I], NativeDetail::Type<std::tuple_element_t<I, Args>>()}...}});
+                                          {{Names[I], NativeDetail::Type<std::tuple_element_t<I, Args>>()}...}},
+                          Mode);
             }(std::make_index_sequence<std::tuple_size_v<Args>>{});
         }
 
-        template <auto F> void Method(std::string Name, NativeSignature Sig)
+        template <auto F>
+        void Method(std::string Name, NativeSignature Sig, NativeCallMode Mode = NativeCallMode::Framed)
         {
             NativeDetail::ValidateMember<F>(Sig);
             AddMethod(Name, Sig);
-            Registry.Schema.Installers.push_back([Key = Key, Name, Sig](Vm& Vm, NativeModuleBuilder&)
-                                                 { Key.In(Vm).template Method<F>(Name, Sig); });
+            Registry.Schema.Installers.push_back([Key = Key, Name, Sig, Mode](Vm& Vm, NativeModuleBuilder&)
+                                                 { Key.In(Vm).template Method<F>(Name, Sig, Mode); });
         }
 
         void Property(std::string Name, NativeValueType Type, typename NativeClass<T>::Getter Read,

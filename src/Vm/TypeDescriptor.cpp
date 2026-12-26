@@ -253,13 +253,18 @@ const TypeDescriptor* Vm::NativeInstanceEnvironment(const NativeObject& Input) c
 
 const TypeDescriptor* Vm::NativeMemberType(const TypeDescriptor& Environment, std::string_view Member)
 {
+    NativeMemberKeyView Key{&Environment, Member};
+    if (auto Cached = NativeMemberTypeCache.find(Key); Cached != NativeMemberTypeCache.end())
+        return Cached->second;
     auto It = NativeDeclarations.find(Environment.Base().Native);
     if (It == NativeDeclarations.end())
         return nullptr;
     const auto& [Owner, Index] = It->second;
     auto& Contracts = Owner->Classes.at(Index).MemberContracts;
     auto Found = Contracts.find(Member);
-    return Found == Contracts.end() ? nullptr : BindType(*Owner, Found->second, &Environment);
+    const TypeDescriptor* Result = Found == Contracts.end() ? nullptr : BindType(*Owner, Found->second, &Environment);
+    NativeMemberTypeCache.emplace(NativeMemberKey{&Environment, std::string(Member)}, Result);
+    return Result;
 }
 
 // 类型守卫快路径校验：依次利用标量范围、脚本实例证明缓存与宿主可调用签名缓存，未命中时再回退到 Vm::Accepts。

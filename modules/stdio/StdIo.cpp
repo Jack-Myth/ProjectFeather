@@ -549,8 +549,8 @@ void ExportStdIo(NativeRegistry& Registry)
         });
     auto Scalar = [&]<class Field>(std::string Name)
     {
-        View.Method<&BinaryView::Read<Field>>("Get" + Name, {"offset"});
-        View.Method<&BinaryView::Write<Field>>("Set" + Name, {"offset", "value"});
+        View.Method<&BinaryView::Read<Field>>("Get" + Name, {"offset"}, NativeCallMode::Replayable);
+        View.Method<&BinaryView::Write<Field>>("Set" + Name, {"offset", "value"}, NativeCallMode::Replayable);
     };
     Scalar.operator()<int8_t>("Int8");
     Scalar.operator()<uint8_t>("UInt8");

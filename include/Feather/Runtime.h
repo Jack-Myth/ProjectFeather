@@ -1627,7 +1627,47 @@ private:
     const TypeDescriptor* DeclarationType(const Module& Owner, std::string_view Name);
     Value CallInEnvironment(Value Target, std::vector<Value> Arguments, const TypeDescriptor* Environment,
                             ExecutionState* GcParent = nullptr);
+    struct NativeMemberKey
+    {
+        const TypeDescriptor* Environment;
+        std::string Member;
+    };
+    struct NativeMemberKeyView
+    {
+        const TypeDescriptor* Environment;
+        std::string_view Member;
+    };
+    struct NativeMemberKeyHash
+    {
+        using is_transparent = void;
+        std::size_t operator()(const NativeMemberKey& K) const noexcept
+        {
+            return std::hash<const void*>{}(K.Environment) ^ (std::hash<std::string_view>{}(K.Member) * 1099511628211ULL);
+        }
+        std::size_t operator()(const NativeMemberKeyView& K) const noexcept
+        {
+            return std::hash<const void*>{}(K.Environment) ^ (std::hash<std::string_view>{}(K.Member) * 1099511628211ULL);
+        }
+    };
+    struct NativeMemberKeyEqual
+    {
+        using is_transparent = void;
+        bool operator()(const NativeMemberKey& A, const NativeMemberKey& B) const noexcept
+        {
+            return A.Environment == B.Environment && A.Member == B.Member;
+        }
+        bool operator()(const NativeMemberKey& A, const NativeMemberKeyView& B) const noexcept
+        {
+            return A.Environment == B.Environment && A.Member == B.Member;
+        }
+        bool operator()(const NativeMemberKeyView& A, const NativeMemberKey& B) const noexcept
+        {
+            return A.Environment == B.Environment && A.Member == B.Member;
+        }
+    };
     std::unordered_map<const NativeObjectType*, std::pair<const Module*, std::uint32_t>> NativeDeclarations;
+    std::unordered_map<NativeMemberKey, const TypeDescriptor*, NativeMemberKeyHash, NativeMemberKeyEqual>
+        NativeMemberTypeCache;
     const TypeDescriptor* NativeEnvironment = nullptr;
     const TypeDescriptor* ProjectType(const TypeDescriptor& Actual, const TypeDescriptor& Base);
     ObjectShape* RootShape = nullptr;

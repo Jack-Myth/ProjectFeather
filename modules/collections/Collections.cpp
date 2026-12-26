@@ -12,9 +12,61 @@ namespace
 {
 using T = NativeValueType;
 using Key = std::variant<std::monostate, bool, double, std::string, Object*>;
+using KeyView = std::variant<std::monostate, bool, double, std::string_view, Object*>;
 
-// 将脚本值转换为哈希查找键（拒绝 NaN，避免破坏哈希与相等性语义）。
-Key LookupKey(const Value& Input)
+struct KeyHash
+{
+    using is_transparent = void;
+
+    template <class K> std::size_t operator()(const K& V) const noexcept
+    {
+        switch (V.index())
+        {
+        case 0:
+            return 0x9e3779b97f4a7c15ULL;
+        case 1:
+            return std::hash<bool>{}(std::get<1>(V)) ^ 1u;
+        case 2:
+        {
+            double D = std::get<2>(V);
+            return std::hash<double>{}(D == 0.0 ? 0.0 : D) ^ 2u;
+        }
+        case 3:
+            return std::hash<std::string_view>{}(std::get<3>(V)) ^ 3u;
+        case 4:
+            return std::hash<Object*>{}(std::get<4>(V)) ^ 4u;
+        }
+        return 0;
+    }
+};
+
+struct KeyEqual
+{
+    using is_transparent = void;
+
+    template <class A, class B> bool operator()(const A& L, const B& R) const noexcept
+    {
+        if (L.index() != R.index())
+            return false;
+        switch (L.index())
+        {
+        case 0:
+            return true;
+        case 1:
+            return std::get<1>(L) == std::get<1>(R);
+        case 2:
+            return std::get<2>(L) == std::get<2>(R);
+        case 3:
+            return std::string_view(std::get<3>(L)) == std::string_view(std::get<3>(R));
+        case 4:
+            return std::get<4>(L) == std::get<4>(R);
+        }
+        return false;
+    }
+};
+
+// 将脚本值转换为零拷贝哈希查找键视图（拒绝 NaN，避免破坏哈希与相等性语义）。
+KeyView LookupKeyView(const Value& Input)
 {
     switch (Input.GetType())
     {
@@ -23,7 +75,7 @@ Key LookupKey(const Value& Input)
     case ValueType::Bool:
         return Input.AsBool();
     case ValueType::String:
-        return Input.AsString();
+        return std::string_view(Input.AsString());
     case ValueType::Number:
     case ValueType::Byte:
         if (std::isnan(Input.AsNumber()))
@@ -35,6 +87,24 @@ Key LookupKey(const Value& Input)
     throw std::logic_error("unknown collection key type");
 }
 
+Key OwnKey(const KeyView& View)
+{
+    switch (View.index())
+    {
+    case 0:
+        return std::monostate{};
+    case 1:
+        return std::get<1>(View);
+    case 2:
+        return std::get<2>(View);
+    case 3:
+        return std::string(std::get<3>(View));
+    case 4:
+        return std::get<4>(View);
+    }
+    return std::monostate{};
+}
+
 // 接收者通过 SetGcVisibleMember 追踪 Rows；所有持有引用（含原生对象间环引用）
 // 均经由 VM 数组槽位保存，以复用正常的 GC 写屏障。
 struct OrderedStorage
@@ -44,7 +114,7 @@ struct OrderedStorage
     std::list<std::size_t> Order;
     using Position = std::list<std::size_t>::iterator;
     std::vector<Position> Slots;
-    std::unordered_map<Key, Position> Positions;
+    std::unordered_map<Key, Position, KeyHash, KeyEqual> Positions;
 
     explicit OrderedStorage(ScriptObject* Rows) : Rows(Rows)
     {
@@ -57,18 +127,19 @@ struct OrderedStorage
 
     bool Has(const Value& KeyValue) const
     {
-        return Positions.contains(LookupKey(KeyValue));
+        return Positions.find(LookupKeyView(KeyValue)) != Positions.end();
     }
 
     bool Insert(const Value& KeyValue, const Value* Item)
     {
-        auto [It, Added] = Positions.try_emplace(LookupKey(KeyValue), Order.end());
-        if (!Added)
+        auto View = LookupKeyView(KeyValue);
+        if (auto Existing = Positions.find(View); Existing != Positions.end())
         {
             if (Item)
-                Rows->SetRaw(Value::Number(double(*It->second * 2 + 1)), *Item);
+                Rows->SetRaw(Value::Number(double(*Existing->second * 2 + 1)), *Item);
             return false;
         }
+        auto [It, Added] = Positions.try_emplace(OwnKey(View), Order.end());
         const auto Before = Rows->GetArrayLength();
         try
         {
@@ -96,7 +167,7 @@ struct OrderedStorage
 
     bool Remove(const Value& KeyValue, std::size_t Width)
     {
-        auto It = Positions.find(LookupKey(KeyValue));
+        auto It = Positions.find(LookupKeyView(KeyValue));
         if (It == Positions.end())
             return false;
         auto Node = It->second;
@@ -149,19 +220,27 @@ template <class Storage>
 auto RegisterCommon(NativeRegistry::ClassRegistration<Storage>& Class, NativeValueType Self, NativeParameter KeyParam,
                     std::size_t Width)
 {
-    auto Bind = [&Class](std::string Name, NativeSignature Sig, auto Body)
+    auto Bind = [&Class](std::string Name, NativeSignature Sig, auto Body,
+                         NativeCallMode Mode = NativeCallMode::Framed)
     {
-        Class.Method(std::move(Name), std::move(Sig), [Key = Class.Key, Body](NativeCallFrame& F)
-                     { return Body(Key.In(F.Machine()).Get(F.Receiver()), F); });
+        Class.Method(
+            std::move(Name), std::move(Sig),
+            [Key = Class.Key, Body](NativeCallFrame& F) { return Body(Key.In(F.Machine()).Get(F.Receiver()), F); },
+            Mode);
     };
     Class.StaticMethod("Create", {Self, {}},
                        [Key = Class.Key](NativeCallFrame& F) { return Create(Key.In(F.Machine())); });
     Class.Property("Count", T::Number, [](Storage& S) { return Value::Number(double(S.Count())); });
-    Bind("IsEmpty", {T::Bool, {}}, [](Storage& S, NativeCallFrame&) { return Value::Bool(S.Count() == 0); });
-    Bind("Has", {T::Bool, {KeyParam}},
-         [](Storage& S, NativeCallFrame& F) { return Value::Bool(S.Has(F.Argument(0))); });
-    Bind("Remove", {T::Bool, {KeyParam}},
-         [Width](Storage& S, NativeCallFrame& F) { return Value::Bool(S.Remove(F.Argument(0), Width)); });
+    Bind(
+        "IsEmpty", {T::Bool, {}}, [](Storage& S, NativeCallFrame&) { return Value::Bool(S.Count() == 0); },
+        NativeCallMode::Replayable);
+    Bind(
+        "Has", {T::Bool, {KeyParam}},
+        [](Storage& S, NativeCallFrame& F) { return Value::Bool(S.Has(F.Argument(0))); }, NativeCallMode::Replayable);
+    Bind(
+        "Remove", {T::Bool, {KeyParam}},
+        [Width](Storage& S, NativeCallFrame& F) { return Value::Bool(S.Remove(F.Argument(0), Width)); },
+        NativeCallMode::Replayable);
     Bind("Clear", {T::Void, {}},
          [](Storage& S, NativeCallFrame&)
          {
@@ -180,26 +259,30 @@ void RegisterMap(NativeRegistry& Registry)
     auto Bind = RegisterCommon(Map, Map.Type("Map<K, V>"), Key, 2);
     auto Get = [](MapStorage& S, NativeCallFrame& F)
     {
-        auto It = S.Positions.find(LookupKey(F.Argument(0)));
+        auto It = S.Positions.find(LookupKeyView(F.Argument(0)));
         if (It != S.Positions.end())
             return S.Rows->GetArrayElement(*It->second * 2 + 1);
         return F.Arguments().size() == 2 ? F.Argument(1) : Value::Error("Map key not found");
     };
-    Bind("Get", {V, {Key}}, Get);
-    Bind("GetOrDefault", {V, {Key, {"fallback", V}}}, Get);
-    Bind("meta:index", {V, {Key}}, Get);
-    Bind("Set", {V, {Key, Item}},
-         [](MapStorage& S, NativeCallFrame& F)
-         {
-             S.Insert(F.Argument(0), &F.Argument(1));
-             return F.Argument(1);
-         });
-    Bind("meta:index_set", {T::Void, {Key, Item}},
-         [](MapStorage& S, NativeCallFrame& F)
-         {
-             S.Insert(F.Argument(0), &F.Argument(1));
-             return Value{};
-         });
+    Bind("Get", {V, {Key}}, Get, NativeCallMode::Replayable);
+    Bind("GetOrDefault", {V, {Key, {"fallback", V}}}, Get, NativeCallMode::Replayable);
+    Bind("meta:index", {V, {Key}}, Get, NativeCallMode::Replayable);
+    Bind(
+        "Set", {V, {Key, Item}},
+        [](MapStorage& S, NativeCallFrame& F)
+        {
+            S.Insert(F.Argument(0), &F.Argument(1));
+            return F.Argument(1);
+        },
+        NativeCallMode::Replayable);
+    Bind(
+        "meta:index_set", {T::Void, {Key, Item}},
+        [](MapStorage& S, NativeCallFrame& F)
+        {
+            S.Insert(F.Argument(0), &F.Argument(1));
+            return Value{};
+        },
+        NativeCallMode::Replayable);
     auto Column = [&](const char* Name, const char* Type, std::size_t Offset)
     {
         Bind(Name, {Map.Type(Type), {}},
@@ -235,8 +318,10 @@ void RegisterSet(NativeRegistry& Registry)
     auto Self = Set.Type("Set<T>");
     NativeParameter Item{"value", Set.Type("T")};
     auto Bind = RegisterCommon(Set, Self, Item, 1);
-    Bind("Add", {T::Bool, {Item}},
-         [](SetStorage& S, NativeCallFrame& F) { return Value::Bool(S.Insert(F.Argument(0), nullptr)); });
+    Bind(
+        "Add", {T::Bool, {Item}},
+        [](SetStorage& S, NativeCallFrame& F) { return Value::Bool(S.Insert(F.Argument(0), nullptr)); },
+        NativeCallMode::Replayable);
     Bind("ToArray", {Set.Type("Array<T>"), {}},
          [](SetStorage& S, NativeCallFrame& F)
          {

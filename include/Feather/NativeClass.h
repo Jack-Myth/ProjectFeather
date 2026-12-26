@@ -513,7 +513,8 @@ public:
         return dynamic_cast<Instance&>(*V.AsNativeObject()).Data;
     }
 
-    template <auto F> void Method(std::string Name, std::vector<std::string> Names = {})
+    template <auto F>
+    void Method(std::string Name, std::vector<std::string> Names = {}, NativeCallMode Mode = NativeCallMode::Framed)
     {
         using Traits = NativeDetail::Member<decltype(F)>;
         using A = typename Traits::Args;
@@ -524,11 +525,12 @@ public:
         {
             NativeSignature Sig{NativeDetail::Type<R>(),
                                 {{Names[I], NativeDetail::Type<std::tuple_element_t<I, A>>()}...}};
-            Method<F>(std::move(Name), std::move(Sig));
+            Method<F>(std::move(Name), std::move(Sig), Mode);
         }(std::make_index_sequence<std::tuple_size_v<A>>{});
     }
 
-    template <auto F> void Method(std::string Name, NativeSignature Sig)
+    template <auto F>
+    void Method(std::string Name, NativeSignature Sig, NativeCallMode Mode = NativeCallMode::Framed)
     {
         using Traits = NativeDetail::Member<decltype(F)>;
         using A = typename Traits::Args;
@@ -536,19 +538,21 @@ public:
         NativeDetail::ValidateMember<F>(Sig);
         [&]<std::size_t... I>(std::index_sequence<I...>)
         {
-            Method(std::move(Name), std::move(Sig),
-                   [this](NativeCallFrame& Frame)
-                   {
-                       auto& Self = Get(Frame.Receiver());
-                       if constexpr (std::is_void_v<R>)
-                       {
-                           (Self.*F)(NativeDetail::Read<std::tuple_element_t<I, A>>(Frame.ArgumentOrDefault(I))...);
-                           return Value{};
-                       }
-                       else
-                           return NativeDetail::Write((Self.*F)(
-                               NativeDetail::Read<std::tuple_element_t<I, A>>(Frame.ArgumentOrDefault(I))...));
-                   });
+            Method(
+                std::move(Name), std::move(Sig),
+                [this](NativeCallFrame& Frame)
+                {
+                    auto& Self = Get(Frame.Receiver());
+                    if constexpr (std::is_void_v<R>)
+                    {
+                        (Self.*F)(NativeDetail::Read<std::tuple_element_t<I, A>>(Frame.ArgumentOrDefault(I))...);
+                        return Value{};
+                    }
+                    else
+                        return NativeDetail::Write((Self.*F)(
+                            NativeDetail::Read<std::tuple_element_t<I, A>>(Frame.ArgumentOrDefault(I))...));
+                },
+                Mode);
         }(std::make_index_sequence<std::tuple_size_v<A>>{});
     }
 

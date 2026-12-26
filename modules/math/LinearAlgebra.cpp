@@ -29,7 +29,9 @@ template <class V> const V& Arg(Frame& F, Key<V> K, size_t I)
 
 template <class V, class Fn> void Method(Class<V>& C, const char* Name, NativeSignature Sig, Fn Body)
 {
-    C.Method(Name, Sig, [K = C.Key, Body](Frame& F) { return Body(K.In(F.Machine()).Get(F.Receiver()), F); });
+    C.Method(
+        Name, Sig, [K = C.Key, Body](Frame& F) { return Body(K.In(F.Machine()).Get(F.Receiver()), F); },
+        NativeCallMode::Replayable);
 }
 
 double Num(Frame& F, size_t I)
