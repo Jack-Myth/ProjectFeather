@@ -987,7 +987,7 @@ private:
             {"inlayHintProvider", true},
             {"semanticTokensProvider", Json(std::move(SemanticTokens))},
         };
-        Json::Object ServerInfo{{"name", "featherc-lsp"}, {"version", "0.3.1"}};
+        Json::Object ServerInfo{{"name", "featherc-lsp"}, {"version", "0.4.0"}};
         SendResponse(Id, Json(Json::Object{{"capabilities", Json(std::move(Caps))},
                                            {"serverInfo", Json(std::move(ServerInfo))}}));
     }

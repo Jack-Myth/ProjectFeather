@@ -1,6 +1,6 @@
 # 模块与标准库
 
-[导入与模块搜索路径](#导入) · [文件模块](#文件模块) · [Native 动态库](#native-动态库) · [stdio](#stdio) · [json](#json) · [os](#os) · [process](#process) · [time](#time) · [text](#text) · [network](#network) · [audio](#audio) · [window](#window) · [render](#render)
+[导入与模块搜索路径](#导入) · [文件模块](#文件模块) · [Native 动态库](#native-动态库) · [threads](#threads) · [stdio](#stdio) · [json](#json) · [os](#os) · [process](#process) · [math](#math) · [time](#time) · [text](#text) · [network](#network) · [audio](#audio) · [window](#window) · [render](#render) · [FFI](#外部函数声明windows-x64) · [collections](#collections) · [type](#内建-type-模块)
 
 ## 导入
 
@@ -106,7 +106,7 @@ def Forward(fn) {
 
 宿主也可以从 `RegisterModuleImport` 的回调返回当前 VM 的普通 `ScriptObject`。回调返回前，宿主须填好导入方使用的函数成员。成员可以是签名匹配、无捕获的脚本函数，或者经 `RegisterNativeFunction` 注册且签名匹配的定参宿主函数。缺少成员、签名不符或无法满足返回类型证明时，导入失败。绑定成功后，脚本及宿主均不能覆盖这些函数成员，包括通过 `SetRaw` 写入。其他数据成员仍可修改。C++ 回调的实际返回值在宿主边界检查。
 
-字节码格式为 v33，运行时 ABI 为 38。升级后需重新生成 `.fbc` 和 `.fnc`。
+当前字节码与运行时 ABI 版本见 [SPEC-artifacts.md](SPEC-artifacts.md) 与 [SPEC-jit-aot.md](SPEC-jit-aot.md)；格式升级后需重新生成 `.fbc` 和 `.fnc`。
 
 ### 初始化与循环
 

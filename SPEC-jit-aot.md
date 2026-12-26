@@ -1,106 +1,100 @@
-# Native code generation
+# 原生代码生成（JIT 与 AOT）
 
-Configure an x86-64 build with `meson setup build/jit-release --buildtype=release -Djit=enabled`. Meson uses the pinned AsmJit CMake subproject and incorporates its static objects into libfeather. The default `-Djit=disabled` configuration builds the interpreter. The independent `-Daot=enabled` switch builds the native image loader and, when `compiler=true`, the LLVM compiler backend. Both switches default to disabled.
+本规范定义 ProjectFeather 在 x86-64 平台上的 AsmJit 即时编译（JIT）、LLVM 提前编译（AOT）、Runtime ABI 及帧发布/反优化契约。
+
+---
+
+## 1. 构建与运行模式
+
+JIT 与 AOT 开关默认关闭，可独立启用：
+- **JIT**：`-Djit=enabled`，使用内置 pinned AsmJit 子项目静态编入 `libfeather`。
+- **AOT**：`-Daot=enabled`，在 `libfeather` 中启用 `.fnc` 加载与绑定（无 LLVM 依赖）；仅当同时启用 `compiler=true` 与 `build_cli=true` 时，由 `featherc` 链接 **LLVM 23+** 的 X86 后端及本机链接器生成 `.fnc`。
 
 ```text
+# 启用 JIT 与 AOT 构建（Windows x64 Native Tools 命令行）
+meson setup build/native --buildtype=release -Djit=enabled -Daot=enabled -Dllvm_prefix=C:/path/to/llvm-23-x64
+meson compile -C build/native
+
+# 运行模式
 feather run [--jit=off|auto|eager] program.fe
 feathervm [--jit=off|auto|eager] program.fbc
-```
-
-An enabled VM starts in auto mode. Function entry and taken interpreter back-edges contribute to a heat threshold of 32. Eager mode requests compilation on the first entry. Use `Vm::SetJitMode` while idle to change modes. CLI workers inherit the selected mode and own their executable memory. Each VM retains its existing owner-thread execution contract. Debug controllers and finite instruction budgets select the interpreter for the entire invocation, including nested calls.
-
-## JIT execution
-
-Both native backends lower a frozen verified function through `BuildIr` and `OptimizeIr`. The AsmJit backend uses the VM's bound constants and site caches. An immutable summary of observed field bindings and monomorphic call targets supplements the portable predictions at compile time. Generated guards check the live VM bindings on every path that depends on them.
-
-Verifier facts retain closed type-table indices for applied types and callable signatures. A load from `Array<T>` carries the element contract into SSA. A field of an applied class is interpreted in the receiver's type environment. A verified direct callee can supply its result contract across a call boundary. Virtual dispatch and imported proxies require independent evidence for the actual target.
-
-The compiler starts with all closed result contracts as candidates. It checks every reachable return, including handlers, and withdraws a failed candidate from each direct caller until the remaining proofs are mutually consistent. This permits recursive and mutually recursive functions to establish postconditions. The bytecode loader independently checks every claimed proof.
-
-A checked callback parameter retains its closed, module-local signature through forwarding. The bytecode proof covers the entire direct call window. Once a target is resolved, SSA can also discharge individual parameters whose facts imply the local executable contract. Other arguments retain their guards. The verifier and SSA optimizer use the same rules for nullability, class ancestry and generic applications. Inlining can preserve a stronger caller fact when it implies the callee's entry fact. A return proof can remove a native result check only when the executable result agrees and the value cannot carry a raised error. Escaping closures still materialize and retain their captures.
-
-A fixed field operation consumes the verified receiver and, for a write, the new value. The field area immediately follows the object header. Both backends derive its address from the receiver. Only offsets and storage kinds that depend on generic arguments require the resolved layout. Named reads and writes check the shape before accessing the payload. A zero external capacity selects the inline fields. An open object that outgrows its inline fields stores an external pointer in the same space. The FNC fingerprint covers the inline offset and external capacity as well as the stride and offsets used to index type guards. Rebuild native images after a layout change.
-
-A nullable class element requires a null check before dereference. A fixed method target can then be called or inlined, and fields can be accessed by slot. Verified array writes still perform bounds or capacity checks and the GC write barrier. Raw arrays can contain unrelated receiver types and can require dynamic member lookup.
-
-A compiled function accepts a VM window, activation and bytecode PC. Function entry, verified loop headers and catch entries import their own SSA inputs. An unsupported entry returns its requested PC to the dispatcher. Numeric operations use binary64 semantics. Boxing a floating value for the VM canonicalizes NaNs. Publication preserves address-taken homes, original actual arguments, live roots and the distinction between an unexecuted operation and a committed effect.
-
-The x64 allocator solves live-in and live-out sets on the whole CFG. State slots, inline ancestors, safepoint roots and edge operands extend the corresponding live ranges. A linear scan considers GP and XMM intervals separately, uses holes, splits ranges at block boundaries and assigns spill slots under pressure. Pure instructions can reuse an input register after its final read. Constants live in a shared RIP-relative literal pool per entry. Edge copies resolve cycles through a temporary. Helper calls stage fixed arguments and preserve live volatile values. The prologue saves allocated nonvolatile registers. Windows code reserves shadow space, touches intervening stack pages and registers unwind information for both native entries. SysV uses its own argument and preservation masks.
-
-Code allocation uses separate writable and executable mappings. Each VM has a 64 MiB executable-code budget and a limit of 65,536 bytecode instructions per compiled function.
-
-## Runtime ABI version 35
-
-Both backends embed native object offsets from the same layout definition. The loader rejects images with a different layout. Array offsets address the owning storage header. Exact bool and byte elements use one byte each. Number elements store IEEE binary64. These three representations have no GC edges. SSA can use the same storage for a fresh dynamic array when all uses are visible and every store has the same primitive type. The array retains its dynamic contract on a native exit and widens to boxed storage if a subsequent VM store needs it. A native append checks the element contract and capacity before committing the cell and length without a safepoint. Boxed script edges link an old owner into the VM remembered list inline. On a capacity miss, both backends call `TryGrowArray` and reload the backing data pointer. Growth uses the VM storage policy and cannot collect. A pending collection or allocation failure resumes the original append in the VM. An unproven module-dependent contract uses the runtime descriptor check before the commit. Primitive checks and verified stores stay inline.
-
-`StringByteAt` guards the integer index and its unsigned byte bound before loading from immutable string storage. A failed guard resumes the original access. Compiled equality compares two script references or null by identity and preserves the bytecode’s operand-release flags. Compiled string equality checks identity and byte length inline. The allocation-free `EqualStringBytes` ABI leaf compares the contents of two distinct strings whose lengths have already matched.
-
-Binary string addition returns the other operand for an empty string and reuses cached short strings. Both native backends publish live roots before allocating a concatenation or substring. Substring uses the VM byte-range and UTF-8 checks. A failed check resumes at the original instruction.
-
-VM, JIT and AOT resolve typed allocations through the module’s type guard. An open expression uses the explicit closure or factory environment, falling back to the current receiver. Each type guard caches the array application for its current element descriptor. Changing the substitution clears that application. Ordinary class allocations cache their resolved layout at the bytecode site, shared by the interpreter and native workers. Import rebinding invalidates those sites. Generic class layouts remain keyed by the instantiated descriptor. A native allocation can use either binding while collection is clear. Native array type tests check the indexed layout and, for supported primitive arguments, the exact element mask.
-
-LookupStringSlot returns an existing dictionary cell or null. Both native backends leave the fast path on a miss. A lookup may serve multiple accesses to the same SSA owner and key within a block. The verifier rejects reuse across calls, collection points and resizing operations. A successful native store records the generational write barrier.
-
-Native bitwise operations consume the low 32 bits of truncated operands. Out-of-range and nonfinite conversions call an ABI leaf. Exact integer remainder preserves signed zero. Both backends check buffer receivers, indices and byte values before accessing fixed storage. A store with retained pointer fields resumes in the VM to invalidate overlapping owners.
-
-The ABI supplies numeric leaf operations, frame publication and GC safepoints. A warmed instance allocation can use its bound class layout when no collection is pending. A cold site enters the VM at the original allocation PC to establish the binding.
-
-A frozen VM module has one guard record per type-expression index. Local closed contracts are bound at module load. Linked and native contracts bind when their declarations become available. Open contracts retain their substitutions by canonical environment. A physical frame supplies its explicit environment or its current receiver. Inlined methods carry that receiver as an SSA operand. Both backends first check the binding environment for open contracts. An explicit closure or factory binding takes precedence over slot zero. The same record supplies a boxed scalar range, script instance descriptors and verified callable signatures. A new substitution replaces all three proofs together. A guard miss can validate a projection or callable through the VM-owned record while keeping the native frame live. A rejected check resumes at the original bytecode for conversion or an exception. Relinking clears dependent substitutions and accepted projections and signatures.
-
-A call checks the executable parameter contract, including erased generic declarations. A closed descriptor can supply an exact instance match, a previously verified subtype, or a callable signature witness. Both backends probe these identities at direct calls. LLVM also probes them in the boxed adapter. A callback parameter spelled `Function` after generic erasure still checks its structural signature in the callee's environment. A missing witness goes through the VM parameter check. A mismatch leaves the call uncommitted. Native calls do not perform arbitrary host type queries on unpublished frames.
-
-An indirect call through a closed local function type can carry a module-local signature ID when SSA proves every supplied argument. The JIT resolver and LLVM boxed adapter check module identity, arity and the resolved target's executable signature before consuming this proof. The target qualifies only when every declared input agrees with the entry check. A mismatch uses ordinary argument validation. This proof establishes neither the callable's identity nor its return value.
-
-Both backends use a direct entry for eligible local script calls. A static call supplies omitted literal defaults as SSA operands and checks the parameter contract. Reconstruction reads the original arity from the bytecode call window. Handlers, rest parameters, byref parameters and address-taken locals use physical frames. AsmJit resolves dynamic script calls against the current VM and module. A matching worker takes the boxed callable after its arguments when it needs captures. A miss leaves the original call to the VM. LLVM workers use fastcc with a direct context, remaining depth and typed parameters. LLVM workers take the invoked callable box as their final argument. A bound closure supplies its own type environment and captures, including during reconstruction of a cold frame. Replayable scalar callbacks pass a null box. The caller reserves the maximum inline depth in its budget check. A fast entry can reuse that bound across its inlined calls. For SSA paths that cannot request collection, the clear flag established by the caller remains valid until the next collection-capable operation. A successful direct return supplies the boxed result in the native return register. Eligible self tail calls rebind arguments and reuse the activation. A sibling tail call consumes native stack budget. On a cold exit the VM applies its ordinary tail-frame reuse rules at that call site.
-
-A frozen module summarizes the possible heap writes of each function. Local direct calls with proven arguments propagate fixed field slots, array element writes and length changes through the call graph to a fixed point. High field indices share one conservative bit. Unknown targets, imports and unverified stores invalidate the entire summary. Both backends use these facts to reuse independent reads. Calls retain their ordering, recovery state and GC obligations. Element stores may alias through a different array reference. A resize invalidates the backing pointer and element reads, while fixed object slots remain independent.
-
-The verifier computes temporary register liveness across branches and loops, including implicit operand windows and the temporary prefix visible to handlers. Recovery snapshots retain locals, address-taken homes, original arguments and live temporaries. If analysis exceeds its budget the verifier keeps all temporaries. The same live sets determine block inputs, VM frame initialization, GC roots and the deletion of nonthrowing temporary copies. Direct exits record offsets into one reusable value buffer per execution and restore frames from outermost to innermost.
-
-A direct call can omit its caller's root span when the callee cannot collect. LLVM propagates this fact over the module call graph. The JIT uses the local SSA effects and the immutable summaries of already compiled direct targets. A recursive self edge inherits the current direct entry's summary. Unknown targets and indirect calls retain root publication. A fast entry that must leave native code records its frames before the VM can collect.
-
-An SSA call can resolve a function constant, a closure construction or an inlined function parameter. A named definition read retains its publication and identity check. At an unresolved call LLVM checks the current callable’s VM-local module binding, boxed adapter and arity. A polymorphic script method call probes the four VM method-cache entries and uses the matching callable through the same adapter. The adapter validates the arguments and calls its typed worker. Call boundaries share positive type-guard proofs for closed parameter contracts with matching executable types. A leaf worker needs no root span. A collection-capable worker receives a caller with its live roots published. A contract miss resumes the unexecuted call, while a worker exit restores the saved logical frames and closure instance.
-
-LLVM probes native instance methods with the VM's class-keyed cache. A stored native field supplies a callable without an implicit receiver. Replayable native functions accept boxed call windows with the current roots published. A miss or returned error resumes the original call. Functions that enter script, observe the caller, or perform externally visible writes require a physical VM frame.
-
-LLVM can execute closure construction, script field stores and cold instance or array allocation with live native root spans. A successful operation continues at the next native instruction. A field validation miss reaches the original PC before the write. The VM handles script setters and reports contract failures there.
-
-Within the inline budget, a literal callback can use its creation-time capture operands directly. Native code materializes a non-escaping closure on demand when publishing a frame, sharing its identity across local slots and original arguments. For a locally bound generic predicate, signature guards share a prototype for its reified type environment. Frame recovery materializes a distinct closure with its original capture snapshot and environment. Captured references remain roots at each collecting call. A loop resume entry can specialize a callback by guarding the actual closure prototype and loading its captured values. Values passed to unresolved calls, stored, returned or merged across different iterations keep their ordinary closure object.
-
-A cold direct return records each logical frame as the machine stack unwinds. `BeginDirectExit` reserves the original actuals and a null-initialized register window. Generated code fills the frame from its SSA state. The physical caller publishes its state, then `ResumeDirect` reconstructs callees from outermost to innermost and resumes the innermost PC. Reconstruction completes before servicing a collection. The native depth budget includes virtual inline frames and is bounded by the remaining VM depth and a machine-stack limit.
-
-## LLVM AOT on Windows x64
-
-Configure from an x64 Native Tools prompt with LLVM 21 or 22. The Release configuration below uses the MSVC DLL CRT. A debug build against the same Release LLVM installation also needs `-Db_vscrt=md`. Meson queries `llvm-config` only when building `featherc` with AOT enabled. The LLVM emitter and object linker are private to that executable. Both static and shared `libfeather` provide LLVM-free loading and binding through `Feather/Aot.h`. A VM-only or library-only build can enable AOT without installing LLVM.
-
-```text
-meson setup build/native --buildtype=release -Daot=enabled -Dllvm_prefix=C:/path/to/llvm
-meson compile -C build/native
-featherc --aot main.fe
-featherc --aot main.fbc -o compiled.fnc
+featherc --aot main.fe          # 或 featherc --aot main.fbc -o compiled.fnc
 feathervm main.fnc
 feather run main.fnc
-feather debug --listen localhost:4567 --wait-debugger main.fnc
 ```
 
-### Native module
+- 启用 JIT 的 VM 默认处于 `auto` 模式：函数入口与解释器回边累计热度，达到阈值 **32** 后触发编译；`eager` 模式在首次进入函数时即编译；`off` 强制走解释器。
+- 宿主可在 VM 空闲时调用 `Vm::SetJitMode` 切换模式。工作线程（`threads`）继承该模式并各自管理独立的可执行内存。
+- 安装调试控制器或设置有限指令预算时，整个调用（含嵌套调用）自动回退到解释器/内嵌字节码执行。
 
-A native registry can register a non-throwing C++ leaf with `FastFunction(name, pointer, parameterNames)`. Embedders can pass `NativeBinding::Scalar(pointer, parameterNames)` to `NativeModuleBuilder::AddFunction`. These functions accept up to fourteen by-value `double` or `bool` parameters and return either scalar. A leaf must not enter the VM, allocate Feather objects or collect. Clock reads are permitted and each call executes in program order.
+---
 
-For a matching native declaration, `ResolveNative` captures the member before argument evaluation. A VM-local cache traces the namespace and callable. `CallScalar` carries an arity-terminated bitmap of the C types. Both native backends guard the captured callable, ABI and argument types, honor pending collection, and bracket the platform C call with the VM's native depth counter. A miss resumes the original instruction. Floating results remain binary64 in scalar SSA and use normal NaN canonicalization on publication. An ordinary binding can satisfy the same declaration and retains its frame, argument checks and exception handling.
+## 2. 共享 SSA 管线与 JIT 执行
 
-A `.fnc` exports `FeatherAotQueryModule`. The FNC1 header specifies format version 18, the platform, runtime ABI 35, its exact table size and the object layout fingerprint. Each function record contains its constant index, instruction count, SSA entry, optional boxed callable and callback entries, and the worker collection summary. The loader verifies these against the embedded image before publishing any bindings. Each VM retains the mapped module and supplies its own constants and inline caches.
+AsmJit JIT 与 LLVM AOT 均从冻结且通过验证的函数出发，经由 `BuildIr` → `OptimizeIr` 降低为强类型 SSA IR：
 
-The compiler freezes the module, calls `BuildIr` with its verified function, then calls `OptimizeIr`. LLVM lowers block arguments to phis, scalars to native values, and shape and bounds checks to cold branches. Native entry at a loop or handler imports the published window through an explicit SSA predecessor. The verifier checks the graph before object emission. LLVM verifies the resulting module and runs O3 with ordinary binary64 semantics. Dynamic field accesses use shape-validated offsets and field-name TBAA. Virtual calls can use the bound receiver cache to enter one of several local native targets. Cache misses and external implementations use VM method resolution. The LLVM target and linker remain confined to the compiler. Freestanding Windows images include the x64 guard-page probe required for large spill frames.
+- **验证器事实复用**：保留已封闭的类型表索引、数组元素契约、泛型接收者环境以及递归/互递归函数的不动点返回值证明；字节码加载器独立核验每条证明。
+- **字段与对象布局**：固定类字段紧邻对象头，后端直接按偏移寻址；仅依赖泛型参数的偏移与存储宽度从实例布局读取。开放对象内联 4 槽，超出后转为外部字段区或字典。`.fnc` 指纹覆盖所有内联偏移、步长与布局常量，布局变更后须重新生成 `.fnc`。
+- **数值与装箱语义**：数值运算严格遵守 IEEE 754 binary64；向 VM 装箱浮点值时规范化 NaN 并保留有符号零。
+- **x64 寄存器分配（AsmJit）**：在完整 CFG 上求解活跃区间，GP 与 XMM 分别执行线性扫描（支持空洞复用、块边界分裂与溢出槽分配），常量置于 RIP 相对字面量池。Windows x64 预留 shadow space、插入大栈帧 guard-page 探测并注册 unwind 信息；SysV 遵循对应 ABI。
+- **可执行内存与限额**：代码页使用分离的可写/可执行映射；单 VM 可执行代码预算为 **64 MiB**，单函数编译上限为 **65,536** 条字节码指令。
 
-### Frame publication and deoptimization
+---
 
-Both native backends publish the following states.
+## 3. Runtime ABI（v44）
 
-* A state gives a bytecode PC for each logical frame. A before-operation exit resumes at the unexecuted instruction. A committed continuation resumes at its successor. The code generator stores the described register values and preserves address-taken homes. Boxing a floating result canonicalizes NaNs and preserves the sign of zero.
-* `RestoreInline` enters a VM frame using the parent's call PC, the bound function constant and the original boxed arguments. Publishing from outermost to innermost preserves call windows, result destinations, depth and error locations. `ResumeAt` hands the resulting frame to the VM. `UnwindAt` raises at the published throw PC and the existing VM handler machinery unwinds the physical frames.
-* `StepState` takes an exact PC, a span of boxed GC roots and an operation or poll request. The span remains visible across nested calls. The helper returns the current register window or transfers to the host with the active frame and PC already published. An operation executed in temporarily materialized inline frames reads its results before `ReleaseInline` returns the enclosing window. Numeric SSA values occupy root slots only if their boxed representation can contain a reference.
+JIT 与 AOT 共用固定宽度的 C 兼容运行时跳转表 `FeatherRuntimeAbi`（当前版本 **44**，定义于 [RuntimeAbi.h](src/Codegen/RuntimeAbi.h)），并嵌入与 VM 一致的对象布局指纹。加载器拒绝 ABI 版本、表大小或布局指纹不匹配的 `.fnc`。
 
-### Verification
+### 3.1 数组、字符串与缓冲区
 
-Run `meson test -C build/native --print-errorlogs` for VM equivalence, debugger and budget fallback, malformed image rejection and multi-module imports. From the repository root, `node benchmarks/aot.mjs build/native` measures the eleven script execution workloads from the runtime benchmark with the interpreter, AsmJit and .fnc. It rotates execution order, checks every result and reports median milliseconds per workload over seven warmed samples of four executions. Timing includes one pipe round trip per sample and excludes startup and compilation. The C++ runtime benchmark also accepts `--aot workload.fnc` for in-process measurements with both the root and imported module bound to the native image.
+- 精确 `number`（binary64）、`bool`（1 字节）、`byte`（1 字节）数组采用紧凑连续存储且无 GC 边；对全用途可见且写入类型单一的局部动态数组，SSA 也可使用紧凑存储，退出原生代码时保持动态契约。
+- 原生 `ArrayAppend` 内联检查契约与容量，必要时调用 `TryGrowArray` 扩容（扩容不触发 GC；待收集或分配失败时回退至 VM 原始指令）。装箱写入内联维护老年代记忆集写屏障。
+- `StringByteAt` 内联检查整数索引与字节边界；字符串相等先查身份与字节长度，再调用无分配的 `EqualStringBytes` 叶函数；字符串拼接与子串在分配前发布活跃 GC 根。
+- 缓冲区读写先校验接收者、索引与字节范围；涉及已记录 FFI 指针所有权覆盖的写入回退至 VM 处理。
+
+### 3.2 类型守卫、调用与内联缓存
+
+- 冻结模块为每个类型表达式维护守卫记录：封闭契约在加载时绑定，开放契约按规范类型环境缓存替换结果。普通类分配缓存已解析布局，泛型类按实例化描述符缓存；导入重绑会失效相关缓存。
+- **直接入口（Direct Entry）**：满足条件的同模块脚本调用跳过物理 VM 帧，直接传参（LLVM 使用 `fastcc`），支持合格的自尾调用复用激活帧；异常处理区、可变参数、`byref` 及取址局部变量仍使用物理帧。
+- **调用图副作用与 GC 摘要**：冻结模块计算各函数的堆写集合与是否可能触发 GC（`MayCollect`）。不会触发 GC 的直调可省略调用方的根表发布，并允许后端复用无关的固定字段读取。
+- **多态与原生方法缓存**：未解析的脚本方法调用探测 VM 的 4 项方法内联缓存并经 boxed adapter 进入目标原生入口；原生实例方法按类键缓存探测；可重放的原生函数支持直接以发布根的窗口调用。
+- **非逃逸闭包**：在内联预算内，字面回调直接使用创建时的捕获操作数，仅在需要发布帧时按需物化闭包对象；逃逸闭包保持正常分配。
+
+---
+
+## 4. LLVM AOT（`.fnc` v18）
+
+在 Windows x64 上使用 Release `/MD` 构建的 LLVM 23+ 时，Debug 构建若链接同一 Release LLVM 需额外传入 `-Db_vscrt=md`。`llvm-config` 仅在构建启用 AOT 的 `featherc` 时查询。
+
+### 4.1 原生标量叶函数
+
+原生模块可通过 `FastFunction(name, ptr, paramNames)` 或 `NativeModuleBuilder::AddFunction(..., NativeBinding::Scalar(...))` 注册不抛异常的 C++ 叶函数（最多 14 个按值 `double`/`bool` 参数并返回标量，不得重入 VM、分配对象或触发 GC）。编译器生成 `ResolveNative` + `CallScalar`，JIT 与 AOT 在守卫目标、ABI 与参数类型后直接发起平台 C 调用，未命中则回退解释器。
+
+### 4.2 `.fnc` 镜像结构与校验
+
+`.fnc` 导出符号 `FeatherAotQueryModule`，返回 `FeatherAotHeader`：
+- 魔数 `FNC1`、格式版本 **18**、目标平台标识（Windows/Linux x64）、x86-64 psABI ISA 等级
+- `AbiVersion`（**44**）、`AbiSize` 与对象布局指纹 `Layout`
+- 模块表：内嵌 `.fbc` 字节码镜像、可选非空符号段及函数表（常量索引、指令数、物理入口、回调入口、直调入口与 `MayCollect` 标志）
+
+加载器在绑定任何入口前完整核对头部、布局指纹、内嵌字节码及函数表；每个 VM 独立维护常量与内联缓存。LLVM 在验证模块后以 O3 优化输出目标文件并链接为独立 `.fnc`。
+
+---
+
+## 5. 帧发布与反优化
+
+JIT 与 AOT 遵循统一的去优化与异常恢复协议：
+- **状态点（State）**：每个逻辑帧记录精确的字节码 PC（操作前退出恢复至未执行指令，提交后恢复至后继指令），写回寄存器值并保留取址槽位。
+- **内联帧恢复**：冷退出或需要进入 VM 时，从外层到内层依次通过 `BeginDirectExit` / `RestoreInline` 重建逻辑调用帧、原始实参窗口与闭包环境，随后由 `ResumeDirect` / `ResumeAt` 交回 VM，或由 `UnwindAt` 沿既有异常表展开。
+- **GC 安全点（`StepState`）**：携带精确 PC 与装箱 GC 根跨度，确保跨嵌套调用可见；纯数值 SSA 值不占用根槽。
+
+---
+
+## 6. 验证
+
+```text
+meson test -C build/native --print-errorlogs
+node benchmarks/aot.mjs build/native
+```
+
+上述测试覆盖解释器 / JIT / AOT 语义等价、调试与指令预算回退、畸形 `.fnc` 拒绝及多模块导入；`benchmarks/aot.mjs` 用于对比同一套工作负载在解释器、AsmJit JIT 与 `.fnc` AOT 下的耗时。

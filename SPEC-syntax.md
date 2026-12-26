@@ -1,6 +1,6 @@
-# Feather 源码语法（第一版）
+# Feather 源码语法
 
-本规范定义 Feather 源码语法。运行时值、错误、真值、调用和对象语义以 [SPEC-runtime-design.md](SPEC-runtime-design.md) 为准。源码为 UTF-8；关键字、运算符及标识符限 ASCII，字符串内容允许 UTF-8。语法区分大小写。
+本规范定义 Feather 原生源码语法。运行时值、错误、真值、调用和对象语义以 [SPEC-runtime-design.md](SPEC-runtime-design.md) 为准，外挂方言语法见 [SPEC-syntax-config.md](SPEC-syntax-config.md)。源码为 UTF-8；关键字、运算符及标识符限 ASCII，字符串内容允许 UTF-8。语法区分大小写。
 
 ## 命名约定
 
@@ -67,7 +67,7 @@ var first: number = xs[0];
 - 省略类或接口的实参时，各类型参数取 `dynamic`。`Array` 保留既有渐进类型行为。显式的 `Array<T>` 在索引读取时产生 `T`，在索引写入以及 `Add`、`Remove`、`Insert`、`Contains` 和 `IndexOf` 调用时检查元素类型。`array()` 可在期望数组类型的位置创建相应的空数组。
 - 同一泛型声明的各实例共享字段槽序，实例保存类型实参。编译器可为封闭的接收者生成专用方法字节码，按实参确定字段存储类型和字节偏移。动态调用、跨模块调用及超出特化预算的调用可执行共享方法。反射的 `type.Of` 返回类声明描述符，泛型实参由 `is` 和 `as` 检查。隐式字段默认值按实际类型生成，例如 `Box<number>.Value` 为 `0`，`Box<bool>.Value` 为 `false`，`Box<string>.Value` 为空字符串，可空类引用为 `null`。具体类型没有合法默认值时，实例化失败。普通赋值、索引写、反射及原始写入均在修改字段前检查实例契约。
 - `x is Box` 检查声明身份。`x is Box<number>` 检查实参，`x as Box<number>` 在不匹配时当场失败。`IntBox : Box<number>` 保留基类投影，若基类实现 `Reader<T>`，该实例也满足 `Reader<number>`。嵌套应用逐层匹配。静态工厂和构造器使用隐藏的类型环境，脚本实参数量遵循原调用。
-- 编译依赖模块时，编译器可从 `.fe` 或原生模块的 `.fdecl` 读取泛型声明，也可从 `.fbc v33` 的类记录读取泛型类签名。编译后的调用方可直接运行字节码。
+- 编译依赖模块时，编译器可从 `.fe` 或原生模块的 `.fdecl` 读取泛型声明，也可从 `.fbc` 的类记录读取泛型类签名（见 [编译产物规范](SPEC-artifacts.md)）。编译后的调用方可直接运行字节码。
 - C++ 注册示例为 `auto map = registry.Class<MapStorage>("Map", {"K", "V"});`。注册方法、静态方法和属性时可以用 `map.Type("K")`、`map.Type("Array<K>")` 或 `map.Type("Map<K, V>")` 构造类型。使用 `map.Method("meta:index", ...)` 和 `map.Method("meta:index_set", ...)` 注册索引操作。`feather export-native` 会将类型参数和签名写入声明文件。
 
 ## 类、接口和类型标注
@@ -206,7 +206,7 @@ literal       = "null" | "true" | "false" | NUMBER | STRING ;
 
 ## 名称、作用域和执行
 
-- 顶层允许函数声明及语句。`export` 只可修饰顶层 `var` 或 `def`，记录该模块公开的名字；在块内或其他语句前使用报编译错误。具名函数声明只允许在顶层；同名函数、同一作用域重复 `var`、重复形参均报编译错误。匿名函数可以显式捕获值。
+- 顶层允许函数、类、接口、枚举、`typedef`、`import` 声明及顶层语句。`export` 可修饰顶层 `var`、`def`、`class`、`interface` 或 `enum`，记录该模块公开的名字；在块内或其他语句前使用报编译错误。具名函数声明只允许在顶层或类体中；同名函数、同一作用域重复 `var`、重复形参均报编译错误。匿名函数可以显式捕获值。
 - 形参和 `var` 占用函数局部槽位；块按词法作用域查找，允许内层遮蔽。离开块后名字不可见。其他标识符读写当前函数所属模块的字符串键全局表。顶层 `var` 声明该模块的全局名；顶层不支持局部变量。
 - 赋值右结合，左边只允许标识符、点成员或方括号成员。赋值是表达式。`var` 无初值、`return;`、函数末尾和初始化函数末尾均产生 `null`。
 - 函数默认参数只能是字面量，且带默认值的形参后面不允许无默认值的形参。调用参数从左到右求值，可用 [VM 实参接口](SPEC-modules.md#当前函数的实参) 读取。
@@ -278,28 +278,24 @@ var result = answer();
 
 索引和长度必须是有限的非负整数，越界会引发 `Error`。搜索的起点可取 0 到 `Length`（含两端）的任何字节位置，找不到返回 `-1`，搜索空串返回起点。提取子串时，即使长度为零也要检查两个端点。
 
-## Arrays
+## 数组与对象字面量
 
-Array literals evaluate elements from left to right. `[]`, `[1, 2, 3]`, and `[1, 2,]` each allocate a fresh array. In an `Array<T>` context the compiler checks every element against `T`, including nested literals. Otherwise a non-empty literal with a common concrete element type infers `Array<T>`. Empty and mixed literals infer `Array`. Each array retains its element descriptor for its lifetime. An unannotated empty array uses `dynamic`. Mutable applications are invariant. A raw `Array` accepts any application and reads dynamically. Every write checks the actual object’s contract. Slicing preserves the descriptor, including on empty slices.
+数组字面量按从左到右顺序求值，`[]`、`[1, 2, 3]` 与 `[1, 2,]` 每次都会分配新数组。在期望 `Array<T>` 的上下文中，编译器按 `T` 检查每个元素（含嵌套字面量）；否则非空同型字面量推断为 `Array<T>`，空字面量与混合字面量推断为裸 `Array`。每个数组在其生命周期内保留元素类型描述符（未标注空数组为 `dynamic`）。可变泛型数组在类型参数上不变；裸 `Array` 可接受任意 `Array<T>` 且下标读取为 `dynamic`，每次写入仍按实际数组契约检查。切片（含空切片）保留元素描述符。
 
-Object literals allocate an ordinary `object()` and evaluate field values from left to right. Keys can be identifiers or strings, as in `{ Width: 1280, "Content-Type": "json", }`. Empty objects and trailing commas are valid. Repeating a key is a compile error. A leading brace at statement start opens a block. Parentheses put a literal in expression position.
+对象字面量分配普通 `object()` 并从左到右求值字段。键可为标识符或字符串（如 `{ Width: 1280, "Content-Type": "json", }`），允许空对象与尾逗号，重复键报编译错误。语句开头的 `{` 解析为块语句，需在表达式位置使用时加括号。
 
-`array()` returns an empty, zero-indexed array. `a[i] = value` replaces an existing element and returns the assigned value. Both reads and writes outside the array bounds return Error. Named members, including `Length`, are read-only; unknown members return Error. Indices must be finite non-negative integers. Arrays can hold any Feather value and `a is Array` returns true. Ordinary `object()` values use numeric keys as properties.
+`array()` 返回零基空数组。`a[i] = value` 仅可覆盖已有元素并返回写入值，越界读写抛出 Error。所有具名成员（含 `Length`）只读，未知成员抛出 Error。索引须为有限非负整数。`a is Array` 为 `true`。普通 `object()` 将数值键视作属性。
 
-- `a.Add(value)` appends an element and returns `true`.
-- `a.Remove(value)` removes the first element that compares equal under `==`. It returns `true` when it removes an element and `false` otherwise.
-- `a.RemoveAt(index)` removes the indexed element and returns `true`. An invalid index returns Error.
-
-- `a.Pop()` removes and returns the last element. An empty array raises `Error`.
-- `a.Insert(index, value)` shifts later elements right, inserts the value and returns `true`. The index may equal `Length`.
-- `a.Clear()` removes all elements and returns void.
-- `a.Reserve(capacity)` ensures room for at least `capacity` elements without changing `Length` or existing elements. Smaller requests do nothing.
-- `a.SetLength(length, fill?)` preserves the common prefix. Shrinking drops the suffix without releasing capacity. Growing initializes each new element with the supplied value (a shallow copy) or the element type's implicit field default. Numeric and byte defaults are zero, bool defaults to false, string to the empty string, and enums to the first enumerator. Other types use null where allowed. Supply a fill value when the element type has no valid default.
-- Both operations return void and require a finite non-negative integral size that fits array storage. An explicit fill must satisfy the actual array element contract even when shrinking or keeping the same length. Invalid sizes and fills raise `Error` without changing the elements or length.
-- `a.Slice(start, count?)` returns a fresh shallow copy of the specified range, retaining the static array element type. Omitting the count copies through the end. Bounds must be finite non-negative integers, with `start <= Length` and `count <= Length - start`. Invalid indices and counts raise `Error`.
-- `a.Contains(value)` tests membership using `==`. `a.IndexOf(value)` returns the first matching index, or `-1`. On `Array<T>`, insertion and search check the value against `T`, and popping checks the returned value when the element type has a runtime contract.
-
-Removing an element shifts the later elements left and updates `Length`.
+- `a.Add(value)`：追加元素并返回 `true`。
+- `a.Remove(value)`：移除首个满足 `==` 的元素，移除成功返回 `true`，否则返回 `false`。
+- `a.RemoveAt(index)`：移除指定索引元素并返回 `true`，越界抛出 Error。
+- `a.Pop()`：移除并返回末尾元素，空数组抛出 Error。
+- `a.Insert(index, value)`：将后续元素右移并在 `index` 处插入（允许 `index == Length`），返回 `true`。
+- `a.Clear()`：清空所有元素，返回 `void`。
+- `a.Reserve(capacity)`：预留至少 `capacity` 的容量，不改变 `Length` 与已有元素；小于当前容量时无操作。
+- `a.SetLength(length, fill?)`：调整长度并保留公共前缀；缩容不释放容量，扩容时用显式 `fill`（浅拷贝）或元素类型的隐式默认值填充（`number`/`byte` 为 0，`bool` 为 `false`，`string` 为 `""`，枚举为首项，允许空的类型为 `null`；无合法默认值时须提供 `fill`）。`Reserve` 与 `SetLength` 均返回 `void`，非法长度或不符合契约的 `fill` 抛出 Error 且不修改原数组。
+- `a.Slice(start, count?)`：返回指定区间的浅拷贝新数组并保留静态元素类型，省略 `count` 取至末尾；越界抛出 Error。
+- `a.Contains(value)` / `a.IndexOf(value)`：按 `==` 测试成员或返回首个匹配索引（缺失返回 `-1`）。对 `Array<T>`，插入与查找按 `T` 校验，`Pop` 在存在运行时契约时校验返回值。
 
 ```feather
 var items = array();
@@ -322,11 +318,11 @@ items.RemoveAt(0);
 
 已知字段名沿用字段声明的类型，已知缺失名使用 index 的返回类型。运行时计算出的字符串键可能选中不同类型的字段时，读取结果按 dynamic 处理，实际写入时检查命中字段或 setter 的类型。
 
-## Exceptions
+## 异常处理
 
-A `try` requires a `catch`, a `finally`, or both in that order. The `finally` block runs after normal completion, after a handled exception, and before propagating an unhandled exception from either protected block. An exception raised by cleanup supersedes the pending exit.
+`try` 必须配对 `catch`、`finally` 或按顺序同时具备两者。`finally` 在正常结束、异常被捕获后以及未捕获异常向外传播前均会执行；若 `finally` 自身抛出异常，新异常将覆盖待处理的退出状态。
 
-A `return` or `out` evaluates its value first. Every `finally` crossed by that transfer, a `break`, or a `continue` runs from innermost to outermost. Control transfers may target loops and selects within the same `finally`. Leaving a `finally` via any of these four statements is a compile error. Anonymous functions declared inside cleanup have their own return scope.
+`return` 与 `out` 先求值，再由内向外依次执行所跨越的 `finally` 块（`break`、`continue` 同样触发跨越的 `finally`）。`finally` 内部允许跳转至自身内部的循环与 `select`，但禁止使用这四种语句直接跳出 `finally`（报编译错误）。在 `finally` 内声明的匿名函数拥有独立的 `return` 作用域。
 
 ```feather
 def ReadLevel(): number {
@@ -339,11 +335,4 @@ try {
 }
 ```
 
-A successful expression produces its normal value. A script operation or native
-call that raises an Error stops evaluation immediately, including remaining
-arguments and pending assignments. The nearest enclosing catch runs, unwinding
-script calls as necessary. Its local variable has type Error. The annotation is
-optional. Error(message) constructs an ordinary value with a read-only string
-member `message`. Use `throw err;` to propagate the same object. Completed
-side effects remain visible. An uncaught exception reaches the embedding caller
-as a failed Value. VM instruction budgets and invalid bytecode remain host faults.
+脚本运算或原生调用抛出 `Error` 时，立即中止当前表达式的剩余求值与待定赋值，沿调用栈展开至最近的外层 `catch`（`catch` 变量类型为 `Error`，类型标注可省略）。`Error(message)` 构造带只读 `message` 字符串的普通对象，`throw err;` 可重新抛出同一对象。已发生的副作用保留；未捕获异常作为失败 `Value` 返回给嵌入宿主，而指令预算耗尽与非法字节码仍为宿主异常。
