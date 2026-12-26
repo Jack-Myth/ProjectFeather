@@ -142,7 +142,8 @@ class FEATHER_API NativeBinding final
 {
 public:
     using Callback = std::function<Value(NativeCallFrame&)>;
-    NativeBinding(NativeSignature Signature, Callback Body, NativeCallMode Mode = NativeCallMode::Framed);
+    NativeBinding(NativeSignature Signature, Callback Body, NativeCallMode Mode = NativeCallMode::Framed,
+                  RawNativeEntry Raw = nullptr);
     // 构造免帧标量快速绑定；仅可注册不会重入 Feather 脚本、不触发 GC 且不抛异常的纯叶函数。
     template <class R, class... A>
     static NativeBinding Scalar(R (*Entry)(A...) noexcept, std::vector<std::string> Names);
@@ -150,6 +151,11 @@ public:
     const FastNativeTarget* FastTarget() const
     {
         return Fast.Entry ? &Fast : nullptr;
+    }
+
+    RawNativeEntry RawEntry() const noexcept
+    {
+        return Raw;
     }
 
     NativeCallMode CallMode() const
@@ -168,6 +174,7 @@ public:
 private:
     NativeSignature Declaration;
     FastNativeTarget Fast;
+    RawNativeEntry Raw = nullptr;
     Callback Body;
     NativeCallMode Mode;
 };
@@ -184,7 +191,7 @@ public:
     }
 
     void Method(std::string Name, NativeSignature Signature, NativeBinding::Callback Body,
-                NativeCallMode Mode = NativeCallMode::Framed);
+                NativeCallMode Mode = NativeCallMode::Framed, RawNativeEntry Raw = nullptr);
 
     const std::map<std::string, NativeBinding>& GetMethods() const
     {
@@ -387,21 +394,50 @@ void NativeClassBase::FastStaticMethod(std::string Name, R (*Entry)(A...) noexce
 // 原生类实例的公共基类标记。
 class FEATHER_API NativeClassInstance : public NativeObject
 {
-protected:
-    explicit NativeClassInstance(NativeClassBase& Type) : NativeObject(Type)
+public:
+    const void* RawTypeTag() const noexcept
     {
+        return TypeTag;
     }
+
+    void* RawData() noexcept
+    {
+        return DataPtr;
+    }
+
+    const void* RawData() const noexcept
+    {
+        return DataPtr;
+    }
+
+protected:
+    explicit NativeClassInstance(NativeClassBase& Type, const void* Tag = nullptr, void* Data = nullptr) noexcept
+        : NativeObject(Type), TypeTag(Tag), DataPtr(Data)
+    {
+        SetFlag(Flag::NativeInstance);
+    }
+
+private:
+    const void* TypeTag = nullptr;
+    void* DataPtr = nullptr;
 };
 
 // 面向具体 C++ 类型 T 的原生类绑定器，支持属性读写、成员函数自动反射与索引元方法（meta:index）。
 template <class T> class NativeClass final : public NativeClassBase
 {
+    static const void* ClassTag() noexcept
+    {
+        static const char Tag = 0;
+        return &Tag;
+    }
+
     class Instance : public NativeClassInstance
     {
     public:
         template <class... Args>
         Instance(NativeObjectType& Type, Args&&... A)
-            : NativeClassInstance(static_cast<NativeClassBase&>(Type)), Data(std::forward<Args>(A)...)
+            : NativeClassInstance(static_cast<NativeClassBase&>(Type), ClassTag(), &Data),
+              Data(std::forward<Args>(A)...)
         {
         }
 
@@ -502,6 +538,18 @@ public:
         if (HasMethod("meta:index") || HasMethod("meta:index_set"))
             return Value::FromObject(CreateObject<IndexedInstance>(std::forward<Args>(A)...));
         return Value::FromObject(CreateObject<Instance>(std::forward<Args>(A)...));
+    }
+
+    // 零 dynamic_cast 快速解包当前原生类实例数据（不包含子类，未命中时返回 nullptr 供慢路径兜底）。
+    static T* FastGet(VmValue Value) noexcept
+    {
+        if (!Value.IsNativeObject() || Value.IsRaised())
+            return nullptr;
+        auto* Obj = Value.AsNativeObject();
+        if (!Obj->HasFlag(Object::Flag::NativeInstance))
+            return nullptr;
+        auto* Inst = static_cast<NativeClassInstance*>(Obj);
+        return Inst->RawTypeTag() == ClassTag() ? static_cast<T*>(Inst->RawData()) : nullptr;
     }
 
     // 校验对象类型（含继承关系）并提取底层 C++ 对象引用；类型不匹配时抛出 std::invalid_argument。

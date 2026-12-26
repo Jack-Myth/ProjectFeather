@@ -196,7 +196,8 @@ public:
     {
         ScriptFunction = 1u << 0,
         Closure = 1u << 1,
-        ReplayableCall = 1u << 2
+        ReplayableCall = 1u << 2,
+        NativeInstance = 1u << 3
     };
 
     virtual ~Object() = default;
@@ -246,6 +247,11 @@ public:
         return nullptr;
     }
 
+    virtual RawNativeEntry GetRawNativeEntry() const noexcept
+    {
+        return nullptr;
+    }
+
     virtual bool IsCallable() const
     {
         return false;
@@ -280,6 +286,11 @@ protected:
     {
         if (Mode == NativeCallMode::Replayable)
             Flags |= static_cast<std::uint8_t>(Flag::ReplayableCall);
+    }
+
+    void SetFlag(Flag Bit) noexcept
+    {
+        Flags |= static_cast<std::uint8_t>(Bit);
     }
 
 private:
@@ -392,6 +403,11 @@ public:
     }
 
     Value GetArrayElement(std::size_t Index) const;
+    bool AppendArrayVmValue(VmValue Input);
+    VmValue GetArrayVmValue(std::size_t Index) const noexcept;
+    bool SetArrayVmValue(std::size_t Index, VmValue Input);
+    void PopArrayVmValue() noexcept;
+    void ClearArrayVmValues() noexcept;
     Value JoinArrayStrings(std::string_view Separator) const;
     std::vector<Value> ExportArrayElements() const;
     // 返回自有字段的无序浅拷贝快照；其中脚本对象引用遵循 Value::FromScript 生命周期规则。数组请改用

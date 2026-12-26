@@ -289,7 +289,76 @@ struct BinaryView
         Order<T>(Bytes);
         std::memcpy(Storage().WriteRange(Start, sizeof(T)).data(), Bytes.data(), sizeof(T));
     }
+
+    template <class T> bool TryRead(double Offset, double& Out) const noexcept
+    {
+        const auto& Data = Storage().Data();
+        const auto Size = Data.size();
+        if (sizeof(T) > Size || !(Offset >= 0 && Offset <= Size - sizeof(T) && std::trunc(Offset) == Offset))
+            return false;
+        std::array<char, sizeof(T)> Bytes;
+        std::memcpy(Bytes.data(), Data.data() + static_cast<size_t>(Offset), sizeof(T));
+        Order<T>(Bytes);
+        auto N = std::bit_cast<T>(Bytes);
+        if constexpr (std::is_integral_v<T> && sizeof(T) > 4)
+            if (N < -9007199254740991LL || N > 9007199254740991LL)
+                return false;
+        Out = static_cast<double>(N);
+        return true;
+    }
+
+    template <class T> bool TryWrite(double Offset, double N) noexcept
+    {
+        auto& Buf = Storage();
+        const auto Size = Buf.Data().size();
+        if (sizeof(T) > Size || !(Offset >= 0 && Offset <= Size - sizeof(T) && std::trunc(Offset) == Offset))
+            return false;
+        if constexpr (std::is_integral_v<T>)
+        {
+            if (!(std::trunc(N) == N && std::abs(N) <= 9007199254740991.0 && N >= std::numeric_limits<T>::lowest() &&
+                  N <= std::numeric_limits<T>::max()))
+                return false;
+        }
+        else if (std::isfinite(N) && std::abs(N) > std::numeric_limits<T>::max())
+            return false;
+        auto Bytes = std::bit_cast<std::array<char, sizeof(T)>>(static_cast<T>(N));
+        Order<T>(Bytes);
+        try
+        {
+            std::memcpy(Buf.WriteRange(static_cast<size_t>(Offset), sizeof(T)).data(), Bytes.data(), sizeof(T));
+            return true;
+        }
+        catch (...)
+        {
+            return false;
+        }
+    }
 };
+
+template <class Field> bool RawViewRead(Vm&, const VmValue* Args, std::size_t Count, VmValue& Out) noexcept
+{
+    if (Count != 2 || !Args[1].IsNumber())
+        return false;
+    auto* V = NativeClass<BinaryView>::FastGet(Args[0]);
+    if (!V)
+        return false;
+    double Result = 0;
+    if (!V->TryRead<Field>(Args[1].AsNumber(), Result))
+        return false;
+    Out = VmValue::FromNumber(Result);
+    return true;
+}
+
+template <class Field> bool RawViewWrite(Vm&, const VmValue* Args, std::size_t Count, VmValue& Out) noexcept
+{
+    if (Count != 3 || !Args[1].IsNumber() || !Args[2].IsNumber())
+        return false;
+    auto* V = NativeClass<BinaryView>::FastGet(Args[0]);
+    if (!V || !V->TryWrite<Field>(Args[1].AsNumber(), Args[2].AsNumber()))
+        return false;
+    Out = VmValue::Null();
+    return true;
+}
 
 // 封装 C FILE* 流并跟踪读写模式，提供文本/二进制读写、64 位随机定位及安全关闭。
 struct FileHandle
@@ -549,8 +618,19 @@ void ExportStdIo(NativeRegistry& Registry)
         });
     auto Scalar = [&]<class Field>(std::string Name)
     {
-        View.Method<&BinaryView::Read<Field>>("Get" + Name, {"offset"}, NativeCallMode::Replayable);
-        View.Method<&BinaryView::Write<Field>>("Set" + Name, {"offset", "value"}, NativeCallMode::Replayable);
+        View.Method(
+            "Get" + Name, {T::Number, {{"offset", T::Number}}},
+            [Key = View.Key](NativeCallFrame& F)
+            { return Value::Number(Key.In(F.Machine()).Get(F.Receiver()).Read<Field>(F.Argument(0).AsNumber())); },
+            NativeCallMode::Replayable, &RawViewRead<Field>);
+        View.Method(
+            "Set" + Name, {T::Void, {{"offset", T::Number}, {"value", T::Number}}},
+            [Key = View.Key](NativeCallFrame& F)
+            {
+                Key.In(F.Machine()).Get(F.Receiver()).Write<Field>(F.Argument(0).AsNumber(), F.Argument(1).AsNumber());
+                return Value{};
+            },
+            NativeCallMode::Replayable, &RawViewWrite<Field>);
     };
     Scalar.operator()<int8_t>("Int8");
     Scalar.operator()<uint8_t>("UInt8");

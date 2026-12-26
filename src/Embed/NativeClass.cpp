@@ -13,7 +13,7 @@ namespace Feather
 {
 NativeClassBase* NativeObject::GetInstanceClass() const noexcept
 {
-    if (!dynamic_cast<const NativeClassInstance*>(this))
+    if (!HasFlag(Flag::NativeInstance))
         return nullptr;
     return static_cast<NativeClassBase*>(GetNativeObjectType());
 }
@@ -129,8 +129,8 @@ void NativeSignature::Validate() const
     }
 }
 
-NativeBinding::NativeBinding(NativeSignature Signature, Callback Action, NativeCallMode Mode)
-    : Declaration(std::move(Signature)), Body(std::move(Action)), Mode(Mode)
+NativeBinding::NativeBinding(NativeSignature Signature, Callback Action, NativeCallMode Mode, RawNativeEntry Raw)
+    : Declaration(std::move(Signature)), Raw(Raw), Body(std::move(Action)), Mode(Mode)
 {
     Declaration.Validate();
     if (!Body)
@@ -199,6 +199,11 @@ public:
     ObjectType GetObjectType() const override
     {
         return ObjectType::Host;
+    }
+
+    RawNativeEntry GetRawNativeEntry() const noexcept override
+    {
+        return Binding.RawEntry();
     }
 
     bool IsCallable() const override
@@ -307,6 +312,11 @@ public:
                     return Binding.FastTarget();
                 }
 
+                RawNativeEntry GetRawNativeEntry() const noexcept override
+                {
+                    return Binding.RawEntry();
+                }
+
                 bool IsCallable() const override
                 {
                     return true;
@@ -342,10 +352,10 @@ NativeClassBase::NativeClassBase(Vm& Machine, NativeModuleGuid Module, std::stri
 }
 
 void NativeClassBase::Method(std::string Name, NativeSignature Signature, NativeBinding::Callback Body,
-                             NativeCallMode Mode)
+                             NativeCallMode Mode, RawNativeEntry Raw)
 {
     if (Name.empty() || Fields.contains(Name) || StaticMethods.contains(Name) ||
-        !Methods.try_emplace(Name, std::move(Signature), std::move(Body), Mode).second)
+        !Methods.try_emplace(Name, std::move(Signature), std::move(Body), Mode, Raw).second)
         throw std::invalid_argument("invalid or duplicate native method: " + Name);
 }
 

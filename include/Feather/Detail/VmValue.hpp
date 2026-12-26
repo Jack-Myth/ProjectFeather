@@ -159,6 +159,10 @@ struct FastNativeTarget
     bool (*TryInvoke)(Pointer, const VmValue*, size_t, VmValue&) noexcept = nullptr;
 };
 
+// 可访问 VM 与原始 VmValue 的高性能原生调用入口（可能触发分配/GC，调用方须已发布 GC 根）。
+// 返回 true 表示快路径完成；返回 false 时由 VM 无缝回退到常规 NativeCallFrame 慢路径。
+using RawNativeEntry = bool (*)(class Vm&, const VmValue*, size_t, VmValue&) noexcept;
+
 // VM 内部持有的原生对象包装盒，缓存快速调用目标、脚本闭包信息及缓冲区/外部指针直通视图。
 struct VmNativeBox
 {
@@ -172,13 +176,15 @@ struct VmNativeBox
     {
         None,
         Buffer,
-        ForeignPointer
+        ForeignPointer,
+        RawNative
     };
 
     union
     {
         const ByteBufferStorage* Buffer = nullptr;
         void* const* ForeignAddress;
+        RawNativeEntry RawNative;
     };
 
     const ByteBufferStorage* GetBuffer() const noexcept
@@ -189,6 +195,17 @@ struct VmNativeBox
     void* const* GetForeignAddress() const noexcept
     {
         return Memory == MemoryKind::ForeignPointer ? ForeignAddress : nullptr;
+    }
+
+    RawNativeEntry GetRawNative() const noexcept
+    {
+        return Memory == MemoryKind::RawNative ? RawNative : nullptr;
+    }
+
+    void BindRawNative(RawNativeEntry Entry) noexcept
+    {
+        RawNative = Entry;
+        Memory = MemoryKind::RawNative;
     }
 
     void BindForeignAddress(void* const* Slot) noexcept

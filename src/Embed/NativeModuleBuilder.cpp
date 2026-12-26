@@ -30,6 +30,11 @@ public:
         return Body.FastTarget();
     }
 
+    RawNativeEntry GetRawNativeEntry() const noexcept override
+    {
+        return Body.RawEntry();
+    }
+
     bool IsCallable() const override
     {
         return true;

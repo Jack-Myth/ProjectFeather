@@ -89,11 +89,177 @@ ScriptObject& Array(const Value& V)
 struct Random
 {
 };
+
+NativeModuleGuid RandomModuleId{};
+
+inline bool TrySafeInteger(double N, std::int64_t& Out) noexcept
+{
+    if (!(std::abs(N) <= 9007199254740991.0) || N != std::trunc(N))
+        return false;
+    Out = static_cast<std::int64_t>(N);
+    return true;
+}
+
+inline Generator* StaticGenerator(Vm& Machine) noexcept
+{
+    try
+    {
+        auto& State = Machine.ModuleState(RandomModuleId);
+        if (!State.has_value())
+            State.emplace<Generator>(Entropy());
+        return std::any_cast<Generator>(&State);
+    }
+    catch (...)
+    {
+        return nullptr;
+    }
+}
+
+template <bool Static> inline Generator* ResolveGenerator(Vm& Machine, const VmValue* Args, std::size_t Count) noexcept
+{
+    if constexpr (Static)
+        return StaticGenerator(Machine);
+    else
+        return Count >= 1 ? NativeClass<Generator>::FastGet(Args[0]) : nullptr;
+}
+
+template <bool Static> bool RawSeed(Vm& Machine, const VmValue* Args, std::size_t Count, VmValue& Out) noexcept
+{
+    constexpr std::size_t Base = Static ? 0 : 1;
+    if (Count != Base + 1 || !Args[Base].IsNumber())
+        return false;
+    std::int64_t Seed = 0;
+    if (!TrySafeInteger(Args[Base].AsNumber(), Seed))
+        return false;
+    auto* G = ResolveGenerator<Static>(Machine, Args, Count);
+    if (!G)
+        return false;
+    G->Reset(static_cast<Word>(Seed));
+    Out = VmValue::Null();
+    return true;
+}
+
+template <bool Static> bool RawNextFloat(Vm& Machine, const VmValue* Args, std::size_t Count, VmValue& Out) noexcept
+{
+    constexpr std::size_t Base = Static ? 0 : 1;
+    if (Count != Base)
+        return false;
+    auto* G = ResolveGenerator<Static>(Machine, Args, Count);
+    if (!G)
+        return false;
+    Out = VmValue::FromNumber(G->Float());
+    return true;
+}
+
+template <bool Static> bool RawRange(Vm& Machine, const VmValue* Args, std::size_t Count, VmValue& Out) noexcept
+{
+    constexpr std::size_t Base = Static ? 0 : 1;
+    if (Count != Base + 2 || !Args[Base].IsNumber() || !Args[Base + 1].IsNumber())
+        return false;
+    double Lo = Args[Base].AsNumber(), Hi = Args[Base + 1].AsNumber();
+    if (!std::isfinite(Lo) || !std::isfinite(Hi) || Lo > Hi)
+        return false;
+    auto* G = ResolveGenerator<Static>(Machine, Args, Count);
+    if (!G)
+        return false;
+    if (Lo == Hi)
+    {
+        Out = VmValue::FromNumber(Lo);
+        return true;
+    }
+    double U = G->Float();
+    double Result;
+    if (Lo < 0 && Hi > 0)
+    {
+        volatile double Left = (1 - U) * Lo, Right = U * Hi;
+        Result = Left + Right;
+    }
+    else
+    {
+        volatile double Step = U * (Hi - Lo);
+        Result = Lo + Step;
+    }
+    Out = VmValue::FromNumber(Result < Hi ? Result : std::nextafter(Hi, Lo));
+    return true;
+}
+
+template <bool Static> bool RawInt(Vm& Machine, const VmValue* Args, std::size_t Count, VmValue& Out) noexcept
+{
+    constexpr std::size_t Base = Static ? 0 : 1;
+    if (Count != Base + 2 || !Args[Base].IsNumber() || !Args[Base + 1].IsNumber())
+        return false;
+    std::int64_t Lo = 0, Hi = 0;
+    if (!TrySafeInteger(Args[Base].AsNumber(), Lo) || !TrySafeInteger(Args[Base + 1].AsNumber(), Hi) || Lo > Hi)
+        return false;
+    auto* G = ResolveGenerator<Static>(Machine, Args, Count);
+    if (!G)
+        return false;
+    Out = VmValue::FromNumber(static_cast<double>(Lo + static_cast<std::int64_t>(G->Index(Word(Hi - Lo) + 1))));
+    return true;
+}
+
+template <bool Static> bool RawBool(Vm& Machine, const VmValue* Args, std::size_t Count, VmValue& Out) noexcept
+{
+    constexpr std::size_t Base = Static ? 0 : 1;
+    if (Count != Base && Count != Base + 1)
+        return false;
+    double P = 0.5;
+    if (Count == Base + 1)
+    {
+        if (!Args[Base].IsNumber())
+            return false;
+        P = Args[Base].AsNumber();
+        if (!(P >= 0 && P <= 1))
+            return false;
+    }
+    auto* G = ResolveGenerator<Static>(Machine, Args, Count);
+    if (!G)
+        return false;
+    Out = VmValue::FromBool(G->Float() < P);
+    return true;
+}
+
+template <bool Static> bool RawChoice(Vm& Machine, const VmValue* Args, std::size_t Count, VmValue& Out) noexcept
+{
+    constexpr std::size_t Base = Static ? 0 : 1;
+    if (Count != Base + 1 || !Args[Base].IsScriptObject())
+        return false;
+    auto* Items = Args[Base].AsScriptObject();
+    if (!Items->IsArray() || Items->GetArrayLength() == 0)
+        return false;
+    auto* G = ResolveGenerator<Static>(Machine, Args, Count);
+    if (!G)
+        return false;
+    Out = Items->GetArrayVmValue(static_cast<std::size_t>(G->Index(Items->GetArrayLength())));
+    return true;
+}
+
+template <bool Static> bool RawShuffle(Vm& Machine, const VmValue* Args, std::size_t Count, VmValue& Out) noexcept
+{
+    constexpr std::size_t Base = Static ? 0 : 1;
+    if (Count != Base + 1 || !Args[Base].IsScriptObject())
+        return false;
+    auto* Items = Args[Base].AsScriptObject();
+    if (!Items->IsArray())
+        return false;
+    auto* G = ResolveGenerator<Static>(Machine, Args, Count);
+    if (!G)
+        return false;
+    for (auto N = Items->GetArrayLength(); N > 1; --N)
+    {
+        auto J = static_cast<std::size_t>(G->Index(N));
+        if (J != N - 1)
+            Items->SwapArrayElements(J, N - 1);
+    }
+    Out = Args[Base];
+    return true;
+}
 } // namespace
 
 // 注册 Random（使用 VM 级模块状态）与 RandomGenerator（独立实例）的随机数生成方法。
 void ExportRandom(NativeRegistry& Module)
 {
+    RandomModuleId = Module.Declaration().Id;
     auto Static = Module.Class<Random>("Random");
     auto Instances = Module.Class<Generator>("RandomGenerator");
     auto Key = Instances.Key;
@@ -108,33 +274,42 @@ void ExportRandom(NativeRegistry& Module)
         });
 
     NativeSignature SeedSignature{T::Void, {{"seed", T::Number}}};
-    Static.StaticMethod("Seed", SeedSignature,
-                        [Id = Module.Declaration().Id](NativeCallFrame& F)
-                        {
-                            auto Seed = Word(Integer(F.Argument(0).AsNumber()));
-                            F.Machine().ModuleState(Id).emplace<Generator>(Seed);
-                            return Value{};
-                        });
-    Instances.Method("Seed", SeedSignature,
-                     [Key](NativeCallFrame& F)
-                     {
-                         Key.In(F.Machine()).Get(F.Receiver()).Reset(Word(Integer(F.Argument(0).AsNumber())));
-                         return Value{};
-                     });
-    auto Bind = [&](const char* Name, NativeSignature Sig, Value (*Fn)(Generator&, NativeCallFrame&))
+    Static.StaticMethod(
+        "Seed", NativeBinding(SeedSignature,
+                              [Id = Module.Declaration().Id](NativeCallFrame& F)
+                              {
+                                  auto Seed = Word(Integer(F.Argument(0).AsNumber()));
+                                  F.Machine().ModuleState(Id).emplace<Generator>(Seed);
+                                  return Value{};
+                              },
+                              NativeCallMode::Replayable, &RawSeed<true>));
+    Instances.Method(
+        "Seed", SeedSignature,
+        [Key](NativeCallFrame& F)
+        {
+            Key.In(F.Machine()).Get(F.Receiver()).Reset(Word(Integer(F.Argument(0).AsNumber())));
+            return Value{};
+        },
+        NativeCallMode::Replayable, &RawSeed<false>);
+    auto Bind = [&](const char* Name, NativeSignature Sig, Value (*Fn)(Generator&, NativeCallFrame&),
+                    RawNativeEntry StaticRaw = nullptr, RawNativeEntry InstanceRaw = nullptr)
     {
-        Static.StaticMethod(Name, Sig,
-                            [Id = Module.Declaration().Id, Fn](NativeCallFrame& F)
-                            {
-                                auto& State = F.Machine().ModuleState(Id);
-                                if (!State.has_value())
-                                    State.emplace<Generator>(Entropy());
-                                return Fn(std::any_cast<Generator&>(State), F);
-                            });
+        Static.StaticMethod(Name, NativeBinding(Sig,
+                                                [Id = Module.Declaration().Id, Fn](NativeCallFrame& F)
+                                                {
+                                                    auto& State = F.Machine().ModuleState(Id);
+                                                    if (!State.has_value())
+                                                        State.emplace<Generator>(Entropy());
+                                                    return Fn(std::any_cast<Generator&>(State), F);
+                                                },
+                                                StaticRaw ? NativeCallMode::Replayable : NativeCallMode::Framed,
+                                                StaticRaw));
         Instances.Method(Name, Sig,
-                         [Key, Fn](NativeCallFrame& F) { return Fn(Key.In(F.Machine()).Get(F.Receiver()), F); });
+                         [Key, Fn](NativeCallFrame& F) { return Fn(Key.In(F.Machine()).Get(F.Receiver()), F); },
+                         InstanceRaw ? NativeCallMode::Replayable : NativeCallMode::Framed, InstanceRaw);
     };
-    Bind("NextFloat", {T::Number, {}}, [](Generator& G, NativeCallFrame&) { return Value::Number(G.Float()); });
+    Bind("NextFloat", {T::Number, {}}, [](Generator& G, NativeCallFrame&) { return Value::Number(G.Float()); },
+         &RawNextFloat<true>, &RawNextFloat<false>);
     Bind("Range", {T::Number, {{"min", T::Number}, {"max", T::Number}}},
          [](Generator& G, NativeCallFrame& F)
          {
@@ -157,7 +332,8 @@ void ExportRandom(NativeRegistry& Module)
                  Result = Lo + Step;
              }
              return Value::Number(Result < Hi ? Result : std::nextafter(Hi, Lo));
-         });
+         },
+         &RawRange<true>, &RawRange<false>);
     Bind("Int", {T::Number, {{"min", T::Number}, {"max", T::Number}}},
          [](Generator& G, NativeCallFrame& F)
          {
@@ -165,7 +341,8 @@ void ExportRandom(NativeRegistry& Module)
              if (Lo > Hi)
                  return Value::Error("invalid Int bounds");
              return Value::Number(static_cast<double>(Lo + static_cast<std::int64_t>(G.Index(Word(Hi - Lo) + 1))));
-         });
+         },
+         &RawInt<true>, &RawInt<false>);
     Bind("Bool", {T::Bool, {{"probability", T::Number, Value::Number(0.5)}}},
          [](Generator& G, NativeCallFrame& F)
          {
@@ -173,7 +350,8 @@ void ExportRandom(NativeRegistry& Module)
              if (!(P >= 0 && P <= 1))
                  return Value::Error("expected probability in [0,1]");
              return Value::Bool(G.Float() < P);
-         });
+         },
+         &RawBool<true>, &RawBool<false>);
     Bind("Choice", {T::Dynamic, {{"items", T::Array}}},
          [](Generator& G, NativeCallFrame& F)
          {
@@ -181,7 +359,8 @@ void ExportRandom(NativeRegistry& Module)
              if (!Items.GetArrayLength())
                  return Value::Error("Choice requires a non-empty Array");
              return Items.GetArrayElement(static_cast<std::size_t>(G.Index(Items.GetArrayLength())));
-         });
+         },
+         &RawChoice<true>, &RawChoice<false>);
     Bind("Shuffle", {T::Array, {{"items", T::Array}}},
          [](Generator& G, NativeCallFrame& F)
          {
@@ -189,12 +368,12 @@ void ExportRandom(NativeRegistry& Module)
              for (auto N = Items.GetArrayLength(); N > 1; --N)
              {
                  auto J = static_cast<std::size_t>(G.Index(N));
-                 auto Saved = Items.GetArrayElement(J);
-                 Items.SetRaw(Value::Number(static_cast<double>(J)), Items.GetArrayElement(N - 1));
-                 Items.SetRaw(Value::Number(static_cast<double>(N - 1)), Saved);
+                 if (J != N - 1)
+                     Items.SwapArrayElements(J, N - 1);
              }
              return F.Argument(0);
-         });
+         },
+         &RawShuffle<true>, &RawShuffle<false>);
     Bind("Bytes", {T::Buffer, {{"length", T::Number}}},
          [](Generator& G, NativeCallFrame& F)
          {

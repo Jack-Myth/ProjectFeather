@@ -27,11 +27,97 @@ template <class V> const V& Arg(Frame& F, Key<V> K, size_t I)
     return K.In(F.Machine()).Get(F.Argument(I));
 }
 
-template <class V, class Fn> void Method(Class<V>& C, const char* Name, NativeSignature Sig, Fn Body)
+template <class V, class Fn>
+void Method(Class<V>& C, const char* Name, NativeSignature Sig, Fn Body, RawNativeEntry Raw = nullptr)
 {
     C.Method(
         Name, Sig, [K = C.Key, Body](Frame& F) { return Body(K.In(F.Machine()).Get(F.Receiver()), F); },
-        NativeCallMode::Replayable);
+        NativeCallMode::Replayable, Raw);
+}
+
+// Vec4 与 Quat 共享底层 std::array<double, 4>，对 N == 4 额外校验原生类名避免混用。
+template <size_t N> inline const Vector<N>* FastVec(VmValue V) noexcept
+{
+    auto* P = NativeClass<Vector<N>>::FastGet(V);
+    if constexpr (N == 4)
+        if (P && V.AsNativeObject()->GetNativeObjectType()->GetId().Name != "Vec4")
+            return nullptr;
+    return P;
+}
+
+template <size_t N> bool RawVecDot(Vm&, const VmValue* Args, size_t Count, VmValue& Out) noexcept
+{
+    if (Count != 2)
+        return false;
+    auto* A = FastVec<N>(Args[0]);
+    auto* B = FastVec<N>(Args[1]);
+    if (!A || !B)
+        return false;
+    double Sum = 0;
+    for (size_t I = 0; I < N; ++I)
+        Sum += (*A)[I] * (*B)[I];
+    Out = VmValue::FromNumber(Sum);
+    return true;
+}
+
+template <size_t N> bool RawVecLengthSq(Vm&, const VmValue* Args, size_t Count, VmValue& Out) noexcept
+{
+    if (Count != 1)
+        return false;
+    auto* A = FastVec<N>(Args[0]);
+    if (!A)
+        return false;
+    double Sum = 0;
+    for (size_t I = 0; I < N; ++I)
+        Sum += (*A)[I] * (*A)[I];
+    Out = VmValue::FromNumber(Sum);
+    return true;
+}
+
+template <size_t N> bool RawVecLength(Vm&, const VmValue* Args, size_t Count, VmValue& Out) noexcept
+{
+    if (Count != 1)
+        return false;
+    auto* A = FastVec<N>(Args[0]);
+    if (!A)
+        return false;
+    double Sum = 0;
+    for (size_t I = 0; I < N; ++I)
+        Sum += (*A)[I] * (*A)[I];
+    Out = VmValue::FromNumber(std::sqrt(Sum));
+    return true;
+}
+
+template <size_t N> bool RawVecDistance(Vm&, const VmValue* Args, size_t Count, VmValue& Out) noexcept
+{
+    if (Count != 2)
+        return false;
+    auto* A = FastVec<N>(Args[0]);
+    auto* B = FastVec<N>(Args[1]);
+    if (!A || !B)
+        return false;
+    double Sum = 0;
+    for (size_t I = 0; I < N; ++I)
+    {
+        double D = (*A)[I] - (*B)[I];
+        Sum += D * D;
+    }
+    Out = VmValue::FromNumber(std::sqrt(Sum));
+    return true;
+}
+
+bool RawMatGet(Vm&, const VmValue* Args, size_t Count, VmValue& Out) noexcept
+{
+    if (Count != 3 || !Args[1].IsNumber() || !Args[2].IsNumber())
+        return false;
+    auto* M = NativeClass<Matrix>::FastGet(Args[0]);
+    if (!M)
+        return false;
+    double R = Args[1].AsNumber(), C = Args[2].AsNumber();
+    if (!(R >= 0 && R <= 3 && C >= 0 && C <= 3 && R == std::trunc(R) && C == std::trunc(C)))
+        return false;
+    Out = VmValue::FromNumber((*M)[4 * static_cast<size_t>(C) + static_cast<size_t>(R)]);
+    return true;
 }
 
 double Num(Frame& F, size_t I)
@@ -156,10 +242,15 @@ template <size_t N> void Vectors(Class<Vector<N>>& C)
                    X *= Num(F, 0);
                return K.In(F.Machine()).New(A);
            });
-    Method(C, "Dot", {T::Number, Other.Parameters},
-           [K](const V& A, Frame& F) { return Value::Number(Dot(A, Arg(F, K, 0))); });
-    Method(C, "LengthSquared", {T::Number, {}}, [](const V& A, Frame&) { return Value::Number(Dot(A, A)); });
-    Method(C, "Length", {T::Number, {}}, [](const V& A, Frame&) { return Value::Number(std::sqrt(Dot(A, A))); });
+    Method(
+        C, "Dot", {T::Number, Other.Parameters},
+        [K](const V& A, Frame& F) { return Value::Number(Dot(A, Arg(F, K, 0))); }, &RawVecDot<N>);
+    Method(
+        C, "LengthSquared", {T::Number, {}}, [](const V& A, Frame&) { return Value::Number(Dot(A, A)); },
+        &RawVecLengthSq<N>);
+    Method(
+        C, "Length", {T::Number, {}}, [](const V& A, Frame&) { return Value::Number(std::sqrt(Dot(A, A))); },
+        &RawVecLength<N>);
     Method(C, "Normalize", {K.Id, {}}, [K](const V& A, Frame& F) { return K.In(F.Machine()).New(Normalize(A)); });
     Method(C, "Lerp", {K.Id, {{"other", K.Id}, {"t", T::Number}}},
            [K](V A, Frame& F)
@@ -171,14 +262,16 @@ template <size_t N> void Vectors(Class<Vector<N>>& C)
            });
     ArrayReader(C);
     if constexpr (N != 4)
-        Method(C, "Distance", {T::Number, Other.Parameters},
-               [K](V A, Frame& F)
-               {
-                   const auto& B = Arg(F, K, 0);
-                   for (size_t I = 0; I < N; ++I)
-                       A[I] -= B[I];
-                   return Value::Number(std::sqrt(Dot(A, A)));
-               });
+        Method(
+            C, "Distance", {T::Number, Other.Parameters},
+            [K](V A, Frame& F)
+            {
+                const auto& B = Arg(F, K, 0);
+                for (size_t I = 0; I < N; ++I)
+                    A[I] -= B[I];
+                return Value::Number(std::sqrt(Dot(A, A)));
+            },
+            &RawVecDistance<N>);
     if constexpr (N == 3)
     {
         Constant(C, "UnitX", V{1, 0, 0});
@@ -486,14 +579,16 @@ void Matrices(Class<Matrix>& C, Key<Vec3> V, Key<Vec4> V4, Key<Quat> Q)
                });
     Method(C, "TransformVec4", {V4.Id, {{"v", V4.Id}}},
            [=](const Matrix& A, Frame& F) { return V4.In(F.Machine()).New(Transform(A, Arg(F, V4, 0))); });
-    Method(C, "Get", {T::Number, {{"row", T::Number}, {"col", T::Number}}},
-           [](const Matrix& A, Frame& F)
-           {
-               double R = Num(F, 0), C = Num(F, 1);
-               if (!(R >= 0 && R <= 3 && C >= 0 && C <= 3 && R == std::trunc(R) && C == std::trunc(C)))
-                   return Value::Error("matrix index out of bounds");
-               return Value::Number(A[4 * size_t(C) + size_t(R)]);
-           });
+    Method(
+        C, "Get", {T::Number, {{"row", T::Number}, {"col", T::Number}}},
+        [](const Matrix& A, Frame& F)
+        {
+            double R = Num(F, 0), C = Num(F, 1);
+            if (!(R >= 0 && R <= 3 && C >= 0 && C <= 3 && R == std::trunc(R) && C == std::trunc(C)))
+                return Value::Error("matrix index out of bounds");
+            return Value::Number(A[4 * size_t(C) + size_t(R)]);
+        },
+        &RawMatGet);
 }
 } // namespace
 

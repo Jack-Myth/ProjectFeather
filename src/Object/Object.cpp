@@ -579,6 +579,38 @@ Value ScriptObject::GetArrayElement(std::size_t Index) const
     return Vm::ExportValue(Elements().Get(Index));
 }
 
+bool ScriptObject::AppendArrayVmValue(VmValue Input)
+{
+    return IsArray() && AppendArrayValue(Input);
+}
+
+VmValue ScriptObject::GetArrayVmValue(std::size_t Index) const noexcept
+{
+    return Elements().Get(Index);
+}
+
+bool ScriptObject::SetArrayVmValue(std::size_t Index, VmValue Input)
+{
+    if (!IsArray() || Index >= Elements().Size || !AcceptsElement(Input))
+        return false;
+    PrepareArrayWrite(Input);
+    Elements().Set(Index, Input);
+    if (Elements().Kind == StorageKind::Boxed)
+        WriteBarrier(Input);
+    return true;
+}
+
+void ScriptObject::PopArrayVmValue() noexcept
+{
+    if (Elements().Size)
+        --Elements().Size;
+}
+
+void ScriptObject::ClearArrayVmValues() noexcept
+{
+    Elements().Size = 0;
+}
+
 Value ScriptObject::JoinArrayStrings(std::string_view Separator) const
 {
     const auto Count = GetArrayLength();

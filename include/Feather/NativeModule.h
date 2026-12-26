@@ -151,14 +151,14 @@ public:
         }
 
         void Method(std::string Name, NativeSignature Sig, NativeBinding::Callback Body,
-                    NativeCallMode Mode = NativeCallMode::Framed)
+                    NativeCallMode Mode = NativeCallMode::Framed, RawNativeEntry Raw = nullptr)
         {
             if (!Body)
                 throw std::invalid_argument("missing native implementation");
             AddMethod(Name, Sig);
             Registry.Schema.Installers.push_back(
-                [Key = Key, Name, Sig, Body = std::move(Body), Mode](Vm& Vm, NativeModuleBuilder&)
-                { Key.In(Vm).Method(Name, Sig, Body, Mode); });
+                [Key = Key, Name, Sig, Body = std::move(Body), Mode, Raw](Vm& Vm, NativeModuleBuilder&)
+                { Key.In(Vm).Method(Name, Sig, Body, Mode, Raw); });
         }
 
         void StaticMethod(std::string Name, NativeSignature Sig, NativeBinding::Callback Body)

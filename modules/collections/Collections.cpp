@@ -1,8 +1,9 @@
 // collections 原生模块入口：实现保持插入顺序的泛型 Map<K, V>、Set<T> 容器并注册数组算法。
 #include <Feather/NativeModule.h>
+#include <bit>
 #include <cmath>
-#include <list>
-#include <variant>
+#include <cstdint>
+#include <cstring>
 
 namespace Feather::Collections
 {
@@ -11,190 +12,382 @@ void RegisterAlgorithms(NativeRegistry& Registry);
 namespace
 {
 using T = NativeValueType;
-using Key = std::variant<std::monostate, bool, double, std::string, Object*>;
-using KeyView = std::variant<std::monostate, bool, double, std::string_view, Object*>;
 
-struct KeyHash
+constexpr std::int32_t EmptyBucket = -1;
+constexpr std::int32_t TombstoneBucket = -2;
+
+inline std::size_t Mix64(std::uint64_t X) noexcept
 {
-    using is_transparent = void;
+    X ^= X >> 30;
+    X *= 0xbf58476d1ce4e5b9ULL;
+    X ^= X >> 27;
+    X *= 0x94d049bb133111ebULL;
+    X ^= X >> 31;
+    return static_cast<std::size_t>(X);
+}
 
-    template <class K> std::size_t operator()(const K& V) const noexcept
+// 计算 VmValue 键哈希；遇到 Raised 或 NaN 时返回 false 交由慢路径报错。
+inline bool TryHashVmKey(VmValue Key, std::size_t& OutHash) noexcept
+{
+    if (Key.IsRaised())
+        return false;
+    if (Key.IsString())
     {
-        switch (V.index())
-        {
-        case 0:
-            return 0x9e3779b97f4a7c15ULL;
-        case 1:
-            return std::hash<bool>{}(std::get<1>(V)) ^ 1u;
-        case 2:
-        {
-            double D = std::get<2>(V);
-            return std::hash<double>{}(D == 0.0 ? 0.0 : D) ^ 2u;
-        }
-        case 3:
-            return std::hash<std::string_view>{}(std::get<3>(V)) ^ 3u;
-        case 4:
-            return std::hash<Object*>{}(std::get<4>(V)) ^ 4u;
-        }
-        return 0;
+        OutHash = Key.StringBox()->EnsureHash();
+        return true;
     }
-};
-
-struct KeyEqual
-{
-    using is_transparent = void;
-
-    template <class A, class B> bool operator()(const A& L, const B& R) const noexcept
+    if (Key.IsNumeric())
     {
-        if (L.index() != R.index())
+        double D = Key.NumericValue();
+        if (std::isnan(D))
             return false;
-        switch (L.index())
+        if (D == 0.0)
+            D = 0.0;
+        OutHash = Mix64(std::bit_cast<std::uint64_t>(D) ^ 0x243f6a8885a308d3ULL);
+        return true;
+    }
+    if (Key.IsNull())
+    {
+        OutHash = 0x9e3779b97f4a7c15ULL;
+        return true;
+    }
+    if (Key.IsBool())
+    {
+        OutHash = Key.AsBool() ? 0x517cc1b727220a95ULL : 0x2545f4914f6cdd1dULL;
+        return true;
+    }
+    if (Key.IsScriptObject())
+    {
+        OutHash = Mix64(reinterpret_cast<std::uintptr_t>(Key.AsScriptObject()) ^ 0x13198a2e03707344ULL);
+        return true;
+    }
+    if (Key.IsNativeObject())
+    {
+        OutHash = Mix64(reinterpret_cast<std::uintptr_t>(Key.AsNativeObject()) ^ 0x13198a2e03707344ULL);
+        return true;
+    }
+    return false;
+}
+
+inline bool VmKeyEquals(VmValue A, VmValue B) noexcept
+{
+    if (A.Bits == B.Bits)
+        return true;
+    if (A.IsString())
+    {
+        if (!B.IsString())
+            return false;
+        const auto* L = A.StringBox();
+        const auto* R = B.StringBox();
+        return L->Length == R->Length && L->EnsureHash() == R->EnsureHash() &&
+               (L->Length == 0 || std::memcmp(L->Data, R->Data, L->Length) == 0);
+    }
+    if (A.IsNumeric())
+        return B.IsNumeric() && A.NumericValue() == B.NumericValue();
+    return false;
+}
+
+// 缓存容器实例的泛型类型参数，使常见基础类型与脚本类在 RawMethod 快路径下仅需 1~2 条判断。
+struct FastTypeSlot
+{
+    enum class Kind : std::uint8_t
+    {
+        Any,
+        String,
+        Number,
+        Bool,
+        Byte,
+        ScriptType,
+        Slow
+    };
+
+    Kind Tag = Kind::Any;
+    const TypeDescriptor* Descriptor = nullptr;
+
+    static FastTypeSlot From(const TypeDescriptor* Desc) noexcept
+    {
+        if (!Desc || Desc->Kind == TypeKind::Dynamic)
+            return {Kind::Any, nullptr};
+        if (Desc->Kind == TypeKind::Primitive)
         {
-        case 0:
+            if (Desc->Name == "string")
+                return {Kind::String, Desc};
+            if (Desc->Name == "number")
+                return {Kind::Number, Desc};
+            if (Desc->Name == "bool")
+                return {Kind::Bool, Desc};
+            if (Desc->Name == "byte")
+                return {Kind::Byte, Desc};
+            return {Kind::Slow, Desc};
+        }
+        if ((Desc->Kind == TypeKind::DeclRef || Desc->Kind == TypeKind::Apply) && Desc->Base().Owner != nullptr &&
+            Desc->Base().ClassIndex != UINT32_MAX)
+            return {Kind::ScriptType, Desc};
+        return {Kind::Slow, Desc};
+    }
+
+    bool FastMatches(VmValue V) const noexcept
+    {
+        if (V.IsRaised())
+            return false;
+        switch (Tag)
+        {
+        case Kind::Any:
             return true;
-        case 1:
-            return std::get<1>(L) == std::get<1>(R);
-        case 2:
-            return std::get<2>(L) == std::get<2>(R);
-        case 3:
-            return std::string_view(std::get<3>(L)) == std::string_view(std::get<3>(R));
-        case 4:
-            return std::get<4>(L) == std::get<4>(R);
+        case Kind::String:
+            return V.IsString();
+        case Kind::Number:
+            return V.IsNumber();
+        case Kind::Bool:
+            return V.IsBool();
+        case Kind::Byte:
+            return V.IsByte();
+        case Kind::ScriptType:
+            return V.IsNull() || (V.IsScriptObject() && V.AsScriptObject()->GetTypeDescriptor() == Descriptor);
+        case Kind::Slow:
+            return false;
         }
         return false;
     }
 };
 
-// 将脚本值转换为零拷贝哈希查找键视图（拒绝 NaN，避免破坏哈希与相等性语义）。
-KeyView LookupKeyView(const Value& Input)
-{
-    switch (Input.GetType())
-    {
-    case ValueType::Null:
-        return std::monostate{};
-    case ValueType::Bool:
-        return Input.AsBool();
-    case ValueType::String:
-        return std::string_view(Input.AsString());
-    case ValueType::Number:
-    case ValueType::Byte:
-        if (std::isnan(Input.AsNumber()))
-            throw std::invalid_argument("NaN is not a collection key");
-        return Input.AsNumber();
-    case ValueType::Object:
-        return Input.AsObject();
-    }
-    throw std::logic_error("unknown collection key type");
-}
-
-Key OwnKey(const KeyView& View)
-{
-    switch (View.index())
-    {
-    case 0:
-        return std::monostate{};
-    case 1:
-        return std::get<1>(View);
-    case 2:
-        return std::get<2>(View);
-    case 3:
-        return std::string(std::get<3>(View));
-    case 4:
-        return std::get<4>(View);
-    }
-    return std::monostate{};
-}
-
 // 接收者通过 SetGcVisibleMember 追踪 Rows；所有持有引用（含原生对象间环引用）
 // 均经由 VM 数组槽位保存，以复用正常的 GC 写屏障。
 struct OrderedStorage
 {
+    struct Entry
+    {
+        VmValue Key;
+        std::size_t Hash = 0;
+        std::int32_t Prev = -1;
+        std::int32_t Next = -1;
+    };
+
     ScriptObject* Rows;
-    // 槽位对 GC 保持紧凑：删除时将末尾槽位交换到空洞，仅更新单个链表节点，同时保持插入遍历顺序不变。
-    std::list<std::size_t> Order;
-    using Position = std::list<std::size_t>::iterator;
-    std::vector<Position> Slots;
-    std::unordered_map<Key, Position, KeyHash, KeyEqual> Positions;
+    std::vector<Entry> Entries;
+    std::vector<std::int32_t> Buckets;
+    std::size_t UsedBuckets = 0;
+    std::int32_t Head = -1;
+    std::int32_t Tail = -1;
+    bool TypesResolved = false;
+    FastTypeSlot KeyType;
+    FastTypeSlot ValueType;
 
     explicit OrderedStorage(ScriptObject* Rows) : Rows(Rows)
     {
     }
 
-    std::size_t Count() const
+    std::size_t Count() const noexcept
     {
-        return Positions.size();
+        return Entries.size();
     }
 
-    bool Has(const Value& KeyValue) const
+    void EnsureTypes(Vm& Machine, const NativeObject& Self, bool HasValue) noexcept
     {
-        return Positions.find(LookupKeyView(KeyValue)) != Positions.end();
-    }
-
-    bool Insert(const Value& KeyValue, const Value* Item)
-    {
-        auto View = LookupKeyView(KeyValue);
-        if (auto Existing = Positions.find(View); Existing != Positions.end())
+        if (TypesResolved)
+            return;
+        TypesResolved = true;
+        const auto* Env = Machine.NativeInstanceEnvironment(Self);
+        if (Env && Env->Kind == TypeKind::Apply)
         {
-            if (Item)
-                Rows->SetRaw(Value::Number(double(*Existing->second * 2 + 1)), *Item);
-            return false;
+            if (Env->Children.size() > 1)
+                KeyType = FastTypeSlot::From(Env->Children[1]);
+            if (HasValue && Env->Children.size() > 2)
+                ValueType = FastTypeSlot::From(Env->Children[2]);
         }
-        auto [It, Added] = Positions.try_emplace(OwnKey(View), Order.end());
+    }
+
+    void Rehash(std::size_t NewCapacity)
+    {
+        Buckets.assign(NewCapacity, EmptyBucket);
+        const std::size_t Mask = NewCapacity - 1;
+        for (std::int32_t I = 0; I < static_cast<std::int32_t>(Entries.size()); ++I)
+        {
+            std::size_t Pos = Entries[I].Hash & Mask;
+            while (Buckets[Pos] != EmptyBucket)
+                Pos = (Pos + 1) & Mask;
+            Buckets[Pos] = I;
+        }
+        UsedBuckets = Entries.size();
+    }
+
+    void EnsureCapacityForInsert()
+    {
+        if (Buckets.empty())
+            Rehash(16);
+        else if ((UsedBuckets + 1) * 10 >= Buckets.size() * 7)
+            Rehash(Entries.size() * 2 >= Buckets.size() ? Buckets.size() * 2 : Buckets.size());
+    }
+
+    // 返回条目下标（未命中返回 -1）；调用方须保证 Hash 已由 TryHashVmKey 计算。
+    std::int32_t FindSlot(VmValue Key, std::size_t Hash) const noexcept
+    {
+        if (Buckets.empty())
+            return -1;
+        const std::size_t Mask = Buckets.size() - 1;
+        std::size_t Pos = Hash & Mask;
+        for (;;)
+        {
+            const auto Slot = Buckets[Pos];
+            if (Slot == EmptyBucket)
+                return -1;
+            if (Slot >= 0)
+            {
+                const auto& E = Entries[Slot];
+                if (E.Hash == Hash && VmKeyEquals(E.Key, Key))
+                    return Slot;
+            }
+            Pos = (Pos + 1) & Mask;
+        }
+    }
+
+    bool HasVm(VmValue Key) const
+    {
+        std::size_t Hash = 0;
+        if (!TryHashVmKey(Key, Hash))
+            throw std::invalid_argument("NaN is not a collection key");
+        return FindSlot(Key, Hash) >= 0;
+    }
+
+    bool InsertVm(VmValue Key, const VmValue* Item)
+    {
+        std::size_t Hash = 0;
+        if (!TryHashVmKey(Key, Hash))
+            throw std::invalid_argument("NaN is not a collection key");
+        if (!Buckets.empty())
+        {
+            const std::size_t Mask = Buckets.size() - 1;
+            std::size_t Pos = Hash & Mask;
+            for (;;)
+            {
+                const auto Slot = Buckets[Pos];
+                if (Slot == EmptyBucket)
+                    break;
+                if (Slot >= 0 && Entries[Slot].Hash == Hash && VmKeyEquals(Entries[Slot].Key, Key))
+                {
+                    if (Item)
+                        Rows->SetArrayVmValue(static_cast<std::size_t>(Slot) * 2 + 1, *Item);
+                    return false;
+                }
+                Pos = (Pos + 1) & Mask;
+            }
+        }
+        EnsureCapacityForInsert();
+        const std::size_t Mask = Buckets.size() - 1;
+        std::size_t Pos = Hash & Mask;
+        std::size_t InsertPos = Buckets.size();
+        for (;;)
+        {
+            const auto Slot = Buckets[Pos];
+            if (Slot == EmptyBucket)
+            {
+                if (InsertPos == Buckets.size())
+                {
+                    InsertPos = Pos;
+                    ++UsedBuckets;
+                }
+                break;
+            }
+            if (Slot == TombstoneBucket && InsertPos == Buckets.size())
+                InsertPos = Pos;
+            Pos = (Pos + 1) & Mask;
+        }
+        const auto NewIndex = static_cast<std::int32_t>(Entries.size());
         const auto Before = Rows->GetArrayLength();
         try
         {
-            It->second = Order.insert(Order.end(), Slots.size());
-            Slots.push_back(It->second);
-            Rows->AppendArray(KeyValue);
-            if (Item)
-                Rows->AppendArray(*Item);
+            if (!Rows->AppendArrayVmValue(Key))
+                throw std::invalid_argument("invalid collection key");
+            if (Item && !Rows->AppendArrayVmValue(*Item))
+                throw std::invalid_argument("invalid collection value");
+            Entry E{Key, Hash, Tail, -1};
+            Entries.push_back(E);
+            if (Tail >= 0)
+                Entries[Tail].Next = NewIndex;
+            else
+                Head = NewIndex;
+            Tail = NewIndex;
+            Buckets[InsertPos] = NewIndex;
         }
         catch (...)
         {
-            if (Rows->GetArrayLength() > Before)
-                Rows->RemoveArrayAt(Before);
-            if (It->second != Order.end())
-            {
-                if (Slots.size() > *It->second)
-                    Slots.pop_back();
-                Order.erase(It->second);
-            }
-            Positions.erase(It);
+            while (Rows->GetArrayLength() > Before)
+                Rows->PopArrayVmValue();
             throw;
         }
         return true;
     }
 
-    bool Remove(const Value& KeyValue, std::size_t Width)
+    bool RemoveVm(VmValue Key, std::size_t Width)
     {
-        auto It = Positions.find(LookupKeyView(KeyValue));
-        if (It == Positions.end())
+        std::size_t Hash = 0;
+        if (!TryHashVmKey(Key, Hash))
+            throw std::invalid_argument("NaN is not a collection key");
+        if (Buckets.empty())
             return false;
-        auto Node = It->second;
-        auto Index = *Node;
-        auto Last = Slots.size() - 1;
+        const std::size_t Mask = Buckets.size() - 1;
+        std::size_t Pos = Hash & Mask;
+        std::int32_t Index = -1;
+        for (;;)
+        {
+            const auto Slot = Buckets[Pos];
+            if (Slot == EmptyBucket)
+                return false;
+            if (Slot >= 0 && Entries[Slot].Hash == Hash && VmKeyEquals(Entries[Slot].Key, Key))
+            {
+                Index = Slot;
+                break;
+            }
+            Pos = (Pos + 1) & Mask;
+        }
+        // 从插入顺序双向链表中摘除 Index
+        const auto Prev = Entries[Index].Prev;
+        const auto Next = Entries[Index].Next;
+        if (Prev >= 0)
+            Entries[Prev].Next = Next;
+        else
+            Head = Next;
+        if (Next >= 0)
+            Entries[Next].Prev = Prev;
+        else
+            Tail = Prev;
+        Buckets[Pos] = TombstoneBucket;
+
+        const auto Last = static_cast<std::int32_t>(Entries.size()) - 1;
         if (Index != Last)
         {
             for (std::size_t I = 0; I < Width; ++I)
-                Rows->SwapArrayElements(Index * Width + I, Last * Width + I);
-            Slots[Index] = Slots.back();
-            *Slots[Index] = Index;
+                Rows->SwapArrayElements(static_cast<std::size_t>(Index) * Width + I,
+                                        static_cast<std::size_t>(Last) * Width + I);
+            Entries[Index] = Entries[Last];
+            if (Entries[Index].Prev >= 0)
+                Entries[Entries[Index].Prev].Next = Index;
+            else
+                Head = Index;
+            if (Entries[Index].Next >= 0)
+                Entries[Entries[Index].Next].Prev = Index;
+            else
+                Tail = Index;
+            // 更新桶中指向 Last 的下标为 Index
+            std::size_t MovePos = Entries[Index].Hash & Mask;
+            while (Buckets[MovePos] != Last)
+                MovePos = (MovePos + 1) & Mask;
+            Buckets[MovePos] = Index;
         }
-        Slots.pop_back();
-        Order.erase(Node);
-        Positions.erase(It);
+        Entries.pop_back();
         for (std::size_t I = 0; I < Width; ++I)
-            Rows->RemoveArrayAt(Rows->GetArrayLength() - 1);
+            Rows->PopArrayVmValue();
         return true;
     }
 
-    void Clear()
+    void Clear() noexcept
     {
-        Positions.clear();
-        Order.clear();
-        Slots.clear();
-        while (Rows->GetArrayLength())
-            Rows->RemoveArrayAt(Rows->GetArrayLength() - 1);
+        Entries.clear();
+        Buckets.clear();
+        UsedBuckets = 0;
+        Head = -1;
+        Tail = -1;
+        Rows->ClearArrayVmValues();
     }
 };
 
@@ -207,6 +400,154 @@ struct SetStorage : OrderedStorage
 {
     using OrderedStorage::OrderedStorage;
 };
+
+template <class Storage, bool HasValue>
+inline Storage* UnwrapAndEnsure(Vm& Machine, VmValue Receiver) noexcept
+{
+    auto* S = NativeClass<Storage>::FastGet(Receiver);
+    if (!S)
+        return nullptr;
+    S->EnsureTypes(Machine, *Receiver.AsNativeObject(), HasValue);
+    return S;
+}
+
+template <class Storage, bool HasValue>
+bool RawIsEmpty(Vm& Machine, const VmValue* Args, std::size_t Count, VmValue& Out) noexcept
+{
+    if (Count != 1)
+        return false;
+    auto* S = UnwrapAndEnsure<Storage, HasValue>(Machine, Args[0]);
+    if (!S)
+        return false;
+    Out = VmValue::FromBool(S->Count() == 0);
+    return true;
+}
+
+template <class Storage, bool HasValue>
+bool RawHas(Vm& Machine, const VmValue* Args, std::size_t Count, VmValue& Out) noexcept
+{
+    if (Count != 2)
+        return false;
+    auto* S = UnwrapAndEnsure<Storage, HasValue>(Machine, Args[0]);
+    if (!S || !S->KeyType.FastMatches(Args[1]))
+        return false;
+    std::size_t Hash = 0;
+    if (!TryHashVmKey(Args[1], Hash))
+        return false;
+    Out = VmValue::FromBool(S->FindSlot(Args[1], Hash) >= 0);
+    return true;
+}
+
+template <class Storage, std::size_t Width>
+bool RawRemove(Vm& Machine, const VmValue* Args, std::size_t Count, VmValue& Out) noexcept
+{
+    if (Count != 2)
+        return false;
+    auto* S = UnwrapAndEnsure<Storage, Width == 2>(Machine, Args[0]);
+    if (!S || !S->KeyType.FastMatches(Args[1]))
+        return false;
+    std::size_t Hash = 0;
+    if (!TryHashVmKey(Args[1], Hash))
+        return false;
+    try
+    {
+        Out = VmValue::FromBool(S->RemoveVm(Args[1], Width));
+        return true;
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
+template <class Storage, bool HasValue>
+bool RawClear(Vm& Machine, const VmValue* Args, std::size_t Count, VmValue& Out) noexcept
+{
+    if (Count != 1)
+        return false;
+    auto* S = UnwrapAndEnsure<Storage, HasValue>(Machine, Args[0]);
+    if (!S)
+        return false;
+    S->Clear();
+    Out = VmValue::Null();
+    return true;
+}
+
+bool RawMapGet(Vm& Machine, const VmValue* Args, std::size_t Count, VmValue& Out) noexcept
+{
+    if (Count != 2)
+        return false;
+    auto* S = UnwrapAndEnsure<MapStorage, true>(Machine, Args[0]);
+    if (!S || !S->KeyType.FastMatches(Args[1]))
+        return false;
+    std::size_t Hash = 0;
+    if (!TryHashVmKey(Args[1], Hash))
+        return false;
+    const auto Slot = S->FindSlot(Args[1], Hash);
+    if (Slot < 0)
+        return false;
+    Out = S->Rows->GetArrayVmValue(static_cast<std::size_t>(Slot) * 2 + 1);
+    return true;
+}
+
+bool RawMapGetOrDefault(Vm& Machine, const VmValue* Args, std::size_t Count, VmValue& Out) noexcept
+{
+    if (Count != 3)
+        return false;
+    auto* S = UnwrapAndEnsure<MapStorage, true>(Machine, Args[0]);
+    if (!S || !S->KeyType.FastMatches(Args[1]) || !S->ValueType.FastMatches(Args[2]))
+        return false;
+    std::size_t Hash = 0;
+    if (!TryHashVmKey(Args[1], Hash))
+        return false;
+    const auto Slot = S->FindSlot(Args[1], Hash);
+    Out = Slot >= 0 ? S->Rows->GetArrayVmValue(static_cast<std::size_t>(Slot) * 2 + 1) : Args[2];
+    return true;
+}
+
+template <bool ReturnValue>
+bool RawMapSet(Vm& Machine, const VmValue* Args, std::size_t Count, VmValue& Out) noexcept
+{
+    if (Count != 3)
+        return false;
+    auto* S = UnwrapAndEnsure<MapStorage, true>(Machine, Args[0]);
+    if (!S || !S->KeyType.FastMatches(Args[1]) || !S->ValueType.FastMatches(Args[2]))
+        return false;
+    std::size_t Hash = 0;
+    if (!TryHashVmKey(Args[1], Hash))
+        return false;
+    try
+    {
+        S->InsertVm(Args[1], &Args[2]);
+        Out = ReturnValue ? Args[2] : VmValue::Null();
+        return true;
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
+bool RawSetAdd(Vm& Machine, const VmValue* Args, std::size_t Count, VmValue& Out) noexcept
+{
+    if (Count != 2)
+        return false;
+    auto* S = UnwrapAndEnsure<SetStorage, false>(Machine, Args[0]);
+    if (!S || !S->KeyType.FastMatches(Args[1]))
+        return false;
+    std::size_t Hash = 0;
+    if (!TryHashVmKey(Args[1], Hash))
+        return false;
+    try
+    {
+        Out = VmValue::FromBool(S->InsertVm(Args[1], nullptr));
+        return true;
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
 
 template <class Storage> Value Create(NativeClass<Storage>& Class)
 {
@@ -221,32 +562,36 @@ auto RegisterCommon(NativeRegistry::ClassRegistration<Storage>& Class, NativeVal
                     std::size_t Width)
 {
     auto Bind = [&Class](std::string Name, NativeSignature Sig, auto Body,
-                         NativeCallMode Mode = NativeCallMode::Framed)
+                         NativeCallMode Mode = NativeCallMode::Framed, RawNativeEntry Raw = nullptr)
     {
         Class.Method(
             std::move(Name), std::move(Sig),
             [Key = Class.Key, Body](NativeCallFrame& F) { return Body(Key.In(F.Machine()).Get(F.Receiver()), F); },
-            Mode);
+            Mode, Raw);
     };
     Class.StaticMethod("Create", {Self, {}},
                        [Key = Class.Key](NativeCallFrame& F) { return Create(Key.In(F.Machine())); });
     Class.Property("Count", T::Number, [](Storage& S) { return Value::Number(double(S.Count())); });
     Bind(
         "IsEmpty", {T::Bool, {}}, [](Storage& S, NativeCallFrame&) { return Value::Bool(S.Count() == 0); },
-        NativeCallMode::Replayable);
+        NativeCallMode::Replayable, Width == 2 ? &RawIsEmpty<Storage, true> : &RawIsEmpty<Storage, false>);
     Bind(
         "Has", {T::Bool, {KeyParam}},
-        [](Storage& S, NativeCallFrame& F) { return Value::Bool(S.Has(F.Argument(0))); }, NativeCallMode::Replayable);
+        [](Storage& S, NativeCallFrame& F) { return Value::Bool(S.HasVm(F.Machine().ImportValue(F.Argument(0)))); },
+        NativeCallMode::Replayable, Width == 2 ? &RawHas<Storage, true> : &RawHas<Storage, false>);
     Bind(
         "Remove", {T::Bool, {KeyParam}},
-        [Width](Storage& S, NativeCallFrame& F) { return Value::Bool(S.Remove(F.Argument(0), Width)); },
-        NativeCallMode::Replayable);
-    Bind("Clear", {T::Void, {}},
-         [](Storage& S, NativeCallFrame&)
-         {
-             S.Clear();
-             return Value{};
-         });
+        [Width](Storage& S, NativeCallFrame& F)
+        { return Value::Bool(S.RemoveVm(F.Machine().ImportValue(F.Argument(0)), Width)); },
+        NativeCallMode::Replayable, Width == 2 ? &RawRemove<Storage, 2> : &RawRemove<Storage, 1>);
+    Bind(
+        "Clear", {T::Void, {}},
+        [](Storage& S, NativeCallFrame&)
+        {
+            S.Clear();
+            return Value{};
+        },
+        NativeCallMode::Replayable, Width == 2 ? &RawClear<Storage, true> : &RawClear<Storage, false>);
     return Bind;
 }
 
@@ -259,38 +604,46 @@ void RegisterMap(NativeRegistry& Registry)
     auto Bind = RegisterCommon(Map, Map.Type("Map<K, V>"), Key, 2);
     auto Get = [](MapStorage& S, NativeCallFrame& F)
     {
-        auto It = S.Positions.find(LookupKeyView(F.Argument(0)));
-        if (It != S.Positions.end())
-            return S.Rows->GetArrayElement(*It->second * 2 + 1);
+        auto KeyVm = F.Machine().ImportValue(F.Argument(0));
+        std::size_t Hash = 0;
+        if (!TryHashVmKey(KeyVm, Hash))
+            throw std::invalid_argument("NaN is not a collection key");
+        const auto Slot = S.FindSlot(KeyVm, Hash);
+        if (Slot >= 0)
+            return S.Rows->GetArrayElement(static_cast<std::size_t>(Slot) * 2 + 1);
         return F.Arguments().size() == 2 ? F.Argument(1) : Value::Error("Map key not found");
     };
-    Bind("Get", {V, {Key}}, Get, NativeCallMode::Replayable);
-    Bind("GetOrDefault", {V, {Key, {"fallback", V}}}, Get, NativeCallMode::Replayable);
-    Bind("meta:index", {V, {Key}}, Get, NativeCallMode::Replayable);
+    Bind("Get", {V, {Key}}, Get, NativeCallMode::Replayable, &RawMapGet);
+    Bind("GetOrDefault", {V, {Key, {"fallback", V}}}, Get, NativeCallMode::Replayable, &RawMapGetOrDefault);
+    Bind("meta:index", {V, {Key}}, Get, NativeCallMode::Replayable, &RawMapGet);
     Bind(
         "Set", {V, {Key, Item}},
         [](MapStorage& S, NativeCallFrame& F)
         {
-            S.Insert(F.Argument(0), &F.Argument(1));
+            auto KeyVm = F.Machine().ImportValue(F.Argument(0));
+            auto ValVm = F.Machine().ImportValue(F.Argument(1));
+            S.InsertVm(KeyVm, &ValVm);
             return F.Argument(1);
         },
-        NativeCallMode::Replayable);
+        NativeCallMode::Replayable, &RawMapSet<true>);
     Bind(
         "meta:index_set", {T::Void, {Key, Item}},
         [](MapStorage& S, NativeCallFrame& F)
         {
-            S.Insert(F.Argument(0), &F.Argument(1));
+            auto KeyVm = F.Machine().ImportValue(F.Argument(0));
+            auto ValVm = F.Machine().ImportValue(F.Argument(1));
+            S.InsertVm(KeyVm, &ValVm);
             return Value{};
         },
-        NativeCallMode::Replayable);
+        NativeCallMode::Replayable, &RawMapSet<false>);
     auto Column = [&](const char* Name, const char* Type, std::size_t Offset)
     {
         Bind(Name, {Map.Type(Type), {}},
              [Offset](MapStorage& S, NativeCallFrame& F)
              {
                  auto* Result = F.CreateArrayOfParameter(Offset);
-                 for (auto I : S.Order)
-                     Result->AppendArray(S.Rows->GetArrayElement(I * 2 + Offset));
+                 for (auto I = S.Head; I >= 0; I = S.Entries[I].Next)
+                     Result->AppendArrayVmValue(S.Rows->GetArrayVmValue(static_cast<std::size_t>(I) * 2 + Offset));
                  return Value::FromScript(Result);
              });
     };
@@ -300,11 +653,11 @@ void RegisterMap(NativeRegistry& Registry)
          [](MapStorage& S, NativeCallFrame& F)
          {
              auto* Result = F.Machine().CreateArray();
-             for (auto I : S.Order)
+             for (auto I = S.Head; I >= 0; I = S.Entries[I].Next)
              {
                  auto* Pair = F.Machine().CreateScriptObject();
-                 Pair->SetRaw(Value::String("Key"), S.Rows->GetArrayElement(I * 2));
-                 Pair->SetRaw(Value::String("Value"), S.Rows->GetArrayElement(I * 2 + 1));
+                 Pair->SetRaw(Value::String("Key"), S.Rows->GetArrayElement(static_cast<std::size_t>(I) * 2));
+                 Pair->SetRaw(Value::String("Value"), S.Rows->GetArrayElement(static_cast<std::size_t>(I) * 2 + 1));
                  Result->AppendArray(Value::FromScript(Pair));
              }
              return Value::FromScript(Result);
@@ -320,14 +673,15 @@ void RegisterSet(NativeRegistry& Registry)
     auto Bind = RegisterCommon(Set, Self, Item, 1);
     Bind(
         "Add", {T::Bool, {Item}},
-        [](SetStorage& S, NativeCallFrame& F) { return Value::Bool(S.Insert(F.Argument(0), nullptr)); },
-        NativeCallMode::Replayable);
+        [](SetStorage& S, NativeCallFrame& F)
+        { return Value::Bool(S.InsertVm(F.Machine().ImportValue(F.Argument(0)), nullptr)); },
+        NativeCallMode::Replayable, &RawSetAdd);
     Bind("ToArray", {Set.Type("Array<T>"), {}},
          [](SetStorage& S, NativeCallFrame& F)
          {
              auto* Result = F.CreateArrayOfParameter(0);
-             for (auto I : S.Order)
-                 Result->AppendArray(S.Rows->GetArrayElement(I));
+             for (auto I = S.Head; I >= 0; I = S.Entries[I].Next)
+                 Result->AppendArrayVmValue(S.Rows->GetArrayVmValue(static_cast<std::size_t>(I)));
              return Value::FromScript(Result);
          });
     enum class Operation
@@ -351,15 +705,15 @@ void RegisterSet(NativeRegistry& Registry)
                  if (Result.IsError())
                      return Result;
                  auto& Out = Type.Get(Result);
-                 for (auto I : S.Order)
+                 for (auto I = S.Head; I >= 0; I = S.Entries[I].Next)
                  {
-                     auto V = S.Rows->GetArrayElement(I);
-                     if (Op == Operation::Union || Other.Has(V) == (Op == Operation::Intersect))
-                         Out.Insert(V, nullptr);
+                     auto V = S.Rows->GetArrayVmValue(static_cast<std::size_t>(I));
+                     if (Op == Operation::Union || Other.HasVm(V) == (Op == Operation::Intersect))
+                         Out.InsertVm(V, nullptr);
                  }
                  if (Op == Operation::Union)
-                     for (auto I : Other.Order)
-                         Out.Insert(Other.Rows->GetArrayElement(I), nullptr);
+                     for (auto I = Other.Head; I >= 0; I = Other.Entries[I].Next)
+                         Out.InsertVm(Other.Rows->GetArrayVmValue(static_cast<std::size_t>(I)), nullptr);
                  return Result;
              });
     };

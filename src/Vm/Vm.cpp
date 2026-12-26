@@ -1705,6 +1705,8 @@ VmNativeBox* Vm::BoxNative(const std::shared_ptr<NativeObject>& Native, ModuleIn
         if (!FunctionObject::FromObject(Native.get()) && !ClosureObject::FromObject(Native.get()))
             GeneralNativeObjects.push_back(Native);
         It->second.FastNative = Native->GetFastNativeTarget();
+        if (auto Raw = Native->GetRawNativeEntry())
+            It->second.BindRawNative(Raw);
         if (auto* Buffer = BufferMembers::Storage(Native.get()))
         {
             It->second.Buffer = Buffer;
@@ -4384,6 +4386,17 @@ FEATHER_NOINLINE void Vm::Dispatch::CallSlow(const Instruction& I, std::size_t B
                 return;
             }
         }
+        if (const auto Raw = Callable.NativeBox()->GetRawNative(); Raw && I.Code != Op::CallScalar)
+        {
+            VmValue Result;
+            ActiveRunGuard Guard(Machine.ActiveNativeCalls);
+            if (Raw(Machine, Values.data() + First, Count, Result))
+            {
+                FrameStack::Clear(Values, Base, Current->Extent());
+                Complete(Action, I.A, Result);
+                return;
+            }
+        }
         if (auto* Method = dynamic_cast<ScriptObject::ArrayMethod::Prepared*>(Callable.AsNativeObject()))
         {
             ActiveRunGuard Guard(Machine.ActiveNativeCalls);
@@ -5150,15 +5163,27 @@ uint64_t RuntimeBridge::TryCallNative(FeatherNativeActivation* A, const uint64_t
     // [callable, args...], [callable, self, args...] or [null, callable, args...].
     const unsigned Head = Method && VmValue{Window[0]}.IsNull();
     VmValue Callable{Window[Head]};
-    if (!Callable.IsNativeObject() || Callable.IsRaised() ||
-        !Callable.AsNativeObject()->HasFlag(Object::Flag::ReplayableCall))
+    if (!Callable.IsNativeObject() || Callable.IsRaised())
+        return UINT64_MAX;
+    auto* Box = Callable.NativeBox();
+    const auto Raw = Box->GetRawNative();
+    if (!Raw && !Box->Object->HasFlag(Object::Flag::ReplayableCall))
         return UINT64_MAX;
     return WithNativeRoots(A, Window, Count,
                            [&](Vm& Machine) -> uint64_t
                            {
                                Machine.MaybeCollectGarbage();
-                               auto* Target = Callable.AsNativeObject();
-                               if (Machine.CollectionPending || !Target->IsCallable())
+                               if (Machine.CollectionPending)
+                                   return UINT64_MAX;
+                               if (Raw)
+                               {
+                                   VmValue Out;
+                                   const auto* Args = reinterpret_cast<const VmValue*>(Window + Head + 1);
+                                   if (Raw(Machine, Args, Count - Head - 1, Out))
+                                       return Out.Bits;
+                               }
+                               auto* Target = Box->Object.get();
+                               if (!Target->HasFlag(Object::Flag::ReplayableCall) || !Target->IsCallable())
                                    return UINT64_MAX;
                                InlineValueBuffer<8> Args(Count - Head - 1);
                                for (unsigned J = Head + 1; J < Count; ++J)
