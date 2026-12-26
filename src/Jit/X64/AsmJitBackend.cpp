@@ -107,7 +107,7 @@ struct Emitter
         if (N.Op != K::CallDynamic)
             return false;
         auto OpCode = InstructionOf(F, N).Code;
-        return OpCode == Op::Call || OpCode == Op::CallGlobal;
+        return OpCode == Op::Call || OpCode == Op::CallGlobal || OpCode == Op::CallMethod;
     }
 
     Emitter(CodeHolder& Code, const FunctionIR& F, const std::vector<const FunctionRuntime*>& Functions,
@@ -190,7 +190,7 @@ struct Emitter
             if (Indirect(N))
                 Capacity = std::max(Capacity, unsigned(N.Inputs.size()) + (N.Op == K::CallVirtual));
             // Worker operands and published roots must coexist during a collecting call.
-            if (N.Op == K::RuntimeOp)
+            if (N.Op == K::RuntimeOp || N.Op == K::CallDynamic)
                 Capacity = std::max(Capacity, unsigned(N.Roots.size() + N.Inputs.size()));
             if (N.Op == K::CallScalar)
                 Outgoing =
@@ -1128,6 +1128,16 @@ struct Emitter
                 A.je(Ready);
             }
         }
+        if (Signature == NoId)
+        {
+            if (!Virtual)
+                Read(rax, Loc(N.Inputs.front()));
+            GuardRange(VmValue::NativeTag, VmValue::RaisedTag, Slow);
+            A.mov(r11, rax);
+            A.and_(r11, LiteralWord(VmValue::Payload));
+            A.cmp(qword_ptr(r11, Layout::CallableSites), 0);
+            A.je(Slow);
+        }
         if (Signature != BoundArguments)
         {
             A.bind(Check);
@@ -1277,6 +1287,24 @@ struct Emitter
         {
             A.jmp(End);
             A.bind(Slow);
+            if (N.Op == K::CallDynamic)
+            {
+                auto Fallback = A.new_label();
+                const auto Offset = unsigned(N.Roots.size()) * 8;
+                RootSpan(N, true);
+                Pack(N.Inputs, false, Offset);
+                ActivationArg();
+                AddrArg(1, Scratch + Offset);
+                ImmArg(2, N.Inputs.size());
+                ImmArg(3, InstructionOf(F, N).Code == Op::CallMethod);
+                Call(Abi->TryCallNative, 4);
+                RootSpan(N, false);
+                A.cmp(rax, -1);
+                A.je(Fallback);
+                Write(Loc(V), rax);
+                A.jmp(End);
+                A.bind(Fallback);
+            }
             Step(V);
             A.bind(End);
         }
@@ -2650,6 +2678,29 @@ void Emitter::Emit(ValueId V)
         bool Dynamic = N.Op == K::LoadDynField || N.Op == K::StoreDynField;
         if (Dynamic && !N.Guarded)
         {
+            if (N.Op == K::LoadDynField)
+            {
+                auto Slow = A.new_label(), Done = A.new_label();
+                Left();
+                GuardRange(VmValue::NativeTag, VmValue::RaisedTag, Slow);
+                RootSpan(N, true);
+                ActivationArg();
+                ImmArg(1, N.Function);
+                ImmArg(2, N.Pc);
+                Left();
+                Arg(3, rax);
+                ImmArg(4, 0);
+                Call(Abi->TryNativeMember, 5);
+                RootSpan(N, false);
+                A.cmp(rax, -1);
+                A.je(Slow);
+                Result();
+                A.jmp(Done);
+                A.bind(Slow);
+                Step(V);
+                A.bind(Done);
+                return;
+            }
             Step(V);
             return;
         }
@@ -2972,8 +3023,10 @@ void Emitter::Emit(ValueId V)
         }
         if (I.Code == Op::ResolveMethod)
         {
+            auto Native = A.new_label(), Done = A.new_label();
+            auto Out = Outputs.find({V, I.A + 1u});
             Left();
-            ScriptObject(Miss());
+            ScriptObject(Native);
             A.mov(r11, qword_ptr(r10, Layout::Shape));
             auto KeyReady = A.new_label(), TryArray = A.new_label();
             A.test(r11, r11);
@@ -2986,12 +3039,32 @@ void Emitter::Emit(ValueId V)
             A.mov(r11, reinterpret_cast<uintptr_t>(Fn(N.Function).Sites.ArrayReceiver));
             A.bind(KeyReady);
             CachedMethod(N, Miss());
-            auto Out = Outputs.find({V, I.A + 1u});
             if (Out != Outputs.end())
             {
                 Read(r10, Input(0));
                 A.mov(Word(OutputsBase + 8 * Out->second), r10);
             }
+            A.jmp(Done);
+            A.bind(Native);
+            GuardRange(VmValue::NativeTag, VmValue::RaisedTag, Miss());
+            const auto SecondOff = unsigned(N.Roots.size()) * 8;
+            RootSpan(N, true);
+            ActivationArg();
+            ImmArg(1, N.Function);
+            ImmArg(2, N.Pc);
+            Left();
+            Arg(3, rax);
+            AddrArg(4, Scratch + SecondOff);
+            Call(Abi->TryNativeMember, 5);
+            RootSpan(N, false);
+            A.cmp(rax, -1);
+            A.je(Miss());
+            if (Out != Outputs.end())
+            {
+                A.mov(r10, Word(Scratch + SecondOff));
+                A.mov(Word(OutputsBase + 8 * Out->second), r10);
+            }
+            A.bind(Done);
             break;
         }
         if (I.Code == Op::Equal || I.Code == Op::NotEqual || I.Code == Op::BranchEqual || I.Code == Op::BranchNotEqual)

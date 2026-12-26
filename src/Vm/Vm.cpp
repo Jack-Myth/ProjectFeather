@@ -5105,8 +5105,17 @@ static const VmValue* ActiveConstants(const FeatherNativeActivation* A)
 uint64_t RuntimeBridge::TryNativeMember(FeatherNativeActivation* A, uint32_t Function, uint32_t Pc, uint64_t Receiver,
                                         uint64_t* Second) noexcept
 {
-    const auto* Fn = ActiveConstants(A)[Function].NativeBox()->Script;
+    if (!A || !A->Context || !A->Constants)
+        return UINT64_MAX;
+    const auto Entry = ActiveConstants(A)[Function];
+    if (!Entry.IsNativeObject() || !Entry.NativeBox()->Script)
+        return UINT64_MAX;
+    const auto* Fn = Entry.NativeBox()->Script;
+    if (Pc >= Fn->Body->Code.size())
+        return UINT64_MAX;
     const auto& I = Fn->Code[Pc];
+    if (I.Code != Op::ResolveMethod && I.Code != Op::GetField)
+        return UINT64_MAX;
     auto* Object = VmValue{Receiver}.AsNativeObject();
     if (I.Code == Op::ResolveMethod)
     {
