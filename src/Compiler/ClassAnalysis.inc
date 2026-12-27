@@ -1754,16 +1754,36 @@ public:
             auto Exported = [&](const std::string& Name) {
                 return std::ranges::find(Dependency->Exports, Name.substr(0, Name.find('.'))) != Dependency->Exports.end();
             };
+            auto ResolveOrigin = [](std::string_view ImportName, std::string_view DefPath) -> std::string {
+                bool Relative = ImportName.starts_with("./") || ImportName.starts_with("../");
+                auto Path = FileModulePath::FromUtf8(ImportName);
+                if (!DefPath.empty()) {
+                    bool DefRel = DefPath.starts_with("./") || DefPath.starts_with("../");
+                    auto Def = FileModulePath::FromUtf8(DefPath);
+                    if (DefRel) {
+                        Path = Path.parent_path() / Def;
+                        Relative = true;
+                    } else {
+                        Path = Def;
+                        Relative = false;
+                    }
+                }
+                if (FileModulePath::IsScriptFile(Path)) Path.replace_extension();
+                auto Norm = Path.lexically_normal();
+                auto Text = FileModulePath::ToUtf8(Norm);
+                std::replace(Text.begin(), Text.end(), '\\', '/');
+                if (Relative && !Text.starts_with("./") && !Text.starts_with("../") && !Norm.is_absolute())
+                    Text.insert(0, "./");
+                return Text;
+            };
             std::unordered_map<std::string, std::string> QualifiedNames;
             for (const auto& E : Module.Enums) QualifiedNames.emplace(E.Name, S->Name + "." + E.Name);
             for (const auto& T : Module.Classes) {
                 if (T.PartialImport) continue;
-                auto Path = FileModulePath::FromUtf8(Import.Name);
-                if (!T.DefinitionPath.empty()) Path = Path.parent_path() / FileModulePath::FromUtf8(T.DefinitionPath);
-                if (FileModulePath::IsScriptFile(Path)) Path.replace_extension();
+                auto Path = ResolveOrigin(Import.Name, T.DefinitionPath);
                 auto Name = S->Name + "." + T.Name;
                 DefinitionKey Key{T.NativeModule.has_value(), T.NativeModule.value_or(NativeModuleGuid{}).Bytes,
-                    T.NativeModule ? "" : FileModulePath::ToUtf8(Path.lexically_normal()),
+                    T.NativeModule ? "" : std::move(Path),
                     T.DefinitionName.empty() ? T.Name : T.DefinitionName,
                     T.NativeModule ? 0 : T.ImportAlias.empty() ? Fingerprint : T.DefinitionFingerprint};
                 auto [It, New] = Definitions.emplace(std::move(Key), Name);
@@ -1828,14 +1848,7 @@ public:
                 }
             }
             for (auto E : Module.Enums) {
-                auto Origin = FileModulePath::FromUtf8(Import.Name);
-                if (!E.DefinitionPath.empty()) {
-                    Origin = Origin.parent_path() / FileModulePath::FromUtf8(E.DefinitionPath);
-                }
-                if (FileModulePath::IsScriptFile(Origin)) {
-                    Origin.replace_extension();
-                }
-                E.DefinitionPath = FileModulePath::ToUtf8(Origin.lexically_normal());
+                E.DefinitionPath = ResolveOrigin(Import.Name, E.DefinitionPath);
                 if (E.DefinitionName.empty()) {
                     E.DefinitionName = E.Name;
                 }
@@ -1863,10 +1876,7 @@ public:
                 C.NativeModule = T.NativeModule;
                 C.Alias = S->Name; C.ImportedName = T.Name; C.Fingerprint = Fingerprint;
                 C.DefinitionFingerprint = T.ImportAlias.empty() ? Fingerprint : T.DefinitionFingerprint;
-                auto Origin = FileModulePath::FromUtf8(Import.Name);
-                if (!T.NativeModule && !T.DefinitionPath.empty()) Origin = Origin.parent_path() / FileModulePath::FromUtf8(T.DefinitionPath);
-                if (FileModulePath::IsScriptFile(Origin)) Origin.replace_extension();
-                C.DefinitionPath = FileModulePath::ToUtf8(Origin.lexically_normal());
+                C.DefinitionPath = ResolveOrigin(Import.Name, T.NativeModule ? std::string_view{} : std::string_view{T.DefinitionPath});
                 C.DefinitionName = T.DefinitionName.empty() ? T.Name : T.DefinitionName;
                 if (Exported(T.Name))
                     PublicTypes.insert(C.At.Text);

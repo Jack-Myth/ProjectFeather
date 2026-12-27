@@ -7,6 +7,7 @@
 #include <bgfx/bgfx.h>
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <list>
 #include <map>
@@ -113,20 +114,40 @@ template <class S> Value Wrap(Frame& F, Ptr<S> P)
 }
 template <class S> using Class = NativeRegistry::ClassRegistration<Ptr<S>>;
 
-template <class S, class Fn> void Method(Class<S>& C, const char* Name, NativeSignature Sig, Fn Body)
+template <class S> inline const Ptr<S>* FastPtr(VmValue V) noexcept
 {
-    C.Method(Name, Sig,
-             [Body](Frame& F) -> Value
-             {
-                 auto Self = Get<S>(F, F.Receiver());
-                 if constexpr (std::is_void_v<decltype(Body(*Self, F))>)
-                 {
-                     Body(*Self, F);
-                     return {};
-                 }
-                 else
-                     return Body(*Self, F);
-             });
+    return NativeClass<Ptr<S>>::FastGet(V);
+}
+
+template <class S> bool RawIsDisposed(Vm&, const VmValue* Args, size_t Count, VmValue& Out) noexcept
+{
+    if (Count != 1)
+        return false;
+    auto* P = FastPtr<S>(Args[0]);
+    if (!P || !*P)
+        return false;
+    Out = VmValue::FromBool(!(*P)->Owner);
+    return true;
+}
+
+template <class S, class Fn>
+void Method(Class<S>& C, const char* Name, NativeSignature Sig, Fn Body,
+            NativeCallMode Mode = NativeCallMode::Framed, RawNativeEntry Raw = nullptr)
+{
+    C.Method(
+        Name, Sig,
+        [Body](Frame& F) -> Value
+        {
+            auto Self = Get<S>(F, F.Receiver());
+            if constexpr (std::is_void_v<decltype(Body(*Self, F))>)
+            {
+                Body(*Self, F);
+                return {};
+            }
+            else
+                return Body(*Self, F);
+        },
+        Mode, Raw);
 }
 
 // 渲染设备核心状态：管理 bgfx 上下文、活跃窗口 swapchain、当前帧/Pass 状态及全部托管 GPU 资源。
@@ -159,8 +180,9 @@ struct Resource
 
 template <class S> void Lifetime(Class<S>& C)
 {
-    Method(C, "Dispose", {T::Void, {}}, [](S& R, Frame&) { R.Dispose(); });
-    Method(C, "IsDisposed", {T::Bool, {}}, [](S& R, Frame&) { return Value::Bool(!R.Owner); });
+    Method(C, "Dispose", {T::Void, {}}, [](S& R, Frame&) { R.Dispose(); }, NativeCallMode::Replayable);
+    Method(C, "IsDisposed", {T::Bool, {}}, [](S& R, Frame&) { return Value::Bool(!R.Owner); },
+           NativeCallMode::Replayable, &RawIsDisposed<S>);
 }
 
 struct Layout
@@ -264,13 +286,72 @@ struct Bindings
 
     struct UniformValue
     {
+        uint16_t Id = bgfx::kInvalidHandle;
         Ptr<Uniform> Parameter;
-        std::vector<float> Data;
+        float Inline[16]{};
+        std::vector<float> Heap;
+        uint32_t FloatCount{};
+
+        float* Prepare(size_t N)
+        {
+            FloatCount = static_cast<uint32_t>(N);
+            if (N <= 16)
+                return Inline;
+            if (Heap.size() < N)
+                Heap.resize(N);
+            return Heap.data();
+        }
+
+        const float* Data() const noexcept
+        {
+            return FloatCount <= 16 ? Inline : Heap.data();
+        }
     };
 
-    std::map<uint16_t, UniformValue> Uniforms;
-    std::map<uint8_t, std::pair<Ptr<Uniform>, Ptr<Texture>>> Textures;
+    struct TextureSlot
+    {
+        Ptr<Uniform> Parameter;
+        Ptr<Texture> Tex;
+    };
+
+    std::vector<UniformValue> Uniforms;
+    std::array<TextureSlot, 16> Textures{};
+    uint16_t TextureMask{};
     std::optional<std::array<uint16_t, 4>> Scissor;
+
+    UniformValue& UniformSlot(const Ptr<Uniform>& U)
+    {
+        for (auto& Entry : Uniforms)
+            if (Entry.Id == U->Id)
+            {
+                Entry.Parameter = U;
+                return Entry;
+            }
+        auto& Entry = Uniforms.emplace_back();
+        Entry.Id = U->Id;
+        Entry.Parameter = U;
+        return Entry;
+    }
+
+    void Reset() noexcept
+    {
+        Model.reset();
+        Pipe.reset();
+        Vertices.reset();
+        Indices.reset();
+        StartVertex = VertexCount = FirstIndex = IndexCount = 0;
+        Uniforms.clear();
+        uint16_t Mask = TextureMask;
+        while (Mask)
+        {
+            unsigned Stage = static_cast<unsigned>(std::countr_zero(Mask));
+            Textures[Stage].Parameter.reset();
+            Textures[Stage].Tex.reset();
+            Mask &= static_cast<uint16_t>(Mask - 1);
+        }
+        TextureMask = 0;
+        Scissor.reset();
+    }
 };
 struct TextRenderer;
 

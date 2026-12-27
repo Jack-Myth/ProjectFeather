@@ -125,3 +125,14 @@ foreach Entry : DeclaredModules
     depends : SdlRuntimeDependencies, build_by_default : true, install : true,
     install_dir : get_option('bindir') / 'modules')
 endforeach
+
+ScriptModules = ['linalg']
+foreach Name : ScriptModules
+  configure_file(input : '../script_modules/' + Name + '.fe', output : Name + '.fe', copy : true,
+    install : true, install_dir : get_option('bindir') / 'modules')
+  custom_target(Name + '-bytecode',
+    input : '../script_modules/' + Name + '.fe', output : Name + '.fbc',
+    command : [FeatherCompilerCli, '@INPUT@', '-o', '@OUTPUT@'],
+    depends : NativeDeclarationFiles, build_by_default : true, install : true,
+    install_dir : get_option('bindir') / 'modules')
+endforeach

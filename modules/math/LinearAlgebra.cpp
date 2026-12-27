@@ -151,26 +151,68 @@ Vec3 Cross(const Vec3& A, const Vec3& B)
     return {A[1] * B[2] - A[2] * B[1], A[2] * B[0] - A[0] * B[2], A[0] * B[1] - A[1] * B[0]};
 }
 
+template <class V> bool RawWriteToBuffer(Vm&, const VmValue* Args, size_t Count, VmValue& Out) noexcept
+{
+    if (Count < 2 || Count > 3)
+        return false;
+    auto* A = NativeClass<V>::FastGet(Args[0]);
+    if (!A || !Args[1].IsNativeObject())
+        return false;
+    auto* Buf = Args[1].NativeBox()->Buffer;
+    if (!Buf)
+        return false;
+    size_t Offset = 0;
+    if (Count == 3)
+    {
+        if (!Args[2].IsNumeric())
+            return false;
+        double D = Args[2].NumericValue();
+        if (!(D >= 0 && D <= Buf->Size && D == std::trunc(D)))
+            return false;
+        Offset = static_cast<size_t>(D);
+    }
+    const size_t BytesNeeded = A->size() * 4;
+    if (Offset > Buf->Size || Buf->Size - Offset < BytesNeeded)
+        return false;
+    char* Dst = Buf->Data + Offset;
+    for (size_t I = 0; I < A->size(); ++I)
+    {
+        float F = static_cast<float>((*A)[I]);
+        if constexpr (std::endian::native == std::endian::big)
+        {
+            auto Bytes = std::bit_cast<std::array<char, 4>>(F);
+            std::reverse(Bytes.begin(), Bytes.end());
+            std::memcpy(Dst + 4 * I, Bytes.data(), 4);
+        }
+        else
+            std::memcpy(Dst + 4 * I, &F, 4);
+    }
+    Out = VmValue::Null();
+    return true;
+}
+
 // 注册 WriteToBuffer 方法：将分量按小端 32 位 float 连续写入 ByteBuffer，便于上传至 GPU/FFI。
 template <class V> void BufferWriter(Class<V>& C)
 {
-    Method(C, "WriteToBuffer", {T::Void, {{"buf", T::Buffer}, {"offset", T::Number, Value::Number(0)}}},
-           [](const V& A, Frame& F)
-           {
-               auto* B = dynamic_cast<ByteBufferView*>(F.Argument(0).AsObject());
-               double Offset = Num(F, 1);
-               if (!B || !(Offset >= 0 && Offset <= B->Data().size() && Offset == std::trunc(Offset)))
-                   return Value::Error("invalid buffer or offset");
-               auto Out = B->WriteRange(static_cast<size_t>(Offset), A.size() * 4);
-               for (size_t I = 0; I < A.size(); ++I)
-               {
-                   auto Bytes = std::bit_cast<std::array<char, 4>>(static_cast<float>(A[I]));
-                   if constexpr (std::endian::native == std::endian::big)
-                       std::reverse(Bytes.begin(), Bytes.end());
-                   std::memcpy(Out.data() + 4 * I, Bytes.data(), 4);
-               }
-               return Value{};
-           });
+    Method(
+        C, "WriteToBuffer", {T::Void, {{"buf", T::Buffer}, {"offset", T::Number, Value::Number(0)}}},
+        [](const V& A, Frame& F)
+        {
+            auto* B = dynamic_cast<ByteBufferView*>(F.Argument(0).AsObject());
+            double Offset = Num(F, 1);
+            if (!B || !(Offset >= 0 && Offset <= B->Data().size() && Offset == std::trunc(Offset)))
+                return Value::Error("invalid buffer or offset");
+            auto Out = B->WriteRange(static_cast<size_t>(Offset), A.size() * 4);
+            for (size_t I = 0; I < A.size(); ++I)
+            {
+                auto Bytes = std::bit_cast<std::array<char, 4>>(static_cast<float>(A[I]));
+                if constexpr (std::endian::native == std::endian::big)
+                    std::reverse(Bytes.begin(), Bytes.end());
+                std::memcpy(Out.data() + 4 * I, Bytes.data(), 4);
+            }
+            return Value{};
+        },
+        &RawWriteToBuffer<V>);
 }
 
 template <class V> void ArrayReader(Class<V>& C)
@@ -195,20 +237,22 @@ template <class V> void Components(Class<V>& C, bool Quaternion = false)
         C.Property(Props[I], T::Number, [I](const V& A) { return Value::Number(A[I]); });
         Sig.Parameters.push_back({Args[I], T::Number, Value::Number(Quaternion && I == 3 ? 1 : 0)});
     }
-    C.StaticMethod("Create", Sig,
-                   [K = C.Key](Frame& F)
-                   {
-                       V A{};
-                       for (size_t I = 0; I < A.size(); ++I)
-                           A[I] = Num(F, I);
-                       return K.In(F.Machine()).New(A);
-                   });
+    C.StaticMethod("Create", NativeBinding(Sig,
+                                           [K = C.Key](Frame& F)
+                                           {
+                                               V A{};
+                                               for (size_t I = 0; I < A.size(); ++I)
+                                                   A[I] = Num(F, I);
+                                               return K.In(F.Machine()).New(A);
+                                           },
+                                           NativeCallMode::Replayable));
     BufferWriter(C);
 }
 
 template <class V> void Constant(Class<V>& C, const char* Name, V A)
 {
-    C.StaticMethod(Name, {C.Key.Id, {}}, [K = C.Key, A](Frame& F) { return K.In(F.Machine()).New(A); });
+    C.StaticMethod(Name, NativeBinding({C.Key.Id, {}}, [K = C.Key, A](Frame& F) { return K.In(F.Machine()).New(A); },
+                                       NativeCallMode::Replayable));
 }
 
 template <size_t N> void Vectors(Class<Vector<N>>& C)
@@ -372,15 +416,19 @@ void Quaternions(Class<Quat>& C, Key<Vec3> V, Key<Matrix> M)
     auto K = C.Key;
     Components(C, true);
     Constant(C, "Identity", Quat{0, 0, 0, 1});
-    C.StaticMethod("FromAxisAngle", {K.Id, {{"axis", V.Id}, {"radians", T::Number}}},
-                   [=](Frame& F) { return K.In(F.Machine()).New(AxisAngle(Arg(F, V, 0), Num(F, 1))); });
-    C.StaticMethod("FromEuler", {K.Id, {{"pitch", T::Number}, {"yaw", T::Number}, {"roll", T::Number}}},
-                   [=](Frame& F)
-                   {
-                       auto Pitch = AxisAngle({1, 0, 0}, Num(F, 0)), Yaw = AxisAngle({0, 1, 0}, Num(F, 1)),
-                            Roll = AxisAngle({0, 0, 1}, Num(F, 2));
-                       return K.In(F.Machine()).New(Product(Yaw, Product(Pitch, Roll)));
-                   });
+    C.StaticMethod("FromAxisAngle",
+                   NativeBinding({K.Id, {{"axis", V.Id}, {"radians", T::Number}}},
+                                 [=](Frame& F) { return K.In(F.Machine()).New(AxisAngle(Arg(F, V, 0), Num(F, 1))); },
+                                 NativeCallMode::Replayable));
+    C.StaticMethod("FromEuler",
+                   NativeBinding({K.Id, {{"pitch", T::Number}, {"yaw", T::Number}, {"roll", T::Number}}},
+                                 [=](Frame& F)
+                                 {
+                                     auto Pitch = AxisAngle({1, 0, 0}, Num(F, 0)),
+                                          Yaw = AxisAngle({0, 1, 0}, Num(F, 1)), Roll = AxisAngle({0, 0, 1}, Num(F, 2));
+                                     return K.In(F.Machine()).New(Product(Yaw, Product(Pitch, Roll)));
+                                 },
+                                 NativeCallMode::Replayable));
     Method(C, "Mul", {K.Id, {{"other", K.Id}}},
            [=](const Quat& A, Frame& F) { return K.In(F.Machine()).New(Product(A, Arg(F, K, 0))); });
     Method(C, "Normalize", {K.Id, {}}, [=](const Quat& A, Frame& F) { return K.In(F.Machine()).New(Normalize(A)); });
@@ -439,7 +487,9 @@ void Matrices(Class<Matrix>& C, Key<Vec3> V, Key<Vec4> V4, Key<Quat> Q)
     BufferWriter(C);
     auto Factory = [&](const char* Name, std::vector<NativeParameter> Args, auto Fn)
     {
-        C.StaticMethod(Name, {K.Id, std::move(Args)}, [=](Frame& F) { return K.In(F.Machine()).New(Fn(F)); });
+        C.StaticMethod(Name,
+                       NativeBinding({K.Id, std::move(Args)}, [=](Frame& F) { return K.In(F.Machine()).New(Fn(F)); },
+                                     NativeCallMode::Replayable));
     };
     Factory("FromArray", {{"values", T::Array}},
             [](Frame& F)

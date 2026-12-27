@@ -171,7 +171,7 @@ void Device::Close()
     if (!Open)
         return;
     Text.reset();
-    Bound = {};
+    Bound.Reset();
     ActiveTarget.reset();
     while (!Resources.empty())
         Resources.front()->Dispose();
@@ -180,6 +180,96 @@ void Device::Close()
     Window = {};
     InUse.clear();
 }
+
+namespace
+{
+bool RawIsOpen(Vm&, const VmValue* Args, size_t Count, VmValue& Out) noexcept
+{
+    if (Count != 1)
+        return false;
+    auto* DP = FastPtr<Device>(Args[0]);
+    if (!DP || !*DP)
+        return false;
+    Out = VmValue::FromBool((*DP)->Open);
+    return true;
+}
+
+bool RawBeginFrame(Vm&, const VmValue* Args, size_t Count, VmValue& Out) noexcept
+{
+    if (Count != 1)
+        return false;
+    auto* DP = FastPtr<Device>(Args[0]);
+    if (!DP || !*DP || !(*DP)->Open || (*DP)->FrameOpen || (*DP)->Query || (*DP)->Text)
+        return false;
+    (*DP)->NextView = 0;
+    (*DP)->FrameOpen = true;
+    Out = VmValue::Null();
+    return true;
+}
+
+bool RawEndFrame(Vm&, const VmValue* Args, size_t Count, VmValue& Out) noexcept
+{
+    if (Count != 1)
+        return false;
+    auto* DP = FastPtr<Device>(Args[0]);
+    if (!DP || !*DP || !(*DP)->FrameOpen || (*DP)->PassOpen)
+        return false;
+    bgfx::frame();
+    (*DP)->FrameOpen = false;
+    Out = VmValue::Null();
+    return true;
+}
+
+bool RawBeginPass(Vm&, const VmValue* Args, size_t Count, VmValue& Out) noexcept
+{
+    if (Count < 1 || Count > 3)
+        return false;
+    auto* DP = FastPtr<Device>(Args[0]);
+    if (!DP || !*DP || !(*DP)->FrameOpen || (*DP)->PassOpen ||
+        (*DP)->NextView >= bgfx::getCaps()->limits.maxViews)
+        return false;
+    if (Count == 3 && !Args[2].IsNull())
+        return false; // clear config handled by Replayable fallback
+    Ptr<Target> TargetPtr;
+    if (Count >= 2 && !Args[1].IsNull())
+    {
+        auto* TP = FastPtr<Target>(Args[1]);
+        if (!TP || !*TP || (*TP)->Owner != DP->get())
+            return false;
+        TargetPtr = *TP;
+    }
+    auto& D = **DP;
+    D.ActiveTarget = TargetPtr;
+    D.View = static_cast<bgfx::ViewId>(D.NextView++);
+    bgfx::resetView(D.View);
+    bgfx::setViewMode(D.View, bgfx::ViewMode::Sequential);
+    bgfx::setViewFrameBuffer(D.View, {TargetPtr ? TargetPtr->Id : bgfx::kInvalidHandle});
+    D.HasViewTransform = false;
+    D.ViewWidth = uint16_t(TargetPtr ? TargetPtr->Width : D.Swap.width);
+    D.ViewHeight = uint16_t(TargetPtr ? TargetPtr->Height : D.Swap.height);
+    bgfx::setViewRect(D.View, 0, 0, D.ViewWidth, D.ViewHeight);
+    bgfx::setViewClear(D.View, 0, 0, 1.0f, 0);
+    bgfx::touch(D.View);
+    D.PassOpen = true;
+    Out = VmValue::Null();
+    return true;
+}
+
+bool RawEndPass(Vm&, const VmValue* Args, size_t Count, VmValue& Out) noexcept
+{
+    if (Count != 1)
+        return false;
+    auto* DP = FastPtr<Device>(Args[0]);
+    if (!DP || !*DP || !(*DP)->Open || !(*DP)->PassOpen)
+        return false;
+    auto& D = **DP;
+    D.Bound.Reset();
+    D.ActiveTarget.reset();
+    D.PassOpen = false;
+    Out = VmValue::Null();
+    return true;
+}
+} // namespace
 
 // 向 NativeRegistry 导出 Size、Capabilities、RenderStats 与 Device 类及其帧/Pass 控制方法。
 void ExportDevice(NativeRegistry& R)
@@ -238,7 +328,8 @@ void ExportDevice(NativeRegistry& R)
                return Key.In(F.Machine()).New(Capabilities{Info->homogeneousDepth, Info->originBottomLeft});
            });
     C.StaticMethod("Create", {C.Key.Id, {{"win", T::Dynamic, Value{}}, {"config", T::Dynamic, Value{}}}}, Create);
-    Method(C, "IsOpen", {T::Bool, {}}, [](Device& D, Frame&) { return Value::Bool(D.Open); });
+    Method(C, "IsOpen", {T::Bool, {}}, [](Device& D, Frame&) { return Value::Bool(D.Open); },
+           NativeCallMode::Replayable, &RawIsOpen);
     Method(C, "Close", {T::Void, {}}, [](Device& D, Frame&) { D.Close(); });
     Method(C, "GetBackend", {T::String, {}},
            [](Device& D, Frame&)
@@ -249,12 +340,14 @@ void ExportDevice(NativeRegistry& R)
                        return Value::String(Name);
                return Value::String(bgfx::getRendererName(bgfx::getRendererType()));
            });
-    Method(C, "GetSize", {Dimensions.Key.Id, {}},
-           [Key = Dimensions.Key](Device& D, Frame& F)
-           {
-               D.Require();
-               return Key.In(F.Machine()).New(Size{D.Swap.width, D.Swap.height});
-           });
+    Method(
+        C, "GetSize", {Dimensions.Key.Id, {}},
+        [Key = Dimensions.Key](Device& D, Frame& F)
+        {
+            D.Require();
+            return Key.In(F.Machine()).New(Size{D.Swap.width, D.Swap.height});
+        },
+        NativeCallMode::Replayable);
     Method(C, "Resize", {T::Void, {{"width", T::Number}, {"height", T::Number}}},
            [](Device& D, Frame& F)
            {
@@ -267,55 +360,63 @@ void ExportDevice(NativeRegistry& R)
                if (bgfx::getRendererType() != Backend::Noop)
                    bgfx::reset(D.ResetFlags, &D.Swap);
            });
-    Method(C, "BeginFrame", {T::Void, {}},
-           [](Device& D, Frame&)
-           {
-               D.Require();
-               Check(!D.FrameOpen, "frame already open");
-               if (D.Query)
-                   Surface(D);
-               PruneText(D);
-               D.NextView = 0;
-               D.FrameOpen = true;
-           });
-    Method(C, "EndFrame", {T::Void, {}},
-           [](Device& D, Frame&)
-           {
-               Check(D.FrameOpen && !D.PassOpen, "expected frame with no active pass");
-               bgfx::frame();
-               D.FrameOpen = false;
-           });
-    Method(C, "BeginPass", {T::Void, {{"target", Key<Target>().Id, Value{}}, {"clear", T::Dynamic, Value{}}}},
-           [](Device& D, Frame& F)
-           {
-               Check(D.FrameOpen && !D.PassOpen, "expected frame with no active pass");
-               Check(D.NextView < bgfx::getCaps()->limits.maxViews, "too many passes");
-               auto& V = F.ArgumentOrDefault(0);
-               auto TargetPtr = Null(V) ? nullptr : Get<Target>(F, V);
-               if (TargetPtr)
-                   D.Own(*TargetPtr);
-               auto Clear = ParseClear(F.ArgumentOrDefault(1));
-               D.ActiveTarget = TargetPtr;
-               D.View = static_cast<bgfx::ViewId>(D.NextView++);
-               bgfx::resetView(D.View);
-               bgfx::setViewMode(D.View, bgfx::ViewMode::Sequential);
-               bgfx::setViewFrameBuffer(D.View, {TargetPtr ? TargetPtr->Id : bgfx::kInvalidHandle});
-               D.HasViewTransform = false;
-               D.ViewWidth = uint16_t(TargetPtr ? TargetPtr->Width : D.Swap.width);
-               D.ViewHeight = uint16_t(TargetPtr ? TargetPtr->Height : D.Swap.height);
-               bgfx::setViewRect(D.View, 0, 0, D.ViewWidth, D.ViewHeight);
-               bgfx::setViewClear(D.View, Clear.Flags, Clear.Color, Clear.Depth, Clear.Stencil);
-               bgfx::touch(D.View);
-               D.PassOpen = true;
-           });
-    Method(C, "EndPass", {T::Void, {}},
-           [](Device& D, Frame&)
-           {
-               D.Pass();
-               D.Bound = {};
-               D.ActiveTarget.reset();
-               D.PassOpen = false;
-           });
+    Method(
+        C, "BeginFrame", {T::Void, {}},
+        [](Device& D, Frame&)
+        {
+            D.Require();
+            Check(!D.FrameOpen, "frame already open");
+            if (D.Query)
+                Surface(D);
+            PruneText(D);
+            D.NextView = 0;
+            D.FrameOpen = true;
+        },
+        NativeCallMode::Replayable, &RawBeginFrame);
+    Method(
+        C, "EndFrame", {T::Void, {}},
+        [](Device& D, Frame&)
+        {
+            Check(D.FrameOpen && !D.PassOpen, "expected frame with no active pass");
+            bgfx::frame();
+            D.FrameOpen = false;
+        },
+        NativeCallMode::Replayable, &RawEndFrame);
+    Method(
+        C, "BeginPass", {T::Void, {{"target", Key<Target>().Id, Value{}}, {"clear", T::Dynamic, Value{}}}},
+        [](Device& D, Frame& F)
+        {
+            Check(D.FrameOpen && !D.PassOpen, "expected frame with no active pass");
+            Check(D.NextView < bgfx::getCaps()->limits.maxViews, "too many passes");
+            auto& V = F.ArgumentOrDefault(0);
+            auto TargetPtr = Null(V) ? nullptr : Get<Target>(F, V);
+            if (TargetPtr)
+                D.Own(*TargetPtr);
+            auto Clear = ParseClear(F.ArgumentOrDefault(1));
+            D.ActiveTarget = TargetPtr;
+            D.View = static_cast<bgfx::ViewId>(D.NextView++);
+            bgfx::resetView(D.View);
+            bgfx::setViewMode(D.View, bgfx::ViewMode::Sequential);
+            bgfx::setViewFrameBuffer(D.View, {TargetPtr ? TargetPtr->Id : bgfx::kInvalidHandle});
+            D.HasViewTransform = false;
+            D.ViewWidth = uint16_t(TargetPtr ? TargetPtr->Width : D.Swap.width);
+            D.ViewHeight = uint16_t(TargetPtr ? TargetPtr->Height : D.Swap.height);
+            bgfx::setViewRect(D.View, 0, 0, D.ViewWidth, D.ViewHeight);
+            bgfx::setViewClear(D.View, Clear.Flags, Clear.Color, Clear.Depth, Clear.Stencil);
+            bgfx::touch(D.View);
+            D.PassOpen = true;
+        },
+        NativeCallMode::Replayable, &RawBeginPass);
+    Method(
+        C, "EndPass", {T::Void, {}},
+        [](Device& D, Frame&)
+        {
+            D.Pass();
+            D.Bound.Reset();
+            D.ActiveTarget.reset();
+            D.PassOpen = false;
+        },
+        NativeCallMode::Replayable, &RawEndPass);
     ExportDraw(C);
     ExportText(C);
 }

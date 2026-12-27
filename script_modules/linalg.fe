@@ -1,0 +1,911 @@
+// Pure-Feather linear algebra module: Vec2, Vec3, Vec4, Quat, and column-major Mat4.
+// Uses math scalar FastFunctions and math.WriteFloat32xN for zero-alloc ByteBuffer packing.
+import math;
+
+export class Vec2 {
+    var X: number = 0;
+    var Y: number = 0;
+
+    def Vec2(x: number = 0, y: number = 0) {
+        this.X = x;
+        this.Y = y;
+    }
+
+    static def Create(x: number = 0, y: number = 0): Vec2 { return Vec2(x, y); }
+    static def Zero(): Vec2 { return Vec2(0, 0); }
+    static def One(): Vec2 { return Vec2(1, 1); }
+
+    def Set(x: number, y: number): Vec2 {
+        this.X = x;
+        this.Y = y;
+        return this;
+    }
+
+    def CopyFrom(other: Vec2): Vec2 {
+        this.X = other.X;
+        this.Y = other.Y;
+        return this;
+    }
+
+    def Add(other: Vec2): Vec2 { return Vec2(this.X + other.X, this.Y + other.Y); }
+    def Sub(other: Vec2): Vec2 { return Vec2(this.X - other.X, this.Y - other.Y); }
+    def Mul(other: Vec2): Vec2 { return Vec2(this.X * other.X, this.Y * other.Y); }
+    def Scale(s: number): Vec2 { return Vec2(this.X * s, this.Y * s); }
+    def Dot(other: Vec2): number { return this.X * other.X + this.Y * other.Y; }
+    def LengthSquared(): number { return this.X * this.X + this.Y * this.Y; }
+    def Length(): number { return math.Sqrt(this.X * this.X + this.Y * this.Y); }
+
+    def Distance(other: Vec2): number {
+        var dx = this.X - other.X;
+        var dy = this.Y - other.Y;
+        return math.Sqrt(dx * dx + dy * dy);
+    }
+
+    def Normalize(): Vec2 {
+        var sc = math.Abs(this.X);
+        var ay = math.Abs(this.Y);
+        if (ay > sc) { sc = ay; }
+        if (!(sc > 0)) { throw Error("cannot normalize zero"); }
+        var nx = this.X / sc;
+        var ny = this.Y / sc;
+        var inv = 1.0 / math.Sqrt(nx * nx + ny * ny);
+        return Vec2(nx * inv, ny * inv);
+    }
+
+    def Lerp(other: Vec2, t: number): Vec2 {
+        return Vec2(math.Lerp(this.X, other.X, t), math.Lerp(this.Y, other.Y, t));
+    }
+
+    def AddInto(a: Vec2, b: Vec2): Vec2 {
+        this.X = a.X + b.X;
+        this.Y = a.Y + b.Y;
+        return this;
+    }
+
+    def SubInto(a: Vec2, b: Vec2): Vec2 {
+        this.X = a.X - b.X;
+        this.Y = a.Y - b.Y;
+        return this;
+    }
+
+    def MulInto(a: Vec2, b: Vec2): Vec2 {
+        this.X = a.X * b.X;
+        this.Y = a.Y * b.Y;
+        return this;
+    }
+
+    def ScaleInto(a: Vec2, s: number): Vec2 {
+        this.X = a.X * s;
+        this.Y = a.Y * s;
+        return this;
+    }
+
+    def LerpInto(a: Vec2, b: Vec2, t: number): Vec2 {
+        this.X = math.Lerp(a.X, b.X, t);
+        this.Y = math.Lerp(a.Y, b.Y, t);
+        return this;
+    }
+
+    def NormalizeInto(a: Vec2): Vec2 {
+        var sc = math.Abs(a.X);
+        var ay = math.Abs(a.Y);
+        if (ay > sc) { sc = ay; }
+        if (!(sc > 0)) { throw Error("cannot normalize zero"); }
+        var nx = a.X / sc;
+        var ny = a.Y / sc;
+        var inv = 1.0 / math.Sqrt(nx * nx + ny * ny);
+        this.X = nx * inv;
+        this.Y = ny * inv;
+        return this;
+    }
+
+    def ToArray(): Array<number> { return [this.X, this.Y]; }
+    def WriteToBuffer(buf: ByteBuffer, offset: number = 0): void {
+        math.WriteFloat32x2(buf, offset, this.X, this.Y);
+    }
+}
+
+export class Vec3 {
+    var X: number = 0;
+    var Y: number = 0;
+    var Z: number = 0;
+
+    def Vec3(x: number = 0, y: number = 0, z: number = 0) {
+        this.X = x;
+        this.Y = y;
+        this.Z = z;
+    }
+
+    static def Create(x: number = 0, y: number = 0, z: number = 0): Vec3 { return Vec3(x, y, z); }
+    static def Zero(): Vec3 { return Vec3(0, 0, 0); }
+    static def One(): Vec3 { return Vec3(1, 1, 1); }
+    static def UnitX(): Vec3 { return Vec3(1, 0, 0); }
+    static def UnitY(): Vec3 { return Vec3(0, 1, 0); }
+    static def UnitZ(): Vec3 { return Vec3(0, 0, 1); }
+
+    def Set(x: number, y: number, z: number): Vec3 {
+        this.X = x;
+        this.Y = y;
+        this.Z = z;
+        return this;
+    }
+
+    def CopyFrom(other: Vec3): Vec3 {
+        this.X = other.X;
+        this.Y = other.Y;
+        this.Z = other.Z;
+        return this;
+    }
+
+    def Add(other: Vec3): Vec3 { return Vec3(this.X + other.X, this.Y + other.Y, this.Z + other.Z); }
+    def Sub(other: Vec3): Vec3 { return Vec3(this.X - other.X, this.Y - other.Y, this.Z - other.Z); }
+    def Mul(other: Vec3): Vec3 { return Vec3(this.X * other.X, this.Y * other.Y, this.Z * other.Z); }
+    def Scale(s: number): Vec3 { return Vec3(this.X * s, this.Y * s, this.Z * s); }
+    def Dot(other: Vec3): number { return this.X * other.X + this.Y * other.Y + this.Z * other.Z; }
+    def LengthSquared(): number { return this.X * this.X + this.Y * this.Y + this.Z * this.Z; }
+    def Length(): number { return math.Sqrt(this.X * this.X + this.Y * this.Y + this.Z * this.Z); }
+
+    def Distance(other: Vec3): number {
+        var dx = this.X - other.X;
+        var dy = this.Y - other.Y;
+        var dz = this.Z - other.Z;
+        return math.Sqrt(dx * dx + dy * dy + dz * dz);
+    }
+
+    def Cross(other: Vec3): Vec3 {
+        return Vec3(
+            this.Y * other.Z - this.Z * other.Y,
+            this.Z * other.X - this.X * other.Z,
+            this.X * other.Y - this.Y * other.X
+        );
+    }
+
+    def Normalize(): Vec3 {
+        var sc = math.Abs(this.X);
+        var ay = math.Abs(this.Y);
+        var az = math.Abs(this.Z);
+        if (ay > sc) { sc = ay; }
+        if (az > sc) { sc = az; }
+        if (!(sc > 0)) { throw Error("cannot normalize zero"); }
+        var nx = this.X / sc;
+        var ny = this.Y / sc;
+        var nz = this.Z / sc;
+        var inv = 1.0 / math.Sqrt(nx * nx + ny * ny + nz * nz);
+        return Vec3(nx * inv, ny * inv, nz * inv);
+    }
+
+    def Lerp(other: Vec3, t: number): Vec3 {
+        return Vec3(math.Lerp(this.X, other.X, t), math.Lerp(this.Y, other.Y, t), math.Lerp(this.Z, other.Z, t));
+    }
+
+    def AddInto(a: Vec3, b: Vec3): Vec3 {
+        this.X = a.X + b.X;
+        this.Y = a.Y + b.Y;
+        this.Z = a.Z + b.Z;
+        return this;
+    }
+
+    def SubInto(a: Vec3, b: Vec3): Vec3 {
+        this.X = a.X - b.X;
+        this.Y = a.Y - b.Y;
+        this.Z = a.Z - b.Z;
+        return this;
+    }
+
+    def MulInto(a: Vec3, b: Vec3): Vec3 {
+        this.X = a.X * b.X;
+        this.Y = a.Y * b.Y;
+        this.Z = a.Z * b.Z;
+        return this;
+    }
+
+    def ScaleInto(a: Vec3, s: number): Vec3 {
+        this.X = a.X * s;
+        this.Y = a.Y * s;
+        this.Z = a.Z * s;
+        return this;
+    }
+
+    def CrossInto(a: Vec3, b: Vec3): Vec3 {
+        var ax = a.X; var ay = a.Y; var az = a.Z;
+        var bx = b.X; var by = b.Y; var bz = b.Z;
+        this.X = ay * bz - az * by;
+        this.Y = az * bx - ax * bz;
+        this.Z = ax * by - ay * bx;
+        return this;
+    }
+
+    def LerpInto(a: Vec3, b: Vec3, t: number): Vec3 {
+        this.X = math.Lerp(a.X, b.X, t);
+        this.Y = math.Lerp(a.Y, b.Y, t);
+        this.Z = math.Lerp(a.Z, b.Z, t);
+        return this;
+    }
+
+    def NormalizeInto(a: Vec3): Vec3 {
+        var sc = math.Abs(a.X);
+        var ay = math.Abs(a.Y);
+        var az = math.Abs(a.Z);
+        if (ay > sc) { sc = ay; }
+        if (az > sc) { sc = az; }
+        if (!(sc > 0)) { throw Error("cannot normalize zero"); }
+        var nx = a.X / sc;
+        var ny = a.Y / sc;
+        var nz = a.Z / sc;
+        var inv = 1.0 / math.Sqrt(nx * nx + ny * ny + nz * nz);
+        this.X = nx * inv;
+        this.Y = ny * inv;
+        this.Z = nz * inv;
+        return this;
+    }
+
+    def ToArray(): Array<number> { return [this.X, this.Y, this.Z]; }
+    def WriteToBuffer(buf: ByteBuffer, offset: number = 0): void {
+        math.WriteFloat32x3(buf, offset, this.X, this.Y, this.Z);
+    }
+}
+
+export class Vec4 {
+    var X: number = 0;
+    var Y: number = 0;
+    var Z: number = 0;
+    var W: number = 0;
+
+    def Vec4(x: number = 0, y: number = 0, z: number = 0, w: number = 0) {
+        this.X = x;
+        this.Y = y;
+        this.Z = z;
+        this.W = w;
+    }
+
+    static def Create(x: number = 0, y: number = 0, z: number = 0, w: number = 0): Vec4 { return Vec4(x, y, z, w); }
+    static def Zero(): Vec4 { return Vec4(0, 0, 0, 0); }
+    static def One(): Vec4 { return Vec4(1, 1, 1, 1); }
+
+    def Set(x: number, y: number, z: number, w: number): Vec4 {
+        this.X = x;
+        this.Y = y;
+        this.Z = z;
+        this.W = w;
+        return this;
+    }
+
+    def CopyFrom(other: Vec4): Vec4 {
+        this.X = other.X;
+        this.Y = other.Y;
+        this.Z = other.Z;
+        this.W = other.W;
+        return this;
+    }
+
+    def Add(other: Vec4): Vec4 { return Vec4(this.X + other.X, this.Y + other.Y, this.Z + other.Z, this.W + other.W); }
+    def Sub(other: Vec4): Vec4 { return Vec4(this.X - other.X, this.Y - other.Y, this.Z - other.Z, this.W - other.W); }
+    def Mul(other: Vec4): Vec4 { return Vec4(this.X * other.X, this.Y * other.Y, this.Z * other.Z, this.W * other.W); }
+    def Scale(s: number): Vec4 { return Vec4(this.X * s, this.Y * s, this.Z * s, this.W * s); }
+    def Dot(other: Vec4): number { return this.X * other.X + this.Y * other.Y + this.Z * other.Z + this.W * other.W; }
+    def LengthSquared(): number { return this.X * this.X + this.Y * this.Y + this.Z * this.Z + this.W * this.W; }
+    def Length(): number { return math.Sqrt(this.X * this.X + this.Y * this.Y + this.Z * this.Z + this.W * this.W); }
+
+    def Normalize(): Vec4 {
+        var sc = math.Abs(this.X);
+        var ay = math.Abs(this.Y);
+        var az = math.Abs(this.Z);
+        var aw = math.Abs(this.W);
+        if (ay > sc) { sc = ay; }
+        if (az > sc) { sc = az; }
+        if (aw > sc) { sc = aw; }
+        if (!(sc > 0)) { throw Error("cannot normalize zero"); }
+        var nx = this.X / sc;
+        var ny = this.Y / sc;
+        var nz = this.Z / sc;
+        var nw = this.W / sc;
+        var inv = 1.0 / math.Sqrt(nx * nx + ny * ny + nz * nz + nw * nw);
+        return Vec4(nx * inv, ny * inv, nz * inv, nw * inv);
+    }
+
+    def Lerp(other: Vec4, t: number): Vec4 {
+        return Vec4(
+            math.Lerp(this.X, other.X, t),
+            math.Lerp(this.Y, other.Y, t),
+            math.Lerp(this.Z, other.Z, t),
+            math.Lerp(this.W, other.W, t)
+        );
+    }
+
+    def AddInto(a: Vec4, b: Vec4): Vec4 {
+        this.X = a.X + b.X; this.Y = a.Y + b.Y; this.Z = a.Z + b.Z; this.W = a.W + b.W;
+        return this;
+    }
+
+    def SubInto(a: Vec4, b: Vec4): Vec4 {
+        this.X = a.X - b.X; this.Y = a.Y - b.Y; this.Z = a.Z - b.Z; this.W = a.W - b.W;
+        return this;
+    }
+
+    def MulInto(a: Vec4, b: Vec4): Vec4 {
+        this.X = a.X * b.X; this.Y = a.Y * b.Y; this.Z = a.Z * b.Z; this.W = a.W * b.W;
+        return this;
+    }
+
+    def ScaleInto(a: Vec4, s: number): Vec4 {
+        this.X = a.X * s; this.Y = a.Y * s; this.Z = a.Z * s; this.W = a.W * s;
+        return this;
+    }
+
+    def LerpInto(a: Vec4, b: Vec4, t: number): Vec4 {
+        this.X = math.Lerp(a.X, b.X, t);
+        this.Y = math.Lerp(a.Y, b.Y, t);
+        this.Z = math.Lerp(a.Z, b.Z, t);
+        this.W = math.Lerp(a.W, b.W, t);
+        return this;
+    }
+
+    def NormalizeInto(a: Vec4): Vec4 {
+        var sc = math.Abs(a.X);
+        var ay = math.Abs(a.Y);
+        var az = math.Abs(a.Z);
+        var aw = math.Abs(a.W);
+        if (ay > sc) { sc = ay; }
+        if (az > sc) { sc = az; }
+        if (aw > sc) { sc = aw; }
+        if (!(sc > 0)) { throw Error("cannot normalize zero"); }
+        var nx = a.X / sc;
+        var ny = a.Y / sc;
+        var nz = a.Z / sc;
+        var nw = a.W / sc;
+        var inv = 1.0 / math.Sqrt(nx * nx + ny * ny + nz * nz + nw * nw);
+        this.X = nx * inv; this.Y = ny * inv; this.Z = nz * inv; this.W = nw * inv;
+        return this;
+    }
+
+    def ToArray(): Array<number> { return [this.X, this.Y, this.Z, this.W]; }
+    def WriteToBuffer(buf: ByteBuffer, offset: number = 0): void {
+        math.WriteFloat32x4(buf, offset, this.X, this.Y, this.Z, this.W);
+    }
+}
+
+export class Quat {
+    var X: number = 0;
+    var Y: number = 0;
+    var Z: number = 0;
+    var W: number = 1;
+
+    def Quat(x: number = 0, y: number = 0, z: number = 0, w: number = 1) {
+        this.X = x;
+        this.Y = y;
+        this.Z = z;
+        this.W = w;
+    }
+
+    static def Create(x: number = 0, y: number = 0, z: number = 0, w: number = 1): Quat { return Quat(x, y, z, w); }
+    static def Identity(): Quat { return Quat(0, 0, 0, 1); }
+
+    static def FromAxisAngle(axis: Vec3, radians: number): Quat {
+        var n = axis.Normalize();
+        var half = radians * 0.5;
+        var s = math.Sin(half);
+        return Quat(n.X * s, n.Y * s, n.Z * s, math.Cos(half));
+    }
+
+    static def FromEuler(pitch: number, yaw: number, roll: number): Quat {
+        var hp = pitch * 0.5;
+        var hy = yaw * 0.5;
+        var hr = roll * 0.5;
+        var sp = math.Sin(hp); var cp = math.Cos(hp);
+        var sy = math.Sin(hy); var cy = math.Cos(hy);
+        var sr = math.Sin(hr); var cr = math.Cos(hr);
+        // Matches Product(Yaw, Product(Pitch, Roll))
+        var prX = sp * cr;
+        var prY = -sp * sr;
+        var prZ = cp * sr;
+        var prW = cp * cr;
+        return Quat(
+            cy * prX + sy * prZ,
+            cy * prY + sy * prW,
+            cy * prZ - sy * prX,
+            cy * prW - sy * prY
+        );
+    }
+
+    def Set(x: number, y: number, z: number, w: number): Quat {
+        this.X = x; this.Y = y; this.Z = z; this.W = w;
+        return this;
+    }
+
+    def CopyFrom(other: Quat): Quat {
+        this.X = other.X; this.Y = other.Y; this.Z = other.Z; this.W = other.W;
+        return this;
+    }
+
+    def Mul(other: Quat): Quat {
+        var x = this.X; var y = this.Y; var z = this.Z; var w = this.W;
+        var i = other.X; var j = other.Y; var k = other.Z; var s = other.W;
+        return Quat(
+            w * i + x * s + y * k - z * j,
+            w * j + y * s + z * i - x * k,
+            w * k + z * s + x * j - y * i,
+            w * s - x * i - y * j - z * k
+        );
+    }
+
+    def MulInto(a: Quat, b: Quat): Quat {
+        var x = a.X; var y = a.Y; var z = a.Z; var w = a.W;
+        var i = b.X; var j = b.Y; var k = b.Z; var s = b.W;
+        this.X = w * i + x * s + y * k - z * j;
+        this.Y = w * j + y * s + z * i - x * k;
+        this.Z = w * k + z * s + x * j - y * i;
+        this.W = w * s - x * i - y * j - z * k;
+        return this;
+    }
+
+    def Normalize(): Quat {
+        var sc = math.Abs(this.X);
+        var ay = math.Abs(this.Y);
+        var az = math.Abs(this.Z);
+        var aw = math.Abs(this.W);
+        if (ay > sc) { sc = ay; }
+        if (az > sc) { sc = az; }
+        if (aw > sc) { sc = aw; }
+        if (!(sc > 0)) { throw Error("cannot normalize zero"); }
+        var nx = this.X / sc;
+        var ny = this.Y / sc;
+        var nz = this.Z / sc;
+        var nw = this.W / sc;
+        var inv = 1.0 / math.Sqrt(nx * nx + ny * ny + nz * nz + nw * nw);
+        return Quat(nx * inv, ny * inv, nz * inv, nw * inv);
+    }
+
+    def NormalizeInto(a: Quat): Quat {
+        var sc = math.Abs(a.X);
+        var ay = math.Abs(a.Y);
+        var az = math.Abs(a.Z);
+        var aw = math.Abs(a.W);
+        if (ay > sc) { sc = ay; }
+        if (az > sc) { sc = az; }
+        if (aw > sc) { sc = aw; }
+        if (!(sc > 0)) { throw Error("cannot normalize zero"); }
+        var nx = a.X / sc;
+        var ny = a.Y / sc;
+        var nz = a.Z / sc;
+        var nw = a.W / sc;
+        var inv = 1.0 / math.Sqrt(nx * nx + ny * ny + nz * nz + nw * nw);
+        this.X = nx * inv; this.Y = ny * inv; this.Z = nz * inv; this.W = nw * inv;
+        return this;
+    }
+
+    def Conjugate(): Quat { return Quat(-this.X, -this.Y, -this.Z, this.W); }
+
+    def Inverse(): Quat {
+        var d = this.X * this.X + this.Y * this.Y + this.Z * this.Z + this.W * this.W;
+        if (d == 0) { throw Error("zero quaternion has no inverse"); }
+        var inv = 1.0 / d;
+        return Quat(-this.X * inv, -this.Y * inv, -this.Z * inv, this.W * inv);
+    }
+
+    def Slerp(other: Quat, t: number): Quat {
+        var a = this.Normalize();
+        var b = other.Normalize();
+        var bx = b.X; var by = b.Y; var bz = b.Z; var bw = b.W;
+        var cos = a.X * bx + a.Y * by + a.Z * bz + a.W * bw;
+        if (cos < 0) {
+            bx = -bx; by = -by; bz = -bz; bw = -bw;
+            cos = -cos;
+        }
+        var l = 1.0 - t;
+        var r = t;
+        if (cos < 0.9995) {
+            var angle = math.Acos(cos);
+            var s = math.Sin(angle);
+            l = math.Sin((1.0 - t) * angle) / s;
+            r = math.Sin(t * angle) / s;
+        }
+        return Quat(l * a.X + r * bx, l * a.Y + r * by, l * a.Z + r * bz, l * a.W + r * bw).Normalize();
+    }
+
+    def RotateVec3(v: Vec3): Vec3 {
+        var dst = Vec3(0, 0, 0);
+        return this.RotateVec3Into(v, dst);
+    }
+
+    def RotateVec3Into(v: Vec3, dst: Vec3): Vec3 {
+        var q = this.Normalize();
+        var qx = q.X; var qy = q.Y; var qz = q.Z; var qw = q.W;
+        var vx = v.X; var vy = v.Y; var vz = v.Z;
+        var m0 = 1.0 - 2.0 * (qy * qy + qz * qz);
+        var m1 = 2.0 * (qx * qy + qw * qz);
+        var m2 = 2.0 * (qx * qz - qw * qy);
+        var m4 = 2.0 * (qx * qy - qw * qz);
+        var m5 = 1.0 - 2.0 * (qx * qx + qz * qz);
+        var m6 = 2.0 * (qy * qz + qw * qx);
+        var m8 = 2.0 * (qx * qz + qw * qy);
+        var m9 = 2.0 * (qy * qz - qw * qx);
+        var m10 = 1.0 - 2.0 * (qx * qx + qy * qy);
+        dst.X = m0 * vx + m4 * vy + m8 * vz;
+        dst.Y = m1 * vx + m5 * vy + m9 * vz;
+        dst.Z = m2 * vx + m6 * vy + m10 * vz;
+        return dst;
+    }
+
+    def ToMat4(): Mat4 {
+        var q = this.Normalize();
+        var x = q.X; var y = q.Y; var z = q.Z; var w = q.W;
+        return Mat4().Set16(
+            1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + w * z), 2.0 * (x * z - w * y), 0,
+            2.0 * (x * y - w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + w * x), 0,
+            2.0 * (x * z + w * y), 2.0 * (y * z - w * x), 1.0 - 2.0 * (x * x + y * y), 0,
+            0, 0, 0, 1
+        );
+    }
+
+    def WriteToBuffer(buf: ByteBuffer, offset: number = 0): void {
+        math.WriteFloat32x4(buf, offset, this.X, this.Y, this.Z, this.W);
+    }
+}
+
+export class Mat4 {
+    var m0: number = 1;  var m1: number = 0;  var m2: number = 0;  var m3: number = 0;
+    var m4: number = 0;  var m5: number = 1;  var m6: number = 0;  var m7: number = 0;
+    var m8: number = 0;  var m9: number = 0;  var m10: number = 1; var m11: number = 0;
+    var m12: number = 0; var m13: number = 0; var m14: number = 0; var m15: number = 1;
+
+    def Mat4() {}
+
+    def Set16(
+        a0: number, a1: number, a2: number, a3: number,
+        a4: number, a5: number, a6: number, a7: number,
+        a8: number, a9: number, a10: number, a11: number,
+        a12: number, a13: number, a14: number, a15: number
+    ): Mat4 {
+        this.m0 = a0;   this.m1 = a1;   this.m2 = a2;   this.m3 = a3;
+        this.m4 = a4;   this.m5 = a5;   this.m6 = a6;   this.m7 = a7;
+        this.m8 = a8;   this.m9 = a9;   this.m10 = a10; this.m11 = a11;
+        this.m12 = a12; this.m13 = a13; this.m14 = a14; this.m15 = a15;
+        return this;
+    }
+
+    def SetIdentity(): Mat4 {
+        return this.Set16(
+            1, 0, 0, 0,
+            0, 1, 0, 0,
+            0, 0, 1, 0,
+            0, 0, 0, 1
+        );
+    }
+
+    def CopyFrom(other: Mat4): Mat4 {
+        this.m0 = other.m0;   this.m1 = other.m1;   this.m2 = other.m2;   this.m3 = other.m3;
+        this.m4 = other.m4;   this.m5 = other.m5;   this.m6 = other.m6;   this.m7 = other.m7;
+        this.m8 = other.m8;   this.m9 = other.m9;   this.m10 = other.m10; this.m11 = other.m11;
+        this.m12 = other.m12; this.m13 = other.m13; this.m14 = other.m14; this.m15 = other.m15;
+        return this;
+    }
+
+    static def Identity(): Mat4 { return Mat4(); }
+
+    static def FromArray(values: Array): Mat4 {
+        if (values == null || values.Length != 16) {
+            throw Error("expected 16 matrix elements");
+        }
+        return Mat4().Set16(
+            values[0] as number,  values[1] as number,  values[2] as number,  values[3] as number,
+            values[4] as number,  values[5] as number,  values[6] as number,  values[7] as number,
+            values[8] as number,  values[9] as number,  values[10] as number, values[11] as number,
+            values[12] as number, values[13] as number, values[14] as number, values[15] as number
+        );
+    }
+
+    static def Translate(v: Vec3): Mat4 {
+        var m = Mat4();
+        m.m12 = v.X;
+        m.m13 = v.Y;
+        m.m14 = v.Z;
+        return m;
+    }
+
+    static def Scale(v: Vec3): Mat4 {
+        var m = Mat4();
+        m.m0 = v.X;
+        m.m5 = v.Y;
+        m.m10 = v.Z;
+        return m;
+    }
+
+    static def RotateX(radians: number): Mat4 {
+        var c = math.Cos(radians);
+        var s = math.Sin(radians);
+        return Mat4().Set16(
+            1, 0, 0, 0,
+            0, c, s, 0,
+            0, -s, c, 0,
+            0, 0, 0, 1
+        );
+    }
+
+    static def RotateY(radians: number): Mat4 {
+        var c = math.Cos(radians);
+        var s = math.Sin(radians);
+        return Mat4().Set16(
+            c, 0, -s, 0,
+            0, 1, 0, 0,
+            s, 0, c, 0,
+            0, 0, 0, 1
+        );
+    }
+
+    static def RotateZ(radians: number): Mat4 {
+        var c = math.Cos(radians);
+        var s = math.Sin(radians);
+        return Mat4().Set16(
+            c, s, 0, 0,
+            -s, c, 0, 0,
+            0, 0, 1, 0,
+            0, 0, 0, 1
+        );
+    }
+
+    static def RotateAxis(axis: Vec3, radians: number): Mat4 {
+        return Quat.FromAxisAngle(axis, radians).ToMat4();
+    }
+
+    static def TRS(position: Vec3, rotation: Quat, scale: Vec3): Mat4 {
+        var q = rotation.Normalize();
+        var x = q.X; var y = q.Y; var z = q.Z; var w = q.W;
+        var sx = scale.X; var sy = scale.Y; var sz = scale.Z;
+        return Mat4().Set16(
+            (1.0 - 2.0 * (y * y + z * z)) * sx, (2.0 * (x * y + w * z)) * sx,       (2.0 * (x * z - w * y)) * sx,       0,
+            (2.0 * (x * y - w * z)) * sy,       (1.0 - 2.0 * (x * x + z * z)) * sy, (2.0 * (y * z + w * x)) * sy,       0,
+            (2.0 * (x * z + w * y)) * sz,       (2.0 * (y * z - w * x)) * sz,       (1.0 - 2.0 * (x * x + y * y)) * sz, 0,
+            position.X,                         position.Y,                         position.Z,                         1
+        );
+    }
+
+    static def LookAt(eye: Vec3, target: Vec3, up: Vec3): Mat4 {
+        var z = Vec3(eye.X - target.X, eye.Y - target.Y, eye.Z - target.Z).Normalize();
+        var x = up.Cross(z).Normalize();
+        var y = z.Cross(x);
+        return Mat4().Set16(
+            x.X, y.X, z.X, 0,
+            x.Y, y.Y, z.Y, 0,
+            x.Z, y.Z, z.Z, 0,
+            -(x.X * eye.X + x.Y * eye.Y + x.Z * eye.Z),
+            -(y.X * eye.X + y.Y * eye.Y + y.Z * eye.Z),
+            -(z.X * eye.X + z.Y * eye.Y + z.Z * eye.Z),
+            1
+        );
+    }
+
+    static def Perspective(fovYRadians: number, aspect: number, near: number, far: number): Mat4 {
+        if (!(fovYRadians > 0 && fovYRadians < math.Pi && aspect > 0 && near > 0 && far > near &&
+              math.IsFinite(far) && math.IsFinite(aspect))) {
+            throw Error("invalid perspective frustum");
+        }
+        var s = 1.0 / math.Tan(fovYRadians * 0.5);
+        var d = near - far;
+        return Mat4().Set16(
+            s / aspect, 0, 0, 0,
+            0, s, 0, 0,
+            0, 0, (far + near) / d, -1,
+            0, 0, 2.0 * far * near / d, 0
+        );
+    }
+
+    static def Ortho(left: number, right: number, bottom: number, top: number, near: number, far: number): Mat4 {
+        if (left == right || bottom == top || near == far) {
+            throw Error("degenerate orthographic frustum");
+        }
+        return Mat4().Set16(
+            2.0 / (right - left), 0, 0, 0,
+            0, 2.0 / (top - bottom), 0, 0,
+            0, 0, 2.0 / (near - far), 0,
+            (right + left) / (left - right),
+            (top + bottom) / (bottom - top),
+            (far + near) / (near - far),
+            1
+        );
+    }
+
+    def Get(row: number, col: number): number {
+        if (!(row >= 0 && row <= 3 && col >= 0 && col <= 3 && row == math.Trunc(row) && col == math.Trunc(col))) {
+            throw Error("matrix index out of bounds");
+        }
+        var idx = col * 4 + row;
+        if (idx == 0) { return this.m0; }
+        if (idx == 1) { return this.m1; }
+        if (idx == 2) { return this.m2; }
+        if (idx == 3) { return this.m3; }
+        if (idx == 4) { return this.m4; }
+        if (idx == 5) { return this.m5; }
+        if (idx == 6) { return this.m6; }
+        if (idx == 7) { return this.m7; }
+        if (idx == 8) { return this.m8; }
+        if (idx == 9) { return this.m9; }
+        if (idx == 10) { return this.m10; }
+        if (idx == 11) { return this.m11; }
+        if (idx == 12) { return this.m12; }
+        if (idx == 13) { return this.m13; }
+        if (idx == 14) { return this.m14; }
+        return this.m15;
+    }
+
+    def Mul(other: Mat4): Mat4 {
+        var dst = Mat4();
+        return dst.MulInto(this, other);
+    }
+
+    def MulInto(a: Mat4, b: Mat4): Mat4 {
+        var a0 = a.m0;   var a1 = a.m1;   var a2 = a.m2;   var a3 = a.m3;
+        var a4 = a.m4;   var a5 = a.m5;   var a6 = a.m6;   var a7 = a.m7;
+        var a8 = a.m8;   var a9 = a.m9;   var a10 = a.m10; var a11 = a.m11;
+        var a12 = a.m12; var a13 = a.m13; var a14 = a.m14; var a15 = a.m15;
+
+        var b0 = b.m0;   var b1 = b.m1;   var b2 = b.m2;   var b3 = b.m3;
+        var b4 = b.m4;   var b5 = b.m5;   var b6 = b.m6;   var b7 = b.m7;
+        var b8 = b.m8;   var b9 = b.m9;   var b10 = b.m10; var b11 = b.m11;
+        var b12 = b.m12; var b13 = b.m13; var b14 = b.m14; var b15 = b.m15;
+
+        this.m0  = a0 * b0  + a4 * b1  + a8  * b2  + a12 * b3;
+        this.m1  = a1 * b0  + a5 * b1  + a9  * b2  + a13 * b3;
+        this.m2  = a2 * b0  + a6 * b1  + a10 * b2  + a14 * b3;
+        this.m3  = a3 * b0  + a7 * b1  + a11 * b2  + a15 * b3;
+
+        this.m4  = a0 * b4  + a4 * b5  + a8  * b6  + a12 * b7;
+        this.m5  = a1 * b4  + a5 * b5  + a9  * b6  + a13 * b7;
+        this.m6  = a2 * b4  + a6 * b5  + a10 * b6  + a14 * b7;
+        this.m7  = a3 * b4  + a7 * b5  + a11 * b6  + a15 * b7;
+
+        this.m8  = a0 * b8  + a4 * b9  + a8  * b10 + a12 * b11;
+        this.m9  = a1 * b8  + a5 * b9  + a9  * b10 + a13 * b11;
+        this.m10 = a2 * b8  + a6 * b9  + a10 * b10 + a14 * b11;
+        this.m11 = a3 * b8  + a7 * b9  + a11 * b10 + a15 * b11;
+
+        this.m12 = a0 * b12 + a4 * b13 + a8  * b14 + a12 * b15;
+        this.m13 = a1 * b12 + a5 * b13 + a9  * b14 + a13 * b15;
+        this.m14 = a2 * b12 + a6 * b13 + a10 * b14 + a14 * b15;
+        this.m15 = a3 * b12 + a7 * b13 + a11 * b14 + a15 * b15;
+        return this;
+    }
+
+    def Transpose(): Mat4 {
+        return Mat4().Set16(
+            this.m0, this.m4, this.m8,  this.m12,
+            this.m1, this.m5, this.m9,  this.m13,
+            this.m2, this.m6, this.m10, this.m14,
+            this.m3, this.m7, this.m11, this.m15
+        );
+    }
+
+    def TransposeInto(a: Mat4): Mat4 {
+        var t0 = a.m0;   var t1 = a.m4;   var t2 = a.m8;   var t3 = a.m12;
+        var t4 = a.m1;   var t5 = a.m5;   var t6 = a.m9;   var t7 = a.m13;
+        var t8 = a.m2;   var t9 = a.m6;   var t10 = a.m10; var t11 = a.m14;
+        var t12 = a.m3;  var t13 = a.m7;  var t14 = a.m11; var t15 = a.m15;
+        return this.Set16(t0, t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11, t12, t13, t14, t15);
+    }
+
+    def Inverse(): Mat4 {
+        var n00 = this.m0;  var n10 = this.m1;  var n20 = this.m2;  var n30 = this.m3;
+        var n01 = this.m4;  var n11 = this.m5;  var n21 = this.m6;  var n31 = this.m7;
+        var n02 = this.m8;  var n12 = this.m9;  var n22 = this.m10; var n32 = this.m11;
+        var n03 = this.m12; var n13 = this.m13; var n23 = this.m14; var n33 = this.m15;
+
+        var t00 = n22 * n33 - n32 * n23;
+        var t01 = n21 * n33 - n31 * n23;
+        var t02 = n21 * n32 - n31 * n22;
+        var t03 = n20 * n33 - n30 * n23;
+        var t04 = n20 * n32 - n30 * n22;
+        var t05 = n20 * n31 - n30 * n21;
+
+        var d00 =  (n11 * t00 - n12 * t01 + n13 * t02);
+        var d10 = -(n10 * t00 - n12 * t03 + n13 * t04);
+        var d20 =  (n10 * t01 - n11 * t03 + n13 * t05);
+        var d30 = -(n10 * t02 - n11 * t04 + n12 * t05);
+
+        var det = n00 * d00 + n01 * d10 + n02 * d20 + n03 * d30;
+        if (det == 0) { throw Error("singular matrix"); }
+        var inv = 1.0 / det;
+
+        var t06 = n02 * n13 - n12 * n03;
+        var t07 = n01 * n13 - n11 * n03;
+        var t08 = n01 * n12 - n11 * n02;
+        var t09 = n00 * n13 - n10 * n03;
+        var t10 = n00 * n12 - n10 * n02;
+        var t11 = n00 * n11 - n10 * n01;
+
+        var d01 = -(n01 * t00 - n02 * t01 + n03 * t02);
+        var d11 =  (n00 * t00 - n02 * t03 + n03 * t04);
+        var d21 = -(n00 * t01 - n01 * t03 + n03 * t05);
+        var d31 =  (n00 * t02 - n01 * t04 + n02 * t05);
+
+        var d02 =  (n31 * t06 - n32 * t07 + n33 * t08);
+        var d12 = -(n30 * t06 - n32 * t09 + n33 * t10);
+        var d22 =  (n30 * t07 - n31 * t09 + n33 * t11);
+        var d32 = -(n30 * t08 - n31 * t10 + n32 * t11);
+
+        var d03 = -(n21 * t06 - n22 * t07 + n23 * t08);
+        var d13 =  (n20 * t06 - n22 * t09 + n23 * t10);
+        var d23 = -(n20 * t07 - n21 * t09 + n23 * t11);
+        var d33 =  (n20 * t08 - n21 * t10 + n22 * t11);
+
+        return Mat4().Set16(
+            d00 * inv, d10 * inv, d20 * inv, d30 * inv,
+            d01 * inv, d11 * inv, d21 * inv, d31 * inv,
+            d02 * inv, d12 * inv, d22 * inv, d32 * inv,
+            d03 * inv, d13 * inv, d23 * inv, d33 * inv
+        );
+    }
+
+    def TransformPoint(v: Vec3): Vec3 {
+        var x = v.X; var y = v.Y; var z = v.Z;
+        var w = this.m3 * x + this.m7 * y + this.m11 * z + this.m15;
+        if (w == 0) { throw Error("point projects to infinity"); }
+        var invW = 1.0 / w;
+        return Vec3(
+            (this.m0 * x + this.m4 * y + this.m8  * z + this.m12) * invW,
+            (this.m1 * x + this.m5 * y + this.m9  * z + this.m13) * invW,
+            (this.m2 * x + this.m6 * y + this.m10 * z + this.m14) * invW
+        );
+    }
+
+    def TransformPointInto(v: Vec3, dst: Vec3): Vec3 {
+        var x = v.X; var y = v.Y; var z = v.Z;
+        var w = this.m3 * x + this.m7 * y + this.m11 * z + this.m15;
+        if (w == 0) { throw Error("point projects to infinity"); }
+        var invW = 1.0 / w;
+        dst.X = (this.m0 * x + this.m4 * y + this.m8  * z + this.m12) * invW;
+        dst.Y = (this.m1 * x + this.m5 * y + this.m9  * z + this.m13) * invW;
+        dst.Z = (this.m2 * x + this.m6 * y + this.m10 * z + this.m14) * invW;
+        return dst;
+    }
+
+    def TransformDirection(v: Vec3): Vec3 {
+        var x = v.X; var y = v.Y; var z = v.Z;
+        return Vec3(
+            this.m0 * x + this.m4 * y + this.m8  * z,
+            this.m1 * x + this.m5 * y + this.m9  * z,
+            this.m2 * x + this.m6 * y + this.m10 * z
+        );
+    }
+
+    def TransformDirectionInto(v: Vec3, dst: Vec3): Vec3 {
+        var x = v.X; var y = v.Y; var z = v.Z;
+        dst.X = this.m0 * x + this.m4 * y + this.m8  * z;
+        dst.Y = this.m1 * x + this.m5 * y + this.m9  * z;
+        dst.Z = this.m2 * x + this.m6 * y + this.m10 * z;
+        return dst;
+    }
+
+    def TransformVec4(v: Vec4): Vec4 {
+        var x = v.X; var y = v.Y; var z = v.Z; var w = v.W;
+        return Vec4(
+            this.m0 * x + this.m4 * y + this.m8  * z + this.m12 * w,
+            this.m1 * x + this.m5 * y + this.m9  * z + this.m13 * w,
+            this.m2 * x + this.m6 * y + this.m10 * z + this.m14 * w,
+            this.m3 * x + this.m7 * y + this.m11 * z + this.m15 * w
+        );
+    }
+
+    def TransformVec4Into(v: Vec4, dst: Vec4): Vec4 {
+        var x = v.X; var y = v.Y; var z = v.Z; var w = v.W;
+        dst.X = this.m0 * x + this.m4 * y + this.m8  * z + this.m12 * w;
+        dst.Y = this.m1 * x + this.m5 * y + this.m9  * z + this.m13 * w;
+        dst.Z = this.m2 * x + this.m6 * y + this.m10 * z + this.m14 * w;
+        dst.W = this.m3 * x + this.m7 * y + this.m11 * z + this.m15 * w;
+        return dst;
+    }
+
+    def ToArray(): Array<number> {
+        return [
+            this.m0,  this.m1,  this.m2,  this.m3,
+            this.m4,  this.m5,  this.m6,  this.m7,
+            this.m8,  this.m9,  this.m10, this.m11,
+            this.m12, this.m13, this.m14, this.m15
+        ];
+    }
+
+    def WriteToBuffer(buf: ByteBuffer, offset: number = 0): void {
+        math.WriteFloat32x4(buf, offset,      this.m0,  this.m1,  this.m2,  this.m3);
+        math.WriteFloat32x4(buf, offset + 16, this.m4,  this.m5,  this.m6,  this.m7);
+        math.WriteFloat32x4(buf, offset + 32, this.m8,  this.m9,  this.m10, this.m11);
+        math.WriteFloat32x4(buf, offset + 48, this.m12, this.m13, this.m14, this.m15);
+    }
+}
