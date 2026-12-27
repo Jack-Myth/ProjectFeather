@@ -61,6 +61,7 @@ Value Vm::Idle(double Seconds, std::function<double()> Monotonic, std::function<
         throw std::invalid_argument("invalid idle deadline");
     auto FinishWaiting = [&]
     {
+        MaybeIdleCollect(Deadline - Monotonic());
         for (;;)
         {
             auto Remaining = Deadline - Monotonic();

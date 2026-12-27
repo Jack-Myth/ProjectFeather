@@ -110,6 +110,9 @@ template <class S> Ptr<S> Get(Frame& F, const Value& V)
 
 template <class S> Value Wrap(Frame& F, Ptr<S> P)
 {
+    if constexpr (requires(S& Obj, Vm& M) { Obj.TrackExternalMemory(M); })
+        if (P)
+            P->TrackExternalMemory(F.Machine());
     return Key<S>().In(F.Machine()).New(std::move(P));
 }
 template <class S> using Class = NativeRegistry::ClassRegistration<Ptr<S>>;

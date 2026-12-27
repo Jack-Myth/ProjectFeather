@@ -1460,6 +1460,7 @@ public:
     // 在 VM 空闲时强制执行一次完整 GC（Major）；运行期间达到阈值时也会在安全指令边界自动触发。
     std::size_t CollectGarbage();
     GcStatistics GetGcStatistics() const;
+    void AdjustExternalMemory(std::int64_t Delta) noexcept;
 
     std::size_t GetYoungObjectCount() const noexcept
     {
@@ -1567,6 +1568,9 @@ private:
     }
 
     Value RunGcSuppressed(const Value& Callable);
+    Value CollectMemoryStatsValue();
+    Value CollectHeapSummaryValue(std::size_t Limit);
+    void MaybeIdleCollect(double RemainingSeconds);
     Value CallNative(NativeObject& Target, std::span<const Value> Arguments);
     enum class Collection
     {
@@ -2099,6 +2103,12 @@ private:
     std::size_t NextMajorCollectionCount = 0;
     std::size_t MinorCollectionCount = 0, MajorCollectionCount = 0;
     std::size_t TotalCollectedScriptObjects = 0;
+    std::size_t ExternalMemoryBytes = 0;
+    std::size_t NextExternalMemorySweep = 16 * 1024 * 1024;
+    std::size_t LastMajorOldCount = 0;
+    std::size_t LastMajorNativeCount = 0;
+    std::int64_t LastMajorCollectionNs = 0;
+    bool IdleMajorCollectionDue = false;
     std::size_t InstructionLimit;
     std::vector<std::weak_ptr<IdleRegistration>> IdleHooks;
     std::size_t NextIdleHook = 0;

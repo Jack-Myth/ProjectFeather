@@ -55,6 +55,14 @@ public:
         : ByteBufferView(Type), Bytes(std::move(Input)), MethodType(InputMethodType),
           Storage{Bytes.data(), Bytes.size(), this}
     {
+        if (!Bytes.empty())
+            Type.GetVm().AdjustExternalMemory(static_cast<std::int64_t>(Bytes.size()));
+    }
+
+    ~ByteBuffer() override
+    {
+        if (!Bytes.empty() && GetNativeObjectType())
+            GetNativeObjectType()->GetVm().AdjustExternalMemory(-static_cast<std::int64_t>(Bytes.size()));
     }
 
     ObjectType GetObjectType() const override

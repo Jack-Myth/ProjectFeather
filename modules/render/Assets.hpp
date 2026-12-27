@@ -41,6 +41,32 @@ struct Image
     static constexpr auto Name = "Image";
     int Width, Height, Channels;
     std::string Pixels;
+    Vm* TrackedVm = nullptr;
+    std::size_t TrackedBytes = 0;
+
+    Image(int W, int H, int C, std::string Data) : Width(W), Height(H), Channels(C), Pixels(std::move(Data)) {}
+    Image(const Image& Other) : Width(Other.Width), Height(Other.Height), Channels(Other.Channels), Pixels(Other.Pixels)
+    {
+    }
+    Image(Image&& Other) noexcept
+        : Width(Other.Width), Height(Other.Height), Channels(Other.Channels), Pixels(std::move(Other.Pixels)),
+          TrackedVm(std::exchange(Other.TrackedVm, nullptr)), TrackedBytes(std::exchange(Other.TrackedBytes, 0))
+    {
+    }
+    ~Image()
+    {
+        if (TrackedVm && TrackedBytes)
+            TrackedVm->AdjustExternalMemory(-static_cast<std::int64_t>(TrackedBytes));
+    }
+
+    void TrackExternalMemory(Vm& Machine) noexcept
+    {
+        if (TrackedVm || Pixels.empty())
+            return;
+        TrackedVm = &Machine;
+        TrackedBytes = Pixels.size();
+        Machine.AdjustExternalMemory(static_cast<std::int64_t>(TrackedBytes));
+    }
 
     size_t PixelOffset(int X, int Y) const
     {

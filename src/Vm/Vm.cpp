@@ -2547,6 +2547,17 @@ Vm::Vm(std::shared_ptr<Module> Input, std::size_t MaxScriptObjects, std::size_t 
                              CollectGarbageImpl(Collection::Major);
                              return Value{};
                          });
+    GcClass.StaticMethod("Stats", {NativeValueType::Dynamic, {}},
+                         [this](NativeCallFrame&) { return CollectMemoryStatsValue(); });
+    GcClass.StaticMethod("HeapSummary",
+                         {NativeValueType::Array, {{"limit", NativeValueType::Number, Value::Number(20)}}},
+                         [this](NativeCallFrame& Frame)
+                         {
+                             double D = Frame.ArgumentOrDefault(0).AsNumber();
+                             if (!(D >= 0 && D == std::trunc(D)))
+                                 return Value::Error("vm.GC.HeapSummary expects a non-negative integer limit");
+                             return CollectHeapSummaryValue(static_cast<std::size_t>(D));
+                         });
     auto Gc = GcClass.ClassValue();
     // Give the two trusted VM entry points stable identities, including for indirect calls.
     auto BindControl = [&](const char* Name)

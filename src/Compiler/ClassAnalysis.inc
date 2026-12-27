@@ -1731,6 +1731,13 @@ public:
                 Run.Defaults.resize(1);
                 Run.ReturnType = "dynamic";
                 ImportedFunctions["builtin:vm.GC.Collect"].ReturnType = "void";
+                ImportedFunctions["builtin:vm.GC.Stats"].ReturnType = "object";
+                auto& Summary = ImportedFunctions["builtin:vm.GC.HeapSummary"];
+                Summary.Parameters = {"limit"};
+                Summary.ParameterTypes = {"number"};
+                Summary.Defaults.resize(1);
+                Summary.Defaults[0] = Value::Number(20);
+                Summary.ReturnType = "Array";
                 continue;
             }
             if (Import.Name == "type") {

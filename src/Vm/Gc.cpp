@@ -2,10 +2,23 @@
 // 包含新生代/幸存代/老年代晋升策略、跨代记忆集（Remembered list）、精确栈帧活性扫描与堆统计。
 #include "Internal.h"
 #include "../Object/MemberTable.hpp"
+#include <Feather/ByteBuffer.h>
 
 #include <algorithm>
+#include <chrono>
 #include <limits>
 #include <memory_resource>
+#include <unordered_map>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef PSAPI_VERSION
+#define PSAPI_VERSION 2
+#endif
+#include <windows.h>
+#include <psapi.h>
+#endif
 
 namespace Feather
 {
@@ -13,6 +26,16 @@ namespace
 {
 constexpr std::size_t MinimumCollectionGrowth = 1024;
 constexpr std::size_t MaximumNurseryAllowance = 64 * 1024;
+constexpr std::size_t MinimumExternalSweepBytes = 16 * 1024 * 1024;
+constexpr std::int64_t PeriodicMajorIntervalNs = 5'000'000'000LL;
+constexpr std::int64_t IdleMajorIntervalNs = 2'000'000'000LL;
+
+std::int64_t SteadyNowNs() noexcept
+{
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
 
 std::size_t NextSweepSize(std::size_t Live, std::size_t MinimumGrowth = MinimumCollectionGrowth)
 {
@@ -35,6 +58,14 @@ void Vm::UpdateCollectionThresholds(Collection Kind)
         auto Growth = std::clamp(GetOldObjectCount(), MinimumCollectionGrowth, MaximumNurseryAllowance);
         NextWrapperSweep = NextSweepSize(OldStringHeap.size() + NativeHeap.size(), Growth);
         NextNativeRegistrySweep = NextSweepSize(NativeRegistry.size());
+        NextExternalMemorySweep =
+            ExternalMemoryBytes > std::numeric_limits<std::size_t>::max() / 2
+                ? std::numeric_limits<std::size_t>::max()
+                : std::max(MinimumExternalSweepBytes, ExternalMemoryBytes * 2);
+        IdleMajorCollectionDue = false;
+        LastMajorOldCount = GetOldObjectCount();
+        LastMajorNativeCount = NativeHeap.size();
+        LastMajorCollectionNs = SteadyNowNs();
         if (MajorCollectionCount == 0 && MinorCollectionCount == 0)
             NextYoungStringSweep = MinimumCollectionGrowth;
         else
@@ -43,17 +74,68 @@ void Vm::UpdateCollectionThresholds(Collection Kind)
     else
     {
         NextYoungStringSweep = std::max(NextYoungStringSweep, YoungStringHeap.size() + NurseryAllowance);
+        const auto NowNs = SteadyNowNs();
+        if (LastMajorCollectionNs == 0)
+            LastMajorCollectionNs = NowNs;
+        else if (NowNs - LastMajorCollectionNs >= PeriodicMajorIntervalNs &&
+                 (GetOldObjectCount() != LastMajorOldCount || NativeHeap.size() != LastMajorNativeCount ||
+                  ExternalMemoryBytes >= MinimumExternalSweepBytes / 4))
+            IdleMajorCollectionDue = true;
     }
     // 只有当前幸存对象会在下次 Minor 中晋升；若其足以填满老年代预算，则在下次满槽时直接升级为 Major。
     MajorOnNurseryFull = GetScriptObjectCount() >= NextMajorCollectionCount;
     RefreshCollectionPending();
 }
 
+void Vm::AdjustExternalMemory(std::int64_t Delta) noexcept
+{
+    if (Delta > 0)
+    {
+        const auto Add = static_cast<std::size_t>(Delta);
+        const auto Max = std::numeric_limits<std::size_t>::max();
+        ExternalMemoryBytes = ExternalMemoryBytes > Max - Add ? Max : ExternalMemoryBytes + Add;
+        if (!GcSuppressionDepth && ExternalMemoryBytes >= NextExternalMemorySweep)
+            RefreshCollectionPending();
+    }
+    else if (Delta < 0)
+    {
+        const auto Sub = static_cast<std::size_t>(-(Delta + 1)) + 1;
+        ExternalMemoryBytes = Sub >= ExternalMemoryBytes ? 0 : ExternalMemoryBytes - Sub;
+    }
+}
+
+void Vm::MaybeIdleCollect(double RemainingSeconds)
+{
+    if (RemainingSeconds < 0.002 || GcSuppressionDepth)
+        return;
+    const auto NowNs = SteadyNowNs();
+    if (LastMajorCollectionNs == 0)
+    {
+        LastMajorCollectionNs = NowNs;
+        return;
+    }
+    const bool HasWork = GetOldObjectCount() != LastMajorOldCount || NativeHeap.size() != LastMajorNativeCount ||
+                         ExternalMemoryBytes > 0 || GetYoungObjectCount() > 0;
+    if (!HasWork || NowNs - LastMajorCollectionNs < IdleMajorIntervalNs)
+        return;
+    if (ActiveNativeCalls == 0 && (!ActiveRuns || CanCollectDuringRun()))
+    {
+        CollectGarbageImpl(Collection::Major);
+    }
+    else
+    {
+        IdleMajorCollectionDue = true;
+        RefreshCollectionPending();
+    }
+}
+
 bool Vm::MajorCollectionDue() const
 {
     return GetScriptObjectCount() >= ScriptObjectLimit ||
-           (!GcSuppressionDepth && (OldStringHeap.size() + NativeHeap.size() >= NextWrapperSweep ||
-                                    (MajorOnNurseryFull && GetYoungObjectCount() >= NextMinorCollectionCount)));
+           (!GcSuppressionDepth &&
+            (IdleMajorCollectionDue || ExternalMemoryBytes >= NextExternalMemorySweep ||
+             OldStringHeap.size() + NativeHeap.size() >= NextWrapperSweep ||
+             (MajorOnNurseryFull && GetYoungObjectCount() >= NextMinorCollectionCount)));
 }
 
 void Vm::RefreshCollectionPending()
@@ -887,6 +969,181 @@ GcStatistics Vm::GetGcStatistics() const
     Result.NextCollectionObjectCount = GetOldObjectCount() + NextMinorCollectionCount;
     Result.NativeRegistryEntries = NativeRegistry.size();
     return Result;
+}
+
+Value Vm::CollectMemoryStatsValue()
+{
+    const auto Stats = GetGcStatistics();
+    std::size_t StringCount = YoungStringHeap.size() + OldStringHeap.size();
+    std::size_t StringBytes = 0;
+    for (const auto* S : YoungStringHeap)
+        StringBytes += S->AllocationBytes();
+    for (const auto* S : OldStringHeap)
+        StringBytes += S->AllocationBytes();
+
+    std::size_t ByteBufferCount = 0;
+    std::size_t ByteBufferBytes = 0;
+    for (const auto& [_, Box] : NativeHeap)
+    {
+        if (Box.Memory == VmNativeBox::MemoryKind::Buffer && Box.Buffer)
+        {
+            ++ByteBufferCount;
+            ByteBufferBytes += Box.Buffer->Size;
+        }
+    }
+
+    double WorkingSetBytes = 0;
+    double PrivateBytes = 0;
+    double PeakWorkingSetBytes = 0;
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS_EX Pmc{};
+    Pmc.cb = sizeof(Pmc);
+    if (GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&Pmc), sizeof(Pmc)))
+    {
+        WorkingSetBytes = static_cast<double>(Pmc.WorkingSetSize);
+        PrivateBytes = static_cast<double>(Pmc.PrivateUsage);
+        PeakWorkingSetBytes = static_cast<double>(Pmc.PeakWorkingSetSize);
+    }
+#endif
+
+    auto* Out = CreateScriptObject();
+    auto SetNum = [&](std::string_view Key, double Val) { Out->SetRaw(Value::String(std::string(Key)), Value::Number(Val)); };
+    SetNum("ScriptObjects", static_cast<double>(Stats.ScriptObjectCount));
+    SetNum("YoungScriptObjects", static_cast<double>(Stats.ScriptObjectCount - Stats.OldScriptObjectCount));
+    SetNum("OldScriptObjects", static_cast<double>(Stats.OldScriptObjectCount));
+    SetNum("ScriptBytes", static_cast<double>(Stats.EstimatedScriptBytes));
+    SetNum("StringCount", static_cast<double>(StringCount));
+    SetNum("StringBytes", static_cast<double>(StringBytes));
+    SetNum("NativeObjects", static_cast<double>(NativeHeap.size()));
+    SetNum("ByteBufferCount", static_cast<double>(ByteBufferCount));
+    SetNum("ByteBufferBytes", static_cast<double>(ByteBufferBytes));
+    SetNum("ExternalMemoryBytes", static_cast<double>(ExternalMemoryBytes));
+    SetNum("MinorCollections", static_cast<double>(Stats.MinorCollectionCount));
+    SetNum("MajorCollections", static_cast<double>(Stats.MajorCollectionCount));
+    SetNum("TotalAllocatedObjects", static_cast<double>(Stats.TotalAllocatedScriptObjects));
+    SetNum("TotalCollectedObjects", static_cast<double>(Stats.TotalCollectedScriptObjects));
+    SetNum("ProcessWorkingSetBytes", WorkingSetBytes);
+    SetNum("ProcessPrivateBytes", PrivateBytes);
+    SetNum("ProcessPeakWorkingSetBytes", PeakWorkingSetBytes);
+    return Value::FromScript(Out);
+}
+
+Value Vm::CollectHeapSummaryValue(std::size_t Limit)
+{
+    struct Bucket
+    {
+        std::size_t Count = 0;
+        std::size_t Bytes = 0;
+    };
+    std::unordered_map<std::string, Bucket> Buckets;
+
+    auto AddScript = [&](const ScriptObject* Script)
+    {
+        std::size_t Bytes = Script->AllocationSize();
+        std::string Name;
+        if (Script->IsArray())
+        {
+            Bytes += StoragePool::AllocationSize(Script->Elements().ExternalBytes());
+            const auto* Desc = Script->GetTypeDescriptor();
+            if (Desc && !Desc->Children.empty() && Desc->Children[0])
+                Name = "Array<" + Desc->Children[0]->Name + ">";
+            else
+                Name = "Array";
+        }
+        else if (Script->Shape)
+        {
+            if (Script->ExternalCapacity)
+                Bytes += StoragePool::AllocationSize(Script->ExternalCapacity * sizeof(VmValue));
+            if (Script->Shape->Class && Script->Shape->Class->Type)
+                Name = Script->Shape->Class->Type->Name;
+            else
+                Name = "object";
+        }
+        else
+        {
+            Bytes += sizeof(*Script->Members()) +
+                     Script->Members()->Buckets.capacity() * sizeof(ScriptObject::MemberTable::Bucket);
+            Name = "object";
+        }
+        auto& B = Buckets[std::move(Name)];
+        ++B.Count;
+        B.Bytes += Bytes;
+    };
+
+    auto ScanBlocks = [&](const std::vector<NurseryBlock*>& List)
+    {
+        for (const auto* Block : List)
+        {
+            const std::byte* ActiveCursor = Block == Nursery.Current ? Nursery.Cursor : nullptr;
+            Block->ForEachObject(ActiveCursor,
+                                 [&](const ScriptObject* Obj)
+                                 {
+                                     if (!(Obj->State & ScriptDead))
+                                         AddScript(Obj);
+                                 });
+        }
+    };
+    ScanBlocks(YoungBlocks);
+    ScanBlocks(SurvivalBlocks);
+    ScanBlocks(OldBlocks);
+    for (const auto* S : YoungScriptHeap)
+        AddScript(S);
+    for (const auto& S : OldScriptHeap)
+        AddScript(S.get());
+
+    auto& StrBucket = Buckets["string"];
+    for (const auto* S : YoungStringHeap)
+    {
+        ++StrBucket.Count;
+        StrBucket.Bytes += S->AllocationBytes();
+    }
+    for (const auto* S : OldStringHeap)
+    {
+        ++StrBucket.Count;
+        StrBucket.Bytes += S->AllocationBytes();
+    }
+
+    for (const auto& [Ptr, Box] : NativeHeap)
+    {
+        std::string Name = "native";
+        if (Ptr && Ptr->GetNativeObjectType())
+            Name = Ptr->GetNativeObjectType()->GetId().Name;
+        auto& B = Buckets[std::move(Name)];
+        ++B.Count;
+        B.Bytes += sizeof(VmNativeBox) +
+                   ((Box.Memory == VmNativeBox::MemoryKind::Buffer && Box.Buffer) ? Box.Buffer->Size : 0);
+    }
+
+    std::vector<std::pair<std::string, Bucket>> Ranked(Buckets.begin(), Buckets.end());
+    std::sort(Ranked.begin(), Ranked.end(),
+              [](const auto& A, const auto& B)
+              {
+                  if (A.second.Bytes != B.second.Bytes)
+                      return A.second.Bytes > B.second.Bytes;
+                  if (A.second.Count != B.second.Count)
+                      return A.second.Count > B.second.Count;
+                  return A.first < B.first;
+              });
+    if (Limit > 0 && Ranked.size() > Limit)
+        Ranked.resize(Limit);
+
+    struct SuppressGuard
+    {
+        Vm& Machine;
+        explicit SuppressGuard(Vm& M) : Machine(M) { ++Machine.GcSuppressionDepth; Machine.RefreshCollectionPending(); }
+        ~SuppressGuard() { --Machine.GcSuppressionDepth; Machine.RefreshCollectionPending(); }
+    } Guard(*this);
+
+    auto* Result = CreateArray();
+    for (const auto& [TypeName, Info] : Ranked)
+    {
+        auto* Row = CreateScriptObject();
+        Row->SetRaw(Value::String("Type"), Value::String(TypeName));
+        Row->SetRaw(Value::String("Count"), Value::Number(static_cast<double>(Info.Count)));
+        Row->SetRaw(Value::String("Bytes"), Value::Number(static_cast<double>(Info.Bytes)));
+        Result->AppendArray(Value::FromScript(Row));
+    }
+    return Value::FromScript(Result);
 }
 
 } // namespace Feather
