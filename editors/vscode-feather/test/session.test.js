@@ -78,9 +78,53 @@ test('Windows root source matching ignores path casing', () => {
 
   assert.equal(session.moduleId('c:\\users\\jackmyth\\projects\\myfeather\\HELLOWORLD.FE'), '');
   assert.equal(
+    session.moduleId('c:\\users\\jackmyth\\projects\\myfeather\\src\\main.fe'),
+    './src/main.fe'
+  );
+  assert.equal(
+    session.moduleId('c:\\users\\jackmyth\\projects\\shared\\util.fe'),
+    '../shared/util.fe'
+  );
+  assert.equal(
     pathKey('C:\\Users\\JackMyth\\Projects\\MyFeather\\HelloWorld.fe', 'win32'),
     pathKey('c:\\users\\jackmyth\\projects\\myfeather\\HELLOWORLD.FE', 'win32')
   );
+});
+
+test('stackTrace resolves relative module IDs and source request loads file content', async () => {
+  const output = [];
+  const readCalls = [];
+  const session = new FeatherDebugSession({
+    platform: 'win32',
+    readFile: async (filePath, encoding) => {
+      readCalls.push({ filePath, encoding });
+      return 'def main() { return 1; }\n';
+    }
+  });
+  session.primarySource = 'C:\\Users\\JackMyth\\Projects\\MyFeather\\app.fe';
+  session.setMessageSink(message => output.push(message));
+  session.targetRequest = async method => {
+    assert.equal(method, 'Debugger.getStackTrace');
+    return {
+      frames: [
+        { frameId: 1, functionName: 'main', moduleId: './src/main.fe', line: 5, column: 2 },
+        { frameId: 2, functionName: '<top>', moduleId: '', line: 1, column: 1 }
+      ]
+    };
+  };
+
+  await session.dispatch(request(1, 'stackTrace', { threadId: 1 }));
+  const stack = output.find(message => message.request_seq === 1);
+  assert.equal(stack.success, true);
+  assert.equal(stack.body.stackFrames[0].source.name, 'main.fe');
+  assert.equal(stack.body.stackFrames[0].source.path, 'C:\\Users\\JackMyth\\Projects\\MyFeather\\src\\main.fe');
+  assert.equal(stack.body.stackFrames[1].source.path, 'C:\\Users\\JackMyth\\Projects\\MyFeather\\app.fe');
+
+  await session.dispatch(request(2, 'source', { source: { path: './src/main.fe' } }));
+  const sourceResp = output.find(message => message.request_seq === 2);
+  assert.equal(sourceResp.success, true);
+  assert.equal(sourceResp.body.content, 'def main() { return 1; }\n');
+  assert.equal(readCalls[0].filePath, 'C:\\Users\\JackMyth\\Projects\\MyFeather\\src\\main.fe');
 });
 
 test('evaluate and setVariable map through stop-scoped references', async () => {

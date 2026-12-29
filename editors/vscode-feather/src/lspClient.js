@@ -5,8 +5,11 @@ const path = require('node:path');
 const { spawn } = require('node:child_process');
 
 function resolveCompilerExecutable(workspacePath, configured, existsSync = fs.existsSync, platform = process.platform) {
-  if (configured) {
-    return path.isAbsolute(configured) || !workspacePath ? configured : path.resolve(workspacePath, configured);
+  const value = typeof configured === 'string' ? configured.trim() : '';
+  if (value) {
+    if (path.isAbsolute(value) || !workspacePath) return value;
+    if (!/[\\/]/.test(value)) return value;
+    return path.resolve(workspacePath, value);
   }
   const exe = platform === 'win32' ? 'featherc.exe' : 'featherc';
   if (workspacePath) {
@@ -15,12 +18,12 @@ function resolveCompilerExecutable(workspacePath, configured, existsSync = fs.ex
       if (existsSync(candidate)) return candidate;
     }
   }
-  return exe;
+  return 'featherc';
 }
 
 class FeatherLspClient {
   constructor(options = {}) {
-    this.executable = options.executable || (process.platform === 'win32' ? 'featherc.exe' : 'featherc');
+    this.executable = options.executable || 'featherc';
     this.modulePath = options.modulePath || '';
     this.rootUri = options.rootUri || null;
     this.onDiagnostics = options.onDiagnostics || (() => {});

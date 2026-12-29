@@ -1,5 +1,6 @@
 'use strict';
 
+const fs = require('node:fs');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 const { FramedConnection, connect, findAvailablePort } = require('./transport');
@@ -17,6 +18,7 @@ class FeatherDebugSession {
     this.findAvailablePort = dependencies.findAvailablePort || findAvailablePort;
     this.platform = dependencies.platform || process.platform;
     this.kill = dependencies.kill || process.kill;
+    this.readFile = dependencies.readFile || fs.promises.readFile;
     this.sink = () => {};
     this.outputSequence = 1;
     this.targetSequence = 1;
@@ -116,6 +118,9 @@ class FeatherDebugSession {
         return;
       case 'stackTrace':
         await this.stackTrace(request);
+        return;
+      case 'source':
+        await this.source(request, args);
         return;
       case 'scopes':
         this.scopes(request, args);
@@ -304,18 +309,47 @@ class FeatherDebugSession {
   }
 
   moduleId(sourcePath) {
-    return this.primarySource && pathKey(sourcePath, this.platform) === pathKey(this.primarySource, this.platform)
-      ? '' : sourcePath;
+    if (!this.primarySource) return sourcePath;
+    if (pathKey(sourcePath, this.platform) === pathKey(this.primarySource, this.platform)) return '';
+    const paths = this.platform === 'win32' ? path.win32 : path;
+    const entryDir = paths.dirname(paths.resolve(this.primarySource));
+    const file = paths.resolve(sourcePath);
+    const relative = paths.relative(entryDir, file);
+    if (!relative) return '';
+    const normalized = this.platform === 'win32' ? relative.replace(/\\/g, '/') : relative;
+    if (paths.isAbsolute(relative)) return normalized;
+    if (normalized === '..' || normalized.startsWith('../')) return normalized;
+    return `./${normalized}`;
   }
 
-  sourcePath(moduleId) { return moduleId === '' ? this.primarySource : moduleId; }
+  sourcePath(moduleId) {
+    if (moduleId === '') return this.primarySource;
+    if (!this.primarySource) return moduleId;
+    const paths = this.platform === 'win32' ? path.win32 : path;
+    if (moduleId.startsWith('./') || moduleId.startsWith('../')) {
+      return paths.resolve(paths.dirname(this.primarySource), moduleId);
+    }
+    if (paths.isAbsolute(moduleId)) {
+      return paths.normalize(moduleId);
+    }
+    return moduleId;
+  }
+
+  async source(request, args) {
+    const rawPath = args.source && args.source.path;
+    if (!rawPath) throw new Error('source request requires source.path');
+    const resolved = this.sourcePath(rawPath);
+    const content = await this.readFile(resolved, 'utf8');
+    this.respond(request, { content, mimeType: 'text/plain' });
+  }
 
   async stackTrace(request) {
     const result = await this.targetRequest('Debugger.getStackTrace');
+    const paths = this.platform === 'win32' ? path.win32 : path;
     const stackFrames = (result.frames || []).map(frame => {
       const output = { id: frame.frameId, name: frame.functionName, line: frame.line || 1, column: frame.column || 1 };
       const source = this.sourcePath(frame.moduleId || '');
-      if (source) output.source = { name: path.basename(source), path: source };
+      if (source) output.source = { name: paths.basename(source), path: source };
       return output;
     });
     this.respond(request, { stackFrames, totalFrames: stackFrames.length });

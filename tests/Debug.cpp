@@ -503,6 +503,61 @@ void EvaluationConditionsAndMutation()
     Check(Invalid.wait_for(5s) == std::future_status::ready && Invalid.get().AsNumber() == 19,
           "condition compilation failure changed execution");
 }
+
+void EvaluationInsideClassMethod()
+{
+    auto Program = Compile(R"(
+class Counter {
+    public var base: number = 10;
+    public def compute(step: number): number {
+        var timeout: number = -1;
+        timeout = this.base + step;
+        return timeout;
+    }
+}
+def main(): number {
+    var c = Counter();
+    return c.compute(6);
+}
+)");
+    Vm Machine(Program.Program);
+    Check(!Program.Initialize(Machine).IsError(), "method evaluation fixture initializer failed");
+    auto Channel = std::make_shared<RecordingChannel>();
+    auto Target = std::make_shared<DebugTarget>(Channel);
+    TargetCloser Close{Target};
+    Machine.SetDebugController(Target);
+    Target->DispatchProtocolMessage(R"({"id":1,"method":"Debugger.enable"})");
+    Channel->WaitFor(R"("id":1)");
+    Target->DispatchProtocolMessage(
+        R"({"id":2,"method":"Debugger.setBreakpoint","params":{"moduleId":"","line":6}})");
+    Channel->WaitFor(R"("id":2)");
+    auto Result = std::async(std::launch::async, [&] { return Machine.Run(Program.Functions.at("main")); });
+    auto Paused = Channel->WaitFor(R"("method":"Debugger.paused")");
+    Check(Paused.find(R"("reason":"breakpoint")") != std::string::npos, "method breakpoint did not pause");
+
+    Target->DispatchProtocolMessage(
+        R"({"id":3,"method":"Debugger.evaluate","params":{"frameId":0,"expression":"timeout"}})");
+    auto LocalEval = Channel->WaitFor(R"("id":3)");
+    Check(LocalEval.find(R"("value":-1)") != std::string::npos,
+          "watching local variable inside class method failed");
+
+    Target->DispatchProtocolMessage(
+        R"({"id":4,"method":"Debugger.evaluate","params":{"frameId":0,"expression":"this"}})");
+    auto ThisEval = Channel->WaitFor(R"("id":4)");
+    Check(ThisEval.find(R"("type":"object")") != std::string::npos &&
+              ThisEval.find(R"("objectId":)") != std::string::npos,
+          "watching this inside class method failed");
+
+    Target->DispatchProtocolMessage(
+        R"({"id":5,"method":"Debugger.evaluate","params":{"frameId":0,"expression":"step + 1"}})");
+    auto StepEval = Channel->WaitFor(R"("id":5)");
+    Check(StepEval.find(R"("value":7)") != std::string::npos,
+          "watching parameter expression inside class method failed");
+
+    Target->DispatchProtocolMessage(R"({"id":6,"method":"Debugger.resume"})");
+    Check(Result.wait_for(5s) == std::future_status::ready && Result.get().AsNumber() == 16,
+          "method execution did not resume cleanly after evaluation");
+}
 } // namespace
 
 int RunDebugTests(int, char**)
@@ -517,6 +572,7 @@ int RunDebugTests(int, char**)
         SyntheticInitializerDoesNotCaptureLineBreakpoint();
         ErrorBreakpoints();
         EvaluationConditionsAndMutation();
+        EvaluationInsideClassMethod();
         ControllerIsolation();
         std::cout << "Debug protocol tests passed\n";
         return 0;

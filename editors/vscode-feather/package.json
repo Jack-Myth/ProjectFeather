@@ -1,9 +1,10 @@
 {
-  "name": "feather-debug",
-  "displayName": "Feather Debug",
+  "name": "feather",
+  "displayName": "Feather",
   "description": "Language and debugging support for Project Feather",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "publisher": "project-feather",
+  "icon": "icon.png",
   "license": "UNLICENSED",
   "engines": {
     "vscode": "^1.90.0"
@@ -21,7 +22,7 @@
     "configuration": {
       "title": "Feather",
       "properties": {
-        "feather.compilerExecutable": { "type": "string", "default": "", "description": "Path to featherc.exe used for the Feather language server (--lsp)." },
+        "feather.compilerExecutable": { "type": "string", "default": "featherc", "description": "Path or command name of featherc used for the Feather language server (--lsp). Defaults to \"featherc\" from PATH." },
         "feather.modulePath": { "type": "string", "default": "", "description": "Directory containing native module declarations (.fdecl). Relative paths resolve against the workspace." }
       }
     },
@@ -46,7 +47,7 @@
     "debuggers": [
       {
         "type": "feather",
-        "label": "Feather Debug",
+        "label": "Feather",
         "languages": ["feather"],
         "configurationAttributes": {
           "launch": {

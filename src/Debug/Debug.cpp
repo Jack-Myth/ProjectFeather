@@ -1,5 +1,6 @@
 // 实现 VM 调试目标（DebugTarget）：负责内部 JSON-RPC 调试协议分发、断点/条件断点管理、
 // 单步控制（Into/Over/Out）、暂停等待循环，以及栈帧/变量检查与即时表达式求值。
+#include "../Identifier.hpp"
 #include "../Vm/LocalReference.hpp"
 #include <Feather/Debug.h>
 #include <Feather/Program.h>
@@ -10,6 +11,7 @@
 #include <Feather/Protocol/Json.h>
 
 #include <algorithm>
+#include <cctype>
 #include <charconv>
 #include <cmath>
 #include <condition_variable>
@@ -62,6 +64,66 @@ std::string NumberDescription(double Input)
     if (Result.ec != std::errc{})
         return "number";
     return std::string(Buffer, Result.ptr);
+}
+
+bool IsDebugParameterName(std::string_view Name)
+{
+    if (!IsIdentifier(Name))
+        return false;
+    static const std::unordered_set<std::string_view> Keywords{
+        "class",  "interface", "this",     "dynamic", "extend",   "implement", "super", "public", "protected",
+        "private","static",    "override", "as",      "typedef",  "enum",      "is",    "declare","byref",
+        "def",    "var",       "import",   "export",  "return",   "try",       "catch", "finally","throw",
+        "if",     "else",      "while",    "for",     "select",   "out",       "case",  "default","break",
+        "continue","null",     "true",     "false",   "object",   "byte"};
+    return !Keywords.contains(Name);
+}
+
+std::string RewriteThisIdentifier(std::string_view Expression, std::string_view Replacement)
+{
+    std::string Output;
+    Output.reserve(Expression.size());
+    bool AfterDot = false;
+    for (std::size_t I = 0; I < Expression.size();)
+    {
+        char C = Expression[I];
+        if (C == '"' || C == '\'')
+        {
+            char Quote = C;
+            Output.push_back(Expression[I++]);
+            while (I < Expression.size())
+            {
+                char Ch = Expression[I++];
+                Output.push_back(Ch);
+                if (Ch == '\\' && I < Expression.size())
+                    Output.push_back(Expression[I++]);
+                else if (Ch == Quote)
+                    break;
+            }
+            AfterDot = false;
+            continue;
+        }
+        if (IsIdentifierStart(C))
+        {
+            std::size_t Start = I++;
+            while (I < Expression.size() && IsIdentifierPart(Expression[I]))
+                ++I;
+            auto Token = Expression.substr(Start, I - Start);
+            if (!AfterDot && Token == "this")
+                Output.append(Replacement);
+            else
+                Output.append(Token);
+            AfterDot = false;
+            continue;
+        }
+        Output.push_back(C);
+        if (C == '.')
+            AfterDot = true;
+        else if (!std::isspace(static_cast<unsigned char>(C)))
+            AfterDot = false;
+        ++I;
+    }
+    return Output;
 }
 
 } // namespace
@@ -285,17 +347,36 @@ struct DebugTarget::Impl final
         auto Plan = std::make_shared<ExpressionPlan>();
         std::vector<std::string> Names;
         std::unordered_set<std::string> SeenNames;
+        std::optional<std::uint32_t> ThisSlot;
         for (auto It = Frame.LocalVariables.rbegin(); It != Frame.LocalVariables.rend(); ++It)
         {
             if (Frame.Pc < It->StartPc || Frame.Pc >= It->EndPc)
                 continue;
             if (!SeenNames.insert(It->Name).second)
                 continue;
+            if (It->Name == "this")
+            {
+                ThisSlot = It->Slot;
+                continue;
+            }
+            if (!IsDebugParameterName(It->Name))
+                continue;
             Names.push_back(It->Name);
             Plan->LocalSlots.push_back(It->Slot);
         }
         std::reverse(Names.begin(), Names.end());
         std::reverse(Plan->LocalSlots.begin(), Plan->LocalSlots.end());
+        std::string EffectiveExpression(Expression);
+        if (ThisSlot)
+        {
+            std::string ThisParam = "__debug_this";
+            while (SeenNames.contains(ThisParam))
+                ThisParam.push_back('_');
+            SeenNames.insert(ThisParam);
+            EffectiveExpression = RewriteThisIdentifier(Expression, ThisParam);
+            Names.push_back(std::move(ThisParam));
+            Plan->LocalSlots.push_back(*ThisSlot);
+        }
         std::string Source = "def __debug_expression(";
         for (std::size_t I = 0; I < Names.size(); ++I)
         {
@@ -305,13 +386,13 @@ struct DebugTarget::Impl final
             Source += ExpressionType(LocalReference::Read(Frame.Locals[Plan->LocalSlots[I]]));
         }
         Source += "): dynamic { return (";
-        Source += Expression;
+        Source += EffectiveExpression;
         Source += "); }";
         GlobalDeclarations Globals;
         for (const auto& [Name, Data] : Context.GetGlobals(FrameId))
         {
-            if (Expression.find(Name) == std::string_view::npos || SeenNames.contains(Name) || Name == "#" ||
-                Name == "import" || Name == "ByteBuffer" || Name == "array")
+            if (EffectiveExpression.find(Name) == std::string_view::npos || SeenNames.contains(Name) ||
+                !IsDebugParameterName(Name) || Name == "ByteBuffer" || Name == "array")
                 continue;
             Globals[Name] = ExpressionType(Data);
         }

@@ -33,6 +33,30 @@ uint32_t PackColor(const Value& V, bool AllowNull = false)
     return Packed;
 }
 
+uint32_t WithZeroAlpha(uint32_t Packed)
+{
+    uint8_t Channels[4];
+    std::memcpy(Channels, &Packed, sizeof Channels);
+    Channels[3] = 0;
+    uint32_t Out = 0;
+    std::memcpy(&Out, Channels, sizeof Out);
+    return Out;
+}
+
+std::vector<std::pair<float, float>> ParsePointList(const Value& Input, size_t MinPoints)
+{
+    Check(Input.IsScriptObject() && Input.AsScriptObject()->IsArray(), "points must be an array of numbers");
+    auto Elements = Input.AsScriptObject()->ExportArrayElements();
+    Check(Elements.size() % 2 == 0, "points array length must be even");
+    size_t Count = Elements.size() / 2;
+    Check(Count >= MinPoints, "not enough points");
+    std::vector<std::pair<float, float>> Pts;
+    Pts.reserve(Count);
+    for (size_t I = 0; I < Count; ++I)
+        Pts.push_back({Finite(Elements[I * 2]), Finite(Elements[I * 2 + 1])});
+    return Pts;
+}
+
 struct ClipRect
 {
     int X0, Y0, X1, Y1;
@@ -221,6 +245,115 @@ void SubmitRingStrip(Canvas2D& C, const std::vector<std::pair<float, float>>& Ou
         Idxs.push_back(O0);
         Idxs.push_back(I1);
         Idxs.push_back(I0);
+    }
+    C.SubmitSolid(Verts, Idxs);
+}
+
+// 批量提交抗锯齿折线（核心实色带 + 两侧 1px 透明羽化带），用于折线和三次贝塞尔曲线绘制。
+void SubmitPolylineAA(Canvas2D& C, const std::vector<std::pair<float, float>>& RawPts, uint32_t Color, float Thick,
+                      bool Closed)
+{
+    C.RequirePass();
+    if (Thick <= 0.f || RawPts.size() < 2 || C.ClippedOut())
+        return;
+
+    // 过滤连续重合点，避免零长度段产生 NaN 法线。
+    std::vector<std::pair<float, float>> Pts;
+    Pts.reserve(RawPts.size());
+    for (const auto& P : RawPts)
+    {
+        if (Pts.empty() || std::hypot(P.first - Pts.back().first, P.second - Pts.back().second) > 1e-4f)
+            Pts.push_back(P);
+    }
+    if (Closed && Pts.size() > 2 &&
+        std::hypot(Pts.front().first - Pts.back().first, Pts.front().second - Pts.back().second) <= 1e-4f)
+        Pts.pop_back();
+    if (Pts.size() < 2)
+        return;
+
+    const size_t N = Pts.size();
+    const size_t SegCount = Closed ? N : (N - 1);
+    std::vector<std::pair<float, float>> Normals(SegCount);
+    for (size_t I = 0; I < SegCount; ++I)
+    {
+        auto [X0, Y0] = Pts[I];
+        auto [X1, Y1] = Pts[(I + 1) % N];
+        float Dx = X1 - X0, Dy = Y1 - Y0;
+        float Len = std::hypot(Dx, Dy);
+        Normals[I] = (Len > 1e-6f) ? std::pair<float, float>{-Dy / Len, Dx / Len} : std::pair<float, float>{0.f, 1.f};
+    }
+
+    const float Feather = 1.0f;
+    const float CoreHalf = std::max(0.0f, Thick * 0.5f - Feather * 0.5f);
+    const float OuterHalf = CoreHalf + Feather;
+    const uint32_t Transparent = WithZeroAlpha(Color);
+
+    C.ResetGeometry();
+    auto& Verts = C.Vertices;
+    auto& Idxs = C.Indices;
+    Verts.reserve(N * 4);
+    Idxs.reserve(SegCount * 18);
+
+    for (size_t I = 0; I < N; ++I)
+    {
+        float Nx = 0.f, Ny = 0.f;
+        float Scale = 1.f;
+        if (!Closed && I == 0)
+        {
+            Nx = Normals[0].first;
+            Ny = Normals[0].second;
+        }
+        else if (!Closed && I == N - 1)
+        {
+            Nx = Normals[SegCount - 1].first;
+            Ny = Normals[SegCount - 1].second;
+        }
+        else
+        {
+            const auto& N0 = Normals[(I + SegCount - 1) % SegCount];
+            const auto& N1 = Normals[I % SegCount];
+            float Bx = N0.first + N1.first;
+            float By = N0.second + N1.second;
+            float BLen = std::hypot(Bx, By);
+            if (BLen > 1e-4f)
+            {
+                Nx = Bx / BLen;
+                Ny = By / BLen;
+                float Dot = Nx * N1.first + Ny * N1.second;
+                Scale = (Dot > 0.25f) ? std::min(1.0f / Dot, 2.5f) : 2.5f;
+            }
+            else
+            {
+                Nx = N1.first;
+                Ny = N1.second;
+            }
+        }
+        float Px = Pts[I].first, Py = Pts[I].second;
+        float Cx = Nx * CoreHalf * Scale, Cy = Ny * CoreHalf * Scale;
+        float Ox = Nx * OuterHalf * Scale, Oy = Ny * OuterHalf * Scale;
+        Verts.push_back({Px + Ox, Py + Oy, 0.f, Transparent, 0.5f, 0.5f});
+        Verts.push_back({Px + Cx, Py + Cy, 0.f, Color, 0.5f, 0.5f});
+        Verts.push_back({Px - Cx, Py - Cy, 0.f, Color, 0.5f, 0.5f});
+        Verts.push_back({Px - Ox, Py - Oy, 0.f, Transparent, 0.5f, 0.5f});
+    }
+
+    auto AddQuad = [&](uint16_t A, uint16_t B, uint16_t CIdx, uint16_t D)
+    {
+        Idxs.push_back(A);
+        Idxs.push_back(B);
+        Idxs.push_back(CIdx);
+        Idxs.push_back(A);
+        Idxs.push_back(CIdx);
+        Idxs.push_back(D);
+    };
+
+    for (size_t I = 0; I < SegCount; ++I)
+    {
+        uint16_t A = uint16_t(I * 4);
+        uint16_t B = uint16_t(((I + 1) % N) * 4);
+        AddQuad(A + 0, B + 0, B + 1, A + 1); // 外侧左羽化
+        AddQuad(A + 1, B + 1, B + 2, A + 2); // 核心实色带
+        AddQuad(A + 2, B + 2, B + 3, A + 3); // 外侧右羽化
     }
     C.SubmitSolid(Verts, Idxs);
 }
@@ -496,6 +629,92 @@ void ExportCanvas2D(NativeRegistry& R)
                };
                std::vector<uint16_t> Idxs = {0, 1, 2, 0, 2, 3};
                Self.SubmitSolid(Verts, Idxs);
+           });
+
+    Method(C, "FillPolygon",
+           {T::Void,
+            {{"points", C.Type("Array<number>")},
+             {"color", T::Dynamic}}},
+           [](Canvas2D& Self, Frame& F)
+           {
+               Self.RequirePass();
+               if (Self.ClippedOut())
+                   return;
+               auto Pts = ParsePointList(F.Argument(0), 3);
+               uint32_t Color = PackColor(F.Argument(1));
+               Self.ResetGeometry();
+               auto& Verts = Self.Vertices;
+               auto& Idxs = Self.Indices;
+               Verts.reserve(Pts.size());
+               Idxs.reserve((Pts.size() - 2) * 3);
+               for (const auto& [Px, Py] : Pts)
+                   Verts.push_back({Px, Py, 0.f, Color, 0.5f, 0.5f});
+               for (size_t I = 1; I + 1 < Pts.size(); ++I)
+               {
+                   Idxs.push_back(0);
+                   Idxs.push_back(uint16_t(I));
+                   Idxs.push_back(uint16_t(I + 1));
+               }
+               Self.SubmitSolid(Verts, Idxs);
+           });
+
+    Method(C, "DrawPolyline",
+           {T::Void,
+            {{"points", C.Type("Array<number>")},
+             {"color", T::Dynamic},
+             {"thickness", T::Number, Value::Number(1)},
+             {"closed", T::Bool, Value::Bool(false)}}},
+           [](Canvas2D& Self, Frame& F)
+           {
+               Self.RequirePass();
+               if (Self.ClippedOut())
+                   return;
+               auto Pts = ParsePointList(F.Argument(0), 2);
+               uint32_t Color = PackColor(F.Argument(1));
+               float Thick = Finite(F.ArgumentOrDefault(2));
+               bool Closed = F.ArgumentOrDefault(3).AsBool();
+               SubmitPolylineAA(Self, Pts, Color, Thick, Closed);
+           });
+
+    Method(C, "DrawCubicBezier",
+           {T::Void,
+            {{"x0", T::Number},
+             {"y0", T::Number},
+             {"cx0", T::Number},
+             {"cy0", T::Number},
+             {"cx1", T::Number},
+             {"cy1", T::Number},
+             {"x1", T::Number},
+             {"y1", T::Number},
+             {"color", T::Dynamic},
+             {"thickness", T::Number, Value::Number(2)},
+             {"segments", T::Number, Value::Number(28)}}},
+           [](Canvas2D& Self, Frame& F)
+           {
+               Self.RequirePass();
+               if (Self.ClippedOut())
+                   return;
+               float X0 = Finite(F.Argument(0)), Y0 = Finite(F.Argument(1));
+               float Cx0 = Finite(F.Argument(2)), Cy0 = Finite(F.Argument(3));
+               float Cx1 = Finite(F.Argument(4)), Cy1 = Finite(F.Argument(5));
+               float X1 = Finite(F.Argument(6)), Y1 = Finite(F.Argument(7));
+               uint32_t Color = PackColor(F.Argument(8));
+               float Thick = Finite(F.ArgumentOrDefault(9));
+               int Segs = std::clamp(int(std::round(Finite(F.ArgumentOrDefault(10)))), 2, 128);
+               std::vector<std::pair<float, float>> Pts;
+               Pts.reserve(size_t(Segs) + 1);
+               for (int I = 0; I <= Segs; ++I)
+               {
+                   float T = float(I) / float(Segs);
+                   float U = 1.0f - T;
+                   float B0 = U * U * U;
+                   float B1 = 3.0f * U * U * T;
+                   float B2 = 3.0f * U * T * T;
+                   float B3 = T * T * T;
+                   Pts.push_back({B0 * X0 + B1 * Cx0 + B2 * Cx1 + B3 * X1,
+                                  B0 * Y0 + B1 * Cy0 + B2 * Cy1 + B3 * Y1});
+               }
+               SubmitPolylineAA(Self, Pts, Color, Thick, false);
            });
 
     Method(C, "DrawTexture",

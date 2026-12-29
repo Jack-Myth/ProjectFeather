@@ -33,7 +33,7 @@ function registerLanguage(vscode, context) {
   const folder = vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders[0];
   const workspacePath = folder ? folder.uri.fsPath : '';
   const cfg = vscode.workspace.getConfiguration('feather');
-  const executable = resolveCompilerExecutable(workspacePath, cfg.get('compilerExecutable') || '');
+  const executable = resolveCompilerExecutable(workspacePath, cfg.get('compilerExecutable', 'featherc'));
   const modulePath = cfg.get('modulePath') || '';
 
   const client = new FeatherLspClient({

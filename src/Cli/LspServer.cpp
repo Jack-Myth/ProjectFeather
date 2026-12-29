@@ -1,5 +1,6 @@
 // Feather LSP 语言服务实现：复用 Feather 编译器前端与语义分析，统一支持原生语法与任意 .fgrammar 方言。
 #include "LspServer.h"
+#include "ExternalLoader.h"
 #include "NativeModules.h"
 #include "Support.h"
 
@@ -345,6 +346,10 @@ public:
                 {
                     SendResponse(IdV, HandleInlayHints(ParamsV));
                 }
+                else if (Method == "feather/moduleIndex")
+                {
+                    SendResponse(IdV, HandleModuleIndex());
+                }
                 else if (IdV)
                 {
                     SendResponse(IdV, Json(nullptr));
@@ -515,7 +520,35 @@ private:
             if (Candidate.extension() == ".fbc" && std::filesystem::is_regular_file(Candidate))
                 return DeserializeProgram(ReadFile(Candidate));
             if (Candidate.extension() != ".fe")
-                return {};
+            {
+                auto Loader = FindExternalLoader(Candidate);
+                if (!Loader)
+                    return {};
+                auto Key = NormalizeKey(Candidate);
+                if (!Active->insert(Key).second)
+                    return {};
+                std::optional<std::string_view> Unsaved;
+                if (auto It = OpenDocs.find(Key); It != OpenDocs.end())
+                    Unsaved = It->second.Text;
+                else if (!std::filesystem::is_regular_file(Candidate))
+                {
+                    Active->erase(Key);
+                    return {};
+                }
+                try
+                {
+                    auto Ext = LoadExternalSource(*Loader, Candidate, "lsp", Spec, Unsaved);
+                    auto Gram = LoadHeaderGrammar(Candidate, Ext.Code);
+                    auto Res = CompileWithSyntax(Ext.Code, Gram, MakeResolver(Candidate, Active));
+                    Active->erase(Key);
+                    return Res;
+                }
+                catch (...)
+                {
+                    Active->erase(Key);
+                    return {};
+                }
+            }
             auto Key = NormalizeKey(Candidate);
             if (!Active->insert(Key).second)
                 return {};
@@ -716,11 +749,11 @@ private:
         auto TargetPath = ResolveImportFilePath(FromPath, Spec);
         if (TargetPath)
         {
-            std::string Src = ReadSource(*TargetPath);
             if (TargetPath->extension() == ".fdecl")
             {
                 try
                 {
+                    std::string Src = ReadSource(*TargetPath);
                     auto Comp = CompileNativeDeclarations(Src);
                     AppendCompiledModuleMembers(Comp, *TargetPath, Out);
                     return Out;
@@ -729,6 +762,25 @@ private:
             }
             else
             {
+                std::string Src;
+                if (TargetPath->extension() != ".fe")
+                {
+                    try
+                    {
+                        if (auto Ext = TryLoadExternalSource(*TargetPath, "lsp", Spec))
+                            Src = std::move(Ext->Code);
+                        else
+                            return Out;
+                    }
+                    catch (...)
+                    {
+                        return Out;
+                    }
+                }
+                else
+                {
+                    Src = ReadSource(*TargetPath);
+                }
                 std::string Gram;
                 try { Gram = LoadHeaderGrammar(*TargetPath, Src); } catch (...) {}
                 auto Active = std::make_shared<std::set<std::string>>();
@@ -1259,6 +1311,135 @@ private:
         return Json(Json::Object{{"signatures", Json(Json::Array{Json(std::move(Sig))})},
                                  {"activeSignature", 0.0},
                                  {"activeParameter", static_cast<double>(ActiveParam)}});
+    }
+
+    Json HandleModuleIndex()
+    {
+        Json::Array Modules;
+        Json::Array Entries;
+        std::set<std::string> SeenModules;
+
+        auto EmitEntry = [&](const std::string& ModName, const std::string& Owner, const std::string& Name,
+                             const std::string& Kind, const std::string& CallTarget, const std::string& ReceiverType,
+                             const std::string& ReturnType, const std::vector<SymbolParam>& Params)
+        {
+            Json::Array ParamArr;
+            for (const auto& P : Params)
+            {
+                ParamArr.push_back(Json(Json::Object{{"name", P.Name},
+                                                     {"type", P.Type},
+                                                     {"optional", P.HasDefault}}));
+            }
+            Entries.push_back(Json(Json::Object{{"module", ModName},
+                                                {"owner", Owner},
+                                                {"name", Name},
+                                                {"kind", Kind},
+                                                {"callTarget", CallTarget},
+                                                {"receiverType", ReceiverType},
+                                                {"returnType", ReturnType},
+                                                {"params", Json(std::move(ParamArr))}}));
+        };
+
+        // 1. 内置 string 实例方法
+        EmitEntry("", "string", "Contains", "instanceMethod", "Contains", "string", "bool",
+                  {{"value", "string", false, false}});
+        EmitEntry("", "string", "StartsWith", "instanceMethod", "StartsWith", "string", "bool",
+                  {{"prefix", "string", false, false}});
+        EmitEntry("", "string", "EndsWith", "instanceMethod", "EndsWith", "string", "bool",
+                  {{"suffix", "string", false, false}});
+        EmitEntry("", "string", "Substring", "instanceMethod", "Substring", "string", "string",
+                  {{"start", "number", false, false}, {"length", "number", true, false}});
+        EmitEntry("", "string", "Replace", "instanceMethod", "Replace", "string", "string",
+                  {{"oldValue", "string", false, false}, {"newValue", "string", false, false}});
+        EmitEntry("", "string", "Trim", "instanceMethod", "Trim", "string", "string", {});
+        EmitEntry("", "string", "ToLower", "instanceMethod", "ToLower", "string", "string", {});
+        EmitEntry("", "string", "ToUpper", "instanceMethod", "ToUpper", "string", "string", {});
+
+        // 2. 扫描模块目录下所有 .fdecl 和 .fe 文件，使用真实编译器前端 AnalyzeSource 提取完整符号
+        auto ModDir = EffectiveModuleDir();
+        std::error_code Ec;
+        if (std::filesystem::is_directory(ModDir, Ec))
+        {
+            std::vector<std::filesystem::path> DeclFiles, ScriptFiles;
+            for (const auto& It : std::filesystem::directory_iterator(ModDir, Ec))
+            {
+                if (!It.is_regular_file(Ec))
+                    continue;
+                auto Ext = It.path().extension().string();
+                if (Ext == ".fdecl")
+                    DeclFiles.push_back(It.path());
+                else if (Ext == ".fe")
+                    ScriptFiles.push_back(It.path());
+            }
+            std::sort(DeclFiles.begin(), DeclFiles.end());
+            std::sort(ScriptFiles.begin(), ScriptFiles.end());
+
+            auto ScanFile = [&](const std::filesystem::path& FilePath)
+            {
+                std::string ModName = FilePath.stem().string();
+                if (!SeenModules.insert(ModName).second)
+                    return;
+                Modules.push_back(Json(ModName));
+                try
+                {
+                    std::string Src = ReadSource(FilePath);
+                    std::string Gram;
+                    try { Gram = LoadHeaderGrammar(FilePath, Src); } catch (...) {}
+                    auto Active = std::make_shared<std::set<std::string>>();
+                    Active->insert(NormalizeKey(FilePath));
+                    auto Res = AnalyzeSource(Src, Gram, MakeResolver(FilePath, Active));
+                    std::set<std::string> Dedup;
+                    for (const auto& S : Res.Symbols)
+                    {
+                        if (S.IsLocal || S.Name.empty() || S.Name == "#ctor")
+                            continue;
+                        if (S.Owner.empty())
+                        {
+                            if (S.Kind == "function")
+                            {
+                                std::string Target = ModName + "." + S.Name;
+                                if (Dedup.insert("fn:" + Target).second)
+                                    EmitEntry(ModName, "", S.Name, "function", Target, "", S.Type, S.Params);
+                            }
+                            else if (S.Kind == "variable")
+                            {
+                                std::string Target = ModName + "." + S.Name;
+                                if (Dedup.insert("var:" + Target).second)
+                                    EmitEntry(ModName, "", S.Name, "const", Target, "", S.Type, {});
+                            }
+                        }
+                        else if (S.Kind == "method")
+                        {
+                            bool IsStatic = S.Static || S.Detail.starts_with("static ");
+                            if (IsStatic)
+                            {
+                                std::string Target = ModName + "." + S.Owner + "." + S.Name;
+                                if (Dedup.insert("sm:" + Target).second)
+                                    EmitEntry(ModName, S.Owner, S.Name, "staticMethod", Target, "", S.Type, S.Params);
+                            }
+                            else
+                            {
+                                std::string RecvType = ModName + "." + S.Owner;
+                                std::string Key = "im:" + RecvType + "." + S.Name;
+                                if (Dedup.insert(Key).second)
+                                    EmitEntry(ModName, S.Owner, S.Name, "instanceMethod", S.Name, RecvType, S.Type,
+                                              S.Params);
+                            }
+                        }
+                    }
+                }
+                catch (...)
+                {
+                }
+            };
+
+            for (const auto& P : DeclFiles)
+                ScanFile(P);
+            for (const auto& P : ScriptFiles)
+                ScanFile(P);
+        }
+
+        return Json(Json::Object{{"modules", Json(std::move(Modules))}, {"entries", Json(std::move(Entries))}});
     }
 
     Json HandleInlayHints(const Json* ParamsV)

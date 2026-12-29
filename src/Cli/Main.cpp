@@ -1,6 +1,7 @@
 // `feather` 主命令行入口：提供 run（运行 .fe/.fbc/.fnc）、debug（启动调试宿主）与
 // export-native（导出原生模块声明）子命令。
 #include <Feather/Compiler.h>
+#include "ExternalLoader.h"
 #include "Support.h"
 #include "NativeModules.h"
 #ifdef FEATHER_CLI_DEBUGGER
@@ -88,9 +89,10 @@ int main(int ArgCount, char** Arguments)
                                             std::move(Options));
         }
 #endif
-        if (DebugCommand && Extension != ".fe")
+        const bool IsExternal = Feather::Cli::HasExternalLoader(ProgramPath);
+        if (DebugCommand && Extension != ".fe" && !IsExternal)
             throw std::invalid_argument("debug requires a .fe source file");
-        if (!DebugCommand && !Options.SyntaxPath && Extension != ".fe" && Extension != ".fbc")
+        if (!DebugCommand && !Options.SyntaxPath && Extension != ".fe" && Extension != ".fbc" && !IsExternal)
             throw std::invalid_argument("run requires a .fe or .fbc file");
         // 源码/字节码分支：debug 模式强制直接编译源码以保留调试信息，run 模式优先尝试 .fbc 缓存
         const auto Kind =
@@ -100,6 +102,13 @@ int main(int ArgCount, char** Arguments)
         {
             if (Kind == Feather::Cli::ModuleFileKind::Bytecode)
                 return Feather::DeserializeProgram(Feather::Cli::ReadFile(ProgramPath));
+            if (IsExternal)
+            {
+                auto Ext = Feather::Cli::TryLoadExternalSource(ProgramPath, "run");
+                if (!Ext)
+                    throw std::runtime_error("external loader unavailable for entry file");
+                return Feather::Cli::CompileSourceFile(ProgramPath, Ext->Code);
+            }
             if (Options.SyntaxPath)
             {
                 auto GrammarPath = Feather::Cli::ResolveSyntaxConfigPath(

@@ -1,6 +1,7 @@
-// process 模块内部跨平台契约：定义子进程启动参数（Command）、执行结果（Result）与 Execute 接口。
+// process 模块内部跨平台契约：定义子进程启动参数（Command）、执行结果（Result）、同步 Execute 与异步 Spawn 接口。
 #pragma once
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -23,5 +24,23 @@ struct Result
     std::string Stdout, Stderr;
 };
 
+// 异步运行中的子进程句柄：支持非阻塞增量读取 stdout/stderr、写入 stdin、状态查询、强行终止与等待结束。
+class ChildProcess
+{
+public:
+    virtual ~ChildProcess() = default;
+    virtual double GetPid() const = 0;
+    virtual bool IsRunning() = 0;
+    virtual double WriteStdin(const std::string& Data) = 0;
+    virtual void CloseStdin() = 0;
+    virtual std::string ReadStdout() = 0;
+    virtual std::string ReadStderr() = 0;
+    virtual bool Kill() = 0;
+    virtual Result Wait() = 0;
+    virtual void Dispose() = 0;
+    virtual bool IsDisposed() const = 0;
+};
+
 Result Execute(const Command& Input);
+std::shared_ptr<ChildProcess> Spawn(const Command& Input);
 } // namespace Feather::Process

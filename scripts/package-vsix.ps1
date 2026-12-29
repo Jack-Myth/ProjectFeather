@@ -24,6 +24,7 @@ $DisplayName = $Pkg.displayName
 $Description = $Pkg.description
 $Engine = $Pkg.engines.vscode
 $Categories = ($Pkg.categories -join ",")
+$Icon = $Pkg.icon
 $OutFile = Join-Path $OutDir "$Name-$Version.vsix"
 
 # 先运行语法检查
@@ -65,9 +66,18 @@ $ContentTypesXml = @"
   <Default Extension=".json" ContentType="application/json"/>
   <Default Extension=".js" ContentType="application/javascript"/>
   <Default Extension=".md" ContentType="text/markdown"/>
+  <Default Extension=".png" ContentType="image/png"/>
   <Default Extension=".vsixmanifest" ContentType="text/xml"/>
 </Types>
 "@
+
+$IconMetadataXml = ""
+$IconAssetXml = ""
+if (-not [string]::IsNullOrWhiteSpace($Icon)) {
+    $IconRel = $Icon.Replace('\', '/').TrimStart('./')
+    $IconMetadataXml = "`n    <Icon>extension/$(Escape-Xml $IconRel)</Icon>"
+    $IconAssetXml = "`n    <Asset Type=`"Microsoft.VisualStudio.Services.Icons.Default`" Path=`"extension/$(Escape-Xml $IconRel)`" Addressable=`"true`"/>"
+}
 
 $ManifestXml = @"
 <?xml version="1.0" encoding="utf-8"?>
@@ -76,7 +86,7 @@ $ManifestXml = @"
     <Identity Language="en-US" Id="$(Escape-Xml $Name)" Version="$(Escape-Xml $Version)" Publisher="$(Escape-Xml $Publisher)"/>
     <DisplayName>$(Escape-Xml $DisplayName)</DisplayName>
     <Description xml:space="preserve">$(Escape-Xml $Description)</Description>
-    <Categories>$(Escape-Xml $Categories)</Categories>
+    <Categories>$(Escape-Xml $Categories)</Categories>$IconMetadataXml
     <Properties>
       <Property Id="Microsoft.VisualStudio.Code.Engine" Value="$(Escape-Xml $Engine)"/>
       <Property Id="Microsoft.VisualStudio.Code.ExtensionDependencies" Value=""/>
@@ -90,7 +100,7 @@ $ManifestXml = @"
   <Dependencies/>
   <Assets>
     <Asset Type="Microsoft.VisualStudio.Code.Manifest" Path="extension/package.json" Addressable="true"/>
-    <Asset Type="Microsoft.VisualStudio.Services.Content.Details" Path="extension/README.md" Addressable="true"/>
+    <Asset Type="Microsoft.VisualStudio.Services.Content.Details" Path="extension/README.md" Addressable="true"/>$IconAssetXml
   </Assets>
 </PackageManifest>
 "@

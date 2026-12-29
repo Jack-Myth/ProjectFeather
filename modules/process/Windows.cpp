@@ -5,7 +5,9 @@
 #include <windows.h>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <system_error>
+#include <thread>
 
 namespace Feather::Process
 {
@@ -33,14 +35,14 @@ struct Pipe
 {
     Handle Read, Write;
 
-    Pipe()
+    explicit Pipe(bool InheritRead = false)
     {
         SECURITY_ATTRIBUTES Attr{sizeof(Attr), nullptr, TRUE};
         HANDLE R, W;
         Check(CreatePipe(&R, &W, &Attr, 0), "CreatePipe");
         Read.reset(R);
         Write.reset(W);
-        Check(SetHandleInformation(R, HANDLE_FLAG_INHERIT, 0), "SetHandleInformation");
+        Check(SetHandleInformation(InheritRead ? W : R, HANDLE_FLAG_INHERIT, 0), "SetHandleInformation");
     }
 };
 
@@ -178,5 +180,209 @@ Result Execute(const Command& Input)
     DWORD Code;
     Check(GetExitCodeProcess(Child.get(), &Code), "GetExitCodeProcess");
     return {static_cast<double>(Code), std::move(Stdout), std::move(Stderr)};
+}
+
+// Win32 异步子进程实现：后台线程持续排空 stdout/stderr 管道到互斥缓冲区，主线程非阻塞读取。
+class WinChildProcess final : public ChildProcess
+{
+    Handle Child;
+    Handle Thread;
+    Handle InWrite;
+    DWORD Pid = 0;
+    std::mutex Mutex;
+    std::mutex WriteMutex;
+    std::string OutBuf;
+    std::string ErrBuf;
+    std::thread OutThread;
+    std::thread ErrThread;
+    bool Waited = false;
+    bool Disposed = false;
+    double CachedExitCode = 0;
+
+    void StartReaders(Handle OutRead, Handle ErrRead)
+    {
+        OutThread = std::thread(
+            [this, Pipe = std::move(OutRead)]() mutable
+            {
+                char Buffer[4096];
+                DWORD Count = 0;
+                while (ReadFile(Pipe.get(), Buffer, sizeof Buffer, &Count, nullptr) && Count > 0)
+                {
+                    std::lock_guard Lock(Mutex);
+                    OutBuf.append(Buffer, Count);
+                }
+            });
+        ErrThread = std::thread(
+            [this, Pipe = std::move(ErrRead)]() mutable
+            {
+                char Buffer[4096];
+                DWORD Count = 0;
+                while (ReadFile(Pipe.get(), Buffer, sizeof Buffer, &Count, nullptr) && Count > 0)
+                {
+                    std::lock_guard Lock(Mutex);
+                    ErrBuf.append(Buffer, Count);
+                }
+            });
+    }
+
+    void JoinReaders()
+    {
+        if (OutThread.joinable())
+            OutThread.join();
+        if (ErrThread.joinable())
+            ErrThread.join();
+    }
+
+public:
+    WinChildProcess(HANDLE ProcessHandle, HANDLE ThreadHandle, DWORD ProcessId, Handle InWriteHandle, Handle OutRead,
+                    Handle ErrRead)
+        : Child(ProcessHandle), Thread(ThreadHandle), InWrite(std::move(InWriteHandle)), Pid(ProcessId)
+    {
+        StartReaders(std::move(OutRead), std::move(ErrRead));
+    }
+
+    ~WinChildProcess() override
+    {
+        Dispose();
+    }
+
+    double GetPid() const override
+    {
+        return static_cast<double>(Pid);
+    }
+
+    bool IsRunning() override
+    {
+        if (Disposed || !Child)
+            return false;
+        return WaitForSingleObject(Child.get(), 0) == WAIT_TIMEOUT;
+    }
+
+    double WriteStdin(const std::string& Data) override
+    {
+        std::lock_guard Lock(WriteMutex);
+        if (Disposed || !InWrite)
+            throw std::runtime_error("child process stdin is closed");
+        size_t Total = 0;
+        while (Total < Data.size())
+        {
+            DWORD Chunk = static_cast<DWORD>(std::min<size_t>(Data.size() - Total, 65536));
+            DWORD Written = 0;
+            Check(WriteFile(InWrite.get(), Data.data() + Total, Chunk, &Written, nullptr), "WriteFile(stdin)");
+            if (Written == 0)
+                break;
+            Total += Written;
+        }
+        return static_cast<double>(Total);
+    }
+
+    void CloseStdin() override
+    {
+        std::lock_guard Lock(WriteMutex);
+        InWrite.reset();
+    }
+
+    std::string ReadStdout() override
+    {
+        std::lock_guard Lock(Mutex);
+        std::string Out;
+        Out.swap(OutBuf);
+        return Out;
+    }
+
+    std::string ReadStderr() override
+    {
+        std::lock_guard Lock(Mutex);
+        std::string Err;
+        Err.swap(ErrBuf);
+        return Err;
+    }
+
+    bool Kill() override
+    {
+        if (Disposed || !Child)
+            return false;
+        if (WaitForSingleObject(Child.get(), 0) != WAIT_TIMEOUT)
+            return false;
+        return TerminateProcess(Child.get(), 1) != 0;
+    }
+
+    Result Wait() override
+    {
+        if (Disposed)
+            return {CachedExitCode, ReadStdout(), ReadStderr()};
+        if (Child && !Waited)
+        {
+            WaitForSingleObject(Child.get(), INFINITE);
+            DWORD Code = 0;
+            if (GetExitCodeProcess(Child.get(), &Code))
+                CachedExitCode = static_cast<double>(Code);
+            Waited = true;
+        }
+        JoinReaders();
+        return {CachedExitCode, ReadStdout(), ReadStderr()};
+    }
+
+    void Dispose() override
+    {
+        if (Disposed)
+            return;
+        CloseStdin();
+        if (Child && WaitForSingleObject(Child.get(), 0) == WAIT_TIMEOUT)
+        {
+            TerminateProcess(Child.get(), 1);
+            WaitForSingleObject(Child.get(), INFINITE);
+        }
+        JoinReaders();
+        Child.reset();
+        Thread.reset();
+        Disposed = true;
+    }
+
+    bool IsDisposed() const override
+    {
+        return Disposed;
+    }
+};
+
+std::shared_ptr<ChildProcess> Spawn(const Command& Input)
+{
+    std::wstring Line;
+    for (const auto& Arg : Input.Arguments)
+    {
+        if (!Line.empty())
+            Line += L' ';
+        Line += Quote(Wide(Arg));
+    }
+    auto Cwd = Input.Cwd ? Wide(*Input.Cwd) : std::wstring{};
+    auto Env = Input.Env.empty() ? std::wstring{} : Environment(Input);
+    Pipe In(true), Out(false), Err(false);
+    HANDLE Inherit[] = {In.Read.get(), Out.Write.get(), Err.Write.get()};
+    Attributes Attr;
+    Check(UpdateProcThreadAttribute(Attr.List, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, Inherit, sizeof(Inherit), nullptr,
+                                    nullptr),
+          "UpdateProcThreadAttribute");
+    STARTUPINFOEXW Start{};
+    Start.StartupInfo.cb = sizeof(Start);
+    Start.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    Start.StartupInfo.hStdInput = In.Read.get();
+    Start.StartupInfo.hStdOutput = Out.Write.get();
+    Start.StartupInfo.hStdError = Err.Write.get();
+    Start.lpAttributeList = Attr.List;
+    PROCESS_INFORMATION Info{};
+    DWORD Flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT;
+    if (Input.HideWindow)
+        Flags |= CREATE_NO_WINDOW;
+    BOOL Ok =
+        CreateProcessW(nullptr, Line.data(), nullptr, nullptr, TRUE, Flags, Input.Env.empty() ? nullptr : Env.data(),
+                       Input.Cwd ? Cwd.c_str() : nullptr, &Start.StartupInfo, &Info);
+    auto Error = GetLastError();
+    In.Read.reset();
+    Out.Write.reset();
+    Err.Write.reset();
+    if (!Ok)
+        throw std::system_error(Error, std::system_category(), "CreateProcessW");
+    return std::make_shared<WinChildProcess>(Info.hProcess, Info.hThread, Info.dwProcessId, std::move(In.Write),
+                                             std::move(Out.Read), std::move(Err.Read));
 }
 } // namespace Feather::Process

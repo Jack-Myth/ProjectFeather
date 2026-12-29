@@ -1,5 +1,8 @@
 // Feather CLI 运行期模块加载器实现：解析内置/原生/文件模块导入、按需加载与初始化模块，并托管独立 Worker VM。
 #include "ModuleLoader.h"
+#ifdef FEATHER_CLI_SOURCE_LOADER
+#include "ExternalLoader.h"
+#endif
 #include "../Identifier.hpp"
 #include <Feather/FileModulePath.hpp>
 
@@ -203,10 +206,20 @@ Value ModuleLoader::Resolve(std::string_view Caller, std::string_view Specifier)
         return Value::Error("module not found: " + std::string(Specifier));
     }
 
+    auto CallerPath = RootPath;
+    if (!Caller.empty())
+    {
+        auto Found = PathsById.find(std::string(Caller));
+        if (Found == PathsById.end())
+            throw std::logic_error("caller module has no file location");
+        CallerPath = Found->second;
+    }
+
     auto Relative = FileModulePath::FromUtf8(Specifier);
     if (Relative.is_absolute())
         throw std::invalid_argument("file import must be relative");
     auto Extension = ExtensionFor(CallerKind);
+    bool IsExternalImport = false;
     if (Relative.extension().empty())
         Relative += Extension;
     else if (CallerKind == ModuleFileKind::Bytecode && Relative.extension() == ".fe")
@@ -220,19 +233,18 @@ Value ModuleLoader::Resolve(std::string_view Caller, std::string_view Specifier)
              && Relative.extension() != ".fnc"
 #endif
     )
-        throw std::invalid_argument("file import has the wrong extension for this runner");
-
-    auto CallerPath = RootPath;
-    if (!Caller.empty())
     {
-        auto Found = PathsById.find(std::string(Caller));
-        if (Found == PathsById.end())
-            throw std::logic_error("caller module has no file location");
-        CallerPath = Found->second;
+#ifdef FEATHER_CLI_SOURCE_LOADER
+        if (HasExternalLoader(CallerPath.parent_path() / Relative))
+            IsExternalImport = true;
+        else
+#endif
+            throw std::invalid_argument("file import has the wrong extension for this runner");
     }
+
     auto Candidate = CallerPath.parent_path() / Relative;
 #if FEATHER_ENABLE_AOT
-    if (!std::filesystem::is_regular_file(Candidate))
+    if (!IsExternalImport && !std::filesystem::is_regular_file(Candidate))
     {
         auto Alternative = Candidate;
         Alternative.replace_extension(CallerKind == ModuleFileKind::Native ? ".fbc" : ".fnc");
@@ -240,6 +252,7 @@ Value ModuleLoader::Resolve(std::string_view Caller, std::string_view Specifier)
             Candidate = Alternative;
     }
 #endif
+    (void)IsExternalImport;
     return LoadFile(Candidate);
 }
 
@@ -278,7 +291,12 @@ Value ModuleLoader::LoadFile(const std::filesystem::path& Candidate, bool Initia
         else
 #endif
 #ifdef FEATHER_CLI_SOURCE_LOADER
-            Program = Path.extension() == ".fe" ? LoadSourceProgram(Path) : DeserializeProgram(ReadFile(Path));
+        if (Path.extension() == ".fe")
+            Program = LoadSourceProgram(Path);
+        else if (auto Ext = TryLoadExternalSource(Path, "run", Id))
+            Program = CompileSourceFile(Path, Ext->Code);
+        else
+            Program = DeserializeProgram(ReadFile(Path));
 #else
         Program = DeserializeProgram(ReadFile(Path));
 #endif

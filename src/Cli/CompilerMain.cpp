@@ -1,5 +1,6 @@
 // `featherc` 编译器命令行入口：将 .fe 源码编译为 .fbc 字节码（可选输出 .fbs 符号表），并支持 --aot 生成 .fnc 原生镜像。
 #include "Support.h"
+#include "ExternalLoader.h"
 #include "LspServer.h"
 #if FEATHER_ENABLE_AOT
 #include "../Aot/Compiler.h"
@@ -211,7 +212,11 @@ int main(int ArgCount, char** Arguments)
     // 阶段 1：读取并编译源码，序列化字节码与可选调试符号
     try
     {
-        auto Source = Feather::Cli::ReadSource(SourcePath);
+        std::string Source;
+        if (auto Ext = Feather::Cli::TryLoadExternalSource(SourcePath, "compile"))
+            Source = std::move(Ext->Code);
+        else
+            Source = Feather::Cli::ReadSource(SourcePath);
         std::string Grammar;
         std::optional<std::string_view> GrammarView;
         if (!SyntaxPath.empty())

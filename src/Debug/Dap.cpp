@@ -9,6 +9,8 @@
 #include <cctype>
 #include <cmath>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -313,6 +315,27 @@ struct DapAdapter::Impl final
             auto [Id, Out] = TargetRequest("Debugger.getStackTrace");
             PendingRequests.emplace(Id, Pending{PendingKind::Stack, Sequence, Command});
             TargetOutput.push_back(std::move(Out));
+            return;
+        }
+        if (Command == "source")
+        {
+            const auto& Source = ObjectField(Arguments, "source", true);
+            auto PathValue = Find(Source, "path");
+            if (!PathValue || !PathValue->IsString() || PathValue->String().empty())
+            {
+                DapOutput.push_back(Response(Sequence, Command, false, {}, "source path is unavailable"));
+                return;
+            }
+            auto Resolved = SourcePath(PathValue->String());
+            std::ifstream Stream(FileModulePath::FromUtf8(Resolved), std::ios::binary);
+            if (!Stream)
+            {
+                DapOutput.push_back(Response(Sequence, Command, false, {}, "unable to read source: " + Resolved));
+                return;
+            }
+            std::string Content((std::istreambuf_iterator<char>(Stream)), std::istreambuf_iterator<char>());
+            DapOutput.push_back(Response(Sequence, Command, true,
+                                         {{"content", Json(std::move(Content))}, {"mimeType", Json("text/plain")}}));
             return;
         }
         if (Command == "scopes")

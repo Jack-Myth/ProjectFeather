@@ -180,7 +180,7 @@ if LibraryKind == 'both'
 endif
 
 SocketSystemDependencies = []
-if get_option('debugger') and host_machine.system() == 'windows'
+if host_machine.system() == 'windows'
   SocketSystemDependencies += meson.get_compiler('cpp').find_library('ws2_32', required : true)
 endif
 
@@ -195,7 +195,7 @@ endif
 if get_option('build_cli')
   RunnerSources = files('src/Cli/File.cpp', 'src/Cli/Runner.cpp', 'src/Cli/ModuleLoader.cpp', 'src/Cli/NativeModules.cpp')
   if CompilerEnabled
-    FeatherCliSources = files('src/Cli/Main.cpp') + RunnerSources
+    FeatherCliSources = files('src/Cli/Main.cpp', 'src/Cli/ExternalLoader.cpp') + RunnerSources
     FeatherCliArguments = ['-DFEATHER_CLI_SOURCE_LOADER=1']
     if get_option('debugger')
       FeatherCliSources += files('src/Cli/Socket.cpp', 'src/Cli/DebugHost.cpp')
@@ -212,10 +212,10 @@ if get_option('build_cli')
       AotCompilerDependencies += LlvmDependency
     endif
     FeatherCompilerCli = executable('featherc', 'src/Cli/CompilerMain.cpp',
-      'src/Cli/File.cpp', 'src/Cli/LspServer.cpp', 'src/Cli/NativeModules.cpp', AotCompilerSources,
+      'src/Cli/File.cpp', 'src/Cli/ExternalLoader.cpp', 'src/Cli/LspServer.cpp', 'src/Cli/NativeModules.cpp', AotCompilerSources,
       cpp_args : '-DFEATHER_CLI_SOURCE_LOADER=1',
       implicit_include_directories : false, link_args : PgoLinkArgs,
-      dependencies : [FeatherDependency, NativeLoaderSystemDependency] + AotCompilerDependencies, install : true)
+      dependencies : [FeatherDependency, NativeLoaderSystemDependency] + SocketSystemDependencies + AotCompilerDependencies, install : true)
   endif
   FeatherVmCli = executable('feathervm', 'src/Cli/VmMain.cpp', RunnerSources,
     implicit_include_directories : false, link_args : PgoLinkArgs,

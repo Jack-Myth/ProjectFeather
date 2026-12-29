@@ -21,6 +21,10 @@ function findFeatherc() {
 test('resolveCompilerExecutable prefers configured path then workspace build', () => {
   const existing = new Set([path.join('C:\\ws', 'build', 'debug', 'featherc.exe')]);
   assert.equal(
+    resolveCompilerExecutable('C:\\ws', 'featherc', p => existing.has(p), 'win32'),
+    'featherc'
+  );
+  assert.equal(
     resolveCompilerExecutable('C:\\ws', '', p => existing.has(p), 'win32'),
     path.join('C:\\ws', 'build', 'debug', 'featherc.exe')
   );

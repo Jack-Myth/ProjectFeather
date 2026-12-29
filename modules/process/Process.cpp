@@ -1,4 +1,4 @@
-// process 原生模块入口：导出 ProcessResult 类型与同步子进程执行函数 process.Run。
+// process 原生模块入口：导出 ProcessResult、ChildProcess 类型以及 process.Run 与 process.Spawn 函数。
 #include <Feather/NativeModule.h>
 #include "Process.hpp"
 #include "../SystemStrings.hpp"
@@ -15,18 +15,22 @@ const ScriptObject& Fields(const Value& Input)
     return *Input.AsScriptObject();
 }
 
-// 解析脚本传入的可执行路径、参数数组及选项（Cwd、HideWindow、Env）并调用平台 Execute。
-Value Run(NativeCallFrame& Frame, NativeRegistry::ClassKey<Process::Result> Key)
+bool ParseCommand(NativeCallFrame& Frame, Process::Command& Command, Value& ErrorOut)
 {
-    Process::Command Command;
     Command.Arguments.push_back(SystemStrings::Checked(Frame.Argument(0).AsString()));
     if (Command.Arguments.front().empty())
-        return Value::Error("empty executable");
+    {
+        ErrorOut = Value::Error("empty executable");
+        return false;
+    }
     const auto& Args = Frame.ArgumentOrDefault(1);
     if (Args.GetType() != ValueType::Null)
     {
         if (!Args.IsScriptObject() || !Args.AsScriptObject()->IsArray())
-            return Value::Error("args must be an array of strings");
+        {
+            ErrorOut = Value::Error("args must be an array of strings");
+            return false;
+        }
         for (const auto& Item : Args.AsScriptObject()->ExportArrayElements())
             Command.Arguments.push_back(SystemStrings::Checked(Item.AsString()));
     }
@@ -46,25 +50,96 @@ Value Run(NativeCallFrame& Frame, NativeRegistry::ClassKey<Process::Result> Key)
                                         SystemStrings::Checked(Text.AsString()));
             }
             else
-                return Value::Error("unknown process.Run option");
+            {
+                ErrorOut = Value::Error("unknown process option");
+                return false;
+            }
         }
     }
+    return true;
+}
+
+// 解析脚本传入的可执行路径、参数数组及选项（Cwd、HideWindow、Env）并调用平台 Execute。
+Value Run(NativeCallFrame& Frame, NativeRegistry::ClassKey<Process::Result> Key)
+{
+    Process::Command Command;
+    Value Error;
+    if (!ParseCommand(Frame, Command, Error))
+        return Error;
     return Key.In(Frame.Machine()).New(Process::Execute(Command));
 }
 
-// 注册 ProcessResult 类型及 process.Run 绑定函数。
+Value SpawnProc(NativeCallFrame& Frame, NativeRegistry::ClassKey<std::shared_ptr<Process::ChildProcess>> Key)
+{
+    Process::Command Command;
+    Value Error;
+    if (!ParseCommand(Frame, Command, Error))
+        return Error;
+    return Key.In(Frame.Machine()).New(Process::Spawn(Command));
+}
+
+// 注册 ProcessResult、ChildProcess 类型及 process.Run / process.Spawn 绑定函数。
 void Export(NativeRegistry& Module)
 {
     auto Result = Module.Class<Process::Result>("ProcessResult");
     Result.Property("ExitCode", T::Number, [](const auto& R) { return Value::Number(R.ExitCode); });
     Result.Property("Stdout", T::String, [](const auto& R) { return Value::String(R.Stdout); });
     Result.Property("Stderr", T::String, [](const auto& R) { return Value::String(R.Stderr); });
+
+    auto Child = Module.Class<std::shared_ptr<Process::ChildProcess>>("ChildProcess");
+    auto ChildKey = Child.Key;
+    Child.Property("Pid", T::Number, [](const auto& P) { return Value::Number(P->GetPid()); });
+    Child.Method("IsRunning", {T::Bool, {}},
+                 [ChildKey](NativeCallFrame& Frame)
+                 { return Value::Bool(ChildKey.In(Frame.Machine()).Get(Frame.Receiver())->IsRunning()); });
+    Child.Method("WriteStdin", {T::Number, {{"data", T::String}}},
+                 [ChildKey](NativeCallFrame& Frame)
+                 {
+                     return Value::Number(ChildKey.In(Frame.Machine())
+                                              .Get(Frame.Receiver())
+                                              ->WriteStdin(Frame.Argument(0).AsString()));
+                 });
+    Child.Method("CloseStdin", {T::Void, {}},
+                 [ChildKey](NativeCallFrame& Frame)
+                 {
+                     ChildKey.In(Frame.Machine()).Get(Frame.Receiver())->CloseStdin();
+                     return Value{};
+                 });
+    Child.Method("ReadStdout", {T::String, {}},
+                 [ChildKey](NativeCallFrame& Frame)
+                 { return Value::String(ChildKey.In(Frame.Machine()).Get(Frame.Receiver())->ReadStdout()); });
+    Child.Method("ReadStderr", {T::String, {}},
+                 [ChildKey](NativeCallFrame& Frame)
+                 { return Value::String(ChildKey.In(Frame.Machine()).Get(Frame.Receiver())->ReadStderr()); });
+    Child.Method("Kill", {T::Bool, {}},
+                 [ChildKey](NativeCallFrame& Frame)
+                 { return Value::Bool(ChildKey.In(Frame.Machine()).Get(Frame.Receiver())->Kill()); });
+    Child.Method("Wait", {Result.Key.Id, {}},
+                 [ChildKey, ResKey = Result.Key](NativeCallFrame& Frame)
+                 { return ResKey.In(Frame.Machine()).New(ChildKey.In(Frame.Machine()).Get(Frame.Receiver())->Wait()); });
+    Child.Method("Dispose", {T::Void, {}},
+                 [ChildKey](NativeCallFrame& Frame)
+                 {
+                     ChildKey.In(Frame.Machine()).Get(Frame.Receiver())->Dispose();
+                     return Value{};
+                 });
+    Child.Method("IsDisposed", {T::Bool, {}},
+                 [ChildKey](NativeCallFrame& Frame)
+                 { return Value::Bool(ChildKey.In(Frame.Machine()).Get(Frame.Receiver())->IsDisposed()); });
+
     Module.Function("Run",
                     {Result.Key.Id,
                      {{"executable", T::String},
                       {"args", Result.Type("Array<string>"), Value{}},
                       {"options", T::Dynamic, Value{}}}},
                     [Key = Result.Key](NativeCallFrame& Frame) { return Run(Frame, Key); });
+
+    Module.Function("Spawn",
+                    {Child.Key.Id,
+                     {{"executable", T::String},
+                      {"args", Child.Type("Array<string>"), Value{}},
+                      {"options", T::Dynamic, Value{}}}},
+                    [Key = Child.Key](NativeCallFrame& Frame) { return SpawnProc(Frame, Key); });
 }
 } // namespace
 

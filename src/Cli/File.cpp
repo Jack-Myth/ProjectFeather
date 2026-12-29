@@ -2,6 +2,7 @@
 #include "Support.h"
 #include "NativeModules.h"
 #ifdef FEATHER_CLI_SOURCE_LOADER
+#include "ExternalLoader.h"
 #include <Feather/Compiler.h>
 #endif
 
@@ -139,7 +140,7 @@ CompiledProgram CompileSourceFile(const std::filesystem::path& SourcePath, std::
 {
     std::map<std::filesystem::path, CompiledProgram> Cache;
     std::set<std::filesystem::path> Active;
-    auto Load = [&](auto&& Self, const std::filesystem::path& Path) -> CompiledProgram
+    auto Load = [&](auto&& Self, const std::filesystem::path& Path, std::string_view ImportSpec) -> CompiledProgram
     {
         auto Canonical = std::filesystem::canonical(Path);
         if (auto It = Cache.find(Canonical); It != Cache.end())
@@ -154,7 +155,10 @@ CompiledProgram CompileSourceFile(const std::filesystem::path& SourcePath, std::
             Text = *Source;
         else
         {
-            Bytes = ReadSource(Canonical);
+            if (auto Ext = TryLoadExternalSource(Canonical, "compile", ImportSpec))
+                Bytes = std::move(Ext->Code);
+            else
+                Bytes = ReadSource(Canonical);
             Text = Bytes;
         }
         auto Resolve = [&](std::string_view Spec) -> std::optional<CompiledProgram>
@@ -188,7 +192,15 @@ CompiledProgram CompileSourceFile(const std::filesystem::path& SourcePath, std::
             if (Candidate.extension() == ".fbc" && std::filesystem::is_regular_file(Candidate))
                 return DeserializeProgram(ReadFile(Candidate));
             if (Candidate.extension() != ".fe")
+            {
+                if (HasExternalLoader(Candidate) && std::filesystem::is_regular_file(Candidate))
+                {
+                    if (Active.contains(std::filesystem::canonical(Candidate)))
+                        return {};
+                    return Self(Self, Candidate, Spec);
+                }
                 return {};
+            }
             if (!std::filesystem::is_regular_file(Candidate))
             {
                 Candidate.replace_extension(".fbc");
@@ -203,7 +215,7 @@ CompiledProgram CompileSourceFile(const std::filesystem::path& SourcePath, std::
             }
             if (Active.contains(std::filesystem::canonical(Candidate)))
                 return {};
-            return Self(Self, Candidate);
+            return Self(Self, Candidate, Spec);
         };
         auto P = [&]() -> CompiledProgram
         {
@@ -227,7 +239,7 @@ CompiledProgram CompileSourceFile(const std::filesystem::path& SourcePath, std::
         Cache.emplace(Canonical, P);
         return P;
     };
-    return Load(Load, SourcePath);
+    return Load(Load, SourcePath, {});
 }
 
 // 加载源码程序：若存在有效且未过期、且不含外部 Import 绑定的同目录 .fbc 缓存则直接反序列化，否则重新编译

@@ -3,9 +3,12 @@
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
+#include <mutex>
 #include <poll.h>
+#include <signal.h>
 #include <system_error>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 
 #ifdef __APPLE__
@@ -197,5 +200,247 @@ Result Execute(const Command& Input)
     }
     Captured.ExitCode = Process.Wait();
     return Captured;
+}
+
+class PosixChildProcess final : public ChildProcess
+{
+    pid_t Pid = -1;
+    int InFd = -1;
+    std::mutex Mutex;
+    std::mutex WriteMutex;
+    std::string OutBuf;
+    std::string ErrBuf;
+    std::thread OutThread;
+    std::thread ErrThread;
+    bool Waited = false;
+    bool Disposed = false;
+    double CachedExitCode = 0;
+
+    void JoinReaders()
+    {
+        if (OutThread.joinable())
+            OutThread.join();
+        if (ErrThread.joinable())
+            ErrThread.join();
+    }
+
+    static double DecodeStatus(int Status)
+    {
+        return static_cast<double>(WIFEXITED(Status) ? WEXITSTATUS(Status) : 128 + WTERMSIG(Status));
+    }
+
+public:
+    PosixChildProcess(pid_t ProcessId, int InWriteFd, int OutFd, int ErrFd) : Pid(ProcessId), InFd(InWriteFd)
+    {
+        OutThread = std::thread(
+            [this, OutFd]()
+            {
+                char Buffer[4096];
+                for (;;)
+                {
+                    ssize_t Count = read(OutFd, Buffer, sizeof Buffer);
+                    if (Count < 0 && errno == EINTR)
+                        continue;
+                    if (Count <= 0)
+                        break;
+                    std::lock_guard Lock(Mutex);
+                    OutBuf.append(Buffer, size_t(Count));
+                }
+                close(OutFd);
+            });
+        ErrThread = std::thread(
+            [this, ErrFd]()
+            {
+                char Buffer[4096];
+                for (;;)
+                {
+                    ssize_t Count = read(ErrFd, Buffer, sizeof Buffer);
+                    if (Count < 0 && errno == EINTR)
+                        continue;
+                    if (Count <= 0)
+                        break;
+                    std::lock_guard Lock(Mutex);
+                    ErrBuf.append(Buffer, size_t(Count));
+                }
+                close(ErrFd);
+            });
+    }
+
+    ~PosixChildProcess() override
+    {
+        Dispose();
+    }
+
+    double GetPid() const override
+    {
+        return static_cast<double>(Pid);
+    }
+
+    bool IsRunning() override
+    {
+        if (Disposed || Waited || Pid <= 0)
+            return false;
+        int Status = 0;
+        pid_t R = waitpid(Pid, &Status, WNOHANG);
+        if (R == 0)
+            return true;
+        if (R == Pid)
+        {
+            CachedExitCode = DecodeStatus(Status);
+            Waited = true;
+            Pid = -1;
+        }
+        return false;
+    }
+
+    double WriteStdin(const std::string& Data) override
+    {
+        std::lock_guard Lock(WriteMutex);
+        if (Disposed || InFd < 0)
+            throw std::runtime_error("child process stdin is closed");
+        size_t Total = 0;
+        while (Total < Data.size())
+        {
+            ssize_t Count = write(InFd, Data.data() + Total, Data.size() - Total);
+            if (Count < 0 && errno == EINTR)
+                continue;
+            if (Count < 0)
+                Fail("write(stdin)");
+            Total += size_t(Count);
+        }
+        return static_cast<double>(Total);
+    }
+
+    void CloseStdin() override
+    {
+        std::lock_guard Lock(WriteMutex);
+        if (InFd >= 0)
+        {
+            close(InFd);
+            InFd = -1;
+        }
+    }
+
+    std::string ReadStdout() override
+    {
+        std::lock_guard Lock(Mutex);
+        std::string Out;
+        Out.swap(OutBuf);
+        return Out;
+    }
+
+    std::string ReadStderr() override
+    {
+        std::lock_guard Lock(Mutex);
+        std::string Err;
+        Err.swap(ErrBuf);
+        return Err;
+    }
+
+    bool Kill() override
+    {
+        if (!IsRunning())
+            return false;
+        return kill(Pid, SIGKILL) == 0;
+    }
+
+    Result Wait() override
+    {
+        if (!Disposed && !Waited && Pid > 0)
+        {
+            int Status = 0;
+            while (waitpid(Pid, &Status, 0) < 0 && errno == EINTR)
+            {
+            }
+            CachedExitCode = DecodeStatus(Status);
+            Waited = true;
+            Pid = -1;
+        }
+        JoinReaders();
+        return {CachedExitCode, ReadStdout(), ReadStderr()};
+    }
+
+    void Dispose() override
+    {
+        if (Disposed)
+            return;
+        CloseStdin();
+        if (IsRunning())
+            kill(Pid, SIGKILL);
+        if (!Waited && Pid > 0)
+        {
+            while (waitpid(Pid, nullptr, 0) < 0 && errno == EINTR)
+            {
+            }
+            Waited = true;
+            Pid = -1;
+        }
+        JoinReaders();
+        Disposed = true;
+    }
+
+    bool IsDisposed() const override
+    {
+        return Disposed;
+    }
+};
+
+std::shared_ptr<ChildProcess> Spawn(const Command& Input)
+{
+    std::vector<char*> Args;
+    for (const auto& Arg : Input.Arguments)
+        Args.push_back(const_cast<char*>(Arg.c_str()));
+    Args.push_back(nullptr);
+    std::vector<std::string> Vars;
+    std::vector<char*> Env;
+    if (!Input.Env.empty())
+    {
+        for (char** P = environ; *P; ++P)
+        {
+            std::string Entry(*P);
+            if (!Input.Env.contains(Entry.substr(0, Entry.find('='))))
+                Vars.push_back(std::move(Entry));
+        }
+        for (const auto& [Name, Text] : Input.Env)
+            Vars.push_back(Name + "=" + Text);
+        for (auto& Var : Vars)
+            Env.push_back(Var.data());
+        Env.push_back(nullptr);
+    }
+    Pipe In, Out, Err, Launch;
+    pid_t Pid = fork();
+    if (Pid < 0)
+        Fail("fork");
+    if (Pid == 0)
+    {
+        if (Input.Cwd && chdir(Input.Cwd->c_str()) < 0)
+            ChildError(Launch.Write.Value);
+        if (dup2(In.Read.Value, STDIN_FILENO) < 0 || dup2(Out.Write.Value, STDOUT_FILENO) < 0 ||
+            dup2(Err.Write.Value, STDERR_FILENO) < 0)
+            ChildError(Launch.Write.Value);
+        if (!Env.empty())
+            environ = Env.data();
+        execvp(Args.front(), Args.data());
+        ChildError(Launch.Write.Value);
+    }
+    Launch.Write.Close();
+    In.Read.Close();
+    Out.Write.Close();
+    Err.Write.Close();
+    int Error;
+    if (Read(Launch.Read.Value, &Error, sizeof Error))
+    {
+        while (waitpid(Pid, nullptr, 0) < 0 && errno == EINTR)
+        {
+        }
+        throw std::system_error(Error, std::generic_category(), "child setup/exec");
+    }
+    int InFd = In.Write.Value;
+    int OutFd = Out.Read.Value;
+    int ErrFd = Err.Read.Value;
+    In.Write.Value = -1;
+    Out.Read.Value = -1;
+    Err.Read.Value = -1;
+    return std::make_shared<PosixChildProcess>(Pid, InFd, OutFd, ErrFd);
 }
 } // namespace Feather::Process

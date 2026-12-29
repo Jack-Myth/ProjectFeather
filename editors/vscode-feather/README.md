@@ -1,4 +1,4 @@
-# Feather Debug for VS Code
+# Feather for VS Code
 
 Project Feather 的 VS Code 语言服务与调试扩展，适用于 `.fe` 源码文件（支持原生 Feather 语法以及通过 `// <!syntax ...>` 声明的任意 `.fgrammar` 自定义语法）。
 
@@ -18,7 +18,7 @@ Project Feather 的 VS Code 语言服务与调试扩展，适用于 `.fe` 源码
 
 | 设置项 | 说明 |
 | :--- | :--- |
-| `feather.compilerExecutable` | `featherc` 可执行文件路径（留空时自动搜索工作区 `build/{release,debug,custom-syntax}/featherc` 与 `PATH`）。 |
+| `feather.compilerExecutable` | `featherc` 可执行文件路径或命令名（默认 `featherc`，直接从环境变量 `PATH` 读取；留空时自动搜索工作区 `build/{release,debug,custom-syntax}/featherc` 后回退到 `PATH`）。 |
 | `feather.modulePath` | 原生模块声明（`.fdecl`）目录，相对路径基于工作区解析。 |
 
 ## 调试使用
@@ -54,5 +54,5 @@ feather debug --listen 127.0.0.1:4711 --wait-debugger main.fe
 在仓库根目录运行：
 ```powershell
 pwsh -NoProfile -File scripts/package-vsix.ps1
-code --install-extension editors\vscode-feather\feather-debug-0.5.0.vsix
+code --install-extension editors\vscode-feather\feather-0.5.0.vsix
 ```
