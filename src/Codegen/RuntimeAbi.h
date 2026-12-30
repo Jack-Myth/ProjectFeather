@@ -30,7 +30,7 @@ typedef struct FeatherFrame FeatherFrame;
 
     enum
     {
-        FeatherRuntimeAbiVersion = 52
+        FeatherRuntimeAbiVersion = 53
     };
 
     enum
@@ -41,11 +41,14 @@ typedef struct FeatherFrame FeatherFrame;
         FEATHER_ERR_BUFFER_RANGE = 3,
         FEATHER_ERR_STRING_INDEX = 4,
         FEATHER_ERR_IMPORT_UNINIT = 5,
-        FEATHER_ERR_DIV_BY_ZERO = 6
+        FEATHER_ERR_DIV_BY_ZERO = 6,
+        FEATHER_ERR_ARRAY_ELEMENT = 7
     };
 
 #define FEATHER_NATIVE_TRANSFER UINT32_MAX
 #define FEATHER_NATIVE_ERROR_EXIT (UINT32_MAX - 1u)
+#define FEATHER_NATIVE_RETURN_EXIT (UINT32_MAX - 2u)
+#define FEATHER_NATIVE_TAIL_EXIT (UINT32_MAX - 3u)
 #define FEATHER_NATIVE_ERROR (UINT64_MAX - 2ull)
 
     // 栈上串接的 GC 根片段链表，使本地帧中的活跃对象在跨辅助调用期间对 GC 可见。
@@ -68,6 +71,10 @@ typedef struct FeatherFrame FeatherFrame;
         const void* Constants;
         // 显式原生错误通道：非 0 时存放未捕获的脚本 Error（未带 Raised 标志的 VmValue::FromNative）。
         uint64_t PendingError;
+        // 原生返回通道：返回 FEATHER_NATIVE_RETURN_EXIT 时存放装箱返回值。
+        uint64_t ReturnValue;
+        // 当前调用 ABI 辅助例程时的原始 64 位指令字（供无字节码 .fnc 解码操作数）。
+        uint64_t EncodedInst;
     } FeatherNativeActivation;
 
     // 本地代码单步回退或返回时的状态码。
@@ -185,7 +192,8 @@ typedef struct FeatherFrame FeatherFrame;
         // 预热动态字段的 ShapeCache[Pc]：若接收者为含该字段的 ScriptObject 则填充缓存并返回 1，否则返回 0。
         uint32_t (*WarmShapeCache)(FeatherNativeActivation*, uint32_t Function, uint32_t Pc, uint64_t Receiver);
         // 冷路径解析原生命名空间/宿主类导出并填充 ExportSites[Pc]；返回 Callable Bits、FEATHER_NATIVE_ERROR 或 UINT64_MAX。
-        uint64_t (*ResolveExportSlow)(FeatherNativeActivation*, uint32_t Function, uint32_t Pc, uint64_t Receiver);
+        uint64_t (*ResolveExportSlow)(FeatherNativeActivation*, uint32_t Function, uint32_t Pc, uint64_t Receiver,
+                                      uint32_t ScalarSig);
         // 完整运行期 Cast / CheckType 慢路径（含基础类型转换与显式错误上报）；返回转换后 Bits、FEATHER_NATIVE_ERROR 或 UINT64_MAX。
         uint64_t (*CastSlow)(FeatherNativeActivation*, uint32_t Function, uint32_t Pc, uint64_t Value,
                              const void* Hidden, uint64_t Receiver);
@@ -205,6 +213,10 @@ typedef struct FeatherFrame FeatherFrame;
         // 内联调用形参校验失败报错：在调用点记录 ErrorLocation 并写入 Activation->PendingError。
         void (*RaiseParamError)(FeatherNativeActivation*, uint32_t Function, uint32_t Pc, uint32_t Target,
                                 uint32_t Param, uint64_t Receiver, const void* Closure);
+        // 原生尾调用蹦床：符合条件时原地替换当前帧并返回 FEATHER_NATIVE_TAIL_EXIT；
+        // 否则经 CallAny 执行并返回 FEATHER_NATIVE_RETURN_EXIT（结果写入 ReturnValue）或 FEATHER_NATIVE_ERROR_EXIT。
+        uint32_t (*PrepareTailCall)(FeatherNativeActivation*, uint32_t Function, uint32_t Pc, const uint64_t* Window,
+                                    uint32_t Count, uint32_t Method);
     } FeatherRuntimeAbi;
 
     FEATHER_API const FeatherRuntimeAbi* FeatherGetRuntimeAbi(void);

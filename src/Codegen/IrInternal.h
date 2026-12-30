@@ -27,7 +27,7 @@ void PackIr(FunctionIR&, bool EliminateDead);
 // 反向活跃性分析并填充所有 MayGC 节点的精确 GC 根集合。
 void ComputeRoots(FunctionIR&);
 // 对不逃逸的局部对象与数组执行标量替换（SROA），返回消除的分配数量。
-unsigned ReplaceLocalObjects(FunctionIR&);
+unsigned ReplaceLocalObjects(FunctionIR&, bool DeoptFree = false);
 // 按映射表批量替换 IR 中的 SSA 值引用。
 void ForwardValues(FunctionIR&, const std::vector<std::pair<ValueId, ValueId>>&);
 // 判断 IR 节点的静态类型事实是否蕴含目标字节码 Fact。

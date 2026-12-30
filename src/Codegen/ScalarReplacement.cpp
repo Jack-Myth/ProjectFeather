@@ -440,7 +440,7 @@ bool ReplaceArray(FunctionIR& IR, const ObjectUses& Uses, ValueId Object)
 }
 
 // 尝试对单个对象（或数组）分配执行 SROA：收集字段写入、提升前置非空守卫并验证所有读取的到达定义。
-bool Replace(FunctionIR& IR, const ObjectUses& Uses, ValueId Object)
+bool Replace(FunctionIR& IR, const ObjectUses& Uses, ValueId Object, bool DeoptFree)
 {
     const auto& Users = Uses.Users[Object];
     const auto At = Uses.Position[Object];
@@ -559,7 +559,7 @@ bool Replace(FunctionIR& IR, const ObjectUses& Uses, ValueId Object)
         }
         Copies.emplace_back(R, A);
     }
-    if (!Fields.Finish())
+    if (!Fields.Finish() || (DeoptFree && !Guards.empty()))
     {
         IR.Nodes.resize(Size);
         return false;
@@ -602,7 +602,7 @@ bool Replace(FunctionIR& IR, const ObjectUses& Uses, ValueId Object)
 }
 } // namespace
 
-unsigned ReplaceLocalObjects(FunctionIR& IR)
+unsigned ReplaceLocalObjects(FunctionIR& IR, bool DeoptFree)
 {
     unsigned Count = 0;
     for (;;)
@@ -613,7 +613,7 @@ unsigned ReplaceLocalObjects(FunctionIR& IR)
         // 较晚分配的对象往往先被消除；每次成功改写后重建使用索引，以便外层对象随之失去观察者。
         bool Changed = false;
         for (auto V = ValueId(IR.Nodes.size()); V-- > 0;)
-            if (Allocation(IR.Nodes[V]) && Replace(IR, Uses, V))
+            if (Allocation(IR.Nodes[V]) && Replace(IR, Uses, V, DeoptFree))
             {
                 ++Count;
                 Changed = true;

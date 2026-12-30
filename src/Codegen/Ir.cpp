@@ -1232,7 +1232,10 @@ void VerifyIr(const FunctionIR& IR)
             ++P;
             auto& N = IR.Nodes[V];
             auto& I = InstructionOf(IR, N);
-            Require(N.Effects == RequiredEffects(N, I) && N.Memory == AddressOf(N.Op), "effect signature");
+            const auto Expected = RequiredEffects(N, I);
+            const bool EffectsOk =
+                N.Effects == Expected || (IR.DeoptFree && (Expected & MayDeopt) && N.Effects == (Expected | MayThrow));
+            Require(EffectsOk && N.Memory == AddressOf(N.Op), "effect signature");
             for (auto A : N.Inputs)
                 Use(A, P);
             for (auto A : N.Roots)

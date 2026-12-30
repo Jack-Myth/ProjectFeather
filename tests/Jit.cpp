@@ -686,10 +686,13 @@ int RunJitTests(int Count, char** Args)
             return Exit;
         };
         TestFastNative(GuardVm,
-                       [](const FunctionRuntime& F, VmValue* Slots)
+                       [](const FunctionRuntime& F, VmValue& Returned, VmValue* Slots)
                        {
                            FeatherNativeActivation Activation{nullptr, 8};
-                           return F.Sites.Native->Entry(Slots, &Activation, 0);
+                           auto Exit = F.Sites.Native->Entry(Slots, &Activation, 0);
+                           if (Exit < F.Body->Code.size() && F.Code[Exit].Code == Op::Return)
+                               Returned = Slots[F.Code[Exit].A];
+                           return Exit;
                        });
         TestLayoutGuards(GuardVm, RunNative);
         CheckRegisterAllocation(FunctionObject::FromObject(GuardVm.GetGlobal("WideExit").AsObject())->Runtime);

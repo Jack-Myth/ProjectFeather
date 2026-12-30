@@ -206,6 +206,7 @@ struct FunctionEmitter
     llvm::MDNode* CellType;
     BlockId CurrentBlock = 0;
     ValueId CurrentNode = NoId;
+    Block* ActiveIndexSlow = nullptr;
 
     Block* NewBlock(llvm::StringRef Name = {})
     {
@@ -701,13 +702,55 @@ struct FunctionEmitter
             return false;
         if (Fast)
             return true;
-        if (N.Effects & MayThrow)
+        const auto& ExcList = F.Blocks[BlockIndex].Exceptions;
+        if (std::ranges::find(ExcList, Site, &ExceptionEdge::Site) != ExcList.end())
             return true;
         const auto& Body = BodyOf(F, F.Function);
         for (const auto& H : Body.Handlers)
             if (N.Pc >= H.Start && N.Pc < H.End)
                 return false;
         return true;
+    }
+
+    // 在调用可能解码操作数的 ABI 辅助函数前，写入原始 64 位指令字（供无字节码 .fnc 使用）。
+    void SetEncodedInst(const Instruction& Inst)
+    {
+        Store(B.getInt64(std::bit_cast<uint64_t>(Inst)), Addr(Arg(4), offsetof(FeatherNativeActivation, EncodedInst)),
+              RuntimeTag);
+    }
+
+    // 在安全点处检查 CollectionPending；置位时发布 GC 根并原地调用 Poll（不触发去优化退出）。
+    void EmitPoll(StateId RootState, const IrNode* RootNode = nullptr)
+    {
+        if (!Fast || ModuleMayCollect[F.Function])
+        {
+            auto Slow = NewBlock("poll.slow"), Done = NewBlock("poll.done");
+            B.CreateCondBr(ClearFlag(), Done, Slow, llvm::MDBuilder(B.getContext()).createBranchWeights(1024, 1));
+            B.SetInsertPoint(Slow);
+            auto Parent = RootNode && !RootNode->Roots.empty() ? PushRoots(*RootNode) : PushStateRoots(RootState);
+            Helper(offsetof(FeatherRuntimeAbi, Poll), B.getInt32Ty(), {Arg(4)});
+            PopRoots(Parent);
+            B.CreateBr(Done);
+            B.SetInsertPoint(Done);
+        }
+    }
+
+    // 扫描 ExportPc 之后的同一基本块指令，返回紧跟的 CallScalar 签名 ID（不存在返回 UINT32_MAX）。
+    uint32_t FindScalarSigForExport(unsigned FuncIdx, unsigned ExportPc) const
+    {
+        const auto& Code = BodyOf(F, FuncIdx).Code;
+        if (ExportPc >= Code.size())
+            return UINT32_MAX;
+        const auto Dest = Code[ExportPc].A;
+        for (unsigned Next = ExportPc + 1; Next < Code.size(); ++Next)
+        {
+            const auto& NextI = Code[Next];
+            if (NextI.Code == Op::CallScalar && NextI.A == Dest)
+                return NextI.BC.B;
+            if (Bytecode::Describe(NextI.Code).Control != Bytecode::Flow::Next)
+                break;
+        }
+        return UINT32_MAX;
     }
 
     // 在安全节点上抛出预定义运行时错误并走原生异常分发；否则回退至 ExitBlock。
@@ -776,6 +819,7 @@ struct FunctionEmitter
             B.CreateStore(Box(Inputs[J]), Cell(Operands, J));
         auto Parent = N.Roots.empty() ? PushStateRoots(RootState) : PushRoots(N);
         auto P = B.getPtrTy();
+        SetEncodedInst(InstructionOf(F, N));
         auto Bits = Helper(offsetof(FeatherRuntimeAbi, WorkerOp), B.getInt64Ty(),
                            {Arg(4), B.getInt32(N.Function), B.getInt32(N.Pc), llvm::ConstantPointerNull::get(P),
                             Inputs.empty() ? llvm::ConstantPointerNull::get(P) : Operands,
@@ -791,6 +835,7 @@ struct FunctionEmitter
             B.CreateStore(Box(Inputs[J]), Cell(Operands, J));
         auto Parent = PushRoots(N);
         auto P = B.getPtrTy();
+        SetEncodedInst(InstructionOf(F, N));
         auto Bits =
             Helper(offsetof(FeatherRuntimeAbi, WorkerOp), B.getInt64Ty(),
                    {Arg(4), B.getInt32(N.Function), B.getInt32(N.Pc),
@@ -986,6 +1031,9 @@ struct FunctionEmitter
         for (unsigned J = 0; J < Count; ++J)
             B.CreateStore(WindowValues[J], Cell(Operands, J));
         auto Parent = PushRoots(N);
+        if (Fast)
+            Store(Depth(), Addr(Arg(4), offsetof(FeatherNativeActivation, DepthBudget)), RuntimeTag);
+        SetEncodedInst(InstructionOf(F, N));
         auto Bits = Helper(offsetof(FeatherRuntimeAbi, CallAny), U64,
                            {Arg(4), B.getInt32(N.Function), B.getInt32(N.Pc), Operands, B.getInt32(Count),
                             B.getInt32(Method)});
@@ -1000,18 +1048,75 @@ struct FunctionEmitter
         return Bits;
     }
 
+    // 发射原生尾调用蹦床：在 !Fast 帧内直接通过 PrepareTailCall 替换帧或完成 CallAny，零解释器回退。
+    V* EmitTailCall(const IrNode& N, std::span<V* const> WindowValues, bool Method)
+    {
+        if (Fast)
+            return EmitCallAny(N, WindowValues, Method);
+        const auto Count = unsigned(WindowValues.size());
+        for (unsigned J = 0; J < Count; ++J)
+            B.CreateStore(WindowValues[J], Cell(Operands, J));
+        SetEncodedInst(InstructionOf(F, N));
+        auto Parent = PushRoots(N);
+        auto Status = Helper(offsetof(FeatherRuntimeAbi, PrepareTailCall), B.getInt32Ty(),
+                             {Arg(4), B.getInt32(N.Function), B.getInt32(N.Pc), Operands, B.getInt32(Count),
+                              B.getInt32(Method)});
+        PopRoots(Parent);
+        const auto& ExcList = F.Blocks[CurrentBlock].Exceptions;
+        if (std::ranges::find(ExcList, CurrentNode, &ExceptionEdge::Site) != ExcList.end())
+        {
+            auto ErrBlock = NewBlock("tail.error"), OutBlock = NewBlock("tail.out");
+            B.CreateCondBr(B.CreateICmpEQ(Status, B.getInt32(FEATHER_NATIVE_ERROR_EXIT)), ErrBlock, OutBlock,
+                           ColdWeights());
+            B.SetInsertPoint(ErrBlock);
+            DispatchNativeError(CurrentBlock, CurrentNode);
+            B.SetInsertPoint(OutBlock);
+        }
+        B.CreateRet(Status);
+        B.SetInsertPoint(NewBlock("tail.dead"));
+        return llvm::PoisonValue::get(B.getInt64Ty());
+    }
+
     // 发射直接函数调用与尾递归自调用循环（尾递归复用当前帧并回跳至基本块 0）
     V* Direct(const IrNode& N)
     {
         const auto& Target = BodyOf(F, N.Target);
+        const auto& CallI = InstructionOf(F, N);
+        auto BuildWindow = [&]()
+        {
+            std::vector<V*> WindowValues;
+            if (CallI.Code == Op::CallDirect || CallI.Code == Op::CallVirtual)
+            {
+                WindowValues.reserve(1 + N.Inputs.size());
+                WindowValues.push_back(Load(Cell(Arg(5), N.Target), B.getInt64Ty(), ImmutableTag));
+                for (auto ValId : N.Inputs)
+                    WindowValues.push_back(Box(ValId));
+            }
+            else
+            {
+                WindowValues.reserve(N.Inputs.size());
+                for (auto ValId : N.Inputs)
+                    WindowValues.push_back(Box(ValId));
+            }
+            return WindowValues;
+        };
         if (CanReuseTailFrame(F, N))
         {
             auto Active = Arg(4);
             auto Reuse = Fast ? B.CreateZExt(B.CreateIsNull(HiddenEnvironment(N)), B.getInt32Ty())
                               : At(Active, offsetof(FeatherNativeActivation, TailReusable), B.getInt32Ty());
             auto Simple = At(Arg(1), offsetof(SiteView, SimpleArity), B.getInt8Ty());
-            Continue(B.CreateAnd(B.CreateIsNotNull(Reuse), B.CreateIsNotNull(Simple)), ExitBlock(N.State));
-            Continue(ClearFlag(), ExitBlock(N.State));
+            auto TailFallback = Fast ? ExitBlock(N.State) : NewBlock("selftail.fallback");
+            Continue(B.CreateAnd(B.CreateIsNotNull(Reuse), B.CreateIsNotNull(Simple)), TailFallback);
+            if (!Fast)
+            {
+                IR::InsertPointGuard Save(B);
+                B.SetInsertPoint(TailFallback);
+                auto Win = BuildWindow();
+                EmitTailCall(N, Win, CallI.Code == Op::CallMethod);
+                B.CreateUnreachable();
+            }
+            EmitPoll(N.State);
             if (Fast)
             {
                 for (unsigned J = 0; J < N.Inputs.size(); ++J)
@@ -1031,35 +1136,20 @@ struct FunctionEmitter
         }
         if (!DirectEntries[N.Target] || !CanCallDirect(F, N))
         {
-            const auto& I = InstructionOf(F, N);
-            if (I.Flags & Instruction::Tail)
-                return Step(N);
-            std::vector<V*> WindowValues;
-            bool Method = I.Code == Op::CallMethod;
-            if (I.Code == Op::CallDirect || I.Code == Op::CallVirtual)
-            {
-                WindowValues.reserve(1 + N.Inputs.size());
-                WindowValues.push_back(Load(Cell(Arg(5), N.Target), B.getInt64Ty(), ImmutableTag));
-                for (auto V : N.Inputs)
-                    WindowValues.push_back(Box(V));
-            }
-            else
-            {
-                WindowValues.reserve(N.Inputs.size());
-                for (auto V : N.Inputs)
-                    WindowValues.push_back(Box(V));
-            }
-            return EmitCallAny(N, WindowValues, Method);
+            auto WindowValues = BuildWindow();
+            if (CallI.Flags & Instruction::Tail)
+                return EmitTailCall(N, WindowValues, CallI.Code == Op::CallMethod);
+            return EmitCallAny(N, WindowValues, CallI.Code == Op::CallMethod);
         }
         auto Actual = CallArguments(F, N);
-        const auto& CallI = InstructionOf(F, N);
-        const bool HasArgFallback = !(CallI.Flags & Instruction::Tail) && !ArgumentChecks(F, N).empty();
+        const bool IsTail = (CallI.Flags & Instruction::Tail) != 0;
+        const bool HasArgFallback = !IsTail;
         Block* ArgFallback = HasArgFallback ? NewBlock("direct.arg.fallback") : nullptr;
         CheckCallArguments(N, ArgFallback);
-        std::vector<V*> Args{DirectContext, WorkerBudget(N)};
+        std::vector<V*> Args{DirectContext, WorkerBudget(N, ArgFallback)};
         auto Worker = DirectEntries[N.Target];
-        for (auto V : Actual)
-            Args.push_back(UnboxScalar(B, Box(V), Worker->getArg(unsigned(Args.size()))->getType()));
+        for (auto ValId : Actual)
+            Args.push_back(UnboxScalar(B, Box(ValId), Worker->getArg(unsigned(Args.size()))->getType()));
         if (Worker->arg_size() == 3u + Target.ParameterCount)
         {
             auto Callable = Target.CaptureCount ? Box(N.Inputs.front())
@@ -1077,22 +1167,8 @@ struct FunctionEmitter
         auto FastFrom = B.GetInsertBlock();
         B.CreateBr(Done);
         B.SetInsertPoint(ArgFallback);
-        std::vector<V*> WindowValues;
-        bool Method = CallI.Code == Op::CallMethod;
-        if (CallI.Code == Op::CallDirect || CallI.Code == Op::CallVirtual)
-        {
-            WindowValues.reserve(1 + N.Inputs.size());
-            WindowValues.push_back(Load(Cell(Arg(5), N.Target), B.getInt64Ty(), ImmutableTag));
-            for (auto V : N.Inputs)
-                WindowValues.push_back(Box(V));
-        }
-        else
-        {
-            WindowValues.reserve(N.Inputs.size());
-            for (auto V : N.Inputs)
-                WindowValues.push_back(Box(V));
-        }
-        auto FallbackResult = EmitCallAny(N, WindowValues, Method);
+        auto WindowValues = BuildWindow();
+        auto FallbackResult = EmitCallAny(N, WindowValues, CallI.Code == Op::CallMethod);
         auto FallbackFrom = B.GetInsertBlock();
         B.CreateBr(Done);
         B.SetInsertPoint(Done);
@@ -1102,13 +1178,12 @@ struct FunctionEmitter
         return Phi;
     }
 
-    V* WorkerBudget(const IrNode& N)
+    V* WorkerBudget(const IrNode& N, Block* Fallback = nullptr)
     {
-        auto Budget = Depth();
-        // Bound physical worker calls even when the VM can reuse a logical frame.
         auto Cost = CallDepth(F, N.State);
-        Continue(B.CreateAnd(B.CreateICmpUGE(Budget, B.getInt32(Cost + MaxInlineDepth)), ClearFlag()),
-                 ExitBlock(N.State));
+        EmitPoll(N.State, &N);
+        auto Budget = Depth();
+        Continue(B.CreateICmpUGE(Budget, B.getInt32(Cost + MaxInlineDepth)), Fallback ? Fallback : ExitBlock(N.State));
         return B.CreateSub(Budget, B.getInt32(Cost));
     }
 
@@ -1153,7 +1228,7 @@ struct FunctionEmitter
             Valid = B.CreateAnd(Valid, B.CreateICmpEQ(Functions, At(Arg(1), offsetof(SiteView, Functions), P)));
         Continue(Valid, Native);
         auto Context = DirectContext;
-        auto Budget = WorkerBudget(N);
+        auto Budget = WorkerBudget(N, Native);
         if (Import)
         {
             auto Constants = At(Binding, offsetof(SiteView, Constants), P);
@@ -1210,6 +1285,14 @@ struct FunctionEmitter
 
     V* DynamicCall(const IrNode& N, bool Method)
     {
+        if (InstructionOf(F, N).Flags & Instruction::Tail)
+        {
+            std::vector<V*> WindowValues;
+            WindowValues.reserve(N.Inputs.size());
+            for (auto ValId : N.Inputs)
+                WindowValues.push_back(Box(ValId));
+            return EmitTailCall(N, WindowValues, Method);
+        }
         auto U64 = B.getInt64Ty();
         auto Slow = NewBlock("native.call"), Done = NewBlock("call.done");
         auto Result = llvm::PHINode::Create(U64, Method ? 3 : 2, "result", Done);
@@ -1265,10 +1348,10 @@ struct FunctionEmitter
         return At(Target, offsetof(MethodEntry, Target), B.getInt64Ty());
     }
 
-    V* DirectCallWorker(const IrNode& N, unsigned TargetId, V* Expected)
+    V* DirectCallWorker(const IrNode& N, unsigned TargetId, V* Expected, Block* Fallback = nullptr)
     {
         auto Worker = DirectEntries[TargetId];
-        std::vector<V*> Args{DirectContext, WorkerBudget(N)};
+        std::vector<V*> Args{DirectContext, WorkerBudget(N, Fallback)};
         for (auto Id : N.Inputs)
             Args.push_back(UnboxScalar(B, Box(Id), Worker->getArg(unsigned(Args.size()))->getType()));
         if (Worker->arg_size() == 3u + N.Inputs.size())
@@ -1288,7 +1371,7 @@ struct FunctionEmitter
         const bool IsInterface = F.Owner->Classes[Ref.Owner].Interface;
         auto P = B.getPtrTy();
         auto U64 = B.getInt64Ty(), I32 = B.getInt32Ty();
-        auto Slow = NewBlock("virtual.slow"), Done = NewBlock();
+        auto Slow = NewBlock("virtual.slow");
         auto Self = Box(N.Inputs.front());
         Continue(Tagged(Self, VmValue::ScriptTag), Slow);
         auto Shape = Field(Self, Layout::Shape, P);
@@ -1341,6 +1424,7 @@ struct FunctionEmitter
             B.CreateBr(Resolved);
 
             B.SetInsertPoint(Lookup);
+            SetEncodedInst(I);
             auto LookedUp = Helper(offsetof(FeatherRuntimeAbi, LookupVirtual), U64,
                                    {Arg(4), B.getInt32(N.Function), B.getInt32(N.Pc), Self});
             Continue(B.CreateICmpNE(LookedUp, B.getInt64(UINT64_MAX)), Slow);
@@ -1354,6 +1438,35 @@ struct FunctionEmitter
             Target = Phi;
         }
 
+        if (I.Flags & Instruction::Tail)
+        {
+            {
+                IR::InsertPointGuard Save(B);
+                B.SetInsertPoint(Slow);
+                for (unsigned J = 0; J < N.Inputs.size(); ++J)
+                    B.CreateStore(Box(N.Inputs[J]), Cell(Operands, J));
+                SetEncodedInst(I);
+                auto Parent = PushRoots(N);
+                auto Fallback = Helper(offsetof(FeatherRuntimeAbi, CallVirtualSlow), U64,
+                                       {Arg(4), B.getInt32(N.Function), B.getInt32(N.Pc), Operands,
+                                        B.getInt32(unsigned(N.Inputs.size()))});
+                PopRoots(Parent);
+                CheckNativeResult(N, Fallback);
+                if (Fast)
+                    ReturnDirect(Fallback);
+                else
+                {
+                    Store(Fallback, Addr(Arg(4), offsetof(FeatherNativeActivation, ReturnValue)), RuntimeTag);
+                    B.CreateRet(B.getInt32(FEATHER_NATIVE_RETURN_EXIT));
+                }
+            }
+            std::vector<V*> WindowValues;
+            WindowValues.reserve(1 + N.Inputs.size());
+            WindowValues.push_back(Target);
+            for (auto ValId : N.Inputs)
+                WindowValues.push_back(Box(ValId));
+            return EmitTailCall(N, WindowValues, false);
+        }
         std::vector<unsigned> Candidates;
         for (unsigned TargetId : PredictMethodTargets(*F.Owner, Ref.Owner, Ref.Name, PicEntries))
         {
@@ -1367,6 +1480,8 @@ struct FunctionEmitter
             Candidates.push_back(TargetId);
         }
 
+        auto Done = NewBlock();
+        auto CallFallback = NewBlock("virtual.callany");
         auto Result = llvm::PHINode::Create(B.getInt64Ty(), unsigned(Candidates.size()) + 3, "virtual.result", Done);
         for (unsigned TargetId : Candidates)
         {
@@ -1374,12 +1489,11 @@ struct FunctionEmitter
             auto Match = NewBlock("virtual.direct"), Next = NewBlock("virtual.next");
             B.CreateCondBr(B.CreateICmpEQ(Target, Expected), Match, Next);
             B.SetInsertPoint(Match);
-            auto Bits = DirectCallWorker(N, TargetId, Expected);
+            auto Bits = DirectCallWorker(N, TargetId, Expected, CallFallback);
             Result->addIncoming(Bits, B.GetInsertBlock());
             B.CreateBr(Done);
             B.SetInsertPoint(Next);
         }
-        auto CallFallback = NewBlock("virtual.callany");
         auto Bits = CallScriptValue(N, Target, 0, CallFallback);
         Result->addIncoming(Bits, B.GetInsertBlock());
         B.CreateBr(Done);
@@ -1388,8 +1502,8 @@ struct FunctionEmitter
             std::vector<V*> WindowValues;
             WindowValues.reserve(1 + N.Inputs.size());
             WindowValues.push_back(Target);
-            for (auto V : N.Inputs)
-                WindowValues.push_back(Box(V));
+            for (auto ValId : N.Inputs)
+                WindowValues.push_back(Box(ValId));
             auto AnyBits = EmitCallAny(N, WindowValues, false);
             Result->addIncoming(AnyBits, B.GetInsertBlock());
             B.CreateBr(Done);
@@ -1398,6 +1512,7 @@ struct FunctionEmitter
         {
             for (unsigned J = 0; J < N.Inputs.size(); ++J)
                 B.CreateStore(Box(N.Inputs[J]), Cell(Operands, J));
+            SetEncodedInst(I);
             auto Parent = PushRoots(N);
             auto Fallback = Helper(offsetof(FeatherRuntimeAbi, CallVirtualSlow), U64,
                                    {Arg(4), B.getInt32(N.Function), B.getInt32(N.Pc), Operands,
@@ -1555,6 +1670,7 @@ struct FunctionEmitter
             const unsigned ArgCount = unsigned(S.Params.size());
             for (unsigned J = 0; J < ArgCount; ++J)
                 B.CreateStore(Box(N.Inputs[J]), Cell(Operands, J));
+            SetEncodedInst(I);
             auto Parent = PushRoots(N);
             auto Bits = Helper(offsetof(FeatherRuntimeAbi, CallForeignSlow), U64,
                                {Arg(4), B.getInt32(N.Function), B.getInt32(N.Pc),
@@ -1997,7 +2113,7 @@ struct FunctionEmitter
                 auto FastFrom = B.GetInsertBlock();
                 B.CreateCondBr(FastNum, Done, Slow, llvm::MDBuilder(B.getContext()).createBranchWeights(1024, 1));
                 B.SetInsertPoint(Slow);
-                Guard(Tagged(L, VmValue::ByteTag));
+                Continue(Tagged(L, VmValue::ByteTag), ActiveIndexSlow ? ActiveIndexSlow : ExitBlock(N.State));
                 auto ByteVal = B.CreateAnd(L, B.getInt64(255));
                 auto AsNum = B.CreateBitCast(B.CreateSIToFP(ByteVal, B.getDoubleTy()), U64);
                 auto SlowFrom = B.GetInsertBlock();
@@ -2019,6 +2135,7 @@ struct FunctionEmitter
             auto CastFail = [&](Block* Slow, Block* Done, V* FastVal, Block* FastFrom) -> V*
             {
                 B.SetInsertPoint(Slow);
+                SetEncodedInst(I);
                 auto Converted = Helper(offsetof(FeatherRuntimeAbi, CastSlow), U64,
                                         {Arg(4), B.getInt32(N.Function), B.getInt32(N.Pc), FastVal, Hidden,
                                          R ? R : B.getInt64(VmValue::NullTag)});
@@ -2140,6 +2257,7 @@ struct FunctionEmitter
                                   {Site, L, Hidden, R ? R : B.getInt64(VmValue::NullTag)});
                 FastHit(B.CreateIsNotNull(Hit), CastBlock);
                 B.SetInsertPoint(CastBlock);
+                SetEncodedInst(I);
                 auto Converted = Helper(offsetof(FeatherRuntimeAbi, CastSlow), U64,
                                         {Arg(4), B.getInt32(N.Function), B.getInt32(N.Pc), L, Hidden,
                                          R ? R : B.getInt64(VmValue::NullTag)});
@@ -2304,6 +2422,8 @@ struct FunctionEmitter
                 B.SetInsertPoint(FailBlock);
                 if (ErrKind != UINT32_MAX)
                     EmitRaiseRuntimeError(N, ErrKind);
+                else if (ActiveIndexSlow)
+                    B.CreateBr(ActiveIndexSlow);
                 else
                     B.CreateBr(ExitBlock(N.State));
             };
@@ -2339,6 +2459,8 @@ struct FunctionEmitter
             }
             if (ErrKind != UINT32_MAX)
                 GuardOrRaise(N, B.CreateICmpULT(L, R), ErrKind);
+            else if (ActiveIndexSlow)
+                Continue(B.CreateICmpULT(L, R), ActiveIndexSlow);
             else
                 Guard(B.CreateICmpULT(L, R));
             return nullptr;
@@ -2516,21 +2638,49 @@ struct FunctionEmitter
         }
         case K::LookupStringSlot:
         {
-            auto Slot = Helper(offsetof(FeatherRuntimeAbi, LookupStringSlot), P, {Arg(4), L, R});
-            Guard(B.CreateIsNotNull(Slot));
-            return Slot;
+            return Helper(offsetof(FeatherRuntimeAbi, LookupStringSlot), P, {Arg(4), L, R});
         }
         case K::LoadDictionaryValue:
         {
-            auto Bits = Load(L, U64, ValueTag);
-            Guard(B.CreateICmpULT(Bits, B.getInt64(VmValue::RaisedTag)));
-            return Bits;
+            auto FastDict = NewBlock("dict.fast"), SlowDict = NewBlock("dict.slow"), DoneDict = NewBlock("dict.done");
+            B.CreateCondBr(B.CreateIsNotNull(L), FastDict, SlowDict,
+                           llvm::MDBuilder(B.getContext()).createBranchWeights(1024, 1));
+            B.SetInsertPoint(FastDict);
+            auto FastBits = Load(L, U64, ValueTag);
+            Guard(B.CreateICmpULT(FastBits, B.getInt64(VmValue::RaisedTag)));
+            auto FastFrom = B.GetInsertBlock();
+            B.CreateBr(DoneDict);
+            B.SetInsertPoint(SlowDict);
+            const auto& LookupN = F.Nodes[N.Inputs[0]];
+            std::array<ValueId, 2> WArgs{LookupN.Inputs[0], LookupN.Inputs[1]};
+            auto SlowBits = WorkerOperationWithState(N, N.State, WArgs);
+            auto SlowFrom = B.GetInsertBlock();
+            B.CreateBr(DoneDict);
+            B.SetInsertPoint(DoneDict);
+            auto Phi = B.CreatePHI(U64, 2, "dict.res");
+            Phi->addIncoming(FastBits, FastFrom);
+            Phi->addIncoming(SlowBits, SlowFrom);
+            return Phi;
         }
         case K::StoreDictionaryValue:
+        {
+            auto FastDict = NewBlock("dict.sfast"), SlowDict = NewBlock("dict.sslow"),
+                 DoneDict = NewBlock("dict.sdone");
+            B.CreateCondBr(B.CreateIsNotNull(L), FastDict, SlowDict,
+                           llvm::MDBuilder(B.getContext()).createBranchWeights(1024, 1));
+            B.SetInsertPoint(FastDict);
             if (!Bytecode::PlainValue(F.Nodes[N.Inputs[1]].Fact.Tag))
                 Guard(B.CreateICmpULT(R, B.getInt64(VmValue::RaisedTag)));
             Store(R, L, ValueTag);
+            B.CreateBr(DoneDict);
+            B.SetInsertPoint(SlowDict);
+            const auto& LookupN = F.Nodes[N.Inputs[0]];
+            std::array<ValueId, 3> WArgs{N.Inputs[1], LookupN.Inputs[0], LookupN.Inputs[1]};
+            WorkerOperationWithState(N, N.State, WArgs);
+            B.CreateBr(DoneDict);
+            B.SetInsertPoint(DoneDict);
             return nullptr;
+        }
         case K::LoadArrayData:
             return Field(L, Layout::Data, P);
         case K::LoadArrayLen:
@@ -2595,6 +2745,7 @@ struct FunctionEmitter
                 auto Warm = NewBlock("shape.warm"), Done = NewBlock("shape.ok");
                 B.CreateCondBr(Match, Done, Warm, llvm::MDBuilder(B.getContext()).createBranchWeights(1024, 1));
                 B.SetInsertPoint(Warm);
+                SetEncodedInst(I);
                 auto Ok = Helper(offsetof(FeatherRuntimeAbi, WarmShapeCache), B.getInt32Ty(),
                                  {Arg(4), B.getInt32(N.Function), B.getInt32(N.Pc), L});
                 Guard(B.CreateIsNotNull(Ok));
@@ -2605,18 +2756,33 @@ struct FunctionEmitter
         }
         case K::CheckStore:
         {
-            auto Slow = (I.Code == Op::StoreSlot || I.Code == Op::SetField) ? NewBlock("slot.check") : nullptr;
-            auto Guard = [&](V* Ok)
-            {
-                Continue(Ok, Slow ? Slow : ExitBlock(N.State));
-            };
+            const bool FieldStore = I.Code == Op::SetField || I.Code == Op::StoreSlot;
             auto Fact = F.Nodes[N.Inputs[1]].Fact.Tag;
             auto Known = Bytecode::PrimitiveValueType(Fact);
+            if (!FieldStore && (DynamicArrays.contains(L) || IsDynamicArray(*F.Owner, F.Nodes[N.Inputs[0]].Fact)) &&
+                Bytecode::PlainValue(Fact))
+                return nullptr;
+            auto Slow = NewBlock(FieldStore ? "slot.check" : "arr.elem.check");
+            auto Guard = [&](V* Ok)
+            {
+                Continue(Ok, Slow);
+            };
             if (!Bytecode::PlainValue(Fact))
                 Guard(B.CreateICmpULT(R, B.getInt64(VmValue::RaisedTag)));
-            const bool FieldStore = I.Code == Op::SetField || I.Code == Op::StoreSlot;
             if (!FieldStore && (DynamicArrays.contains(L) || IsDynamicArray(*F.Owner, F.Nodes[N.Inputs[0]].Fact)))
+            {
+                IR::InsertPointGuard Save(B);
+                B.SetInsertPoint(Slow);
+                if (CanDispatchError(CurrentBlock, CurrentNode, N))
+                {
+                    Helper(offsetof(FeatherRuntimeAbi, PrepareThrow), U64,
+                           {Arg(4), B.getInt32(N.Function), B.getInt32(N.Pc), R});
+                    DispatchNativeError(CurrentBlock, CurrentNode);
+                }
+                else
+                    B.CreateBr(ExitBlock(N.State));
                 return nullptr;
+            }
             auto Site = FieldStore ? Cache(I.Code == Op::StoreSlot ? N : F.Nodes[N.Inputs[0]]) : nullptr;
             if (I.Code == Op::StoreSlot)
             {
@@ -2627,20 +2793,40 @@ struct FunctionEmitter
             auto Mask = FieldStore ? At(Site, offsetof(ShapeSite, AcceptedTypes), B.getInt8Ty())
                                    : Field(L, Layout::StoreMask, B.getInt8Ty());
             auto Done = NewBlock();
-            if (Slow)
             {
                 IR::InsertPointGuard Save(B);
                 B.SetInsertPoint(Slow);
                 if (I.Code == Op::StoreSlot)
+                {
                     WorkerOperation(N, N.Inputs);
-                else
+                    B.CreateBr(Done);
+                }
+                else if (I.Code == Op::SetField)
                 {
                     auto GuardPc = F.Nodes[N.Inputs[0]].Pc;
+                    SetEncodedInst(I);
                     auto Status = Helper(offsetof(FeatherRuntimeAbi, CheckFieldStoreSlow), U64,
                                          {Arg(4), B.getInt32(N.Function), B.getInt32(GuardPc), B.getInt32(N.Pc), L, R});
                     CheckNativeResult(N, Status);
+                    B.CreateBr(Done);
                 }
-                B.CreateBr(Done);
+                else
+                {
+                    auto IsRaisedBlock = NewBlock("arr.raised"), BadElemBlock = NewBlock("arr.badelem");
+                    B.CreateCondBr(B.CreateICmpUGE(R, B.getInt64(VmValue::RaisedTag)), IsRaisedBlock, BadElemBlock,
+                                   ColdWeights());
+                    B.SetInsertPoint(IsRaisedBlock);
+                    if (CanDispatchError(CurrentBlock, CurrentNode, N))
+                    {
+                        Helper(offsetof(FeatherRuntimeAbi, PrepareThrow), U64,
+                               {Arg(4), B.getInt32(N.Function), B.getInt32(N.Pc), R});
+                        DispatchNativeError(CurrentBlock, CurrentNode);
+                    }
+                    else
+                        B.CreateBr(ExitBlock(N.State));
+                    B.SetInsertPoint(BadElemBlock);
+                    EmitRaiseRuntimeError(N, FEATHER_ERR_ARRAY_ELEMENT);
+                }
             }
             if (!FieldStore)
             {
@@ -2724,6 +2910,7 @@ struct FunctionEmitter
                 B.CreateBr(Done);
                 B.SetInsertPoint(Slow);
                 auto Parent = PushRoots(N);
+                SetEncodedInst(I);
                 auto SlowBits = Helper(offsetof(FeatherRuntimeAbi, GetMemberSlow), U64,
                                        {Arg(4), B.getInt32(N.Function), B.getInt32(N.Pc), L});
                 PopRoots(Parent);
@@ -2891,14 +3078,14 @@ struct FunctionEmitter
             return nullptr;
         }
         case K::GuardAllocation:
-            Guard(Fast || !N.Key
-                      ? ClearFlag()
-                      : B.CreateAnd(ClearFlag(), B.CreateICmpUGE(this->Depth(), B.getInt32(unsigned(N.Key)))));
+            EmitPoll(N.State);
             return nullptr;
         case K::InlineEnter:
         {
             unsigned Depth = CallDepth(F, N.State);
-            Guard(B.CreateAnd(ClearFlag(), Fast ? B.getTrue() : B.CreateICmpUGE(this->Depth(), B.getInt32(Depth))));
+            EmitPoll(N.State);
+            if (!Fast)
+                Continue(B.CreateICmpUGE(this->Depth(), B.getInt32(Depth)), ExitBlock(N.State));
             if (CanDispatchError(CurrentBlock, CurrentNode, N))
             {
                 const auto& Target = BodyOf(F, N.Target);
@@ -2953,8 +3140,10 @@ struct FunctionEmitter
             B.CreateBr(Done);
             B.SetInsertPoint(Slow);
             auto Parent = PushRoots(N);
+            SetEncodedInst(I);
             auto SlowBits = Helper(offsetof(FeatherRuntimeAbi, ResolveExportSlow), U64,
-                                   {Arg(4), B.getInt32(N.Function), B.getInt32(N.Pc), L});
+                                   {Arg(4), B.getInt32(N.Function), B.getInt32(N.Pc), L,
+                                    B.getInt32(FindScalarSigForExport(N.Function, N.Pc))});
             PopRoots(Parent);
             CheckNativeResult(N, SlowBits);
             auto SlowFrom = B.GetInsertBlock();
@@ -3030,14 +3219,38 @@ struct FunctionEmitter
             std::vector<V*> WindowValues;
             if (Bound)
             {
-                const auto ExportPc = F.Nodes[N.Inputs[0]].Key;
+                const auto ExportPc = static_cast<uint32_t>(F.Nodes[N.Inputs[0]].Key);
+                const auto AliasConst = static_cast<uint32_t>(F.Nodes[N.Inputs[0]].Binding);
                 auto SitesBase = At(Sites(N.Function), offsetof(SiteView, ExportSites), P);
                 auto Site = Addr(SitesBase, sizeof(ExportSite) * ExportPc);
                 auto Ns = At(Site, offsetof(ExportSite, Namespace), U64);
-                Continue(B.CreateICmpNE(Ns, B.getInt64(VmValue::NullTag)), ExitBlock(N.State));
+                auto CachedExport = NewBlock("scalar.export.cached"), ColdExport = NewBlock("scalar.export.cold"),
+                     ReadyExport = NewBlock("scalar.export.ready");
+                B.CreateCondBr(B.CreateICmpNE(Ns, B.getInt64(VmValue::NullTag)), CachedExport, ColdExport,
+                               llvm::MDBuilder(B.getContext()).createBranchWeights(1024, 1));
+                B.SetInsertPoint(CachedExport);
+                auto CachedCallee = At(Site, offsetof(ExportSite, Callable), U64);
+                B.CreateBr(ReadyExport);
+                B.SetInsertPoint(ColdExport);
+                auto LoadedNs = Helper(offsetof(FeatherRuntimeAbi, LoadGlobalSlow), U64,
+                                       {Arg(4), B.getInt32(N.Function), B.getInt32(ExportPc), B.getInt32(AliasConst)});
+                CheckNativeResult(N, LoadedNs);
+                auto ParentCold = PushRoots(N);
+                SetEncodedInst(BodyOf(F, N.Function).Code[ExportPc]);
+                auto ColdCallee = Helper(offsetof(FeatherRuntimeAbi, ResolveExportSlow), U64,
+                                         {Arg(4), B.getInt32(N.Function), B.getInt32(ExportPc), LoadedNs,
+                                          B.getInt32(I.BC.B)});
+                PopRoots(ParentCold);
+                CheckNativeResult(N, ColdCallee);
+                auto ColdFrom = B.GetInsertBlock();
+                B.CreateBr(ReadyExport);
+                B.SetInsertPoint(ReadyExport);
+                auto CalleePhi = B.CreatePHI(U64, 2, "scalar.callee");
+                CalleePhi->addIncoming(CachedCallee, CachedExport);
+                CalleePhi->addIncoming(ColdCallee, ColdFrom);
                 WindowValues.reserve(1 + N.Inputs.size());
                 WindowValues.push_back(B.getInt64(VmValue::NullTag));
-                WindowValues.push_back(At(Site, offsetof(ExportSite, Callable), U64));
+                WindowValues.push_back(CalleePhi);
                 for (size_t J = 1; J < N.Inputs.size(); ++J)
                     WindowValues.push_back(Box(N.Inputs[J]));
             }
@@ -3147,6 +3360,7 @@ struct FunctionEmitter
                     const auto& Literal = F.Nodes[LiteralDefinition(F, N.VirtualClosure)];
                     auto Target = InstructionOf(F, Literal).BC.B;
                     auto Env = F.Owner->IsClosedType(I.Bx) ? llvm::ConstantPointerNull::get(P) : HiddenEnvironment(N);
+                    SetEncodedInst(I);
                     auto Model = Helper(offsetof(FeatherRuntimeAbi, ClosurePrototype), U64,
                                         {Arg(4), B.getInt32(N.Function), B.getInt32(N.Pc), B.getInt32(Target), Env,
                                          R ? R : B.getInt64(VmValue::NullTag)});
@@ -3195,6 +3409,7 @@ struct FunctionEmitter
                 B.SetInsertPoint(Slow);
                 auto Second = Stack(U64);
                 auto Parent = PushRoots(N);
+                SetEncodedInst(I);
                 auto Bits = Helper(offsetof(FeatherRuntimeAbi, ResolveMethodSlow), U64,
                                    {Arg(4), B.getInt32(N.Function), B.getInt32(N.Pc), L, Second});
                 PopRoots(Parent);
@@ -3308,6 +3523,7 @@ struct FunctionEmitter
             else
             {
                 Env = F.Owner->IsClosedType(I.Bx) ? llvm::ConstantPointerNull::get(P) : HiddenEnvironment(N);
+                SetEncodedInst(I);
                 Bits = Helper(offsetof(FeatherRuntimeAbi, TryNewTyped), U64,
                               {Arg(4), B.getInt32(N.Function), B.getInt32(N.Pc), Env,
                                L ? L : B.getInt64(VmValue::NullTag), B.getInt32(uint32_t(N.Elements))});
@@ -3511,63 +3727,57 @@ struct FunctionEmitter
                 auto V = Block.Code[KIdx];
                 CurrentNode = V;
                 const auto& N = F.Nodes[V];
-                if (N.Op == K::LookupStringSlot && UseCount[V] == 1 && KIdx + 1 < Block.Code.size())
+                if (N.Op == K::GuardAppendCapacity && KIdx + 1 < Block.Code.size())
                 {
-                    auto NextV = Block.Code[KIdx + 1];
-                    const auto& DictN = F.Nodes[NextV];
-                    if ((DictN.Op == K::LoadDictionaryValue || DictN.Op == K::StoreDictionaryValue) &&
-                        DictN.Inputs[0] == V && DictN.Pc == N.Pc && DictN.Function == N.Function)
+                    size_t EndIdx = KIdx;
+                    ValueId AppendId = NoId;
+                    for (size_t Scan = KIdx + 1; Scan < Block.Code.size(); ++Scan)
                     {
-                        bool HasBarrier = DictN.Op == K::StoreDictionaryValue && KIdx + 2 < Block.Code.size() &&
-                                          F.Nodes[Block.Code[KIdx + 2]].Op == K::WriteBarrier &&
-                                          F.Nodes[Block.Code[KIdx + 2]].Pc == N.Pc &&
-                                          F.Nodes[Block.Code[KIdx + 2]].Function == N.Function;
-                        auto P = B.getPtrTy();
-                        auto U64 = B.getInt64Ty();
+                        const auto& SNode = F.Nodes[Block.Code[Scan]];
+                        if (SNode.Pc != N.Pc || SNode.Function != N.Function)
+                            break;
+                        if (SNode.Op == K::WriteBarrier)
+                            EndIdx = Scan;
+                        else if (SNode.Op == K::ArrayAppend)
+                        {
+                            AppendId = Block.Code[Scan];
+                            EndIdx = Scan;
+                            break;
+                        }
+                        else
+                            break;
+                    }
+                    if (AppendId != NoId)
+                    {
                         auto Self = Box(N.Inputs[0]);
-                        auto Key = Box(N.Inputs[1]);
-                        auto Slot = Helper(offsetof(FeatherRuntimeAbi, LookupStringSlot), P, {Arg(4), Self, Key});
-                        auto FastDict = NewBlock("dict.fast"), SlowDict = NewBlock("dict.slow"),
-                             DoneDict = NewBlock("dict.done");
-                        B.CreateCondBr(B.CreateIsNotNull(Slot), FastDict, SlowDict,
+                        auto Size = Field(Self, Layout::Count, B.getInt64Ty());
+                        auto Capacity = Field(Self, Layout::Capacity, B.getInt64Ty());
+                        auto Full = NewBlock("append.full"), Ready = NewBlock("append.ready"),
+                             SlowGrow = NewBlock("append.slow"), DoneAppend = NewBlock("append.done");
+                        B.CreateCondBr(B.CreateICmpEQ(Size, Capacity), Full, Ready, ColdWeights());
+                        B.SetInsertPoint(Full);
+                        auto ParentGrow = PushRoots(N);
+                        auto Ok = Helper(offsetof(FeatherRuntimeAbi, TryGrowArray), B.getInt32Ty(), {Arg(4), Self});
+                        PopRoots(ParentGrow);
+                        B.CreateCondBr(B.CreateIsNotNull(Ok), Ready, SlowGrow,
                                        llvm::MDBuilder(B.getContext()).createBranchWeights(1024, 1));
-                        B.SetInsertPoint(FastDict);
-                        Values[V] = Slot;
-                        CurrentNode = NextV;
-                        auto FastVal = Emit(DictN);
-                        if (HasBarrier)
+                        B.SetInsertPoint(Ready);
+                        Values[V] = Size;
+                        for (size_t Scan = KIdx + 1; Scan <= EndIdx; ++Scan)
                         {
-                            CurrentNode = Block.Code[KIdx + 2];
-                            Emit(F.Nodes[Block.Code[KIdx + 2]]);
+                            auto Sid = Block.Code[Scan];
+                            CurrentNode = Sid;
+                            Values[Sid] = Emit(F.Nodes[Sid]);
                         }
-                        auto FastFrom = B.GetInsertBlock();
-                        B.CreateBr(DoneDict);
-                        B.SetInsertPoint(SlowDict);
-                        CurrentNode = NextV;
-                        llvm::Value* SlowVal = nullptr;
-                        if (DictN.Op == K::LoadDictionaryValue)
-                        {
-                            std::array<ValueId, 2> WArgs{N.Inputs[0], N.Inputs[1]};
-                            SlowVal = WorkerOperationWithState(N, N.State, WArgs);
-                        }
-                        else
-                        {
-                            std::array<ValueId, 3> WArgs{DictN.Inputs[1], N.Inputs[0], N.Inputs[1]};
-                            SlowVal = WorkerOperationWithState(N, N.State, WArgs);
-                        }
-                        auto SlowFrom = B.GetInsertBlock();
-                        B.CreateBr(DoneDict);
-                        B.SetInsertPoint(DoneDict);
-                        if (DictN.Op == K::LoadDictionaryValue)
-                        {
-                            auto Phi = B.CreatePHI(U64, 2, "dict.res");
-                            Phi->addIncoming(FastVal, FastFrom);
-                            Phi->addIncoming(SlowVal, SlowFrom);
-                            Values[NextV] = Phi;
-                        }
-                        else
-                            Values[NextV] = nullptr;
-                        KIdx += HasBarrier ? 2 : 1;
+                        B.CreateBr(DoneAppend);
+                        B.SetInsertPoint(SlowGrow);
+                        CurrentNode = V;
+                        const auto& AppendN = F.Nodes[AppendId];
+                        std::array<ValueId, 2> WArgs{N.Inputs[0], AppendN.Inputs.back()};
+                        WorkerOperationWithState(N, N.State, WArgs);
+                        B.CreateBr(DoneAppend);
+                        B.SetInsertPoint(DoneAppend);
+                        KIdx = EndIdx;
                         continue;
                     }
                 }
@@ -3594,6 +3804,7 @@ struct FunctionEmitter
                         B.CreateCondBr(Match, FastGet, WarmBlock,
                                        llvm::MDBuilder(B.getContext()).createBranchWeights(1024, 1));
                         B.SetInsertPoint(WarmBlock);
+                        SetEncodedInst(InstructionOf(F, N));
                         auto Ok = Helper(offsetof(FeatherRuntimeAbi, WarmShapeCache), B.getInt32Ty(),
                                          {Arg(4), B.getInt32(N.Function), B.getInt32(N.Pc), Self});
                         B.CreateCondBr(B.CreateIsNotNull(Ok), FastGet, SlowGet,
@@ -3607,6 +3818,7 @@ struct FunctionEmitter
                         B.SetInsertPoint(SlowGet);
                         CurrentNode = NextV;
                         auto Parent = PushStateRoots(N.State);
+                        SetEncodedInst(InstructionOf(F, LoadN));
                         auto SlowBits = Helper(offsetof(FeatherRuntimeAbi, GetMemberSlow), U64,
                                                {Arg(4), B.getInt32(N.Function), B.getInt32(N.Pc), Self});
                         PopRoots(Parent);
@@ -3657,8 +3869,11 @@ struct FunctionEmitter
                             ResultId = Sid;
                         else if (SNode.Op == K::CheckStore && IdxOp == Op::SetIndex)
                             ValId = SNode.Inputs[1];
-                        else if (SNode.Op == K::StoreArrayElem && IdxOp == Op::SetIndex && ValId == NoId)
-                            ValId = SNode.Inputs[3];
+                        else if (SNode.Op == K::StoreArrayElem && IdxOp == Op::SetIndex)
+                        {
+                            if (ValId == NoId)
+                                ValId = SNode.Inputs[3];
+                        }
                         else if (SNode.Op != K::GuardNumber && SNode.Op != K::Unbox && SNode.Op != K::ByteToF64 &&
                                  SNode.Op != K::Constant && SNode.Op != K::F64Bin && SNode.Op != K::F64ToI64Checked &&
                                  SNode.Op != K::LoadArrayLen && SNode.Op != K::GuardBounds &&
@@ -3701,12 +3916,14 @@ struct FunctionEmitter
                                        llvm::MDBuilder(B.getContext()).createBranchWeights(1024, 1));
                         B.SetInsertPoint(FastIdx);
                         Values[V] = Self;
+                        ActiveIndexSlow = SlowIdx;
                         for (size_t Scan = KIdx + 1; Scan <= EndIdx; ++Scan)
                         {
                             auto Sid = Block.Code[Scan];
                             CurrentNode = Sid;
                             Values[Sid] = Emit(F.Nodes[Sid]);
                         }
+                        ActiveIndexSlow = nullptr;
                         auto FastFrom = B.GetInsertBlock();
                         B.CreateBr(DoneIdx);
                         B.SetInsertPoint(SlowIdx);
@@ -3741,6 +3958,7 @@ struct FunctionEmitter
                     size_t EndIdx = KIdx;
                     unsigned LocalUses = 0;
                     ValueId StoreId = NoId;
+                    ValueId CheckId = NoId;
                     for (size_t Scan = KIdx + 1; Scan < Block.Code.size(); ++Scan)
                     {
                         const auto& SNode = F.Nodes[Block.Code[Scan]];
@@ -3751,6 +3969,8 @@ struct FunctionEmitter
                         for (auto In : SNode.Inputs)
                             if (In == V)
                                 ++LocalUses;
+                        if (SNode.Op == K::CheckStore)
+                            CheckId = Block.Code[Scan];
                         if (SNode.Op == K::StoreDynField)
                             StoreId = Block.Code[Scan];
                         EndIdx = Scan;
@@ -3772,6 +3992,7 @@ struct FunctionEmitter
                         B.CreateCondBr(Match, FastSet, WarmBlock,
                                        llvm::MDBuilder(B.getContext()).createBranchWeights(1024, 1));
                         B.SetInsertPoint(WarmBlock);
+                        SetEncodedInst(InstructionOf(F, N));
                         auto Ok = Helper(offsetof(FeatherRuntimeAbi, WarmShapeCache), B.getInt32Ty(),
                                          {Arg(4), B.getInt32(N.Function), B.getInt32(N.Pc), Self});
                         B.CreateCondBr(B.CreateIsNotNull(Ok), FastSet, SlowSet,
@@ -3790,7 +4011,7 @@ struct FunctionEmitter
                         auto FastFrom = B.GetInsertBlock();
                         B.CreateBr(DoneSet);
                         B.SetInsertPoint(SlowSet);
-                        CurrentNode = StoreId;
+                        CurrentNode = CheckId != NoId ? CheckId : V;
                         const auto& StoreN = F.Nodes[StoreId];
                         std::array<ValueId, 2> WArgs{N.Inputs[0], StoreN.Inputs[1]};
                         auto SlowStoreVal = WorkerOperationWithState(N, N.State, WArgs);
@@ -3882,14 +4103,14 @@ struct FunctionEmitter
                         Phi->addIncoming(MissRes, MissFrom);
                         Values[NextV] = Phi;
                         if (CallN.Committed != NoId)
-                            Continue(ClearFlag(), ExitBlock(CallN.Committed));
+                            EmitPoll(CallN.Committed);
                         ++KIdx;
                         continue;
                     }
                 }
                 Values[V] = Emit(N);
                 if (N.Committed != NoId)
-                    Continue(ClearFlag(), ExitBlock(N.Committed));
+                    EmitPoll(N.Committed);
             }
             CurrentNode = NoId;
             auto& T = Block.End;
@@ -3908,18 +4129,17 @@ struct FunctionEmitter
                 auto Bits = Box(T.Input);
                 // Other non-home registers die at a successful return. Collection
                 // and a failing return contract still need the full fault state.
-                auto Clear = ClearFlag();
-                auto Fits = ReturnFits(S.Function, T.Input, Bits, Fast && Entry.getReturnType()->isStructTy());
-                Continue(B.CreateAnd(Clear, Fits), ExitBlock(T.State));
                 if (Fast)
                 {
+                    EmitPoll(T.State);
+                    Continue(ReturnFits(S.Function, T.Input, Bits, Entry.getReturnType()->isStructTy()),
+                             ExitBlock(T.State));
                     ReturnDirect(Bits);
                     break;
                 }
-                const auto& I = InstructionOf(F, S);
-                if (I.Code == Op::Return)
-                    B.CreateStore(Bits, Cell(Registers(), I.A));
-                B.CreateRet(B.getInt32(S.Pc));
+                Continue(ReturnFits(S.Function, T.Input, Bits, false), ExitBlock(T.State));
+                Store(Bits, Addr(Arg(4), offsetof(FeatherNativeActivation, ReturnValue)), RuntimeTag);
+                B.CreateRet(B.getInt32(FEATHER_NATIVE_RETURN_EXIT));
                 break;
             }
             case Exit::Throw:
@@ -4200,9 +4420,9 @@ void EmitDirectEntryBridge(llvm::Function& Fresh, llvm::Function& Worker, IR& B,
     B.CreateCondBr(Ok, Done, Cold, llvm::MDBuilder(B.getContext()).createBranchWeights(1024, 1));
 
     B.SetInsertPoint(Done);
-    if (Site.HasValue)
-        B.CreateStore(Bits, B.CreateGEP(U64, Fresh.getArg(2), B.getInt64(Site.Register)));
-    B.CreateRet(B.getInt32(Site.Pc));
+    B.CreateStore(Site.HasValue ? Bits : B.getInt64(VmValue::NullTag),
+                  AtPtr(Fresh.getArg(4), offsetof(FeatherNativeActivation, ReturnValue)));
+    B.CreateRet(B.getInt32(FEATHER_NATIVE_RETURN_EXIT));
 
     B.SetInsertPoint(Cold);
     auto Pending = B.CreateLoad(U64, AtPtr(Fresh.getArg(4), offsetof(FeatherNativeActivation, PendingError)));
@@ -4262,9 +4482,9 @@ void BuildModule(llvm::Module& M, const CompiledProgram& Program, std::string_vi
         auto& Body = *Owner->Constants[N].Function;
         try
         {
-            auto F = BuildIr(Owner, N, Owner->Verification(Body), Profile, Resume);
+            auto F = BuildIr(Owner, N, Owner->Verification(Body), Profile, Resume, true);
             InlineOptions Inlining =
-                Resume ? InlineOptions{64, 240, 64, 400, 1200, 4} : InlineOptions{128, 360, 128, 1000, 2400, 4};
+                Resume ? InlineOptions{64, 240, 64, 400, 1200, 4, true} : InlineOptions{128, 360, 128, 1000, 2400, 4, true};
             auto Stats = OptimizeIr(F, Profile, Inlining);
             if (!DumpFunction.empty() && (DumpFunction == "*" || DumpFunction == Name(N)))
                 llvm::errs() << "Optimized Feather IR (" << (Resume ? "resume" : "entry") << " " << Name(N)
@@ -4327,7 +4547,22 @@ void BuildModule(llvm::Module& M, const CompiledProgram& Program, std::string_vi
             Args.back() = B.getInt32(0);
             B.CreateRet(B.CreateCall(Fresh, Args));
         }
-        const auto ReturnSite = Workers[N] && !Body.CaptureCount && !NeedsDirectEnvironment(*Functions[N])
+        auto HasSiblingTailCall = [&](const FunctionPrototype& Proto)
+        {
+            for (const auto& Inst : Proto.Code)
+            {
+                if (!(Inst.Flags & Instruction::Tail))
+                    continue;
+                if (Inst.Code == Op::CallDirect && Inst.BC.B == N)
+                    continue;
+                if (Inst.Code == Op::Call || Inst.Code == Op::CallMethod || Inst.Code == Op::CallGlobal ||
+                    Inst.Code == Op::CallVirtual || Inst.Code == Op::CallDirect)
+                    return true;
+            }
+            return false;
+        };
+        const auto ReturnSite = Workers[N] && !Body.CaptureCount && !NeedsDirectEnvironment(*Functions[N]) &&
+                                        !HasSiblingTailCall(Body)
                                     ? FindEntryReturnSite(Body)
                                     : EntryReturnSite{};
         if (ReturnSite.Pc != UINT32_MAX)

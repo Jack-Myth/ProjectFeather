@@ -528,7 +528,8 @@ struct Frame
 
     std::uint32_t SitePc() const
     {
-        return static_cast<std::uint32_t>(SavedIp - Runtime->Code - 1);
+        return (Runtime && Runtime->Code && SavedIp) ? static_cast<std::uint32_t>(SavedIp - Runtime->Code - 1)
+                                                     : UINT32_MAX;
     }
 
     std::size_t Extent() const
@@ -665,6 +666,8 @@ struct ExecutionState
     // 通过存储偏移量而非指针，使去优化/退出记录在向量扩容后仍有效，并跨退出复用容量。
     std::vector<uint64_t> DirectValues;
     std::exception_ptr NativeException;
+    uint32_t NativeDepth = 0;
+    uint32_t NativeEntryBudget = 0;
 #endif
 };
 

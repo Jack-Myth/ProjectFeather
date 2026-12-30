@@ -3876,15 +3876,15 @@ struct Vm::Dispatch : NativeContext
         return true;
     }
 
-    ScriptObject* NewInstance(const FunctionRuntime& Fn, unsigned Pc)
+    ScriptObject* NewInstance(const FunctionRuntime& Fn, unsigned Pc, std::optional<uint32_t> ClassIndex = {})
     {
-        if (Fn.Allocations.empty())
-            Fn.Allocations.resize(Fn.Body->Code.size());
+        if (Fn.Allocations.size() <= Pc)
+            Fn.Allocations.resize(std::max<std::size_t>(Fn.Body->Code.size(), std::size_t(Pc) + 1));
         auto& Site = Fn.Allocations[Pc];
         if (Site)
             return Machine.AllocateInstance(*Site);
         auto Owner = Fn.Function->GetOwner();
-        auto Index = Fn.Code[Pc].Bx;
+        auto Index = ClassIndex.value_or(Fn.Code[Pc].Bx);
         while (!Owner->Classes[Index].ImportAlias.empty())
         {
             const auto Link = Owner->LinkedTypes.find(Owner->Classes[Index].Name);
@@ -3951,8 +3951,10 @@ struct Vm::Dispatch : NativeContext
     }
 
     FEATHER_FORCEINLINE VmValue CallTarget(const Instruction& I, ScriptCallWindow Window);
-    uint64_t LookupVirtualTarget(const FunctionRuntime& Fn, unsigned Pc, ScriptObject& Object);
+    uint64_t LookupVirtualTarget(const FunctionRuntime& Fn, unsigned Pc, ScriptObject& Object,
+                                 std::optional<uint16_t> MethodRefOverride = {});
     VmValue ReturnValue(const Instruction& I);
+    VmValue ReturnNativeValue(VmValue Result);
     FEATHER_FORCEINLINE Frame& Leave(VmValue Result);
 #if FEATHER_ENABLE_CODEGEN
     bool HasNative(const FunctionRuntime& Function) const;
@@ -4953,14 +4955,21 @@ FEATHER_NOINLINE Value Vm::Dispatch::FinishRun(Frame& Finished, VmValue Result, 
     return Machine.ExportValue(Result);
 }
 
-uint64_t Vm::Dispatch::LookupVirtualTarget(const FunctionRuntime& Fn, unsigned Pc, ScriptObject& Object)
+uint64_t Vm::Dispatch::LookupVirtualTarget(const FunctionRuntime& Fn, unsigned Pc, ScriptObject& Object,
+                                           std::optional<uint16_t> MethodRefOverride)
 {
-    if (Pc >= Fn.Body->Code.size() || Fn.Code[Pc].Code != Op::CallVirtual)
-        return UINT64_MAX;
-    const auto& I = Fn.Code[Pc];
+    uint16_t MethodRefIndex;
+    if (MethodRefOverride)
+        MethodRefIndex = *MethodRefOverride;
+    else
+    {
+        if (Pc >= Fn.Body->Code.size() || Fn.Code[Pc].Code != Op::CallVirtual)
+            return UINT64_MAX;
+        MethodRefIndex = Fn.Code[Pc].BC.B;
+    }
     const auto& Caller = *Fn.Function->GetOwner();
-    auto Slot = Caller.MethodSlots[I.BC.B];
-    const auto& Ref = Caller.MethodRefs[I.BC.B];
+    auto Slot = Caller.MethodSlots[MethodRefIndex];
+    const auto& Ref = Caller.MethodRefs[MethodRefIndex];
     auto* Owner = Object.GetClassModule();
     if (!Owner)
         return UINT64_MAX;
@@ -4982,7 +4991,7 @@ uint64_t Vm::Dispatch::LookupVirtualTarget(const FunctionRuntime& Fn, unsigned P
     auto TargetId = Layout.Targets.at(Slot);
     auto Target = (Owner == Machine.Program.get() ? Machine.ConstantValues
                                                   : Machine.ModuleByProgram.at(Owner)->ConstantValues)[TargetId];
-    if (!Fn.MethodCache.empty())
+    if (Pc < Fn.MethodCache.size())
         CacheMethod(Fn.MethodCache[Pc], Object.Shape->MethodKey, Target);
     return Target.Bits;
 }
@@ -5065,9 +5074,8 @@ bool Vm::Dispatch::EnterScript(const Instruction& I, const FunctionRuntime& Call
     return false;
 }
 
-VmValue Vm::Dispatch::ReturnValue(const Instruction& I)
+VmValue Vm::Dispatch::ReturnNativeValue(VmValue Result)
 {
-    auto Result = I.Code == Op::ReturnNull ? VmValue::Null() : R[I.A];
     if (Result.IsRaised())
         Raise(Result, DebugErrorOrigin::FunctionReturn);
 #ifdef FEATHER_TYPE_CONTRACTS
@@ -5082,6 +5090,11 @@ VmValue Vm::Dispatch::ReturnValue(const Instruction& I)
         Raise(Value::Error("expected return type " + Context->Body->ReturnType), DebugErrorOrigin::Operation);
 #endif
     return Result;
+}
+
+VmValue Vm::Dispatch::ReturnValue(const Instruction& I)
+{
+    return ReturnNativeValue(I.Code == Op::ReturnNull ? VmValue::Null() : R[I.A]);
 }
 
 Frame& Vm::Dispatch::Leave(VmValue Result)
@@ -5126,6 +5139,14 @@ bool Vm::Dispatch::HasNative(const FunctionRuntime& Function) const
 }
 
 // 执行当前帧对应的 AOT 或 JIT 原生机器码；若期间捕获到分配异常，则先完成内联/直接帧重建再交由外层展开。
+static std::size_t TotalFrameDepth(const ExecutionState* State) noexcept
+{
+    std::size_t Depth = 0;
+    for (; State; State = State->GcParent)
+        Depth += State->Frames.size() + State->NativeDepth;
+    return Depth;
+}
+
 uint32_t Vm::Dispatch::RunNative(FeatherNativeActivation& Activation, uint32_t Pc)
 {
     if (Codegen::FallbackStats::Enabled()) [[unlikely]]
@@ -5135,6 +5156,21 @@ uint32_t Vm::Dispatch::RunNative(FeatherNativeActivation& Activation, uint32_t P
     Activation.Constants = Context->Constants;
     Activation.TailReusable = !(Current->Flags & Frame::SlowReturnMask);
     Activation.PendingError = 0;
+    Activation.ReturnValue = VmValue::NullTag;
+    Activation.EncodedInst = 0;
+    const auto UsedDepth = TotalFrameDepth(&Execution);
+    const auto RemainingBudget =
+        UsedDepth < FrameStack::Limit ? static_cast<uint32_t>(FrameStack::Limit - UsedDepth) : 0u;
+    Activation.DepthBudget = std::min(Activation.DepthBudget, RemainingBudget);
+    struct RestoreEntryBudget
+    {
+        uint32_t& Slot;
+        uint32_t Saved;
+        ~RestoreEntryBudget()
+        {
+            Slot = Saved;
+        }
+    } BudgetGuard{Execution.NativeEntryBudget, std::exchange(Execution.NativeEntryBudget, Activation.DepthBudget)};
     uint32_t Exit;
 #if FEATHER_ENABLE_AOT
     if (Context->AotEntry)
@@ -5150,7 +5186,8 @@ uint32_t Vm::Dispatch::RunNative(FeatherNativeActivation& Activation, uint32_t P
     // Direct and inlined frames must finish reconstruction before unwinding.
     if (auto Error = std::exchange(Execution.AllocationException, {}))
     {
-        if (Exit != FEATHER_NATIVE_TRANSFER && Exit != FEATHER_NATIVE_ERROR_EXIT)
+        if (Exit != FEATHER_NATIVE_TRANSFER && Exit != FEATHER_NATIVE_ERROR_EXIT &&
+            Exit != FEATHER_NATIVE_RETURN_EXIT && Exit != FEATHER_NATIVE_TAIL_EXIT)
             RuntimeBridge::ResumeAt(&Activation, Exit);
         if (!Execution.NativeException)
             Execution.NativeException = Error;
@@ -5160,7 +5197,7 @@ uint32_t Vm::Dispatch::RunNative(FeatherNativeActivation& Activation, uint32_t P
     {
         auto Err = VmValue{std::exchange(Activation.PendingError, 0)};
         // 当前帧已确认无匹配 handler，将 SavedIp 置出代码范围，令外层 catch(ScriptFault) 弹栈并向上传播。
-        Current->SavedIp = Context->Code + Context->Body->Code.size() + 1;
+        Current->SavedIp = Context->Code ? Context->Code + Context->Body->Code.size() + 1 : nullptr;
         throw ScriptFault{VmValue::FromRaised(Err.NativeBox())};
     }
     return Exit;
@@ -5183,6 +5220,18 @@ VmValue* Vm::Dispatch::FrameCall(const FunctionRuntime& Callee, ScriptCallWindow
     for (;;)
     {
         const auto Exit = Context->NativeEntries[At] ? RunNative(Child, At) : At;
+        if (Exit == FEATHER_NATIVE_TAIL_EXIT)
+        {
+            NativeTail = false;
+            At = 0;
+            continue;
+        }
+        if (Exit == FEATHER_NATIVE_RETURN_EXIT)
+        {
+            auto Returned = ReturnNativeValue(VmValue{Child.ReturnValue});
+            Leave(Returned);
+            return R;
+        }
         if (Exit == FEATHER_NATIVE_TRANSFER)
         {
             // A stepped call can materialize inline frames before tail-calling.
@@ -6700,6 +6749,29 @@ ResumeFrame:
             if (Compiled && !Machine.CollectionPending && Runtime.NativeEntries[SitePc()])
             {
                 const auto Exit = RunNative(Activation, SitePc());
+                if (Exit == FEATHER_NATIVE_TAIL_EXIT)
+                {
+                    ResumeCold = false;
+                    NativeTail = false;
+                    goto ResumeFrame;
+                }
+                if (Exit == FEATHER_NATIVE_RETURN_EXIT)
+                {
+                    auto Returned = ReturnNativeValue(VmValue{Activation.ReturnValue});
+                    auto& Finished = Leave(Returned);
+                    if (Frames.empty())
+                    {
+                        if constexpr (SingleStep)
+                        {
+                            if (Finished.Flags & Frame::SlowReturnMask)
+                                ReleaseExtras(Finished, 1);
+                            *Step = {0, FeatherReturned, Returned.Bits};
+                            return {};
+                        }
+                        return FinishRun(Finished, Returned, OuterRun);
+                    }
+                    goto ResumeFrame;
+                }
                 if (Exit == FEATHER_NATIVE_TRANSFER)
                 {
                     if (Execution.NativeException)
@@ -7280,6 +7352,15 @@ void RuntimeBridge::SetStorageHint(ScriptObject& Object, uint32_t Hint)
     }
 }
 
+static_assert(sizeof(Instruction) == sizeof(uint64_t));
+
+static Instruction ResolveInstruction(const FeatherNativeActivation* A, const FunctionRuntime& Fn, uint32_t Pc) noexcept
+{
+    if (!Fn.Body->Code.empty() && Pc < Fn.Body->Code.size())
+        return Fn.Code[Pc];
+    return A ? std::bit_cast<Instruction>(A->EncodedInst) : Instruction{};
+}
+
 uint64_t RuntimeBridge::ClosurePrototype(FeatherNativeActivation* A, uint32_t Function, uint32_t Pc, uint32_t Target,
                                          const void* Hidden, uint64_t Self) noexcept
 {
@@ -7289,10 +7370,11 @@ uint64_t RuntimeBridge::ClosurePrototype(FeatherNativeActivation* A, uint32_t Fu
     try
     {
         const auto& Fn = *ActiveConstants(A)[Function].NativeBox()->Script;
+        const auto I = ResolveInstruction(A, Fn, Pc);
         auto* Env = static_cast<const TypeDescriptor*>(Hidden);
         if (!Env && VmValue{Self}.IsScriptObject())
             Env = VmValue{Self}.AsScriptObject()->GetTypeDescriptor();
-        auto Type = D.Machine.BindType(*Fn.Function->GetOwner(), static_cast<TypeId>(Fn.Code[Pc].Bx), Env);
+        auto Type = D.Machine.BindType(*Fn.Function->GetOwner(), static_cast<TypeId>(I.Bx), Env);
         auto Literal = std::static_pointer_cast<FunctionObject>(ActiveConstants(A)[Target].NativeBox()->Object);
         auto& Cache = Literal->Runtime.ClosurePrototypes;
         if (auto It = Cache.find(Type); It != Cache.end())
@@ -7406,7 +7488,7 @@ uint64_t RuntimeBridge::WorkerOp(FeatherNativeActivation* A, uint32_t Function, 
     auto& D = *static_cast<Vm::Dispatch*>(A->Context);
     auto* FnPtr = ActiveConstants(A)[Function].NativeBox()->Script;
     const auto& Fn = *FnPtr;
-    const auto& I = Fn.Code[Pc];
+    const auto I = ResolveInstruction(A, Fn, Pc);
     auto FillShapeCache = [&](Vm& Machine, ScriptObject& Object, std::string_view Name, VmValue Stored, bool IsSet)
     {
         if (!Object.Shape || Object.IsArray() || FnPtr->ShapeCache.empty() || Pc >= FnPtr->ShapeCache.size())
@@ -7776,10 +7858,24 @@ uint64_t RuntimeBridge::WorkerOp(FeatherNativeActivation* A, uint32_t Function, 
             }
             if (I.Code == Op::MakeClosure)
                 return MaterializeClosure(A, I.BC.B, Operands, nullptr);
+            if (I.Code == Op::ArrayAppend)
+            {
+                const VmValue Self{Operands[0]}, Val{Operands[1]};
+                if (Self.IsRaised())
+                    return FailNativeErrorValue(A, Machine, Fn, Pc, Self);
+                if (Val.IsRaised())
+                    return FailNativeErrorValue(A, Machine, Fn, Pc, Val);
+                Machine.MaybeCollectGarbage();
+                if (!Self.IsScriptObject() || !Self.AsScriptObject()->IsArray())
+                    return FailNativeError(A, Machine, Fn, Pc, Value::Error("value is not an array"));
+                if (!Self.AsScriptObject()->AppendArrayValue(Val))
+                    return FailNativeError(A, Machine, Fn, Pc, Value::Error("invalid array element"));
+                return VmValue::NullTag;
+            }
             if (I.Code == Op::NewObject)
                 return VmValue::FromScript(Machine.CreateScriptObject()).Bits;
             if (I.Code == Op::NewInstance)
-                return VmValue::FromScript(D.NewInstance(Fn, Pc)).Bits;
+                return VmValue::FromScript(D.NewInstance(Fn, Pc, I.Bx)).Bits;
             if (I.Code == Op::NewArray || I.Code == Op::NewTypedInstance)
             {
                 auto* Env = static_cast<const TypeDescriptor*>(Hidden);
@@ -7815,7 +7911,7 @@ uint64_t RuntimeBridge::TryNewTyped(FeatherNativeActivation* A, uint32_t Functio
         return UINT64_MAX;
     }
     auto* Runtime = ActiveConstants(A)[Function].NativeBox()->Script;
-    const auto& I = Runtime->Code[Pc];
+    const auto I = ResolveInstruction(A, *Runtime, Pc);
     auto& Guard = Runtime->TypeGuards[I.Bx];
     auto* Env = static_cast<const TypeDescriptor*>(Hidden);
     if (Guard.Open && !Env && VmValue{Self}.IsScriptObject())
@@ -7954,7 +8050,10 @@ uint64_t RuntimeBridge::LookupVirtual(FeatherNativeActivation* A, uint32_t Funct
         return UINT64_MAX;
     try
     {
-        const auto Result = D.LookupVirtualTarget(Fn, Pc, Object);
+        const auto I = ResolveInstruction(A, Fn, Pc);
+        if (I.Code != Op::CallVirtual)
+            return UINT64_MAX;
+        const auto Result = D.LookupVirtualTarget(Fn, Pc, Object, I.BC.B);
         if (Result == UINT64_MAX && Codegen::FallbackStats::Track(IsAotFunction(&Fn))) [[unlikely]]
             Codegen::FallbackStats::Instance().RecordLookupVirtualMiss();
         return Result;
@@ -8002,9 +8101,9 @@ uint64_t RuntimeBridge::ResolveMethodSlow(FeatherNativeActivation* A, uint32_t F
     if (!Entry.IsNativeObject() || !Entry.NativeBox()->Script)
         return UINT64_MAX;
     auto* Fn = Entry.NativeBox()->Script;
-    if (Pc >= Fn->Body->Code.size())
+    if (!Fn->Body->Code.empty() && Pc >= Fn->Body->Code.size())
         return UINT64_MAX;
-    const auto& I = Fn->Code[Pc];
+    const auto I = ResolveInstruction(A, *Fn, Pc);
     const bool Virtual = I.Flags != 0;
     const VmValue Key = Fn->Constants[I.BC.C];
     const VmValue Self{Receiver};
@@ -8133,9 +8232,9 @@ uint64_t RuntimeBridge::GetMemberSlow(FeatherNativeActivation* A, uint32_t Funct
     if (!Entry.IsNativeObject() || !Entry.NativeBox()->Script)
         return UINT64_MAX;
     auto* Fn = Entry.NativeBox()->Script;
-    if (Pc >= Fn->Body->Code.size())
+    if (!Fn->Body->Code.empty() && Pc >= Fn->Body->Code.size())
         return UINT64_MAX;
-    const auto& I = Fn->Code[Pc];
+    const auto I = ResolveInstruction(A, *Fn, Pc);
     const VmValue Key = Fn->Constants[I.BC.C];
     const VmValue Self{Receiver};
     return WithNativeRoots(
@@ -8259,7 +8358,8 @@ uint32_t RuntimeBridge::WarmShapeCache(FeatherNativeActivation* A, uint32_t Func
     if (!Entry.IsNativeObject() || !Entry.NativeBox()->Script)
         return 0;
     auto* Fn = Entry.NativeBox()->Script;
-    if (Pc >= Fn->Body->Code.size() || Fn->ShapeCache.empty() || Pc >= Fn->ShapeCache.size())
+    if ((!Fn->Body->Code.empty() && Pc >= Fn->Body->Code.size()) || Fn->ShapeCache.empty() ||
+        Pc >= Fn->ShapeCache.size())
         return 0;
     const VmValue Self{Receiver};
     if (!Self.IsScriptObject())
@@ -8267,7 +8367,7 @@ uint32_t RuntimeBridge::WarmShapeCache(FeatherNativeActivation* A, uint32_t Func
     auto& Object = *Self.AsScriptObject();
     if (!Object.Shape || Object.IsArray())
         return 0;
-    const auto& I = Fn->Code[Pc];
+    const auto I = ResolveInstruction(A, *Fn, Pc);
     const VmValue Key = Fn->Constants[I.BC.C];
     if (!Key.IsString())
         return 0;
@@ -8294,7 +8394,7 @@ uint32_t RuntimeBridge::WarmShapeCache(FeatherNativeActivation* A, uint32_t Func
 }
 
 uint64_t RuntimeBridge::ResolveExportSlow(FeatherNativeActivation* A, uint32_t Function, uint32_t Pc,
-                                          uint64_t Receiver) noexcept
+                                          uint64_t Receiver, uint32_t ScalarSig) noexcept
 {
     if (!A || !A->Context || !A->Constants)
         return UINT64_MAX;
@@ -8302,11 +8402,12 @@ uint64_t RuntimeBridge::ResolveExportSlow(FeatherNativeActivation* A, uint32_t F
     if (!Entry.IsNativeObject() || !Entry.NativeBox()->Script)
         return UINT64_MAX;
     auto* Fn = Entry.NativeBox()->Script;
-    if (Pc >= Fn->Body->Code.size() || Fn->ExportSites.empty() || Pc >= Fn->ExportSites.size())
+    if ((!Fn->Body->Code.empty() && Pc >= Fn->Body->Code.size()) || Fn->ExportSites.empty() ||
+        Pc >= Fn->ExportSites.size())
         return UINT64_MAX;
-    const auto& I = Fn->Code[Pc];
+    const auto I = ResolveInstruction(A, *Fn, Pc);
     const VmValue Self{Receiver};
-    return WithNativeRoots(
+    const auto Result = WithNativeRoots(
         A, &Receiver, 1,
         [&](Vm& Machine) -> uint64_t
         {
@@ -8345,17 +8446,25 @@ uint64_t RuntimeBridge::ResolveExportSlow(FeatherNativeActivation* A, uint32_t F
                     if (Target.IsNativeObject() && Target.NativeBox()->FastNative)
                     {
                         const auto* Fast = Target.NativeBox()->FastNative;
-                        for (unsigned Next = Pc + 1; Next < Fn->Body->Code.size(); ++Next)
+                        if (ScalarSig != UINT32_MAX)
                         {
-                            const auto& N = Fn->Code[Next];
-                            if (N.Code == Op::CallScalar && N.A == I.A)
+                            if (Fast->Signature == ScalarSig)
+                                Site.FastEntry = Fast->Entry;
+                        }
+                        else if (!Fn->Body->Code.empty())
+                        {
+                            for (unsigned Next = Pc + 1; Next < Fn->Body->Code.size(); ++Next)
                             {
-                                if (Fast->Signature == N.BC.B)
-                                    Site.FastEntry = Fast->Entry;
-                                break;
+                                const auto& N = Fn->Code[Next];
+                                if (N.Code == Op::CallScalar && N.A == I.A)
+                                {
+                                    if (Fast->Signature == N.BC.B)
+                                        Site.FastEntry = Fast->Entry;
+                                    break;
+                                }
+                                if (Bytecode::Describe(N.Code).Control != Bytecode::Flow::Next)
+                                    break;
                             }
-                            if (Bytecode::Describe(N.Code).Control != Bytecode::Flow::Next)
-                                break;
                         }
                     }
                 }
@@ -8364,6 +8473,10 @@ uint64_t RuntimeBridge::ResolveExportSlow(FeatherNativeActivation* A, uint32_t F
                 return Site.Callable.Bits;
             return UINT64_MAX;
         });
+    if (Result == UINT64_MAX && !static_cast<Vm::Dispatch*>(A->Context)->Execution.AllocationException &&
+        !A->PendingError)
+        return GetMemberSlow(A, Function, Pc, Receiver);
+    return Result;
 }
 
 uint64_t RuntimeBridge::CastSlow(FeatherNativeActivation* A, uint32_t Function, uint32_t Pc, uint64_t ValueBits,
@@ -8375,9 +8488,9 @@ uint64_t RuntimeBridge::CastSlow(FeatherNativeActivation* A, uint32_t Function, 
     if (!Entry.IsNativeObject() || !Entry.NativeBox()->Script)
         return UINT64_MAX;
     const auto& Fn = *Entry.NativeBox()->Script;
-    if (Pc >= Fn.Body->Code.size())
+    if (!Fn.Body->Code.empty() && Pc >= Fn.Body->Code.size())
         return UINT64_MAX;
-    const auto& I = Fn.Code[Pc];
+    const auto I = ResolveInstruction(A, Fn, Pc);
     const auto& Owner = *Fn.Function->GetOwner();
     auto& Machine = static_cast<Vm::Dispatch*>(A->Context)->Machine;
     const VmValue Raw{ValueBits};
@@ -8525,6 +8638,9 @@ void RuntimeBridge::RaiseRuntimeError(FeatherNativeActivation* A, uint32_t Funct
     case FEATHER_ERR_DIV_BY_ZERO:
         Message = "division by zero";
         break;
+    case FEATHER_ERR_ARRAY_ELEMENT:
+        Message = "invalid array element";
+        break;
     default:
         break;
     }
@@ -8544,7 +8660,7 @@ uint64_t RuntimeBridge::CheckFieldStoreSlow(FeatherNativeActivation* A, uint32_t
     if (!Entry.IsNativeObject() || !Entry.NativeBox()->Script)
         return UINT64_MAX;
     auto* Fn = Entry.NativeBox()->Script;
-    if (StorePc >= Fn->Body->Code.size())
+    if (!Fn->Body->Code.empty() && StorePc >= Fn->Body->Code.size())
         return UINT64_MAX;
     auto& Machine = static_cast<Vm::Dispatch*>(A->Context)->Machine;
     const VmValue Self{SelfBits}, Val{ValueBits};
@@ -8558,7 +8674,7 @@ uint64_t RuntimeBridge::CheckFieldStoreSlow(FeatherNativeActivation* A, uint32_t
     auto* Owner = Object.GetClassModule();
     if (!Owner)
         return ValueBits; // Plain open objects accept any value.
-    const auto& I = Fn->Code[StorePc];
+    const auto I = ResolveInstruction(A, *Fn, StorePc);
     const VmValue Key = Fn->Constants[I.BC.C];
     if (!Key.IsString() || !Object.Shape)
         return UINT64_MAX;
@@ -8593,7 +8709,7 @@ uint64_t RuntimeBridge::CallVirtualSlow(FeatherNativeActivation* A, uint32_t Fun
     if (!Entry.IsNativeObject() || !Entry.NativeBox()->Script)
         return UINT64_MAX;
     const auto& Fn = *Entry.NativeBox()->Script;
-    if (Pc >= Fn.Body->Code.size())
+    if (!Fn.Body->Code.empty() && Pc >= Fn.Body->Code.size())
         return UINT64_MAX;
     auto& D = *static_cast<Vm::Dispatch*>(A->Context);
     auto& Machine = D.Machine;
@@ -8608,7 +8724,10 @@ uint64_t RuntimeBridge::CallVirtualSlow(FeatherNativeActivation* A, uint32_t Fun
     uint64_t Target = UINT64_MAX;
     try
     {
-        Target = D.LookupVirtualTarget(Fn, Pc, Object);
+        const auto I = ResolveInstruction(A, Fn, Pc);
+        if (I.Code != Op::CallVirtual)
+            return UINT64_MAX;
+        Target = D.LookupVirtualTarget(Fn, Pc, Object, I.BC.B);
     }
     catch (...)
     {
@@ -8633,9 +8752,9 @@ uint64_t RuntimeBridge::CallForeignSlow(FeatherNativeActivation* A, uint32_t Fun
     if (!Entry.IsNativeObject() || !Entry.NativeBox()->Script)
         return UINT64_MAX;
     auto* Fn = Entry.NativeBox()->Script;
-    if (Pc >= Fn->Body->Code.size() || !Fn->ForeignSites)
+    if ((!Fn->Body->Code.empty() && Pc >= Fn->Body->Code.size()) || !Fn->ForeignSites)
         return UINT64_MAX;
-    const auto& I = Fn->Code[Pc];
+    const auto I = ResolveInstruction(A, *Fn, Pc);
     return WithNativeRoots(
         A, Args, Count,
         [&](Vm& Machine) -> uint64_t
@@ -8706,18 +8825,20 @@ void RuntimeBridge::RaiseParamError(FeatherNativeActivation* A, uint32_t Functio
 uint64_t RuntimeBridge::CallAny(FeatherNativeActivation* A, uint32_t Function, uint32_t Pc, const uint64_t* Window,
                                 uint32_t Count, uint32_t Method) noexcept
 {
-    if (!A || !A->Context || !A->Constants || !Window || A->DepthBudget < 2)
+    if (!A || !A->Context || !A->Constants || !Window)
         return UINT64_MAX;
     static thread_local uint32_t CallAnyDepth = 0;
-    if (CallAnyDepth >= 48)
+    if (CallAnyDepth >= 64)
         return UINT64_MAX;
     const auto Entry = ActiveConstants(A)[Function];
     if (!Entry.IsNativeObject() || !Entry.NativeBox()->Script)
         return UINT64_MAX;
     const auto& Fn = *Entry.NativeBox()->Script;
-    if (Pc >= Fn.Body->Code.size())
+    if (!IsAotFunction(&Fn) && A->DepthBudget < 2)
         return UINT64_MAX;
-    const auto& I = Fn.Code[Pc];
+    if (!Fn.Body->Code.empty() && Pc >= Fn.Body->Code.size())
+        return UINT64_MAX;
+    const auto I = ResolveInstruction(A, Fn, Pc);
     const unsigned Head = Method && VmValue{Window[0]}.IsNull();
     if (Head >= Count)
         return UINT64_MAX;
@@ -8869,6 +8990,36 @@ uint64_t RuntimeBridge::CallAny(FeatherNativeActivation* A, uint32_t Function, u
                 auto* Closure = ClosureObject::FromObject(Native);
                 if (Closure || Native->HasFlag(Object::Flag::ScriptFunction))
                 {
+                    const uint32_t Consumed =
+                        D.Execution.NativeEntryBudget > A->DepthBudget ? D.Execution.NativeEntryBudget - A->DepthBudget
+                                                                       : 0u;
+                    if (TotalFrameDepth(&D.Execution) + Consumed >= FrameStack::Limit)
+                    {
+                        if (!Machine.FaultLocation)
+                        {
+                            if (auto Source = LocationAt(*Fn.Body, Pc))
+                            {
+                                Source->ModuleId = Fn.Instance ? Fn.Instance->Id : std::string{};
+                                Machine.FaultLocation = Source;
+                            }
+                        }
+                        D.Execution.AllocationException =
+                            std::make_exception_ptr(std::runtime_error("VM call depth exceeded"));
+                        return UINT64_MAX;
+                    }
+                    struct RestoreNativeDepth
+                    {
+                        uint32_t& DepthSlot;
+                        uint32_t SavedDepth;
+                        uint32_t& BudgetSlot;
+                        uint32_t SavedBudget;
+                        ~RestoreNativeDepth()
+                        {
+                            DepthSlot = SavedDepth;
+                            BudgetSlot = SavedBudget;
+                        }
+                    } DepthRestore{D.Execution.NativeDepth, D.Execution.NativeDepth, A->DepthBudget, A->DepthBudget};
+                    D.Execution.NativeDepth += Consumed;
                     ExecutionState SubExec;
                     SubExec.GcParent = &D.Execution;
                     auto FunctionVal = Closure ? Value::FromObject(Closure->Function) : Target;
@@ -8907,6 +9058,111 @@ uint64_t RuntimeBridge::CallAny(FeatherNativeActivation* A, uint32_t Function, u
             }
             return FailError(Machine, Value::Error("Invoke forwarding limit exceeded"));
         });
+}
+
+// 原生尾调用蹦床：符合条件时原地替换当前物理帧并返回 FEATHER_NATIVE_TAIL_EXIT；
+// 否则经 CallAny 执行并返回 FEATHER_NATIVE_RETURN_EXIT 或 FEATHER_NATIVE_ERROR_EXIT。
+uint32_t RuntimeBridge::PrepareTailCall(FeatherNativeActivation* A, uint32_t Function, uint32_t Pc,
+                                        const uint64_t* Window, uint32_t Count, uint32_t Method) noexcept
+{
+    if (!A || !A->Context || !A->Constants || !Window)
+        return Pc;
+    const auto Entry = ActiveConstants(A)[Function];
+    if (!Entry.IsNativeObject() || !Entry.NativeBox()->Script)
+        return Pc;
+    const auto& Fn = *Entry.NativeBox()->Script;
+    const auto I = ResolveInstruction(A, Fn, Pc);
+    const unsigned Head = Method && VmValue{Window[0]}.IsNull();
+    if (Head >= Count)
+        return Pc;
+    auto& D = *static_cast<Vm::Dispatch*>(A->Context);
+    uint32_t Outcome = UINT32_MAX;
+    WithNativeRoots(
+        A, Window, Count,
+        [&](Vm& Machine) -> uint64_t
+        {
+            const VmValue Callable{Window[Head]};
+            if (Callable.IsRaised())
+            {
+                FailNativeErrorValue(A, Machine, Fn, Pc, Callable);
+                Outcome = FEATHER_NATIVE_ERROR_EXIT;
+                return 0;
+            }
+            const unsigned ArgCount = Count - Head - 1;
+            const auto* RawArgs = reinterpret_cast<const VmValue*>(Window + Head + 1);
+            for (unsigned J = 0; J < ArgCount; ++J)
+            {
+                if (RawArgs[J].IsRaised())
+                {
+                    FailNativeErrorValue(A, Machine, Fn, Pc, RawArgs[J]);
+                    Outcome = FEATHER_NATIVE_ERROR_EXIT;
+                    return 0;
+                }
+            }
+            Machine.MaybeCollectGarbage();
+#ifndef FEATHER_TYPE_CONTRACTS
+            if (A->TailReusable && !(D.Current->Flags & Frame::SlowReturnMask) && Callable.IsNativeObject())
+            {
+                auto* Native = Callable.AsNativeObject();
+                if (!ClosureObject::FromObject(Native))
+                    if (auto* FnObj = FunctionObject::FromObject(Native))
+                    {
+                        const auto& Callee = FnObj->Runtime;
+                        if (Callee.AotEntry && !Callee.Body->CaptureCount && ArgCount == Callee.SimpleArity)
+                        {
+                            if (Callee.CheckParameters && !(I.Flags & Instruction::ArgumentsProven))
+                            {
+                                auto CheckErr = CheckArguments(Machine, Callee, {RawArgs, ArgCount}, nullptr);
+                                if (CheckErr.IsError())
+                                {
+                                    FailNativeError(A, Machine, Fn, Pc, CheckErr);
+                                    Outcome = FEATHER_NATIVE_ERROR_EXIT;
+                                    return 0;
+                                }
+                            }
+                            std::array<VmValue, 16> InlineArgs;
+                            std::vector<VmValue> Overflow;
+                            const VmValue* SrcArgs = nullptr;
+                            if (ArgCount <= InlineArgs.size())
+                            {
+                                for (unsigned J = 0; J < ArgCount; ++J)
+                                    InlineArgs[J] = RawArgs[J];
+                                SrcArgs = InlineArgs.data();
+                            }
+                            else
+                            {
+                                Overflow.assign(RawArgs, RawArgs + ArgCount);
+                                SrcArgs = Overflow.data();
+                            }
+                            const auto Locals = D.Current->LocalsBase;
+                            const auto End = std::size_t{Locals} + Callee.RegisterCount;
+                            if (End > D.Values.size())
+                                D.Values.resize(End);
+                            for (unsigned J = 0; J < ArgCount; ++J)
+                                D.Values[Locals + J] = SrcArgs[J];
+                            FrameStack::Clear(D.Values, Locals + ArgCount, Locals + Callee.EntryClearEnd);
+                            D.Current->Runtime = D.Context = &Callee;
+                            D.Current->SavedIp = Callee.Code ? Callee.Code + 1 : nullptr;
+                            D.ResumeIp = Callee.Code;
+                            D.R = D.Values.data() + Locals;
+                            A->Constants = Callee.Constants;
+                            Outcome = FEATHER_NATIVE_TAIL_EXIT;
+                            return 0;
+                        }
+                    }
+            }
+#endif
+            return 0;
+        });
+    if (Outcome != UINT32_MAX)
+        return Outcome;
+    auto Res = CallAny(A, Function, Pc, Window, Count, Method);
+    if (Res == FEATHER_NATIVE_ERROR)
+        return FEATHER_NATIVE_ERROR_EXIT;
+    if (Res == UINT64_MAX)
+        return D.Execution.AllocationException ? FEATHER_NATIVE_TRANSFER : Pc;
+    A->ReturnValue = Res;
+    return FEATHER_NATIVE_RETURN_EXIT;
 }
 
 // JIT/AOT 去优化退出准备：将编译态下的直接/内联调用帧参数与寄存器快照暂存到 DirectValues，供 ResumeDirect
@@ -9304,7 +9560,7 @@ Value Vm::Execute(ExecutionState& Execution, bool CheckedCallback)
     {
         D.PublishFaultPc();
         auto Thrown = std::current_exception();
-        if (FaultObject != &Fault || !FaultLocation)
+        if (!FaultLocation)
         {
             FaultLocation = D.InstructionLocation();
         }

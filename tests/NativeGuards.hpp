@@ -20,7 +20,7 @@ inline void RegisterGuardFixtureImports(Vm& Machine)
                          });
 }
 
-inline void TestFastNative(Vm& Machine, uint32_t (*RunNative)(const FunctionRuntime&, VmValue*) = nullptr)
+inline void TestFastNative(Vm& Machine, uint32_t (*RunNative)(const FunctionRuntime&, VmValue&, VmValue*) = nullptr)
 {
     static const Vm* Active;
     static unsigned Calls;
@@ -69,9 +69,13 @@ inline void TestFastNative(Vm& Machine, uint32_t (*RunNative)(const FunctionRunt
             Slots[1] = VmValue::FromBool(Pick);
             Slots[2] = VmValue::FromNumber(-0.0);
             auto Before = Calls;
-            auto Exit = RunNative(Fn, Slots.data());
-            Check(Exit < Fn.Body->Code.size() && Fn.Code[Exit].Code == Op::Return && Calls == Before + 1);
-            Check(Slots[Fn.Code[Exit].A].Bits == VmValue::FromNumber(Pick ? -0.0 : double(NAN)).Bits);
+            VmValue Returned{};
+            auto Exit = RunNative(Fn, Returned, Slots.data());
+            Check((Exit == FEATHER_NATIVE_RETURN_EXIT ||
+                   (Exit < Fn.Body->Code.size() && Fn.Code[Exit].Code == Op::Return)) &&
+                  Calls == Before + 1);
+            const auto BitsOut = Exit == FEATHER_NATIVE_RETURN_EXIT ? Returned.Bits : Slots[Fn.Code[Exit].A].Bits;
+            Check(BitsOut == VmValue::FromNumber(Pick ? -0.0 : double(NAN)).Bits);
         }
     }
     NativeModuleBuilder Framed(Machine, NativeModuleGuid{{0x76}}, "framed");
@@ -109,11 +113,15 @@ inline void TestFastNative(Vm& Machine, uint32_t (*RunNative)(const FunctionRunt
         Slots[1] = VmValue::FromBool(true);
         Slots[2] = VmValue::FromNumber(42.25);
         auto BeforeStatic = Calls;
-        auto Exit = RunNative(Fn, Slots.data());
-        if (!(Exit < Fn.Body->Code.size() && Fn.Code[Exit].Code == Op::Return && Calls == BeforeStatic + 1))
+        VmValue Returned{};
+        auto Exit = RunNative(Fn, Returned, Slots.data());
+        if (!((Exit == FEATHER_NATIVE_RETURN_EXIT ||
+               (Exit < Fn.Body->Code.size() && Fn.Code[Exit].Code == Op::Return)) &&
+              Calls == BeforeStatic + 1))
             throw std::runtime_error("fast static RunNative exit=" + std::to_string(Exit) +
                                      " calls=" + std::to_string(Calls - BeforeStatic));
-        if (Slots[Fn.Code[Exit].A].Bits != VmValue::FromNumber(42.25).Bits)
+        const auto BitsOut = Exit == FEATHER_NATIVE_RETURN_EXIT ? Returned.Bits : Slots[Fn.Code[Exit].A].Bits;
+        if (BitsOut != VmValue::FromNumber(42.25).Bits)
             throw std::runtime_error("fast static RunNative value mismatch");
     }
 }
@@ -871,6 +879,10 @@ template <class WithProbe> void TestOpenObjectGuard(Vm& Machine, WithProbe Obser
         {
             // Native error channel exited without interpreter frame reconstruction.
         }
+        else if (Accepted && Exit == FEATHER_NATIVE_RETURN_EXIT)
+        {
+            // Native return channel returned without hitting bytecode Return PC.
+        }
         else if (Exit >= Fn.Body->Code.size() || Fn.Code[Exit].Code != (Accepted ? Op::Return : Op::Cast))
             throw std::runtime_error("unexpected native exit for object cast");
         if (Accepted
@@ -891,7 +903,8 @@ template <class WithProbe> void TestOpenObjectGuard(Vm& Machine, WithProbe Obser
                 if (Machine.Call(Read, {Items.Get()}).AsNumber() != 2)
                     throw std::runtime_error("open argument field");
             });
-    if (NativeFrameProbe::Exit >= Caller.Body->Code.size() || Caller.Code[NativeFrameProbe::Exit].Code != Op::Return)
+    if (NativeFrameProbe::Exit != FEATHER_NATIVE_RETURN_EXIT &&
+        (NativeFrameProbe::Exit >= Caller.Body->Code.size() || Caller.Code[NativeFrameProbe::Exit].Code != Op::Return))
         throw std::runtime_error("open argument left native caller at PC " + std::to_string(NativeFrameProbe::Exit));
     for (unsigned I = 0; I <= ObjectShape::MaxFields; ++I)
         Point.Get().AsScriptObject()->SetRawString(std::to_string(I), Value::Number(I));
@@ -948,7 +961,8 @@ template <class WithProbe> void TestSiteOperations(Vm& Machine, WithProbe Observ
         Observe(F, 0, [&] { Result = Call(Name, std::move(Args)); });
         NativeFrameProbe::CollectAtEntry = false;
         if (WholeEntry)
-            Check(NativeFrameProbe::Exit < F.Body->Code.size() && F.Code[NativeFrameProbe::Exit].Code == Op::Return,
+            Check(NativeFrameProbe::Exit == FEATHER_NATIVE_RETURN_EXIT ||
+                      (NativeFrameProbe::Exit < F.Body->Code.size() && F.Code[NativeFrameProbe::Exit].Code == Op::Return),
                   Name);
         Check(!Collect ||
                   (WholeEntry ? NativeFrameProbe::Collected : Machine.GetGcStatistics().CollectionCount > Collections),
@@ -1167,7 +1181,8 @@ template <class WithProbe> void TestGenerationalStores(Vm& Machine, WithProbe Ob
             const auto& F = FunctionObject::FromObject(Machine.GetGlobal(Name).AsObject())->Runtime;
             NativeFrameProbe::Exit = FEATHER_NATIVE_TRANSFER;
             Observe(F, 0, Store);
-            if (NativeFrameProbe::Exit >= F.Body->Code.size() || F.Code[NativeFrameProbe::Exit].Code != Op::Return)
+            if (NativeFrameProbe::Exit != FEATHER_NATIVE_RETURN_EXIT &&
+                (NativeFrameProbe::Exit >= F.Body->Code.size() || F.Code[NativeFrameProbe::Exit].Code != Op::Return))
                 throw std::runtime_error(std::string("GC store left native code: ") + Kind);
         }
         auto Before = Machine.GetGcStatistics();
@@ -1259,8 +1274,9 @@ template <class WithProbe> void TestNativeFrames(Vm& Machine, Vm& Reference, Wit
     }
     else
     {
-        Require(NativeFrameProbe::Exit < Owner.Body->Code.size() &&
-                    Owner.Code[NativeFrameProbe::Exit].Code == Op::Return,
+        Require(NativeFrameProbe::Exit == FEATHER_NATIVE_RETURN_EXIT ||
+                    (NativeFrameProbe::Exit < Owner.Body->Code.size() &&
+                     Owner.Code[NativeFrameProbe::Exit].Code == Op::Return),
                 "native caller did not resume at return");
     }
     if (NativeFrameProbe::Exit == FEATHER_NATIVE_TRANSFER)

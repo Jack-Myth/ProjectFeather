@@ -347,12 +347,14 @@ void Test(const std::filesystem::path& File, const char* Symbols)
     TestWorkers(Machine, Reference);
     TestFastNative(Reference);
     TestFastNative(Machine,
-                   [](const FunctionRuntime& F, VmValue* Slots)
+                   [](const FunctionRuntime& F, VmValue& Returned, VmValue* Slots)
                    {
                        bool Pending = false;
                        FeatherNativeActivation Activation{nullptr, 8};
-                       return F.AotEntry(FeatherGetRuntimeAbi(), &F.Sites, Slots, &Pending, &Activation, F.Constants,
-                                         0);
+                       auto Exit = F.AotEntry(FeatherGetRuntimeAbi(), &F.Sites, Slots, &Pending, &Activation,
+                                              F.Constants, 0);
+                       Returned = VmValue{Activation.ReturnValue};
+                       return Exit;
                    });
     TestNumericAndBufferOperations(Machine, Reference);
     Compare("Recover", {Value::Number(2)});
@@ -395,19 +397,21 @@ void Test(const std::filesystem::path& File, const char* Symbols)
     auto& F = FunctionObject::FromObject(Commit.AsObject())->Runtime;
     std::vector<VmValue> Slots;
     auto Exit = CaptureExit(Commit, {Point.Get(), Value::Number(0)}, Slots);
-    Check(Exit < F.Body->Code.size() &&
-              (F.Code[Exit].Code == Op::Return ||
-               (IsNumericInstruction(F.Code[Exit], Op::Div) && Slots[F.Code[Exit].BC.B].AsNumber() == 8)) &&
+    Check((Exit == FEATHER_NATIVE_RETURN_EXIT ||
+           (Exit < F.Body->Code.size() &&
+            (F.Code[Exit].Code == Op::Return ||
+             (IsNumericInstruction(F.Code[Exit], Op::Div) && Slots[F.Code[Exit].BC.B].AsNumber() == 8)))) &&
               Point.Get().AsScriptObject()->GetRaw(Value::String("x"))->AsNumber() == 4,
           "committed field or numerator lost on division exit");
     auto WideFn = Machine.GetGlobal("WideExit");
     const auto& Wide = FunctionObject::FromObject(WideFn.AsObject())->Runtime;
     std::vector<VmValue> WideSlots;
     auto WidePc = CaptureExit(WideFn, std::vector<Value>(Wide.Body->ParameterCount, Value::Number(0)), WideSlots);
-    Check(WidePc < Wide.Body->Code.size() &&
-              (Wide.Code[WidePc].Code == Op::Return || IsNumericInstruction(Wide.Code[WidePc], Op::Div)),
+    Check(WidePc == FEATHER_NATIVE_RETURN_EXIT ||
+              (WidePc < Wide.Body->Code.size() &&
+               (Wide.Code[WidePc].Code == Op::Return || IsNumericInstruction(Wide.Code[WidePc], Op::Div))),
           "wide deopt PC");
-    if (IsNumericInstruction(Wide.Code[WidePc], Op::Div))
+    if (WidePc < Wide.Body->Code.size() && IsNumericInstruction(Wide.Code[WidePc], Op::Div))
         for (unsigned J = 0; J < 12; ++J)
             Check(WideSlots[J].AsNumber() == J + 1, "wide deopt local");
     Compare("WideExit", std::vector<Value>(Wide.Body->ParameterCount, Value::Number(0)));
@@ -460,7 +464,8 @@ void Test(const std::filesystem::path& File, const char* Symbols)
         Observe(Fn, 0, [&] { Check(Parse(Machine, "23").AsNumber() == 23, "native parser result"); });
         NativeFrameProbe::CollectAtEntry = false;
         Check(!Collect || NativeFrameProbe::Collected, "native call did not service GC with its arguments rooted");
-        Check(NativeFrameProbe::Exit < Fn.Body->Code.size() && Fn.Code[NativeFrameProbe::Exit].Code == Op::Return,
+        Check(NativeFrameProbe::Exit == FEATHER_NATIVE_RETURN_EXIT ||
+                  (NativeFrameProbe::Exit < Fn.Body->Code.size() && Fn.Code[NativeFrameProbe::Exit].Code == Op::Return),
               "native parser did not reach return");
         auto Expected = Parse(Reference, "?");
         Value Actual;
@@ -486,7 +491,8 @@ void Test(const std::filesystem::path& File, const char* Symbols)
         auto& Fn = FunctionObject::FromObject(Read.AsObject())->Runtime;
         Check(Machine.Call(Read, {Receiver.Get()}).AsNumber() == 41, "warm native class method");
         Observe(Fn, 0, [&] { Check(Machine.Call(Read, {Receiver.Get()}).AsNumber() == 41, "native receiver"); });
-        Check(NativeFrameProbe::Exit < Fn.Body->Code.size() && Fn.Code[NativeFrameProbe::Exit].Code == Op::Return,
+        Check(NativeFrameProbe::Exit == FEATHER_NATIVE_RETURN_EXIT ||
+                  (NativeFrameProbe::Exit < Fn.Body->Code.size() && Fn.Code[NativeFrameProbe::Exit].Code == Op::Return),
               "cached native class method did not reach return");
     }
     {
@@ -530,8 +536,9 @@ void Test(const std::filesystem::path& File, const char* Symbols)
         Value Result;
         NativeFrameProbe::Exit = FEATHER_NATIVE_TRANSFER;
         Observe(CallValue, 0, [&] { Result = Invoke(); });
-        Check(NativeFrameProbe::Exit < CallValue.Body->Code.size() &&
-                  CallValue.Code[NativeFrameProbe::Exit].Code == Op::Return,
+        Check(NativeFrameProbe::Exit == FEATHER_NATIVE_RETURN_EXIT ||
+                  (NativeFrameProbe::Exit < CallValue.Body->Code.size() &&
+                   CallValue.Code[NativeFrameProbe::Exit].Code == Op::Return),
               "warmed callable transferred out of the native caller");
         return Result;
     };
@@ -550,8 +557,9 @@ void Test(const std::filesystem::path& File, const char* Symbols)
                     auto Result = Machine.Call(Machine.GetGlobal("CallValue"), {Fn, Value::Number(2)});
                     Check(Result.AsNumber() == 3, "leaf worker result");
                 });
-        Check(NativeFrameProbe::Exit < CallValue.Body->Code.size() &&
-                  CallValue.Code[NativeFrameProbe::Exit].Code == Op::Return,
+        Check(NativeFrameProbe::Exit == FEATHER_NATIVE_RETURN_EXIT ||
+                  (NativeFrameProbe::Exit < CallValue.Body->Code.size() &&
+                   CallValue.Code[NativeFrameProbe::Exit].Code == Op::Return),
               "leaf function value left native code at the call");
     }
     {

@@ -295,6 +295,7 @@ struct FunctionIR
     std::vector<IrBlock> Blocks;
     std::vector<IrNode> Nodes;
     std::vector<FrameState> States;
+    bool DeoptFree = false;
 };
 
 inline const FunctionPrototype& BodyOf(const FunctionIR& IR, unsigned F)
@@ -334,7 +335,7 @@ FEATHER_API std::vector<unsigned> PredictMethodTargets(const Module& Owner, uint
 FEATHER_API IrProfile PredictIrSites(const Module& Owner);
 FEATHER_API FunctionIR BuildIr(std::shared_ptr<const Module> Owner, unsigned Function,
                                const Bytecode::VerifiedFunction& Verified, const IrProfile& Profile = {},
-                               bool ResumeBlocks = false);
+                               bool ResumeBlocks = false, bool DeoptFree = false);
 // 两个后端共用经验证的调用窗口与不可变目标原型。
 inline constexpr unsigned OrdinaryInlineDepth = 3;
 // 嵌套遍历及其字面量回调额外允许两层逻辑内联深度。
@@ -393,6 +394,7 @@ struct InlineOptions
     size_t MaxGrowth = 3000;
     size_t MaxCallbackGrowth = 3000;
     unsigned CallWeight = 1;
+    bool DeoptFree = false;
 };
 
 FEATHER_API IrOptimizationStats OptimizeIr(FunctionIR& IR, const IrProfile& Profile = {},

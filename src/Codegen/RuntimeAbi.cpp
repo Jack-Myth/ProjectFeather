@@ -151,7 +151,8 @@ extern "C"
             },
             Feather::RuntimeBridge::CallVirtualSlow,
             Feather::RuntimeBridge::CallForeignSlow,
-            Feather::RuntimeBridge::RaiseParamError};
+            Feather::RuntimeBridge::RaiseParamError,
+            Feather::RuntimeBridge::PrepareTailCall};
         return &Abi;
     }
 }

@@ -35,6 +35,7 @@ struct Builder
     const FunctionPrototype& F;
     const VerifiedFunction& Verified;
     const IrProfile& Profile;
+    bool DeoptFree = false;
     std::vector<BlockId> Blocks, Landings;
     std::vector<ValueId> Regs;
     BlockId Block = 0;
@@ -63,6 +64,8 @@ struct Builder
         if (Guarded)
             N.Binding = Site->Identity;
         N.Effects = RequiredEffects(N, I());
+        if (Handler && DeoptFree && (N.Effects & MayDeopt))
+            N.Effects |= MayThrow;
         N.Memory = AddressOf(Op);
         if ((N.Effects & (MayThrow | MayGC | MayDeopt | MayCall)) && !(Op == K::CallScalar && !(N.Effects & MayDeopt)))
             N.State = Snapshot();
@@ -211,7 +214,7 @@ struct Builder
         for (unsigned R = W->Base; R < W->End; ++R)
             Args.push_back(Read(R));
         bool Direct = O == Op::CallDirect;
-        bool Guarded = Site && Site->Tag == IrSite::Kind::Callable &&
+        bool Guarded = !(DeoptFree && (Inst.Flags & Instruction::Tail)) && Site && Site->Tag == IrSite::Kind::Callable &&
                        (O == Op::CallVirtual || O == Op::CallMethod || O == Op::Call);
         if (Guarded)
         {
@@ -454,7 +457,9 @@ struct Builder
                     auto It = IR.Owner->Bindings.find(Alias);
                     if (It != IR.Owner->Bindings.end() && It->second.Kind == BindingKind::Import)
                     {
-                        Args.push_back(Emit(K::ResolveScalar, Repr::Ptr, {}, ExportNode.Pc));
+                        auto ResolveId = Emit(K::ResolveScalar, Repr::Ptr, {}, ExportNode.Pc);
+                        IR.Nodes[ResolveId].Binding = GlobalNode.Key;
+                        Args.push_back(ResolveId);
                         BoundImport = true;
                     }
                 }
@@ -1203,13 +1208,15 @@ IrProfile PredictIrSites(const Module& Owner)
 }
 
 FunctionIR BuildIr(std::shared_ptr<const Module> Owner, unsigned F, const Bytecode::VerifiedFunction& V,
-                   const IrProfile& Profile, bool ResumeBlocks)
+                   const IrProfile& Profile, bool ResumeBlocks, bool DeoptFree)
 {
     if (!Owner || !Owner->Constants.at(F).Function)
         throw std::invalid_argument("invalid SSA module or function");
     const auto& Body = *Owner->Constants[F].Function;
     if (&Owner->Verification(Body) != &V)
         throw std::invalid_argument("SSA verification belongs to a different snapshot");
-    return Builder{{std::move(Owner), F}, Body, V, Profile}.Run(ResumeBlocks);
+    Builder B{{std::move(Owner), F}, Body, V, Profile, DeoptFree};
+    B.IR.DeoptFree = DeoptFree;
+    return B.Run(ResumeBlocks);
 }
 } // namespace Feather::Codegen

@@ -545,7 +545,7 @@ void Inline(FunctionIR& IR, const IrProfile& Profile, const InlineOptions& Optio
             const auto& CallInst = InstructionOf(IR, N);
             const auto CallOp = CallInst.Code;
             bool GuardedLeafVirtual = false;
-            if (CallOp == Op::CallVirtual && N.Op == K::CallDirect && N.Guarded && Exact == NoId)
+            if (!Options.DeoptFree && CallOp == Op::CallVirtual && N.Op == K::CallDirect && N.Guarded && Exact == NoId)
             {
                 const auto& Ref = IR.Owner->MethodRefs[CallInst.BC.B];
                 auto Targets = PredictMethodTargets(*IR.Owner, Ref.Owner, Ref.Name, 1);
@@ -959,7 +959,7 @@ bool Guard(K O)
 
 // 全局值编号（GVN）与冗余消除：Guards == false 时消除纯计算与可复用内存读取（含写后读转发）；
 // Guards == true 时消除已被支配定义或类型事实蕴含的冗余守卫。
-void NumberValues(FunctionIR& IR, bool Guards)
+void NumberValues(FunctionIR& IR, bool Guards, bool DeoptFree = false)
 {
     Scope S(IR);
     Renames R(IR.Nodes.size());
@@ -1029,7 +1029,8 @@ void NumberValues(FunctionIR& IR, bool Guards)
                 continue;
             if (N.Effects & MayCall)
                 continue;
-            if (N.Op == K::StoreArrayElem || N.Op == K::GuardCallable)
+            if (N.Op == K::StoreArrayElem || N.Op == K::GuardCallable ||
+                (DeoptFree && (N.Op == K::GuardShape || N.Op == K::F64ToI64Checked || N.Op == K::Unbox)))
                 continue;
             auto Inputs = N.Inputs;
             if (Field(N.Op) || N.Op == K::LookupStringSlot || Guards)
@@ -1105,7 +1106,7 @@ void NumberValues(FunctionIR& IR, bool Guards)
 }
 
 // 循环不变量外提（LICM）：将循环不变的纯计算、稳定内存读取及可投机外提的 GuardNonNull/ResolveForeign 移至前置块。
-void Hoist(FunctionIR& IR, IrOptimizationStats& Stats)
+void Hoist(FunctionIR& IR, IrOptimizationStats& Stats, bool DeoptFree = false)
 {
     auto OriginalCount = IR.Blocks.size();
     auto Dom = Dominators(IR);
@@ -1238,7 +1239,8 @@ void Hoist(FunctionIR& IR, IrOptimizationStats& Stats)
                               if (std::ranges::any_of(N.Inputs, [&](auto A) { return Variant.contains(A); }))
                                   return false;
                               // 投机外提的守卫失败时仅物化循环入口状态，由原始字节码按正常顺序决定是否及何时抛出异常。
-                              if ((N.Op == K::GuardNonNull || N.Op == K::ResolveForeign || N.Op == K::ResolveScalar) &&
+                              if (!DeoptFree &&
+                                  (N.Op == K::GuardNonNull || N.Op == K::ResolveForeign || N.Op == K::ResolveScalar) &&
                                   !N.Speculative && EntryState != NoId && C.Exceptions.empty())
                               {
                                   auto S = IR.States[EntryState];
@@ -1348,7 +1350,7 @@ ValueId GuardInteger(FunctionIR& IR, BlockId Pre, const Edge& E, ValueId Input, 
 
 // 底部条件检测循环的精确整数计数器降级：非负精确入口与有限常量上界保证迭代不会溢出或出现 -0，
 // 将浮点自增 Phi 改写为 I64 归纳变量并返回其精确整数区间。
-IntegerRanges LowerCounters(FunctionIR& IR, IrOptimizationStats& Stats)
+IntegerRanges LowerCounters(FunctionIR& IR, IrOptimizationStats& Stats, bool DeoptFree = false)
 {
     IntegerRanges Exact;
     Scope S(IR);
@@ -1404,7 +1406,7 @@ IntegerRanges LowerCounters(FunctionIR& IR, IrOptimizationStats& Stats)
         {
             auto E = std::ranges::find(IR.Blocks[Pre].End.Edges, H, &Edge::To);
             const auto& Initial = IR.Nodes[E->Args[Col]];
-            if (Initial.Op == K::EntrySlot && E->State != NoId)
+            if (Initial.Op == K::EntrySlot && E->State != NoId && !DeoptFree)
                 continue;
             auto Start = Initial.Op == K::Box ? FloatLiteral(IR, Initial.Inputs[0]) : std::nullopt;
             if (!Start || !std::isfinite(*Start) || std::signbit(*Start) || std::floor(*Start) != *Start ||
@@ -1613,7 +1615,7 @@ void LowerRecoveryPhis(FunctionIR& IR)
 
 // 顶部检测仿射循环的整数化降级：允许运行时初值、上界与正不变步长，入口处通过 CounterStart
 // 限制在 binary64 精确整数范围的一半以内，确保末次加法仍精确；同时识别单步次级游标。
-void LowerAffineLoops(FunctionIR& IR, IntegerRanges& Exact, IrOptimizationStats& Stats)
+void LowerAffineLoops(FunctionIR& IR, IntegerRanges& Exact, IrOptimizationStats& Stats, bool DeoptFree = false)
 {
     constexpr int64_t Half = MaxExact / 2 - 1;
     Scope S(IR);
@@ -1649,10 +1651,26 @@ void LowerAffineLoops(FunctionIR& IR, IntegerRanges& Exact, IrOptimizationStats&
             !S.Dom.Dominates(Body, S.Loc[Back.Args[Col]].Block))
             continue;
         auto Step = Next.Inputs[1];
+        auto ExactNonNeg = [&](ValueId V) -> ValueId
+        {
+            const auto& N = IR.Nodes[V];
+            if (N.Op == K::I64ToF64 && !N.Inputs.empty())
+            {
+                auto InOp = IR.Nodes[N.Inputs[0]].Op;
+                if (InOp == K::LoadArrayLen || InOp == K::StringLength || InOp == K::BufferLength)
+                    return N.Inputs[0];
+            }
+            if (N.Op == K::ByteToF64 && !N.Inputs.empty())
+                return N.Inputs[0];
+            return NoId;
+        };
         auto Invariant = [&](ValueId V, int64_t Min)
         {
             if (auto K = FloatLiteral(IR, V))
                 return !std::signbit(*K) && *K >= Min && *K <= Half && std::floor(*K) == *K;
+            if (DeoptFree)
+                return Min == 0 && ExactNonNeg(V) != NoId && V < S.Loc.size() && S.Dom.Dominates(S.Loc[V].Block, Pre) &&
+                       IR.Blocks[S.Loc[V].Block].Exceptions.empty();
             return V < S.Loc.size() && S.Dom.Dominates(S.Loc[V].Block, Pre) &&
                    IR.Blocks[S.Loc[V].Block].Exceptions.empty();
         };
@@ -1662,6 +1680,8 @@ void LowerAffineLoops(FunctionIR& IR, IntegerRanges& Exact, IrOptimizationStats&
         {
             if (auto Number = FloatLiteral(IR, V))
                 return AddNode(IR, Pre, {K::Constant, Repr::I64, Test.Function, Test.Pc, {}, uint64_t(*Number)});
+            if (DeoptFree)
+                return ExactNonNeg(V);
             return GuardInteger(IR, Pre, Entry, V, {Min, Half});
         };
         auto Stride = AtEntry(Step, 1), Bound = AtEntry(Limit, 0), Initial = AtEntry(Entry.Args[Col], 0);
@@ -2140,7 +2160,7 @@ void GuardIndexWindows(FunctionIR& IR, IntegerRanges& Exact, const std::vector<I
 
 // 面向受检索引（F64ToI64Checked）的区间抽象解释与拓宽（Widening）：
 // 将证明始终位于 [-2^53, 2^53] 内的浮点索引 Phi 与加减运算降级为 I64，并外提不变基址的索引窗口守卫。
-void LowerIndexPhis(FunctionIR& IR, IntegerRanges& Exact)
+void LowerIndexPhis(FunctionIR& IR, IntegerRanges& Exact, bool DeoptFree = false)
 {
     Scope S(IR);
     std::vector<Values> Incoming(IR.Nodes.size());
@@ -2320,7 +2340,8 @@ void LowerIndexPhis(FunctionIR& IR, IntegerRanges& Exact)
                     E.Args[J] = Int.at(E.Args[J]);
 
     SimplifyPhis(IR);
-    GuardIndexWindows(IR, Exact, Loops);
+    if (!DeoptFree)
+        GuardIndexWindows(IR, Exact, Loops);
 }
 
 // 若传给直调 FFI 函数的整数参数已知在目标 C 整数类型范围内，则直接传入非装箱 I64。
@@ -2378,7 +2399,7 @@ void LowerForeignIntegers(FunctionIR& IR, const IntegerRanges& Exact)
 
 // 基于支配分支上的有符号整数序关系与精确区间，消除冗余的 F64ToI64Checked 与 GuardBounds，
 // 并将循环内单调上界对应的边界检查外提至循环前置块。
-void SimplifyBounds(FunctionIR& IR, const IntegerRanges& Exact)
+void SimplifyBounds(FunctionIR& IR, const IntegerRanges& Exact, bool DeoptFree = false)
 {
     Scope S(IR);
     Renames R(IR.Nodes.size());
@@ -2497,7 +2518,7 @@ void SimplifyBounds(FunctionIR& IR, const IntegerRanges& Exact)
                         !S.Dom.Dominates(S.Loc[Limit].Block, Pre) || !S.Dom.Dominates(S.Loc[Length].Block, Pre) ||
                         !IR.Blocks[S.Loc[Length].Block].Exceptions.empty() || !S.Stable(Length, V, IR.Nodes[Length]))
                         continue;
-                    if (Cap.Op != K::Constant && Cap.Op != K::CounterStart)
+                    if (DeoptFree || (Cap.Op != K::Constant && Cap.Op != K::CounterStart))
                         continue;
                     EntryChecks.emplace(Pre, Limit, Length, Inclusive, Edges[0].State);
                     Drop[V] = true;
@@ -2886,33 +2907,36 @@ IrOptimizationStats OptimizeIr(FunctionIR& IR, const IrProfile& Profile, const I
     PruneBlocks(IR);
     SimplifyPhis(IR);
     SpecializeLocalArrays(IR);
-    SpecializeScriptReads(IR);
-    NumberValues(IR, false);
-    SpecializeNumericFieldReads(IR);
-    Hoist(IR, Stats);
-    NumberValues(IR, true);
+    const bool DeoptFree = Inlining.DeoptFree;
+    if (!DeoptFree)
+        SpecializeScriptReads(IR);
+    NumberValues(IR, false, DeoptFree);
+    if (!DeoptFree)
+        SpecializeNumericFieldReads(IR);
+    Hoist(IR, Stats, DeoptFree);
+    NumberValues(IR, true, DeoptFree);
     PruneBlocks(IR);
     Canonicalize(IR);
-    auto Exact = LowerCounters(IR, Stats);
+    auto Exact = LowerCounters(IR, Stats, DeoptFree);
     FloatPhis(IR);
     Canonicalize(IR);
     SimplifyPhis(IR);
-    LowerAffineLoops(IR, Exact, Stats);
+    LowerAffineLoops(IR, Exact, Stats, DeoptFree);
     SimplifyBitwise(IR, Exact);
     LowerOffsets(IR, Exact);
-    LowerIndexPhis(IR, Exact);
+    LowerIndexPhis(IR, Exact, DeoptFree);
     LowerOffsets(IR, Exact);
     LowerForeignIntegers(IR, Exact);
-    SimplifyBounds(IR, Exact);
-    NumberValues(IR, false);
-    NumberValues(IR, true);
+    SimplifyBounds(IR, Exact, DeoptFree);
+    NumberValues(IR, false, DeoptFree);
+    NumberValues(IR, true, DeoptFree);
     Canonicalize(IR);
     EliminateBoundScalarLookups(IR);
     EliminateRedundantCheckStores(IR);
     PackIr(IR, true);
     LowerRecoveryPhis(IR);
     PackIr(IR, true);
-    Stats.ObjectsReplaced = ReplaceLocalObjects(IR);
+    Stats.ObjectsReplaced = ReplaceLocalObjects(IR, DeoptFree);
     if (Stats.ObjectsReplaced)
     {
         SimplifyPhis(IR);
