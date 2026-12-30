@@ -1,12 +1,13 @@
 Features = configuration_data()
 Features.set10('FEATHER_ENABLE_COMPILER', CompilerEnabled)
 Features.set10('FEATHER_ENABLE_CUSTOM_SYNTAX', CustomSyntaxEnabled)
-Features.set10('FEATHER_ENABLE_DEBUGGER', get_option('debugger'))
+Features.set10('FEATHER_ENABLE_DEBUGGER', DebuggerEnabled)
+Features.set10('FEATHER_ENABLE_INTERPRETER', InterpreterEnabled)
 Features.set10('FEATHER_ENABLE_AOT', AotEnabled)
 Features.set10('FEATHER_ENABLE_JIT', JitEnabled)
-Features.set('FEATHER_ENABLE_FFI', FfiEnabled ? 1 : false)
+Features.set10('FEATHER_ENABLE_FFI_INT', FfiEnabled)
 Features.set10('FEATHER_SHARED', get_option('default_library') != 'static')
-configure_file(output : 'Config.h', configuration : Features,
+configure_file(input : 'Config.h.in', output : 'Config.h', configuration : Features,
   install_dir : get_option('includedir') / 'Feather')
 
 Headers = ['BinaryArchive.h', 'ByteBuffer.h', 'Export.h', 'FileModulePath.hpp', 'Import.h',

@@ -35,17 +35,12 @@ if host_machine.system() == 'windows'
   add_project_arguments('/wd4251', language : 'cpp')
 endif
 
-FeatherSources = files(
+FeatherRuntimeCoreSources = files(
   'src/Value/Value.cpp',
   'src/Value/BinaryArchive.cpp',
   'src/Value/ByteBuffer.cpp',
   'src/Value/StringMembers.cpp',
   'src/Bytecode/Bytecode.cpp',
-  'src/Bytecode/Verifier.cpp',
-  'src/Codegen/Ir.cpp',
-  'src/Codegen/BuildIr.cpp',
-  'src/Codegen/Optimize.cpp',
-  'src/Codegen/ScalarReplacement.cpp',
   'src/Bytecode/ClassLayout.cpp',
   'src/Vm/TypeDescriptor.cpp',
   'src/Bytecode/ProgramImage.cpp',
@@ -60,9 +55,33 @@ FeatherSources = files(
   'src/Object/Object.cpp',
   'src/Embed/Import.cpp',
 )
+FeatherSources = FeatherRuntimeCoreSources
 
 CompilerEnabled = get_option('compiler')
 CustomSyntaxEnabled = CompilerEnabled and get_option('custom_syntax')
+InterpreterEnabled = get_option('interpreter')
+DebuggerEnabled = get_option('debugger')
+AotEnabled = get_option('aot').enabled()
+JitEnabled = get_option('jit').require(host_machine.cpu_family() == 'x86_64',
+  error_message : 'The AsmJit backend requires x86-64').allowed()
+
+if not InterpreterEnabled
+  assert(AotEnabled, 'Disabling the interpreter requires -Daot=enabled')
+  assert(not CompilerEnabled, 'Disabling the interpreter requires -Dcompiler=false')
+  assert(not JitEnabled, 'Disabling the interpreter requires -Djit=disabled')
+  assert(not DebuggerEnabled, 'Disabling the interpreter requires -Ddebugger=false')
+endif
+
+if InterpreterEnabled
+  FeatherSources += files(
+    'src/Bytecode/Verifier.cpp',
+    'src/Codegen/Ir.cpp',
+    'src/Codegen/BuildIr.cpp',
+    'src/Codegen/Optimize.cpp',
+    'src/Codegen/ScalarReplacement.cpp',
+  )
+endif
+
 if CompilerEnabled
   FeatherSources += files('src/Compiler/Compiler.cpp')
   if CustomSyntaxEnabled
@@ -70,15 +89,12 @@ if CompilerEnabled
   endif
 endif
 
-AotEnabled = get_option('aot').enabled()
 if AotEnabled
   assert(host_machine.system() in ['windows', 'linux'] and host_machine.cpu_family() == 'x86_64',
     'AOT object emission and linking currently support Windows and Linux x64')
   FeatherSources += files('src/Aot/FncLoader.cpp')
 endif
-JitEnabled = get_option('jit').require(host_machine.cpu_family() == 'x86_64',
-  error_message : 'The AsmJit backend requires x86-64').allowed()
-CodegenEnabled = JitEnabled or get_option('aot').enabled()
+CodegenEnabled = JitEnabled or AotEnabled
 if CodegenEnabled
   add_project_arguments('-DFEATHER_ENABLE_CODEGEN=1', language : 'cpp')
   FeatherSources += files('src/Codegen/RuntimeAbi.cpp')
@@ -110,8 +126,10 @@ if JitEnabled
   FeatherSources += files('src/Jit/JitEngine.cpp', 'src/Jit/X64/LinearScan.cpp', 'src/Jit/X64/AsmJitBackend.cpp')
 endif
 
+FeatherFfiRuntimeSources = []
 if FfiEnabled
-  FeatherSources += files('modules/ffi/Ffi.cpp', 'modules/ffi/BufferPointer.cpp')
+  FeatherFfiRuntimeSources = files('modules/ffi/Ffi.cpp', 'modules/ffi/BufferPointer.cpp')
+  FeatherSources += FeatherFfiRuntimeSources
   if JitEnabled
     FeatherSources += files('src/Jit/X64/Callback.cpp')
   endif
@@ -131,7 +149,7 @@ configure_file(input : 'scripts/license.txt.in', output : 'license.txt',
   configuration : {'LICENSE_TEXT': '\n\n'.join(LicenseTexts)},
   install : true, install_dir : get_option('datadir') / 'licenses' / 'feather')
 
-if get_option('debugger')
+if DebuggerEnabled
   FeatherSources += files(
     'src/Debug/Debug.cpp',
     'src/Debug/Dap.cpp',
@@ -163,6 +181,31 @@ FeatherDependency = declare_dependency(link_with : FeatherLibrary,
   compile_args : StaticConsumer ? ['-DFEATHER_STATIC'] : [],
   include_directories : include_directories('include'))
 meson.override_dependency('feather', FeatherDependency)
+
+if AotEnabled
+  AotRuntimeArgs = [
+    '-DFEATHER_STATIC',
+    '-DFEATHER_ENABLE_INTERPRETER=0',
+    '-DFEATHER_ENABLE_COMPILER=0',
+    '-DFEATHER_ENABLE_CUSTOM_SYNTAX=0',
+    '-DFEATHER_ENABLE_JIT=0',
+    '-DFEATHER_ENABLE_DEBUGGER=0',
+    '-DFEATHER_ENABLE_AOT=1',
+  ]
+  FeatherRuntimeSources = FeatherRuntimeCoreSources + FeatherFfiRuntimeSources + files(
+    'src/Aot/FncLoader.cpp',
+    'src/Codegen/RuntimeAbi.cpp',
+  )
+  FeatherRuntimeLibrary = static_library('libfeather_runtime', FeatherRuntimeSources,
+    name_prefix : '',
+    cpp_args : AotRuntimeArgs,
+    include_directories : include_directories('include'),
+    dependencies : RuntimeDependencies + RuntimeSystemDependencies,
+    install : true)
+  FeatherRuntimeDependency = declare_dependency(link_with : FeatherRuntimeLibrary,
+    compile_args : AotRuntimeArgs,
+    include_directories : include_directories('include'))
+endif
 Pkg = import('pkgconfig')
 PkgLibraries = FeatherLibrary
 # MSVC's import library and Meson's static archive have distinct filenames.
@@ -222,7 +265,14 @@ if get_option('build_cli')
     dependencies : [FeatherDependency, NativeLoaderSystemDependency],
     install : true)
 
-  if get_option('debugger')
+  if AotEnabled
+    FeatherVmAotCli = executable('feathervm-aot', 'src/Cli/VmMain.cpp', RunnerSources,
+      implicit_include_directories : false, link_args : PgoLinkArgs,
+      dependencies : [FeatherRuntimeDependency, NativeLoaderSystemDependency],
+      install : true)
+  endif
+
+  if DebuggerEnabled
     FeatherDebuggerCli = executable('featherdbg',
       'src/Cli/DebuggerMain.cpp', 'src/Cli/Socket.cpp',
       implicit_include_directories : false,

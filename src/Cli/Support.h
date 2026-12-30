@@ -43,7 +43,10 @@ enum class ModuleFileKind
     Native
 #endif
 };
-#if FEATHER_ENABLE_AOT
+#if FEATHER_ENABLE_AOT && !FEATHER_ENABLE_INTERPRETER
+inline constexpr auto SourceInputs = "program.fnc";
+inline constexpr auto BinaryInputs = "program.fnc";
+#elif FEATHER_ENABLE_AOT
 inline constexpr auto SourceInputs = "program.fe|program.fbc|program.fnc";
 inline constexpr auto BinaryInputs = "program.fbc|program.fnc";
 #else

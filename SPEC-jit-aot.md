@@ -8,7 +8,8 @@
 
 JIT 与 AOT 开关默认关闭，可独立启用：
 - **JIT**：`-Djit=enabled`，使用内置 pinned AsmJit 子项目静态编入 `libfeather`。
-- **AOT**：`-Daot=enabled`，在 `libfeather` 中启用 `.fnc` 加载与绑定（无 LLVM 依赖）；仅当同时启用 `compiler=true` 与 `build_cli=true` 时，由 `featherc` 链接 **LLVM 23+** 的 X86 后端及本机链接器生成 `.fnc`。
+- **AOT**：`-Daot=enabled`，在 `libfeather` 中启用 `.fnc` 加载与绑定（无 LLVM 依赖），并同时构建无解释器静态运行时 `libfeather_runtime` 与精简执行器 `feathervm-aot`（强制 `FEATHER_ENABLE_INTERPRETER=0`、`FEATHER_ENABLE_COMPILER=0`、`FEATHER_ENABLE_JIT=0`、`FEATHER_ENABLE_DEBUGGER=0`，移除解释器分派、字节码验证器、SSA IR 管线、AsmJit 与调试器，仅加载并运行无字节码 `.fnc`）；仅当同时启用 `compiler=true` 与 `build_cli=true` 时，由 `featherc` 链接 **LLVM 23+** 的 X86 后端及本机链接器生成 `.fnc`。
+- **纯 AOT 运行时构建**：`-Dinterpreter=false -Dcompiler=false -Djit=disabled -Ddebugger=false -Daot=enabled` 可将整个构建配置为无解释器运行时。
 
 ```text
 # 启用 JIT 与 AOT 构建（Windows x64 Native Tools 命令行）
@@ -21,6 +22,7 @@ feathervm [--jit=off|auto|eager] program.fbc
 featherc --aot main.fe          # 或 featherc --aot main.fbc -o compiled.fnc（默认生成无字节码 .fnc）
 featherc --aot --keep-bytecode main.fe -o main-bc.fnc  # 保留字节码与 .resume 入口供调试器/指令预算回退
 feathervm main.fnc
+feathervm-aot main.fnc          # 使用无解释器 libfeather_runtime 运行无字节码 .fnc
 feather run main.fnc
 ```
 

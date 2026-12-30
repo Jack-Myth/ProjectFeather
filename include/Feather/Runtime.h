@@ -2115,6 +2115,10 @@ private:
         return static_cast<bool>(DebugController);
     }
 #else
+#if defined(FEATHER_CONFIG_DEBUGGER) && FEATHER_CONFIG_DEBUGGER
+    std::shared_ptr<void> DebugControllerReserved;
+    std::uint32_t DebugCallbackSuppressionReserved = 0;
+#endif
     static constexpr bool HasDebugger()
     {
         return false;

@@ -79,6 +79,7 @@ if AotEnabled
   ClassCallsNative = custom_target('class-calls-fnc', input : ClassCalls, output : 'class-calls.fnc',
     command : [FeatherCompilerCli, '--aot', '@INPUT@', '-o', '@OUTPUT@'])
   test('class-calls-aot', FeatherVmCli, args : [ClassCallsNative])
+  test('class-calls-aot-runtime', FeatherVmAotCli, args : [ClassCallsNative])
 endif
 GenericBytecode = custom_target('generics-bytecode', input : 'fixtures/generics.fe', output : 'generics.fbc',
   command : [FeatherCompilerCli, '@INPUT@', '-o', '@OUTPUT@'])
@@ -159,6 +160,7 @@ if AotEnabled
       command : [FeatherCompilerCli, '--aot', '@INPUT@', '-o', '@OUTPUT@'], depends : OopNative)
   endforeach
   test('class-calls-aot-import', FeatherVmCli, args : [OopNative[1]], depends : OopNative)
+  test('class-calls-aot-import-runtime', FeatherVmAotCli, args : [OopNative[1]], depends : OopNative)
 endif
 test('cli-transitive-types', FeatherVmCli, args : [ClassArtifacts[2]], depends : ClassArtifacts)
 
@@ -281,6 +283,8 @@ if AotEnabled
   CoreNative = custom_target('core-syntax-fnc', input : CoreBytecode, output : 'core-syntax.fnc',
     command : [FeatherCompilerCli, '--aot', '@INPUT@', '-o', '@OUTPUT@'])
   test('core-syntax-aot', FeatherVmCli, args : ['--jit=off', CoreNative])
+  test('core-syntax-aot-runtime', FeatherVmAotCli, args : [CoreNative])
+  test('aot-runtime-rejects-fbc', FeatherVmAotCli, args : [CoreBytecode], should_fail : true)
 endif
 
 NestedSource = files('fixtures/nested-types.fe')
@@ -300,6 +304,7 @@ if AotEnabled
   NestedLibraryNative = custom_target('nested-library-fnc', input : NestedImages[1], output : 'nested-library.fnc',
     command : [FeatherCompilerCli, '--aot', '@INPUT@', '-o', '@OUTPUT@'])
   test('nested-types-aot', FeatherVmCli, args : ['--jit=off', NestedNative], depends : NestedLibraryNative)
+  test('nested-types-aot-runtime', FeatherVmAotCli, args : [NestedNative], depends : NestedLibraryNative)
 endif
 
 StringSource = files('fixtures/strings.fe')
@@ -311,6 +316,7 @@ if AotEnabled
   StringNative = custom_target('string-fnc', input : StringSource, output : 'strings.fnc',
     command : [FeatherCompilerCli, '--aot', '@INPUT@', '-o', '@OUTPUT@'], build_by_default : true)
   test('string-aot', FeatherVmCli, args : ['--jit=off', StringNative])
+  test('string-aot-runtime', FeatherVmAotCli, args : [StringNative])
 endif
 
 ExceptionSource = files('fixtures/exceptions.fe')
@@ -339,6 +345,7 @@ if AotEnabled
   AotPureFixture = custom_target('aot-fixture-pure', input : GuardImage[0], output : 'fixture-pure.fnc',
     build_by_default : true, command : [FeatherCompilerCli, '--aot', '@INPUT@', '-o', '@OUTPUT@'])
   test('aot-equivalence', FeatherTests, args : ['Aot', AotFixture, GuardImage[1], AotPureFixture])
+  test('aot-runtime-rejects-keep-bytecode', FeatherVmAotCli, args : [AotFixture], should_fail : true)
 endif
 
 if not BuildModules
@@ -375,6 +382,17 @@ foreach Name : ['threads-root', 'threads-jobs', 'threads-messages']
 endforeach
 test('cli-threads-bytecode', FeatherVmCli, args : [ThreadArtifacts[0]],
   depends : ThreadArtifacts + [ThreadsNativeModule, StdioNativeModule])
+if AotEnabled
+  ThreadNative = []
+  foreach Name : ['threads-root', 'threads-jobs', 'threads-messages']
+    ThreadNative += custom_target(Name + '-fnc', depends : NativeDeclarationFiles,
+      input : 'fixtures/' + Name + '.fe', output : Name + '.fnc',
+      command : [FeatherCompilerCli, '--aot', '@INPUT@', '-o', '@OUTPUT@'],
+      build_by_default : true)
+  endforeach
+  test('threads-aot-runtime', FeatherVmAotCli, args : [ThreadNative[0]],
+    depends : ThreadNative + [ThreadsNativeModule, StdioNativeModule])
+endif
 
 CollectionsSource = files('fixtures/collections.fe')
 CollectionsBytecode = custom_target('collections-bytecode', input : CollectionsSource, output : 'collections.fbc',
@@ -402,6 +420,7 @@ if AotEnabled
   FastNativeImage = custom_target('fast-native-image', input : FastNativeBytecode, output : 'fast-native.fnc',
     command : [FeatherCompilerCli, '--aot', '@INPUT@', '-o', '@OUTPUT@'], build_by_default : true)
   test('fast-native-aot', FeatherVmCli, args : [FastNativeImage])
+  test('fast-native-aot-runtime', FeatherVmAotCli, args : [FastNativeImage], depends : NativeDeclarationFiles)
 endif
 
 SystemTestSource = files('fixtures/system-library.fe')
@@ -483,6 +502,7 @@ if AotEnabled
   ViewNative = custom_target('stdio-view-fnc', input : ViewSource, output : 'stdio-view.fnc',
     depends : NativeDeclarationFiles, command : [FeatherCompilerCli, '--aot', '@INPUT@', '-o', '@OUTPUT@'])
   test('stdio-view-aot', FeatherVmCli, args : ['--jit=off', ViewNative], depends : StdioNativeModule)
+  test('stdio-view-aot-runtime', FeatherVmAotCli, args : [ViewNative], depends : StdioNativeModule)
 endif
 test('cli-removed-ffi-module', FeatherCli, args : ['run', files('fixtures/removed-ffi.fe')], should_fail : true)
 if FfiEnabled
@@ -513,6 +533,8 @@ if FfiEnabled
     FfiNative = custom_target('ffi-test-fnc', input : FfiBytecode, output : 'ffi.fnc', build_by_default : true,
       command : [FeatherCompilerCli, '--aot', '@INPUT@', '-o', '@OUTPUT@'])
     test('aot-ffi', FeatherVmCli, args : [FfiNative], workdir : meson.current_build_dir(),
+      depends : [FfiFixture, TextNativeModule, StdioNativeModule])
+    test('aot-ffi-runtime', FeatherVmAotCli, args : [FfiNative], workdir : meson.current_build_dir(),
       depends : [FfiFixture, TextNativeModule, StdioNativeModule])
   endif
   test('ffi-bytecode', FeatherVmCli, args : ['--jit=off', FfiBytecode],

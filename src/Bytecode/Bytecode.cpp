@@ -543,6 +543,10 @@ void Module::Validate() const
 // 全面校验模块结构（类型表、绑定、类/枚举、常量池），并在冻结时绑定类布局、验证所有函数并汇总堆写副作用。
 void Module::Validate(Module* Snapshot) const
 {
+#if !FEATHER_ENABLE_INTERPRETER
+    if (!BytecodeStripped)
+        Invalid("interpreter is disabled; load a bytecode-free .fnc module");
+#endif
     if (Types.size() > MaxConstants)
         Invalid("too many type expressions");
     std::vector<unsigned> Depths, Sizes;
@@ -759,7 +763,11 @@ void Module::Validate(Module* Snapshot) const
     }
     if (Constants.size() > MaxConstants)
         Invalid("too many constants");
-    auto TypesForAnalysis = std::make_shared<const Bytecode::VerificationTypes>(Program);
+#if FEATHER_ENABLE_INTERPRETER
+    std::shared_ptr<const Bytecode::VerificationTypes> TypesForAnalysis;
+    if (!BytecodeStripped)
+        TypesForAnalysis = std::make_shared<const Bytecode::VerificationTypes>(Program);
+#endif
     std::vector<std::shared_ptr<Bytecode::VerifiedFunction>> Functions(Snapshot ? Constants.size() : 0);
     for (unsigned Id = 0; Id < Constants.size(); ++Id)
     {
@@ -818,17 +826,23 @@ void Module::Validate(Module* Snapshot) const
             }
             else
             {
+#if FEATHER_ENABLE_INTERPRETER
                 auto Verified =
                     Bytecode::VerifyFunction(Program, *Item.Function, TypesForAnalysis, Snapshot != nullptr);
                 if (Snapshot)
                     Functions[Id] = std::make_shared<Bytecode::VerifiedFunction>(std::move(Verified));
+#else
+                Invalid("interpreter is disabled; load a bytecode-free .fnc module");
+#endif
             }
         }
     }
     if (!Snapshot)
         return;
+#if FEATHER_ENABLE_INTERPRETER
     if (!BytecodeStripped)
         Bytecode::SummarizeWrites(*Snapshot, Functions);
+#endif
     for (unsigned Id = 0; Id < Functions.size(); ++Id)
         if (Functions[Id])
             Snapshot->Verified.emplace(Constants[Id].Function.get(), std::move(Functions[Id]));

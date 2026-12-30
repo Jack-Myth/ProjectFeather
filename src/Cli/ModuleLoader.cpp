@@ -197,7 +197,7 @@ Value ModuleLoader::Resolve(std::string_view Caller, std::string_view Specifier)
             auto Candidate = Directory / (std::string(Specifier) + Extension);
             if (std::filesystem::is_regular_file(Candidate))
                 return LoadFile(Candidate);
-#if FEATHER_ENABLE_AOT
+#if FEATHER_ENABLE_AOT && FEATHER_ENABLE_INTERPRETER
             Candidate.replace_extension(CallerKind == ModuleFileKind::Native ? ".fbc" : ".fnc");
             if (std::filesystem::is_regular_file(Candidate))
                 return LoadFile(Candidate);
@@ -243,7 +243,7 @@ Value ModuleLoader::Resolve(std::string_view Caller, std::string_view Specifier)
     }
 
     auto Candidate = CallerPath.parent_path() / Relative;
-#if FEATHER_ENABLE_AOT
+#if FEATHER_ENABLE_AOT && FEATHER_ENABLE_INTERPRETER
     if (!IsExternalImport && !std::filesystem::is_regular_file(Candidate))
     {
         auto Alternative = Candidate;
@@ -290,7 +290,9 @@ Value ModuleLoader::LoadFile(const std::filesystem::path& Candidate, bool Initia
         }
         else
 #endif
-#ifdef FEATHER_CLI_SOURCE_LOADER
+#if !FEATHER_ENABLE_INTERPRETER
+            throw std::runtime_error("interpreter is disabled; load a bytecode-free .fnc module");
+#elif defined(FEATHER_CLI_SOURCE_LOADER)
         if (Path.extension() == ".fe")
             Program = LoadSourceProgram(Path);
         else if (auto Ext = TryLoadExternalSource(Path, "run", Id))

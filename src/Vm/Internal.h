@@ -216,16 +216,10 @@ struct FunctionRuntime
     const std::size_t SimpleArity; // 被调函数可直接借用调用方参数窗口时的精确参数个数（否则为 SIZE_MAX）。
     const std::uint32_t RegisterCount;
     const unsigned EntryClearEnd;
-#if FEATHER_ENABLE_JIT
-    mutable unsigned Heat = 0;
-#endif
     const bool ClearAfterCall;
     const bool WritesParameters;
     const bool CheckParameters;
     bool Rooted;
-#if FEATHER_ENABLE_JIT
-    mutable bool CompileAttempted = false;
-#endif
     const FieldLocation* Fields = nullptr;
     Codegen::TypeGuard* TypeGuards = nullptr;
     const FunctionPrototype* const Body;
@@ -258,6 +252,13 @@ struct FunctionRuntime
     Codegen::ForeignSite* ForeignSites = nullptr;
     std::vector<Codegen::TypeGuard*> ParameterGuards;
     void BindParameterGuards();
+#if FEATHER_ENABLE_JIT
+    mutable unsigned Heat = 0;
+    mutable bool CompileAttempted = false;
+#elif defined(FEATHER_CONFIG_JIT) && FEATHER_CONFIG_JIT
+    mutable unsigned HeatReserved = 0;
+    mutable bool CompileAttemptedReserved = false;
+#endif
 };
 
 class FunctionObject : public NativeObject

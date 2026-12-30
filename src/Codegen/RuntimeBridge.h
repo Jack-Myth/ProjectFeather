@@ -60,8 +60,10 @@ struct RuntimeBridge
                                      const void*) noexcept;
     static uint64_t* BeginDirectExit(FeatherNativeActivation*, uint32_t, uint32_t, const void*) noexcept;
     static uint32_t ResumeDirect(FeatherNativeActivation*, uint32_t) noexcept;
+#if FEATHER_ENABLE_INTERPRETER
     static void* RestoreFrame(FeatherNativeActivation*, uint32_t, const FunctionRuntime*, const uint64_t*, uint32_t,
                               const ClosureObject*) noexcept;
+#endif
     static void* RestoreInline(FeatherNativeActivation*, uint32_t, uint32_t, const uint64_t*, uint32_t) noexcept;
     static void* ReleaseInline(FeatherNativeActivation*, uint32_t) noexcept;
     static uint32_t UnwindAt(FeatherNativeActivation*, uint32_t) noexcept;

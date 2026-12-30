@@ -21,10 +21,15 @@ int main(int ArgCount, char** Arguments)
     {
         Feather::Cli::RunOptions Options;
         ArtifactPath = Feather::Cli::ParseRunArguments(ArgCount, Arguments, 1, Options);
-        // 仅允许执行二进制产物（.fbc 字节码或启用 AOT 时的 .fnc 原生镜像）
-        if (ArtifactPath.extension() != ".fbc"
+        // 仅允许执行二进制产物（启用解释器时支持 .fbc，启用 AOT 时支持 .fnc）
+        if (
+#if FEATHER_ENABLE_INTERPRETER
+            ArtifactPath.extension() != ".fbc"
 #if FEATHER_ENABLE_AOT
             && ArtifactPath.extension() != ".fnc"
+#endif
+#elif FEATHER_ENABLE_AOT
+            ArtifactPath.extension() != ".fnc"
 #endif
         )
         {
@@ -41,10 +46,15 @@ int main(int ArgCount, char** Arguments)
                                             std::move(Options));
         }
 #endif
+#if FEATHER_ENABLE_INTERPRETER
         auto Bytes = Feather::Cli::ReadFile(ArtifactPath);
         auto Program = Feather::DeserializeProgram(Bytes);
         return Feather::Cli::RunProgram(Program, ArtifactPath, Feather::Cli::ModuleFileKind::Bytecode,
                                         std::move(Options));
+#else
+        std::cerr << "feathervm: expected " << Feather::Cli::BinaryInputs << '\n';
+        return 2;
+#endif
     }
     catch (const std::exception& Failure)
     {

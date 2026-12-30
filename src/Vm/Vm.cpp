@@ -2301,6 +2301,15 @@ size_t Vm::GetJitCompiledFunctionCount() const
 #endif
 }
 
+static const TypeDescriptor* FrameTypeEnvironment(const Frame& Frame, const VmValue* Window)
+{
+    if (Frame.Flags & Frame::HasTypeEnvironment)
+        return Frame.Cold->Environment;
+    return Frame.Runtime->Body->ParameterCount && Window[0].IsScriptObject()
+               ? Window[0].AsScriptObject()->GetTypeDescriptor()
+               : nullptr;
+}
+
 #if FEATHER_ENABLE_DEBUGGER
 void Vm::SetDebugController(std::shared_ptr<VmDebugController> Input)
 {
@@ -2415,15 +2424,6 @@ Value VmDebugContext::Evaluate(std::size_t FrameId, const std::shared_ptr<Module
                                std::uint32_t FunctionConstant, const std::vector<Value>& Arguments) const
 {
     return Machine->EvaluateDebugExpression(*Execution, FrameId, EvaluationProgram, FunctionConstant, Arguments);
-}
-
-static const TypeDescriptor* FrameTypeEnvironment(const Frame& Frame, const VmValue* Window)
-{
-    if (Frame.Flags & Frame::HasTypeEnvironment)
-        return Frame.Cold->Environment;
-    return Frame.Runtime->Body->ParameterCount && Window[0].IsScriptObject()
-               ? Window[0].AsScriptObject()->GetTypeDescriptor()
-               : nullptr;
 }
 
 void VmDebugContext::SetLocal(std::size_t FrameId, std::size_t Slot, Value Input) const
@@ -3820,7 +3820,7 @@ struct Vm::Dispatch : NativeContext
 
     std::uint32_t SitePc() const
     {
-        return static_cast<std::uint32_t>(Fetched - Context->Code);
+        return (Fetched && Context && Context->Code) ? static_cast<std::uint32_t>(Fetched - Context->Code) : UINT32_MAX;
     }
 
     VmValue* R;
@@ -3863,6 +3863,7 @@ struct Vm::Dispatch : NativeContext
 
     void Complete(Continuation Action, unsigned Dst, VmValue Result);
 
+#if FEATHER_ENABLE_INTERPRETER
     template <Op Operation> bool FastIndex(const Instruction& I, VmValue* Registers)
     {
         const auto& Receiver = Registers[I.BC.B];
@@ -3926,6 +3927,7 @@ struct Vm::Dispatch : NativeContext
         R[I.A] = Machine.ConcatStrings<true>(Left.StringBox(), Right.StringBox());
         return true;
     }
+#endif
 
     ScriptObject* NewInstance(const FunctionRuntime& Fn, unsigned Pc, std::optional<uint32_t> ClassIndex = {})
     {
@@ -3935,6 +3937,8 @@ struct Vm::Dispatch : NativeContext
         if (Site)
             return Machine.AllocateInstance(*Site);
         auto Owner = Fn.Function->GetOwner();
+        if (!ClassIndex && !Fn.Code)
+            throw std::runtime_error("missing class index in stripped module");
         auto Index = ClassIndex.value_or(Fn.Code[Pc].Bx);
         while (!Owner->Classes[Index].ImportAlias.empty())
         {
@@ -3961,6 +3965,7 @@ struct Vm::Dispatch : NativeContext
         return Object;
     }
 
+#if FEATHER_ENABLE_INTERPRETER
     VmValue* ResolveGlobal(unsigned Name);
 
     void CheckCall(const FunctionRuntime& Callee, size_t First, size_t Count, const ClosureObject* Closure = nullptr)
@@ -3982,6 +3987,7 @@ struct Vm::Dispatch : NativeContext
                                    bool ArgumentsProven = false, bool Restoring = false);
     FEATHER_FORCEINLINE bool EnterScript(const Instruction& I, const FunctionRuntime& Callee, ScriptCallWindow Window,
                                          bool Observed);
+#endif
 
     VmValue BorrowLocal(const Instruction& I)
     {
@@ -4001,17 +4007,24 @@ struct Vm::Dispatch : NativeContext
         return Ref;
     }
 
+#if FEATHER_ENABLE_INTERPRETER
     FEATHER_FORCEINLINE VmValue CallTarget(const Instruction& I, ScriptCallWindow Window);
+#endif
     uint64_t LookupVirtualTarget(const FunctionRuntime& Fn, unsigned Pc, ScriptObject& Object,
                                  std::optional<uint16_t> MethodRefOverride = {});
+#if FEATHER_ENABLE_INTERPRETER
     VmValue ReturnValue(const Instruction& I);
+#endif
     VmValue ReturnNativeValue(VmValue Result);
     FEATHER_FORCEINLINE Frame& Leave(VmValue Result);
 #if FEATHER_ENABLE_CODEGEN
     bool HasNative(const FunctionRuntime& Function) const;
     FEATHER_FORCEINLINE uint32_t RunNative(FeatherNativeActivation&, uint32_t Pc);
+#if FEATHER_ENABLE_INTERPRETER
     FEATHER_FORCEINLINE VmValue* FrameCall(const FunctionRuntime& Callee, ScriptCallWindow Window, uint32_t Budget);
 #endif
+#endif
+#if FEATHER_ENABLE_INTERPRETER
     void MemberCall(VmValue Target, std::initializer_list<VmValue> Args, Continuation Action, unsigned Dst,
                     VmValue Setter = {});
     void MemberSlow(const Instruction& I);
@@ -4042,9 +4055,11 @@ struct Vm::Dispatch : NativeContext
             return Inclusive ? Left.AsNumber() <= Right.AsNumber() : Left.AsNumber() < Right.AsNumber();
         return LessSlow<Inclusive>(Left, Right);
     }
+#endif
 
     void ReturnSlow(Frame& Finished, VmValue Result);
     Value FinishRun(Frame& Finished, VmValue Result, bool OuterRun);
+#if FEATHER_ENABLE_INTERPRETER
     void Observe(bool UnlimitedBudget);
 #if FEATHER_HAS_MUSTTAIL
     struct TailOps;
@@ -4054,6 +4069,9 @@ struct Vm::Dispatch : NativeContext
 #endif
     template <bool SingleStep = false, bool UseNative = false>
     Value Run(bool OuterRun, FeatherStepResult* Step = nullptr);
+#else
+    Value RunNativeLoop(bool OuterRun);
+#endif
 };
 
 void Vm::Dispatch::SyncFrame()
@@ -4118,6 +4136,7 @@ void Vm::Dispatch::Complete(Continuation Action, unsigned Dst, VmValue Result)
         R[Dst] = Result;
 }
 
+#if FEATHER_ENABLE_INTERPRETER
 void Vm::Dispatch::Enter(const FunctionRuntime& Callee, std::size_t Base, std::size_t First, std::size_t Count,
                          Continuation Action, unsigned Dst, const VmValue* SetterInput, const ClosureObject* Closure,
                          bool ArgumentsProven, bool Restoring)
@@ -4176,6 +4195,7 @@ void Vm::Dispatch::MemberCall(VmValue Target, std::initializer_list<VmValue> Arg
     Enter(*Target.NativeBox()->Script, Base, Base, Args.size(), Action, Dst,
           Action == Continuation::IndexSetter ? &Setter : nullptr);
 }
+#endif
 
 // Imported aliases can change identity on a later binding. Only a local
 // declaration and a locally named inheritance edge give a stable shape proof.
@@ -4190,6 +4210,7 @@ static bool StableLocalClass(const Module& Owner, const std::string& Expected, c
                                [&](const auto& C) { return C.Name == Expected && C.ImportAlias.empty(); });
 }
 
+#if FEATHER_ENABLE_INTERPRETER
 FEATHER_NOINLINE VmValue* Vm::Dispatch::ResolveGlobal(unsigned Name)
 {
     auto& Cache = Context->GlobalCache;
@@ -4979,6 +5000,8 @@ FEATHER_NOINLINE void Vm::Dispatch::Observe(bool UnlimitedBudget)
 #endif
 }
 
+#endif
+
 FEATHER_NOINLINE void Vm::Dispatch::ReturnSlow(Frame& Finished, VmValue Result)
 {
     auto Flags = Finished.Flags;
@@ -5047,6 +5070,7 @@ uint64_t Vm::Dispatch::LookupVirtualTarget(const FunctionRuntime& Fn, unsigned P
     return Target.Bits;
 }
 
+#if FEATHER_ENABLE_INTERPRETER
 VmValue Vm::Dispatch::CallTarget(const Instruction& I, ScriptCallWindow Window)
 {
     if (I.Code == Op::CallDirect)
@@ -5124,6 +5148,7 @@ bool Vm::Dispatch::EnterScript(const Instruction& I, const FunctionRuntime& Call
           I.Flags & Instruction::ArgumentsProven);
     return false;
 }
+#endif
 
 VmValue Vm::Dispatch::ReturnNativeValue(VmValue Result)
 {
@@ -5143,10 +5168,12 @@ VmValue Vm::Dispatch::ReturnNativeValue(VmValue Result)
     return Result;
 }
 
+#if FEATHER_ENABLE_INTERPRETER
 VmValue Vm::Dispatch::ReturnValue(const Instruction& I)
 {
     return ReturnNativeValue(I.Code == Op::ReturnNull ? VmValue::Null() : R[I.A]);
 }
+#endif
 
 Frame& Vm::Dispatch::Leave(VmValue Result)
 {
@@ -5237,9 +5264,11 @@ uint32_t Vm::Dispatch::RunNative(FeatherNativeActivation& Activation, uint32_t P
     // Direct and inlined frames must finish reconstruction before unwinding.
     if (auto Error = std::exchange(Execution.AllocationException, {}))
     {
+#if FEATHER_ENABLE_INTERPRETER
         if (Exit != FEATHER_NATIVE_TRANSFER && Exit != FEATHER_NATIVE_ERROR_EXIT &&
             Exit != FEATHER_NATIVE_RETURN_EXIT && Exit != FEATHER_NATIVE_TAIL_EXIT)
             RuntimeBridge::ResumeAt(&Activation, Exit);
+#endif
         if (!Execution.NativeException)
             Execution.NativeException = Error;
         return FEATHER_NATIVE_TRANSFER;
@@ -5254,6 +5283,7 @@ uint32_t Vm::Dispatch::RunNative(FeatherNativeActivation& Activation, uint32_t P
     return Exit;
 }
 
+#if FEATHER_ENABLE_INTERPRETER
 // 从原生代码直接发起精确参数个数的脚本帧调用；循环驱动 JIT/AOT 执行、GC 轮询与单步解释直至目标帧返回。
 VmValue* Vm::Dispatch::FrameCall(const FunctionRuntime& Callee, ScriptCallWindow Window, uint32_t Budget)
 {
@@ -5326,6 +5356,7 @@ VmValue* Vm::Dispatch::FrameCall(const FunctionRuntime& Callee, ScriptCallWindow
     }
     return nullptr;
 }
+#endif
 
 template <class F>
 static uint64_t WithNativeRoots(FeatherNativeActivation* A, const uint64_t* ExtraValues, uint32_t ExtraCount,
@@ -5576,6 +5607,7 @@ uint64_t* RuntimeBridge::LookupStringSlot(FeatherNativeActivation* Activation, u
 }
 #endif
 
+#if FEATHER_ENABLE_INTERPRETER
 #if FEATHER_HAS_MUSTTAIL
 // 基于强制尾调用（[[msvc::musttail]] / [[clang::musttail]] / [[gnu::musttail]]）的纯解释器分派表：
 // 固定 4 寄存器参数 (D, Ip, R, K)，高频指令保持无普通调用的纯叶函数以消除栈帧与 BTB 冲突。
@@ -7389,6 +7421,7 @@ ResumeFrame:
     }
 }
 
+#endif
 #if FEATHER_ENABLE_CODEGEN
 void RuntimeBridge::CacheSlot(const FunctionRuntime& Runtime, unsigned Pc, ScriptObject& Object, unsigned Slot,
                               VmValue Value)
@@ -9273,6 +9306,7 @@ uint32_t RuntimeBridge::PrepareTailCall(FeatherNativeActivation* A, uint32_t Fun
     return FEATHER_NATIVE_RETURN_EXIT;
 }
 
+#if FEATHER_ENABLE_INTERPRETER
 // JIT/AOT 去优化退出准备：将编译态下的直接/内联调用帧参数与寄存器快照暂存到 DirectValues，供 ResumeDirect
 // 重建解释器帧栈。
 uint64_t* RuntimeBridge::BeginDirectExit(FeatherNativeActivation* A, uint32_t Function, uint32_t Pc,
@@ -9531,6 +9565,125 @@ void* RuntimeBridge::StepState(FeatherNativeActivation* A, uint32_t Pc, const ui
         return nullptr;
     }
 }
+#else
+static void RecordDisabledInterpreterFallback(FeatherNativeActivation* A) noexcept
+{
+    if (!A || !A->Context)
+        return;
+    auto& E = A->Context->Execution;
+    if (!E.NativeException)
+        E.NativeException = std::make_exception_ptr(
+            std::runtime_error("interpreter fallback is disabled in libfeather_runtime"));
+}
+
+uint64_t* RuntimeBridge::BeginDirectExit(FeatherNativeActivation* A, uint32_t, uint32_t, const void*) noexcept
+{
+    RecordDisabledInterpreterFallback(A);
+    return nullptr;
+}
+
+uint32_t RuntimeBridge::ResumeDirect(FeatherNativeActivation* A, uint32_t) noexcept
+{
+    RecordDisabledInterpreterFallback(A);
+    return FEATHER_NATIVE_TRANSFER;
+}
+
+uint32_t RuntimeBridge::ResumeAt(FeatherNativeActivation* A, uint32_t) noexcept
+{
+    RecordDisabledInterpreterFallback(A);
+    return FEATHER_NATIVE_TRANSFER;
+}
+
+void* RuntimeBridge::RestoreInline(FeatherNativeActivation* A, uint32_t, uint32_t, const uint64_t*, uint32_t) noexcept
+{
+    RecordDisabledInterpreterFallback(A);
+    return nullptr;
+}
+
+uint32_t RuntimeBridge::UnwindAt(FeatherNativeActivation* A, uint32_t) noexcept
+{
+    RecordDisabledInterpreterFallback(A);
+    return FEATHER_NATIVE_TRANSFER;
+}
+
+void* RuntimeBridge::ReleaseInline(FeatherNativeActivation* A, uint32_t) noexcept
+{
+    RecordDisabledInterpreterFallback(A);
+    return nullptr;
+}
+
+void* RuntimeBridge::StepState(FeatherNativeActivation* A, uint32_t, const uint64_t* Roots, uint32_t Count,
+                               uint32_t PollOnly, uint32_t*) noexcept
+{
+    if (!PollOnly)
+    {
+        RecordDisabledInterpreterFallback(A);
+        return nullptr;
+    }
+    auto& D = *static_cast<Vm::Dispatch*>(A->Context);
+    FeatherRootSpan Span{D.Execution.NativeRoots, Roots, Count};
+
+    struct Restore
+    {
+        ExecutionState& Execution;
+        const FeatherRootSpan* Parent;
+
+        ~Restore()
+        {
+            Execution.NativeRoots = Parent;
+        }
+    } RestoreRoots{D.Execution, Span.Parent};
+
+    D.Execution.NativeRoots = &Span;
+    try
+    {
+        D.Machine.MaybeCollectGarbage();
+        return D.R;
+    }
+    catch (...)
+    {
+        D.PublishFaultPc();
+        D.Execution.NativeException = std::current_exception();
+        return nullptr;
+    }
+}
+
+Value Vm::Dispatch::RunNativeLoop(bool OuterRun)
+{
+    for (;;)
+    {
+        if (!HasNative(*Context))
+            throw std::runtime_error("interpreter is disabled; function has no AOT native entry");
+        if (Machine.CollectionPending) [[unlikely]]
+            Machine.CollectGarbageIfSafe();
+        FeatherNativeActivation Activation{this,
+                                           static_cast<uint32_t>(std::min<size_t>(FrameStack::Limit - Frames.size(),
+                                                                                  64u))};
+        const auto Exit = RunNative(Activation, 0u);
+        if (Exit == FEATHER_NATIVE_TAIL_EXIT)
+        {
+            NativeTail = false;
+            continue;
+        }
+        if (Exit == FEATHER_NATIVE_RETURN_EXIT)
+        {
+            auto Returned = ReturnNativeValue(VmValue{Activation.ReturnValue});
+            auto& Finished = Leave(Returned);
+            if (Frames.empty())
+                return FinishRun(Finished, Returned, OuterRun);
+            continue;
+        }
+        if (Exit == FEATHER_NATIVE_TRANSFER)
+        {
+            if (Execution.NativeException)
+                std::rethrow_exception(std::exchange(Execution.NativeException, {}));
+            NativeTail = false;
+            continue;
+        }
+        throw std::runtime_error("interpreter is disabled; bytecode-free .fnc attempted interpreter fallback");
+    }
+}
+#endif
 
 #endif
 
@@ -9623,6 +9776,7 @@ Value Vm::Execute(ExecutionState& Execution, bool CheckedCallback)
         {
             try
             {
+#if FEATHER_ENABLE_INTERPRETER
 #if FEATHER_ENABLE_AOT
                 if (Lifetime->HasAot && !HasDebugger() && InstructionsRemaining == std::numeric_limits<size_t>::max())
                     return D.Run<false, true>(OuterRun);
@@ -9633,6 +9787,11 @@ Value Vm::Execute(ExecutionState& Execution, bool CheckedCallback)
                     return D.Run<false, true>(OuterRun);
 #endif
                 return D.Run(OuterRun);
+#else
+                if (InstructionsRemaining != std::numeric_limits<size_t>::max())
+                    throw std::runtime_error("instruction budget requires interpreter support");
+                return D.RunNativeLoop(OuterRun);
+#endif
             }
             catch (ScriptFault& Fault)
             {
