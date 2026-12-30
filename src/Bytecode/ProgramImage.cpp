@@ -19,6 +19,7 @@ namespace
 // 二进制字节码文件头魔数、当前格式版本号与头部定长（16 字节）。
 constexpr std::uint8_t Magic[8] = {'F', 'T', 'H', 'R', 'R', 'G', 0, 0};
 constexpr std::uint16_t FormatVersion = 35;
+constexpr std::uint16_t FlagBytecodeStripped = 1;
 constexpr std::size_t HeaderSize = 16;
 constexpr std::uint32_t MaxEntries = 65'536;
 
@@ -277,11 +278,17 @@ std::vector<std::uint8_t> SerializeProgram(const CompiledProgram& Input, std::si
     static_assert(std::numeric_limits<double>::is_iec559 && sizeof(double) == 8);
     ValidateProgram(Input);
     Writer Output(MaxBytes);
+    const bool Stripped = Input.Program->BytecodeStripped;
     Output.Raw(Magic);
     Output.U16(FormatVersion);
-    Output.U16(0);
+    Output.U16(Stripped ? FlagBytecodeStripped : 0);
     Output.U32(0);
     Output.U64(SourceBytes.value_or(std::numeric_limits<std::uint64_t>::max()));
+    if (Stripped)
+    {
+        Output.U32(Input.Program->OriginalProgramSize);
+        Output.U64(Input.Program->OriginalProgramFingerprint);
+    }
     Output.U32(static_cast<std::uint32_t>(Input.Program->Constants.size()));
     for (const auto& Item : Input.Program->Constants)
     {
@@ -309,34 +316,52 @@ std::vector<std::uint8_t> SerializeProgram(const CompiledProgram& Input, std::si
             Output.U32(static_cast<std::uint32_t>(Item.Function->Defaults.size()));
             for (const auto& Default : Item.Function->Defaults)
                 WriteDefault(Output, Default);
-            Output.U32(static_cast<std::uint32_t>(Item.Function->Code.size()));
-            for (const auto& I : Item.Function->Code)
+            if (Stripped && Item.Type == Constant::Kind::Function)
             {
-                Output.U8(static_cast<std::uint8_t>(I.Code));
-                Output.U8(I.Flags);
-                Output.U16(I.A);
-                switch (Bytecode::Describe(I.Code).Layout)
+                Output.U32(Item.Function->OriginalInstructionCount);
+                Output.U32(Item.Function->EntryClearEnd);
+                Output.U8(Item.Function->VerifiedFlags);
+                Output.U8(Item.Function->SiteMask);
+                Output.U32(static_cast<std::uint32_t>(Item.Function->ExportBindings.size()));
+                for (const auto& B : Item.Function->ExportBindings)
                 {
-                case Bytecode::Form::ABC:
-                    Output.U16(I.BC.B);
-                    Output.U16(I.BC.C);
-                    break;
-                case Bytecode::Form::ABx:
-                    Output.U32(I.Bx);
-                    break;
-                case Bytecode::Form::AsBx:
-                    Output.U32(std::bit_cast<std::uint32_t>(I.sBx));
-                    break;
+                    Output.U32(B.Pc);
+                    Output.U32(B.AliasConst);
+                    Output.U32(B.MemberConst);
+                    Output.U32(B.ScalarSig);
                 }
             }
-            Output.U32(static_cast<std::uint32_t>(Item.Function->Handlers.size()));
-            for (const auto& H : Item.Function->Handlers)
+            else
             {
-                Output.U32(H.Start);
-                Output.U32(H.End);
-                Output.U32(H.CatchPc);
-                Output.U16(H.CatchLocal);
-                Output.U16(H.LiveTemporaries);
+                Output.U32(static_cast<std::uint32_t>(Item.Function->Code.size()));
+                for (const auto& I : Item.Function->Code)
+                {
+                    Output.U8(static_cast<std::uint8_t>(I.Code));
+                    Output.U8(I.Flags);
+                    Output.U16(I.A);
+                    switch (Bytecode::Describe(I.Code).Layout)
+                    {
+                    case Bytecode::Form::ABC:
+                        Output.U16(I.BC.B);
+                        Output.U16(I.BC.C);
+                        break;
+                    case Bytecode::Form::ABx:
+                        Output.U32(I.Bx);
+                        break;
+                    case Bytecode::Form::AsBx:
+                        Output.U32(std::bit_cast<std::uint32_t>(I.sBx));
+                        break;
+                    }
+                }
+                Output.U32(static_cast<std::uint32_t>(Item.Function->Handlers.size()));
+                for (const auto& H : Item.Function->Handlers)
+                {
+                    Output.U32(H.Start);
+                    Output.U32(H.End);
+                    Output.U32(H.CatchPc);
+                    Output.U16(H.CatchLocal);
+                    Output.U16(H.LiveTemporaries);
+                }
             }
             Output.U32(static_cast<std::uint32_t>(Item.Function->ParameterTypes.size()));
             for (const auto& T : Item.Function->ParameterTypes)
@@ -544,8 +569,10 @@ CompiledProgram DeserializeProgram(std::span<const std::uint8_t> Bytes, std::siz
             Invalid("invalid bytecode magic");
     if (Input.U16() != FormatVersion)
         Invalid("unsupported bytecode format version");
-    if (Input.U16())
+    const auto Flags = Input.U16();
+    if (Flags & ~FlagBytecodeStripped)
         Invalid("invalid bytecode reserved field");
+    const bool Stripped = (Flags & FlagBytecodeStripped) != 0;
     if (Bytes.size() < HeaderSize || Input.U32() != Bytes.size() - HeaderSize)
         Invalid("invalid bytecode payload size");
     const auto SourceBytes = Input.U64();
@@ -553,6 +580,12 @@ CompiledProgram DeserializeProgram(std::span<const std::uint8_t> Bytes, std::siz
         Invalid("source size differs from bytecode cache");
     CompiledProgram Result;
     Result.Program = std::make_shared<Module>();
+    if (Stripped)
+    {
+        Result.Program->BytecodeStripped = true;
+        Result.Program->OriginalProgramSize = Input.U32();
+        Result.Program->OriginalProgramFingerprint = Input.U64();
+    }
     auto OptionalType = [&]() -> std::optional<TypeId>
     {
         auto Id = Input.U32();
@@ -595,36 +628,62 @@ CompiledProgram DeserializeProgram(std::span<const std::uint8_t> Bytes, std::siz
             Function->Defaults.reserve(DefaultCount);
             for (std::uint32_t J = 0; J < DefaultCount; ++J)
                 Function->Defaults.push_back(ReadDefault(Input));
-            auto Count = Input.U32();
-            if ((Tag == 4) != (Count == 0) || Count > 131072)
-                Invalid("invalid instruction count");
-            Reader Code(Input.Raw(std::size_t(Count) * 8));
-            Function->Code.reserve(Count);
-            while (Count--)
+            if (Stripped && Tag == 2)
             {
-                Instruction I{static_cast<Op>(Code.U8()), Code.U8(), Code.U16()};
-                switch (Bytecode::Describe(I.Code).Layout)
+                Function->OriginalInstructionCount = Input.U32();
+                Function->EntryClearEnd = Input.U32();
+                Function->VerifiedFlags = Input.U8();
+                Function->SiteMask = Input.U8();
+                if (Function->OriginalInstructionCount < 1 || Function->OriginalInstructionCount > 131072 ||
+                    Function->EntryClearEnd > Function->MaxRegisters || Function->VerifiedFlags > 3 ||
+                    Function->SiteMask > 0x3F)
+                    Invalid("invalid stripped bytecode metadata");
+                auto BindingCount = Input.U32();
+                if (BindingCount > MaxEntries)
+                    Invalid("too many export bindings");
+                Function->ExportBindings.reserve(BindingCount);
+                for (std::uint32_t J = 0; J < BindingCount; ++J)
                 {
-                case Bytecode::Form::ABC:
-                    I.BC = {Code.U16(), Code.U16()};
-                    break;
-                case Bytecode::Form::ABx:
-                    I.Bx = Code.U32();
-                    break;
-                case Bytecode::Form::AsBx:
-                    I.sBx = std::bit_cast<std::int32_t>(Code.U32());
-                    break;
+                    ExportBindingInfo B{Input.U32(), Input.U32(), Input.U32(), Input.U32()};
+                    if (B.Pc >= Function->OriginalInstructionCount || B.AliasConst >= ConstantCount ||
+                        B.MemberConst >= ConstantCount)
+                        Invalid("invalid export binding metadata");
+                    Function->ExportBindings.push_back(B);
                 }
-                Function->Code.push_back(I);
             }
-            Count = Input.U32();
-            if (Count > 2 * Function->Code.size())
-                Invalid("invalid handler count");
-            Reader Regions(Input.Raw(std::size_t(Count) * 16));
-            while (Count--)
+            else
             {
-                HandlerRegion H{Regions.U32(), Regions.U32(), Regions.U32(), Regions.U16(), Regions.U16()};
-                Function->Handlers.push_back(H);
+                auto Count = Input.U32();
+                if ((Tag == 4) != (Count == 0) || Count > 131072)
+                    Invalid("invalid instruction count");
+                Reader Code(Input.Raw(std::size_t(Count) * 8));
+                Function->Code.reserve(Count);
+                while (Count--)
+                {
+                    Instruction I{static_cast<Op>(Code.U8()), Code.U8(), Code.U16()};
+                    switch (Bytecode::Describe(I.Code).Layout)
+                    {
+                    case Bytecode::Form::ABC:
+                        I.BC = {Code.U16(), Code.U16()};
+                        break;
+                    case Bytecode::Form::ABx:
+                        I.Bx = Code.U32();
+                        break;
+                    case Bytecode::Form::AsBx:
+                        I.sBx = std::bit_cast<std::int32_t>(Code.U32());
+                        break;
+                    }
+                    Function->Code.push_back(I);
+                }
+                Count = Input.U32();
+                if (Count > 2 * Function->Code.size())
+                    Invalid("invalid handler count");
+                Reader Regions(Input.Raw(std::size_t(Count) * 16));
+                while (Count--)
+                {
+                    HandlerRegion H{Regions.U32(), Regions.U32(), Regions.U32(), Regions.U16(), Regions.U16()};
+                    Function->Handlers.push_back(H);
+                }
             }
             auto N = Input.U32();
             if (N != Function->ParameterCount)
@@ -856,10 +915,10 @@ CompiledProgram DeserializeProgram(std::span<const std::uint8_t> Bytes, std::siz
         Invalid("trailing bytecode data");
     }
     ValidateProgram(Result);
-    if (!Result.Program->Classes.empty() || !Result.Program->Enums.empty())
-    {
+    if (Result.Program->BytecodeStripped)
+        Result.Program->SourceIdentity = Result.Program->OriginalProgramFingerprint;
+    else if (!Result.Program->Classes.empty() || !Result.Program->Enums.empty())
         Result.Program->SourceIdentity = Module::Fingerprint(SerializeProgram(Result, MaxBytes));
-    }
     return Result;
 }
 

@@ -3021,9 +3021,8 @@ struct FunctionEmitter
             if (!Fast || ModuleMayCollect[F.Function])
             {
                 auto Parent = PushRoots(N);
-                auto Ok = Helper(offsetof(FeatherRuntimeAbi, Poll), B.getInt32Ty(), {Arg(4)});
+                Helper(offsetof(FeatherRuntimeAbi, Poll), B.getInt32Ty(), {Arg(4)});
                 PopRoots(Parent);
-                Continue(B.CreateIsNotNull(Ok), ExitBlock(N.State));
                 B.CreateBr(Done);
             }
             else
@@ -4439,17 +4438,106 @@ void EmitDirectEntryBridge(llvm::Function& Fresh, llvm::Function& Worker, IR& B,
     B.CreateRet(ResumeCall);
 }
 
+uint8_t ComputeSiteMask(std::span<const Instruction> Code)
+{
+    uint8_t Mask = 0;
+    for (const auto& I : Code)
+    {
+        switch (I.Code)
+        {
+        case Op::GetGlobal:
+        case Op::SetGlobal:
+        case Op::CallGlobal:
+        case Op::BindImport:
+            Mask |= FunctionPrototype::SiteGlobal;
+            break;
+        case Op::StoreSlot:
+            if (!(I.Flags & Instruction::Proven))
+                Mask |= FunctionPrototype::SiteShape;
+            break;
+        case Op::GetField:
+        case Op::SetField:
+            Mask |= FunctionPrototype::SiteShape;
+            break;
+        case Op::ResolveMethod:
+        case Op::CallVirtual:
+            Mask |= FunctionPrototype::SiteMethod;
+            break;
+        case Op::NewInstance:
+            Mask |= FunctionPrototype::SiteAlloc;
+            break;
+        case Op::ResolveNative:
+            Mask |= FunctionPrototype::SiteExport;
+            break;
+        case Op::CallForeign:
+            Mask |= FunctionPrototype::SiteForeign;
+            break;
+        default:
+            break;
+        }
+    }
+    return Mask;
+}
+
+std::vector<ExportBindingInfo> CollectExportBindings(const Module& Owner, const FunctionPrototype& Body)
+{
+    std::vector<ExportBindingInfo> Result;
+    std::vector<uint32_t> AliasConst(Body.MaxRegisters, UINT32_MAX);
+    const auto& Code = Body.Code;
+    for (unsigned Pc = 0; Pc < Code.size(); ++Pc)
+    {
+        const auto& I = Code[Pc];
+        const auto& D = Bytecode::Describe(I.Code);
+        if (I.Code == Op::GetGlobal)
+        {
+            const auto& Name = Owner.Constants[I.Bx].Text;
+            auto It = Owner.Bindings.find(Name);
+            AliasConst[I.A] = (It != Owner.Bindings.end() && It->second.Kind == BindingKind::Import) ? I.Bx : UINT32_MAX;
+            continue;
+        }
+        if (I.Code == Op::ResolveNative && AliasConst[I.BC.B] != UINT32_MAX)
+        {
+            uint32_t ScalarSig = UINT32_MAX;
+            for (unsigned Next = Pc + 1; Next < Code.size(); ++Next)
+            {
+                const auto& N = Code[Next];
+                if (N.Code == Op::CallScalar && N.A == I.A)
+                {
+                    ScalarSig = N.BC.B;
+                    break;
+                }
+                if (Bytecode::Describe(N.Code).Control != Bytecode::Flow::Next)
+                    break;
+            }
+            Result.push_back({Pc, AliasConst[I.BC.B], I.BC.C, ScalarSig});
+        }
+        if (D.Control != Bytecode::Flow::Next)
+            std::ranges::fill(AliasConst, UINT32_MAX);
+        else if (D.A == Bytecode::Role::Destination)
+            AliasConst[I.A] = UINT32_MAX;
+        else if (D.A == Bytecode::Role::PairDestination)
+        {
+            AliasConst[I.A] = UINT32_MAX;
+            if (I.A + 1u < AliasConst.size())
+                AliasConst[I.A + 1u] = UINT32_MAX;
+        }
+    }
+    return Result;
+}
+
 // 构建完整 LLVM Module：对所有函数生成优化 SSA IR、发射各类入口与适配器，并嵌入字节码镜像、符号表及
 // FeatherAotQueryModule 导出函数
 void BuildModule(llvm::Module& M, const CompiledProgram& Program, std::string_view ModuleName,
-                 const ObjectTarget& Target, std::string_view DumpFunction)
+                 const ObjectTarget& Target, std::string_view DumpFunction, bool KeepBytecode)
 {
+    if (Program.Program->BytecodeStripped)
+        throw std::invalid_argument("cannot AOT-compile a bytecode-stripped module");
     IR B(M.getContext());
     auto P = B.getPtrTy();
     auto U32 = B.getInt32Ty();
     auto Entry = llvm::FunctionType::get(U32, {P, P, P, P, P, P, U32}, false);
     auto Binding = llvm::StructType::get(U32, U32, P, P, P, U32);
-    auto Image = llvm::StructType::get(P, P, P, P, P, U32, U32, U32);
+    auto Image = llvm::StructType::get(P, P, P, P, P, U32, U32, U32, U32);
     auto Header = llvm::StructType::get(U32, U32, U32, U32, U32, U32, U32, P, B.getInt64Ty());
     auto Owner = Program.Program->FreezeModule();
     const auto Profile = PredictIrSites(*Owner);
@@ -4528,8 +4616,8 @@ void BuildModule(llvm::Module& M, const CompiledProgram& Program, std::string_vi
         auto Ssa = ActivationEntry(".ssa");
         auto Fresh = Ssa;
         const auto& Verified = Owner->Verification(Body);
-        if (std::ranges::any_of(Verified.Blocks, [&](const auto& Block)
-                                { return Block.Begin && Block.Entry && Verified.NativeEntries[Block.Begin]; }))
+        if (KeepBytecode && std::ranges::any_of(Verified.Blocks, [&](const auto& Block)
+                                                { return Block.Begin && Block.Entry && Verified.NativeEntries[Block.Begin]; }))
         {
             Fresh = ActivationEntry(".entry");
             auto Resume = ActivationEntry(".resume");
@@ -4589,8 +4677,41 @@ void BuildModule(llvm::Module& M, const CompiledProgram& Program, std::string_vi
     if (!Target.TuneCpu.empty())
         for (auto& Fn : M)
             Fn.addFnAttr("tune-cpu", Target.TuneCpu);
-    auto Bytes = SerializeProgram(Program);
+    auto FullBytes = SerializeProgram(Program);
     auto Symbols = Program.HasDebugSymbols() ? SerializeSymbols(Program) : std::vector<uint8_t>{};
+    std::vector<uint8_t> Bytes;
+    if (KeepBytecode)
+    {
+        Bytes = std::move(FullBytes);
+    }
+    else
+    {
+        CompiledProgram Stripped = Program;
+        Stripped.Program = std::make_shared<Module>(*Program.Program);
+        Stripped.Program->BytecodeStripped = true;
+        Stripped.Program->OriginalProgramSize = static_cast<uint32_t>(FullBytes.size());
+        Stripped.Program->OriginalProgramFingerprint = Module::Fingerprint(FullBytes);
+        for (unsigned N = 0; N < Stripped.Program->Constants.size(); ++N)
+        {
+            auto& C = Stripped.Program->Constants[N];
+            if (C.Type != Constant::Kind::Function)
+                continue;
+            const auto& OrigBody = *Owner->Constants[N].Function;
+            const auto& Verified = Owner->Verification(OrigBody);
+            auto Proto = std::make_shared<FunctionPrototype>(OrigBody);
+            Proto->OriginalInstructionCount = static_cast<uint32_t>(OrigBody.Code.size());
+            Proto->EntryClearEnd = Verified.EntryClearEnd;
+            Proto->VerifiedFlags =
+                (Verified.WritesParameters ? FunctionPrototype::VerifiedWritesParameters : 0u) |
+                (Verified.ClearAfterCall ? FunctionPrototype::VerifiedClearAfterCall : 0u);
+            Proto->SiteMask = ComputeSiteMask(OrigBody.Code);
+            Proto->ExportBindings = CollectExportBindings(*Owner, OrigBody);
+            Proto->Code.clear();
+            Proto->Handlers.clear();
+            C.Function = std::move(Proto);
+        }
+        Bytes = SerializeProgram(Stripped);
+    }
     auto Blob = [&](const auto& S)
     {
         return Data(M, llvm::ConstantDataArray::get(M.getContext(), llvm::ArrayRef<uint8_t>(S)));
@@ -4601,7 +4722,8 @@ void BuildModule(llvm::Module& M, const CompiledProgram& Program, std::string_vi
                               Symbols.empty() ? static_cast<C*>(llvm::ConstantPointerNull::get(P)) : Blob(Symbols),
                               Array(M, Binding, Table), B.getInt32(static_cast<uint32_t>(Bytes.size())),
                               B.getInt32(static_cast<uint32_t>(Symbols.size())),
-                              B.getInt32(static_cast<uint32_t>(Table.size()))));
+                              B.getInt32(static_cast<uint32_t>(Table.size())),
+                              B.getInt32(KeepBytecode ? FncFlagHasBytecode : 0u)));
     auto Descriptor =
         Data(M, llvm::ConstantStruct::get(Header, B.getInt32(Magic), B.getInt32(FormatVersion), B.getInt32(Target.Id),
                                           B.getInt32(FeatherRuntimeAbiVersion), B.getInt32(sizeof(FeatherRuntimeAbi)),
@@ -4645,7 +4767,7 @@ void EmitObject(const CompiledProgram& Program, std::string_view ModuleName, con
     llvm::LLVMContext Context;
     llvm::Module M("feather", Context);
     auto Target = ConfigureTarget(M, Options.Cpu);
-    BuildModule(M, Program, ModuleName, Target, Options.DumpFunction);
+    BuildModule(M, Program, ModuleName, Target, Options.DumpFunction, Options.KeepBytecode);
     if (llvm::verifyModule(M, &llvm::errs()))
         throw std::runtime_error("invalid generated LLVM IR");
     if (!Options.DumpFunction.empty())

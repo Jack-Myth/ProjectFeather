@@ -52,9 +52,12 @@ std::shared_ptr<const NativeImage> ImageLoader::Open(const FeatherAotHeader* Inf
         throw std::runtime_error("unsupported .fnc x86-64 ISA level");
     const auto& M = *Info->Modules;
     if (!M.Path || !*M.Path || !M.Image || !M.ImageSize || M.ImageSize > (64u << 20) || M.SymbolSize > (64u << 20) ||
-        (M.SymbolSize && !M.Symbols) || !M.Functions)
+        (M.SymbolSize && !M.Symbols) || !M.Functions || (M.Flags & ~FncFlagHasBytecode))
         throw std::runtime_error("invalid .fnc module");
+    const bool HasBytecode = (M.Flags & FncFlagHasBytecode) != 0;
     auto Program = DeserializeProgram({M.Image, M.ImageSize});
+    if (Program.Program->BytecodeStripped == HasBytecode)
+        throw std::runtime_error("invalid .fnc bytecode flag");
     if (M.SymbolSize)
         AttachSymbols(Program, {M.Symbols, M.SymbolSize});
     uint32_t Index = 0;
@@ -66,7 +69,7 @@ std::shared_ptr<const NativeImage> ImageLoader::Open(const FeatherAotHeader* Inf
         if (Index >= M.FunctionCount)
             throw std::runtime_error("missing .fnc function");
         const auto& F = M.Functions[Index++];
-        if (!F.Entry || F.Constant != N || F.Instructions != C.Function->Code.size())
+        if (!F.Entry || F.Constant != N || F.Instructions != C.Function->InstructionCount())
             throw std::runtime_error("invalid .fnc function binding");
     }
     if (Index != M.FunctionCount)

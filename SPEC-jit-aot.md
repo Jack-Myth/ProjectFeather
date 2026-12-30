@@ -18,14 +18,15 @@ meson compile -C build/native
 # 运行模式
 feather run [--jit=off|auto|eager] program.fe
 feathervm [--jit=off|auto|eager] program.fbc
-featherc --aot main.fe          # 或 featherc --aot main.fbc -o compiled.fnc
+featherc --aot main.fe          # 或 featherc --aot main.fbc -o compiled.fnc（默认生成无字节码 .fnc）
+featherc --aot --keep-bytecode main.fe -o main-bc.fnc  # 保留字节码与 .resume 入口供调试器/指令预算回退
 feathervm main.fnc
 feather run main.fnc
 ```
 
 - 启用 JIT 的 VM 默认处于 `auto` 模式：函数入口与解释器回边累计热度，达到阈值 **32** 后触发编译；`eager` 模式在首次进入函数时即编译；`off` 强制走解释器。
 - 宿主可在 VM 空闲时调用 `Vm::SetJitMode` 切换模式。工作线程（`threads`）继承该模式并各自管理独立的可执行内存。
-- 安装调试控制器或设置有限指令预算时，整个调用（含嵌套调用）自动回退到解释器/内嵌字节码执行。
+- 安装调试控制器或设置有限指令预算时，保留字节码的 `.fnc`（`--keep-bytecode`）与解释器/JIT 调用自动回退到解释器执行；无字节码 `.fnc` 会直接抛出明确错误并提示使用 `--keep-bytecode` 重编。
 
 ---
 
@@ -64,7 +65,7 @@ JIT 与 AOT 共用固定宽度的 C 兼容运行时跳转表 `FeatherRuntimeAbi`
 
 ---
 
-## 4. LLVM AOT（`.fnc` v18）
+## 4. LLVM AOT（`.fnc` v19）
 
 在 Windows x64 上使用 Release `/MD` 构建的 LLVM 23+ 时，Debug 构建若链接同一 Release LLVM 需额外传入 `-Db_vscrt=md`。`llvm-config` 仅在构建启用 AOT 的 `featherc` 时查询。
 
@@ -75,9 +76,9 @@ JIT 与 AOT 共用固定宽度的 C 兼容运行时跳转表 `FeatherRuntimeAbi`
 ### 4.2 `.fnc` 镜像结构与校验
 
 `.fnc` 导出符号 `FeatherAotQueryModule`，返回 `FeatherAotHeader`：
-- 魔数 `FNC1`、格式版本 **18**、目标平台标识（Windows/Linux x64）、x86-64 psABI ISA 等级
+- 魔数 `FNC1`、格式版本 **19**、目标平台标识（Windows/Linux x64）、x86-64 psABI ISA 等级
 - `AbiVersion`（**53**）、`AbiSize` 与对象布局指纹 `Layout`
-- 模块表：内嵌 `.fbc` 字节码镜像、可选非空符号段及函数表（常量索引、指令数、物理入口、回调入口、直调入口与 `MayCollect` 标志）
+- 模块表：默认无字节码元数据镜像（保留原始程序指纹、`SiteMask`、`EntryClearEnd` 与 `ExportBindings`，剥离 `Function::Code` 与 `.resume` 入口）或 `--keep-bytecode` 时的完整 `.fbc` 字节码镜像（由 `Flags & FncFlagHasBytecode` 标识）、可选非空符号段及函数表（常量索引、原始指令数、物理入口、回调入口、直调入口与 `MayCollect` 标志）
 
 加载器在绑定任何入口前完整核对头部、布局指纹、内嵌字节码及函数表；每个 VM 独立维护常量与内联缓存。LLVM 在验证模块后以 O3 优化输出目标文件并链接为独立 `.fnc`。
 

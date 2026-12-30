@@ -41,6 +41,10 @@ int CompileNative(std::span<const std::filesystem::path> Arguments)
             else if (Options.Cpu != "generic" && Options.Cpu != "native")
                 throw std::invalid_argument("expected --cpu=generic|v3|native");
         }
+        else if (Text == "--keep-bytecode")
+        {
+            Options.KeepBytecode = true;
+        }
         else if (A == "-o")
         {
             if (++I == Arguments.size() || !Output.empty())
@@ -56,7 +60,7 @@ int CompileNative(std::span<const std::filesystem::path> Arguments)
     }
     if (Input.empty())
         throw std::invalid_argument(
-            "usage: featherc --aot <entry.fe|entry.fbc> [-o output.fnc] [--dump-ir=<fn>] [--cpu=generic|v3|native]");
+            "usage: featherc --aot <entry.fe|entry.fbc> [-o output.fnc] [--dump-ir=<fn>] [--cpu=generic|v3|native] [--keep-bytecode]");
     if (Output.empty())
         Output = std::filesystem::path(Input).replace_extension(".fnc");
     Output = std::filesystem::absolute(Output);
@@ -188,7 +192,7 @@ int main(int ArgCount, char** Arguments)
         std::cerr << "usage: featherc [--syntax <config.fgrammar>] <source.fe> -o <program.fbc> [--symbols <program.fbs>]\n";
 #if FEATHER_ENABLE_AOT
         std::cerr << "       featherc --aot <entry.fe|entry.fbc> [-o output.fnc] [--dump-ir=<fn>] "
-                     "[--cpu=generic|v3|native]\n";
+                     "[--cpu=generic|v3|native] [--keep-bytecode]\n";
 #endif
         return 2;
     }

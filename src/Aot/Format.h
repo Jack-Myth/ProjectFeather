@@ -34,7 +34,7 @@ struct FeatherAotModule
     const uint8_t* Image;
     const uint8_t* Symbols;
     const FeatherAotFunction* Functions;
-    uint32_t ImageSize, SymbolSize, FunctionCount;
+    uint32_t ImageSize, SymbolSize, FunctionCount, Flags;
 };
 
 // .fnc 原生模块导出表头（通过 FeatherAotQueryModule 导出函数返回）
@@ -50,7 +50,8 @@ namespace Feather::Aot
 {
 // 文件魔数 "FNC1"（小端编码）与二进制格式版本号
 inline constexpr uint32_t Magic = 0x31434e46;
-inline constexpr uint32_t FormatVersion = 18;
+inline constexpr uint32_t FormatVersion = 19;
+inline constexpr uint32_t FncFlagHasBytecode = 1u;
 inline constexpr uint32_t WindowsX64 = 1;
 inline constexpr uint32_t LinuxX64 = 2;
 

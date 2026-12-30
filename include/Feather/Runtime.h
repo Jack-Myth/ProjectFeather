@@ -1000,15 +1000,45 @@ struct TypeDescriptor
     }
 };
 
+// 无字节码 .fnc 模块保存的原生导出绑定元数据，供运行时免扫描字节码恢复 ExportSites。
+struct ExportBindingInfo
+{
+    std::uint32_t Pc = 0;
+    std::uint32_t AliasConst = 0;
+    std::uint32_t MemberConst = 0;
+    std::uint32_t ScalarSig = UINT32_MAX;
+};
+
 // 单个编译后函数的字节码原型、寄存器预算、异常表、类型契约及可选调试符号。
 struct FunctionPrototype
 {
+    static constexpr std::uint8_t SiteGlobal = 1u << 0;
+    static constexpr std::uint8_t SiteShape = 1u << 1;
+    static constexpr std::uint8_t SiteMethod = 1u << 2;
+    static constexpr std::uint8_t SiteAlloc = 1u << 3;
+    static constexpr std::uint8_t SiteExport = 1u << 4;
+    static constexpr std::uint8_t SiteForeign = 1u << 5;
+    static constexpr std::uint8_t VerifiedWritesParameters = 1u << 0;
+    static constexpr std::uint8_t VerifiedClearAfterCall = 1u << 1;
+
     std::optional<TypeId> DeclaredType, DeclaredRest;
     bool ProvenResult = false; // 为 true 时表示所有可达返回路径均已在编译期证明满足封闭返回类型。
     FEATHER_API bool NeedsParameterCheck() const;
     std::vector<Instruction> Code;
     std::uint32_t MaxRegisters = 0;
     std::vector<HandlerRegion> Handlers;
+    // 无字节码 .fnc 保留的轻量元数据（Code 为空时有效）。
+    std::uint32_t OriginalInstructionCount = 0;
+    std::uint32_t EntryClearEnd = 0;
+    std::uint8_t VerifiedFlags = 0;
+    std::uint8_t SiteMask = 0;
+    std::vector<ExportBindingInfo> ExportBindings;
+
+    std::uint32_t InstructionCount() const
+    {
+        return Code.empty() ? OriginalInstructionCount : static_cast<std::uint32_t>(Code.size());
+    }
+
     // 可选调试信息；.fbc 文件省略此部分，可由匹配的 .fbs 符号文件补充。
     std::vector<InstructionLocation> Locations;
     std::string DebugName;
@@ -1218,6 +1248,9 @@ public:
     // Additional import paths to a canonical class, with the immediate dependency fingerprint.
     std::map<std::string, std::pair<std::string, std::uint64_t>, std::less<>> ClassAliases;
     std::optional<std::uint64_t> SourceIdentity;
+    bool BytecodeStripped = false;
+    std::uint32_t OriginalProgramSize = 0;
+    std::uint64_t OriginalProgramFingerprint = 0;
 
     const auto& GetTypeLinks(bool Enum) const
     {

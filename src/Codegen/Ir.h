@@ -242,6 +242,7 @@ inline bool UsesWorkerOp(Op Code)
     case Op::MethodRef:
     case Op::ToByte:
     case Op::MakeError:
+    case Op::MakeCallback:
     case Op::GetIndex:
     case Op::GetIndexOffset:
     case Op::SetIndex:

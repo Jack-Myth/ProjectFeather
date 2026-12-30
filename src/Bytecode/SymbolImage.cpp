@@ -260,13 +260,25 @@ void AttachSymbols(CompiledProgram& Input, std::span<const std::uint8_t> Bytes, 
             Invalid("invalid symbol magic");
     if (Source.U16() != FormatVersion)
         Invalid("unsupported symbol format version");
-    auto ProgramBytes = SerializeProgram(Input);
+    std::uint32_t ExpectedSize = 0;
+    std::uint64_t ExpectedFingerprint = 0;
+    if (Input.Program->BytecodeStripped)
+    {
+        ExpectedSize = Input.Program->OriginalProgramSize;
+        ExpectedFingerprint = Input.Program->OriginalProgramFingerprint;
+    }
+    else
+    {
+        auto ProgramBytes = SerializeProgram(Input);
+        ExpectedSize = Narrow(ProgramBytes.size());
+        ExpectedFingerprint = Module::Fingerprint(ProgramBytes);
+    }
     auto Flags = Source.U16();
     if (Flags > 1)
         Invalid("invalid symbol flags");
     if (Source.U32() != Bytes.size() - 16)
         Invalid("invalid symbol payload size");
-    if (Source.U32() != ProgramBytes.size() || Source.U64() != Module::Fingerprint(ProgramBytes))
+    if (Source.U32() != ExpectedSize || Source.U64() != ExpectedFingerprint)
         Invalid("symbols do not match bytecode");
     if (Flags == 1)
     {
@@ -311,7 +323,7 @@ void AttachSymbols(CompiledProgram& Input, std::span<const std::uint8_t> Bytes, 
         auto& Symbols = Pending.emplace_back();
         Symbols.Name = Source.String();
         auto Count = Source.U32();
-        if (Count > Input.Program->Constants[Index].Function->Code.size())
+        if (Count > Input.Program->Constants[Index].Function->InstructionCount())
             Invalid("symbol location count exceeds code size");
         Symbols.Locations.reserve(Count);
         for (std::uint32_t I = 0; I < Count; ++I)

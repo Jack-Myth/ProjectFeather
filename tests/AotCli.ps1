@@ -60,7 +60,12 @@ def Wide($TypedParams) { var o = object(); o.value = [$Params]; return (o.value 
 def main() { io.Console.PrintLine(Wide($Values)); }
 "@ | Set-Content wide.fe -Encoding ascii
         Invoke-Checked $Compiler @('--aot', 'wide.fe', '-o', 'wide.fnc')
+        Invoke-Checked $Compiler @('--aot', '--keep-bytecode', 'wide.fe', '-o', 'wide-bc.fnc')
         Invoke-Checked $Vm @('--jit=off', 'wide.fnc') 'v159'
+        Invoke-Checked $Vm @('--jit=off', 'wide-bc.fnc') 'v159'
+        if ((Get-Item wide.fnc).Length -ge (Get-Item wide-bc.fnc).Length) {
+            throw "expected bytecode-free wide.fnc ($((Get-Item wide.fnc).Length)) < wide-bc.fnc ($((Get-Item wide-bc.fnc).Length))"
+        }
         'import a from "./a"; export def Four(n:number):number { return a.Twice(a.Twice(n)); }' | Set-Content b.fe -Encoding ascii
         'import stdio; import a from "./a"; import b from "./b"; def main() { stdio.Console.PrintLine(a.Twice(3) + b.Four(9)); }' | Set-Content entry.fe -Encoding ascii
         Invoke-Checked $Feather @('run', '--jit=off', 'entry.fe') '42'

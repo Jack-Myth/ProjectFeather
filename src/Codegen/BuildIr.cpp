@@ -691,7 +691,8 @@ struct Builder
         {
             const auto& D = Describe(O);
             std::vector<ValueId> Args;
-            if (D.A == Role::Register || O == Op::MinAssign || O == Op::IsType || O == Op::Cast || O == Op::SetIndex)
+            if (D.A == Role::Register || O == Op::MinAssign || O == Op::IsType || O == Op::Cast || O == Op::SetIndex ||
+                O == Op::MakeCallback)
                 Args.push_back(Read(A));
             if (D.B == Role::Register)
                 Args.push_back(Read(B));
@@ -1006,6 +1007,20 @@ unsigned CallDepth(const FunctionIR& F, StateId S)
     return Depth;
 }
 
+static bool UsesFrameReflection(const Module& Owner, const FunctionPrototype& Body)
+{
+    for (const auto& I : Body.Code)
+    {
+        if (I.Code == Op::ResolveNative || I.Code == Op::GetField || I.Code == Op::ResolveMethod)
+        {
+            const auto& Name = Owner.Constants[I.BC.C].Text;
+            if (Name == "GetArgumentCount" || Name == "GetArgument")
+                return true;
+        }
+    }
+    return false;
+}
+
 bool HasDirectEntry(const Module& Owner, unsigned Id)
 {
     if (Id >= Owner.Constants.size() || Owner.Constants[Id].Type != Constant::Kind::Function)
@@ -1013,7 +1028,7 @@ bool HasDirectEntry(const Module& Owner, unsigned Id)
     const auto& Body = *Owner.Constants[Id].Function;
     return Body.Handlers.empty() && Body.RestType.empty() &&
            std::ranges::none_of(Body.ParameterTypes, [](const auto& T) { return T.starts_with("ffi byref "); }) &&
-           Owner.Verification(Body).AddressTaken.empty();
+           Owner.Verification(Body).AddressTaken.empty() && !UsesFrameReflection(Owner, Body);
 }
 
 std::span<const ValueId> CallArguments(const FunctionIR& F, const IrNode& N)

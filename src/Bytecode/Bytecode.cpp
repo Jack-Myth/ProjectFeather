@@ -779,14 +779,56 @@ void Module::Validate(Module* Snapshot) const
         {
             if (!Item.Function)
                 Invalid("null function prototype");
-            auto Verified = Bytecode::VerifyFunction(Program, *Item.Function, TypesForAnalysis, Snapshot != nullptr);
-            if (Snapshot)
-                Functions[Id] = std::make_shared<Bytecode::VerifiedFunction>(std::move(Verified));
+            if (BytecodeStripped)
+            {
+                const auto& Fn = *Item.Function;
+                if (!Fn.Code.empty() || !Fn.Handlers.empty() || Fn.OriginalInstructionCount < 1 ||
+                    Fn.OriginalInstructionCount > 131072 || Fn.MaxRegisters > 65535 ||
+                    Fn.ParameterCount > Fn.LocalCount || Fn.CaptureCount > Fn.LocalCount - Fn.ParameterCount ||
+                    Fn.LocalCount > Fn.MaxRegisters || Fn.EntryClearEnd > Fn.MaxRegisters || Fn.VerifiedFlags > 3 ||
+                    Fn.SiteMask > 0x3F || Fn.Defaults.size() != Fn.ParameterCount ||
+                    Fn.ParameterTypes.size() != Fn.ParameterCount)
+                    Invalid("invalid stripped function metadata");
+                for (const auto& B : Fn.ExportBindings)
+                {
+                    if (B.Pc >= Fn.OriginalInstructionCount || B.AliasConst >= Constants.size() ||
+                        Constants[B.AliasConst].Type != Constant::Kind::String || B.MemberConst >= Constants.size() ||
+                        Constants[B.MemberConst].Type != Constant::Kind::String)
+                        Invalid("invalid stripped export binding");
+                }
+                ValidateUtf8(Fn.DebugName);
+                if (Fn.Locations.size() > Fn.OriginalInstructionCount)
+                    Invalid("symbol location count exceeds code size");
+                for (const auto& Var : Fn.LocalVariables)
+                {
+                    ValidateUtf8(Var.Name);
+                    if (Var.Slot >= Fn.LocalCount || Var.StartPc > Var.EndPc ||
+                        Var.EndPc > Fn.OriginalInstructionCount)
+                        Invalid("invalid stripped local variable symbol");
+                }
+                if (Snapshot)
+                {
+                    auto VF = std::make_shared<Bytecode::VerifiedFunction>();
+                    VF->EntryClearEnd = Fn.EntryClearEnd;
+                    VF->WritesParameters = (Fn.VerifiedFlags & FunctionPrototype::VerifiedWritesParameters) != 0;
+                    VF->ClearAfterCall = (Fn.VerifiedFlags & FunctionPrototype::VerifiedClearAfterCall) != 0;
+                    VF->NativeEntries.assign(1, Bytecode::VerifiedFunction::FrameEntry);
+                    Functions[Id] = std::move(VF);
+                }
+            }
+            else
+            {
+                auto Verified =
+                    Bytecode::VerifyFunction(Program, *Item.Function, TypesForAnalysis, Snapshot != nullptr);
+                if (Snapshot)
+                    Functions[Id] = std::make_shared<Bytecode::VerifiedFunction>(std::move(Verified));
+            }
         }
     }
     if (!Snapshot)
         return;
-    Bytecode::SummarizeWrites(*Snapshot, Functions);
+    if (!BytecodeStripped)
+        Bytecode::SummarizeWrites(*Snapshot, Functions);
     for (unsigned Id = 0; Id < Functions.size(); ++Id)
         if (Functions[Id])
             Snapshot->Verified.emplace(Constants[Id].Function.get(), std::move(Functions[Id]));

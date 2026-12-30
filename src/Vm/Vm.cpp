@@ -245,7 +245,7 @@ void InitializeFrame(Vm& Machine, ExecutionState& Execution, VmValue Target, con
         Next.Flags |= Frame::HasTypeEnvironment;
         Next.EnsureExtras().Environment = Closure->Environment;
     }
-    Next.SavedIp = Next.Runtime->Code + 1;
+    Next.SavedIp = Next.Runtime->Code ? Next.Runtime->Code + 1 : nullptr;
     auto& Values = Execution.Values;
     const auto Count = std::min<std::size_t>(Args.size(), Next.Runtime->Body->ParameterCount);
     for (std::size_t I = 0; I < Count; ++I)
@@ -1437,6 +1437,32 @@ void Vm::BindImport(const Module& Importer, const std::string& Alias, VmValue Va
                 if (It == Importer.Bindings.end() || It->second.Kind != BindingKind::Import)
                     return;
                 const auto& Code = Runtime.Body->Code;
+                auto BindOne = [&](unsigned Pc, const std::string& MemberName, uint32_t ScalarSig)
+                {
+                    if (auto* Member = Value.AsNativeObject()->FindDataMember(MemberName))
+                    {
+                        auto Target = ImportValue(*Member);
+                        if (!Target.IsRaised())
+                        {
+                            auto& Site = Runtime.ExportSites[Pc];
+                            Site.Namespace = Value;
+                            Site.Callable = Target;
+                            if (Target.IsNativeObject() && Target.NativeBox()->FastNative)
+                            {
+                                const auto* Fast = Target.NativeBox()->FastNative;
+                                if (ScalarSig != UINT32_MAX && Fast->Signature == ScalarSig)
+                                    Site.FastEntry = Fast->Entry;
+                            }
+                        }
+                    }
+                };
+                if (Code.empty())
+                {
+                    for (const auto& B : Runtime.Body->ExportBindings)
+                        if (Importer.Constants[B.AliasConst].Text == Alias)
+                            BindOne(B.Pc, Importer.Constants[B.MemberConst].Text, B.ScalarSig);
+                    return;
+                }
                 std::vector<bool> IsAlias(Runtime.Body->MaxRegisters);
                 for (unsigned Pc = 0; Pc < Code.size(); ++Pc)
                 {
@@ -1449,33 +1475,19 @@ void Vm::BindImport(const Module& Importer, const std::string& Alias, VmValue Va
                     }
                     if (I.Code == Op::ResolveNative && IsAlias[I.BC.B])
                     {
-                        const auto& MemberName = Importer.Constants[I.BC.C].Text;
-                        if (auto* Member = Value.AsNativeObject()->FindDataMember(MemberName))
+                        uint32_t ScalarSig = UINT32_MAX;
+                        for (unsigned Next = Pc + 1; Next < Code.size(); ++Next)
                         {
-                            auto Target = ImportValue(*Member);
-                            if (!Target.IsRaised())
+                            const auto& N = Code[Next];
+                            if (N.Code == Op::CallScalar && N.A == I.A)
                             {
-                                auto& Site = Runtime.ExportSites[Pc];
-                                Site.Namespace = Value;
-                                Site.Callable = Target;
-                                if (Target.IsNativeObject() && Target.NativeBox()->FastNative)
-                                {
-                                    const auto* Fast = Target.NativeBox()->FastNative;
-                                    for (unsigned Next = Pc + 1; Next < Code.size(); ++Next)
-                                    {
-                                        const auto& N = Code[Next];
-                                        if (N.Code == Op::CallScalar && N.A == I.A)
-                                        {
-                                            if (Fast->Signature == N.BC.B)
-                                                Site.FastEntry = Fast->Entry;
-                                            break;
-                                        }
-                                        if (Bytecode::Describe(N.Code).Control != Bytecode::Flow::Next)
-                                            break;
-                                    }
-                                }
+                                ScalarSig = N.BC.B;
+                                break;
                             }
+                            if (Bytecode::Describe(N.Code).Control != Bytecode::Flow::Next)
+                                break;
                         }
+                        BindOne(Pc, Importer.Constants[I.BC.C].Text, ScalarSig);
                     }
                     if (D.Control != Bytecode::Flow::Next)
                         std::ranges::fill(IsAlias, false);
@@ -1505,8 +1517,13 @@ void Vm::BindImport(const Module& Importer, const std::string& Alias, VmValue Va
     std::optional<std::uint64_t> Fingerprint;
     auto Match = [&](uint64_t Expected)
     {
-        if (!Fingerprint && Dependency.Identity)
-            Fingerprint = Module::Fingerprint(*Dependency.Identity);
+        if (!Fingerprint)
+        {
+            if (Dependency.Program->BytecodeStripped)
+                Fingerprint = Dependency.Program->OriginalProgramFingerprint;
+            else if (Dependency.Identity)
+                Fingerprint = Module::Fingerprint(*Dependency.Identity);
+        }
         if (!Fingerprint || *Fingerprint != Expected)
             throw std::runtime_error("module changed since compilation: " + Dependency.Id);
     };
@@ -1733,16 +1750,24 @@ VmNativeBox* Vm::BoxNative(const std::shared_ptr<NativeObject>& Native, ModuleIn
             {
                 if (!Instance && Fn->GetOwner() != Program)
                     Instance = ModuleByProgram.at(Fn->GetOwner().get()).get();
-                if (std::ranges::any_of(Runtime.Body->Code, [](auto I) { return I.Code == Op::CallForeign; }))
+                const bool HasForeign =
+                    Runtime.Body->Code.empty()
+                        ? (Runtime.Body->SiteMask & FunctionPrototype::SiteForeign) != 0
+                        : std::ranges::any_of(Runtime.Body->Code, [](auto I) { return I.Code == Op::CallForeign; });
+                if (HasForeign)
                 {
                     auto& Sites = Instance ? Instance->ForeignSites : Lifetime->ForeignSites;
                     if (Sites.empty())
                         Sites.resize(Fn->GetOwner()->Constants.size());
                     Runtime.ForeignSites = Sites.data();
                 }
-                if (std::ranges::any_of(Runtime.Body->Code, [](auto I) { return I.Code == Op::ResolveNative; }))
+                const bool HasExport =
+                    Runtime.Body->Code.empty()
+                        ? (Runtime.Body->SiteMask & FunctionPrototype::SiteExport) != 0
+                        : std::ranges::any_of(Runtime.Body->Code, [](auto I) { return I.Code == Op::ResolveNative; });
+                if (HasExport)
                 {
-                    Runtime.ExportSites.resize(Runtime.Body->Code.size());
+                    Runtime.ExportSites.resize(Runtime.Body->InstructionCount());
                     const auto& Importer = *Fn->GetOwner();
                     const auto& Namespaces = Instance ? Instance->NativeNamespaces : Lifetime->NativeNamespaces;
                     for (const auto& [Alias, Ns] : Namespaces)
@@ -1751,6 +1776,32 @@ VmNativeBox* Vm::BoxNative(const std::shared_ptr<NativeObject>& Native, ModuleIn
                         if (It == Importer.Bindings.end() || It->second.Kind != BindingKind::Import)
                             continue;
                         const auto& Code = Runtime.Body->Code;
+                        auto BindOne = [&](unsigned Pc, const std::string& MemberName, uint32_t ScalarSig)
+                        {
+                            if (auto* Member = Ns.AsNativeObject()->FindDataMember(MemberName))
+                            {
+                                auto Target = ImportValue(*Member);
+                                if (!Target.IsRaised())
+                                {
+                                    auto& Site = Runtime.ExportSites[Pc];
+                                    Site.Namespace = Ns;
+                                    Site.Callable = Target;
+                                    if (Target.IsNativeObject() && Target.NativeBox()->FastNative)
+                                    {
+                                        const auto* Fast = Target.NativeBox()->FastNative;
+                                        if (ScalarSig != UINT32_MAX && Fast->Signature == ScalarSig)
+                                            Site.FastEntry = Fast->Entry;
+                                    }
+                                }
+                            }
+                        };
+                        if (Code.empty())
+                        {
+                            for (const auto& B : Runtime.Body->ExportBindings)
+                                if (Importer.Constants[B.AliasConst].Text == Alias)
+                                    BindOne(B.Pc, Importer.Constants[B.MemberConst].Text, B.ScalarSig);
+                            continue;
+                        }
                         std::vector<bool> IsAlias(Runtime.Body->MaxRegisters);
                         for (unsigned Pc = 0; Pc < Code.size(); ++Pc)
                         {
@@ -1763,33 +1814,19 @@ VmNativeBox* Vm::BoxNative(const std::shared_ptr<NativeObject>& Native, ModuleIn
                             }
                             if (I.Code == Op::ResolveNative && IsAlias[I.BC.B])
                             {
-                                const auto& MemberName = Importer.Constants[I.BC.C].Text;
-                                if (auto* Member = Ns.AsNativeObject()->FindDataMember(MemberName))
+                                uint32_t ScalarSig = UINT32_MAX;
+                                for (unsigned Next = Pc + 1; Next < Code.size(); ++Next)
                                 {
-                                    auto Target = ImportValue(*Member);
-                                    if (!Target.IsRaised())
+                                    const auto& N = Code[Next];
+                                    if (N.Code == Op::CallScalar && N.A == I.A)
                                     {
-                                        auto& Site = Runtime.ExportSites[Pc];
-                                        Site.Namespace = Ns;
-                                        Site.Callable = Target;
-                                        if (Target.IsNativeObject() && Target.NativeBox()->FastNative)
-                                        {
-                                            const auto* Fast = Target.NativeBox()->FastNative;
-                                            for (unsigned Next = Pc + 1; Next < Code.size(); ++Next)
-                                            {
-                                                const auto& N = Code[Next];
-                                                if (N.Code == Op::CallScalar && N.A == I.A)
-                                                {
-                                                    if (Fast->Signature == N.BC.B)
-                                                        Site.FastEntry = Fast->Entry;
-                                                    break;
-                                                }
-                                                if (Bytecode::Describe(N.Code).Control != Bytecode::Flow::Next)
-                                                    break;
-                                            }
-                                        }
+                                        ScalarSig = N.BC.B;
+                                        break;
                                     }
+                                    if (Bytecode::Describe(N.Code).Control != Bytecode::Flow::Next)
+                                        break;
                                 }
+                                BindOne(Pc, Importer.Constants[I.BC.C].Text, ScalarSig);
                             }
                             if (D.Control != Bytecode::Flow::Next)
                                 std::ranges::fill(IsAlias, false);
@@ -3296,7 +3333,7 @@ Value Vm::CallVmValues(ExecutionState& State, const FunctionRuntime& Target, std
     auto& Frame = State.Frames.Enter();
     Frame = {};
     Frame.Runtime = &Target;
-    Frame.SavedIp = Target.Code + 1;
+    Frame.SavedIp = Target.Code ? Target.Code + 1 : nullptr;
     try
     {
         State.Values.assign(Args.begin(), Args.end());
@@ -3605,38 +3642,52 @@ static constexpr char ArrayMethodReceiver = 0;
 void FunctionRuntime::BindSsaSites() const
 {
     NativeEntries = Verified.NativeEntries.data();
-    const auto Count = Body->Code.size();
-    for (unsigned Pc = 0; Pc < Count; ++Pc)
+    const auto Count = Body->InstructionCount();
+    if (Body->Code.empty())
     {
-        const auto& I = Body->Code[Pc];
-        switch (I.Code)
+        if ((Body->SiteMask & FunctionPrototype::SiteGlobal) && GlobalCache.empty())
+            GlobalCache.resize(Count);
+        if ((Body->SiteMask & FunctionPrototype::SiteShape) && ShapeCache.empty())
+            ShapeCache.resize(Count);
+        if ((Body->SiteMask & FunctionPrototype::SiteMethod) && MethodCache.empty())
+            MethodCache.resize(Count);
+        if ((Body->SiteMask & FunctionPrototype::SiteAlloc) && FastAllocations.empty())
+            FastAllocations.resize(Count);
+    }
+    else
+    {
+        for (unsigned Pc = 0; Pc < Count; ++Pc)
         {
-        case Op::GetGlobal:
-        case Op::SetGlobal:
-        case Op::CallGlobal:
-            if (GlobalCache.empty())
-                GlobalCache.resize(Count);
-            break;
-        case Op::StoreSlot:
-            if (!(I.Flags & Instruction::Proven) && ShapeCache.empty())
-                ShapeCache.resize(Count);
-            break;
-        case Op::GetField:
-        case Op::SetField:
-            if (ShapeCache.empty())
-                ShapeCache.resize(Count);
-            break;
-        case Op::ResolveMethod:
-        case Op::CallVirtual:
-            if (MethodCache.empty())
-                MethodCache.resize(Count);
-            break;
-        case Op::NewInstance:
-            if (FastAllocations.empty())
-                FastAllocations.resize(Count);
-            break;
-        default:
-            break;
+            const auto& I = Body->Code[Pc];
+            switch (I.Code)
+            {
+            case Op::GetGlobal:
+            case Op::SetGlobal:
+            case Op::CallGlobal:
+                if (GlobalCache.empty())
+                    GlobalCache.resize(Count);
+                break;
+            case Op::StoreSlot:
+                if (!(I.Flags & Instruction::Proven) && ShapeCache.empty())
+                    ShapeCache.resize(Count);
+                break;
+            case Op::GetField:
+            case Op::SetField:
+                if (ShapeCache.empty())
+                    ShapeCache.resize(Count);
+                break;
+            case Op::ResolveMethod:
+            case Op::CallVirtual:
+                if (MethodCache.empty())
+                    MethodCache.resize(Count);
+                break;
+            case Op::NewInstance:
+                if (FastAllocations.empty())
+                    FastAllocations.resize(Count);
+                break;
+            default:
+                break;
+            }
         }
     }
     Sites.ParameterCount = Body->ParameterCount;
@@ -3679,7 +3730,7 @@ const VmValue* Vm::FindSiteMethod(const Frame& Current, std::size_t Pc, const Sc
         return nullptr;
     auto& Cache = Current.Runtime->MethodCache;
     if (Cache.empty())
-        Cache.resize(Current.Runtime->Body->Code.size());
+        Cache.resize(Current.Runtime->Body->InstructionCount());
     auto& Entry = Cache[Pc];
     auto* Method = FindScriptMethod(Receiver, Name);
     if (Method && Method->NativeBox()->Script->Rooted)
@@ -3879,7 +3930,7 @@ struct Vm::Dispatch : NativeContext
     ScriptObject* NewInstance(const FunctionRuntime& Fn, unsigned Pc, std::optional<uint32_t> ClassIndex = {})
     {
         if (Fn.Allocations.size() <= Pc)
-            Fn.Allocations.resize(std::max<std::size_t>(Fn.Body->Code.size(), std::size_t(Pc) + 1));
+            Fn.Allocations.resize(std::max<std::size_t>(Fn.Body->InstructionCount(), std::size_t(Pc) + 1));
         auto& Site = Fn.Allocations[Pc];
         if (Site)
             return Machine.AllocateInstance(*Site);
@@ -4026,12 +4077,12 @@ std::optional<SourceLocation> Vm::Dispatch::InstructionLocation() const
 void Vm::Dispatch::PublishFaultPc()
 {
     if (!Frames.empty() && &Frames.back() == Current)
-        Frames.back().SavedIp = Fetched + 1;
+        Frames.back().SavedIp = Fetched ? Fetched + 1 : nullptr;
 }
 
 void Vm::Dispatch::ReportError(VmValue Error, DebugErrorOrigin Origin)
 {
-    Current->SavedIp = Fetched + 1;
+    Current->SavedIp = Fetched ? Fetched + 1 : nullptr;
     if (auto* Object = dynamic_cast<ErrorObject*>(Error.AsNativeObject()))
     {
         auto Found = Machine.ErrorLocations.find(Object);
@@ -4073,11 +4124,11 @@ void Vm::Dispatch::Enter(const FunctionRuntime& Callee, std::size_t Base, std::s
 {
     if (!ArgumentsProven)
         CheckCall(Callee, First, Count, Closure);
-    Current->SavedIp = Fetched + 1;
+    Current->SavedIp = Fetched ? Fetched + 1 : nullptr;
 
     auto& Next = Frames.Enter();
     Next.Runtime = &Callee;
-    Next.SavedIp = Callee.Code + 1;
+    Next.SavedIp = Callee.Code ? Callee.Code + 1 : nullptr;
     Next.LocalsBase = static_cast<std::uint32_t>(First);
     Next.HeaderSlots = static_cast<std::uint8_t>(First - Base);
     Next.Flags = static_cast<std::uint8_t>(Action);
@@ -4143,7 +4194,7 @@ FEATHER_NOINLINE VmValue* Vm::Dispatch::ResolveGlobal(unsigned Name)
 {
     auto& Cache = Context->GlobalCache;
     if (Cache.empty())
-        Cache.resize(Context->Body->Code.size());
+        Cache.resize(Context->Body->InstructionCount());
     auto It = Context->Globals->find(Context->Function->GetOwner()->Constants[Name].Text);
     if (It == Context->Globals->end())
         Raise(Value::Error("undefined global"));
@@ -4195,7 +4246,7 @@ FEATHER_NOINLINE void Vm::Dispatch::Rare(const Instruction& I)
             Machine.BindImport(*Context->Function->GetOwner(), Name, Value);
         auto& Cache = Context->GlobalCache;
         if (Cache.empty())
-            Cache.resize(Context->Body->Code.size());
+            Cache.resize(Context->Body->InstructionCount());
         auto& Cell = Cache[SitePc()];
         if (!Cell)
             Cell = &(*Context->Globals)[Name];
@@ -4910,7 +4961,7 @@ FEATHER_NOINLINE void Vm::Dispatch::Observe(bool UnlimitedBudget)
 {
     if (Machine.CollectionPending)
     {
-        Current->SavedIp = Fetched + 1;
+        Current->SavedIp = Fetched ? Fetched + 1 : nullptr;
         Machine.CollectGarbageIfSafe();
     }
     if (!UnlimitedBudget)
@@ -4922,7 +4973,7 @@ FEATHER_NOINLINE void Vm::Dispatch::Observe(bool UnlimitedBudget)
 #if FEATHER_ENABLE_DEBUGGER
     if (Machine.DebugController && Machine.DebugCallbackSuppression == 0)
     {
-        Current->SavedIp = Fetched + 1;
+        Current->SavedIp = Fetched ? Fetched + 1 : nullptr;
         Machine.ReachDebugSafePoint(Execution);
     }
 #endif
@@ -5062,7 +5113,7 @@ bool Vm::Dispatch::EnterScript(const Instruction& I, const FunctionRuntime& Call
             Values[Locals + N] = Values[First + N];
         FrameStack::Clear(Values, Locals + Window.Count, Locals + Callee.EntryClearEnd);
         Current->Runtime = Context = &Callee;
-        Current->SavedIp = Callee.Code + 1;
+        Current->SavedIp = Callee.Code ? Callee.Code + 1 : nullptr;
         ResumeIp = Callee.Code;
         R = Values.data() + Locals;
         return true;
@@ -5242,6 +5293,9 @@ VmValue* Vm::Dispatch::FrameCall(const FunctionRuntime& Callee, ScriptCallWindow
             At = 0;
             continue;
         }
+        if (!Context->Code)
+            throw std::runtime_error(
+                "bytecode-free .fnc attempted interpreter fallback; recompile with --keep-bytecode");
         Fetched = Context->Code + Exit;
         const auto OpCode = Fetched->Code;
         if (!Machine.CollectionPending && (OpCode == Op::Return || OpCode == Op::ReturnNull))
@@ -6678,6 +6732,15 @@ Value Vm::Dispatch::RunTailCall(bool OuterRun)
 
 template <bool SingleStep, bool UseNative> Value Vm::Dispatch::Run(bool OuterRun, FeatherStepResult* Step)
 {
+    if (!Context->Code)
+    {
+        if constexpr (!UseNative)
+            throw std::runtime_error(
+                "bytecode-free .fnc cannot run in interpreter/debugger mode; recompile with --keep-bytecode");
+        else if (!HasNative(*Context))
+            throw std::runtime_error(
+                "bytecode-free .fnc cannot run without AOT native entry; recompile with --keep-bytecode");
+    }
     bool Stepped = false;
 #if FEATHER_ENABLE_CODEGEN
     bool ResumeCold = false;
@@ -6698,6 +6761,15 @@ template <bool SingleStep, bool UseNative> Value Vm::Dispatch::Run(bool OuterRun
     // A budget or debugger observes every instruction. Otherwise poll the VM's live collection flag directly.
     const bool& Poll = ObserveDispatch ? ObserveDispatch : Machine.CollectionPending;
 ResumeFrame:
+    if (!Context->Code)
+    {
+        if constexpr (!UseNative)
+            throw std::runtime_error(
+                "bytecode-free .fnc cannot run in interpreter/debugger mode; recompile with --keep-bytecode");
+        else if (!HasNative(*Context))
+            throw std::runtime_error(
+                "bytecode-free .fnc cannot run without AOT native entry; recompile with --keep-bytecode");
+    }
     if constexpr (SingleStep)
     {
         if (Stepped)
@@ -6746,9 +6818,10 @@ ResumeFrame:
 #if FEATHER_ENABLE_CODEGEN
         if constexpr (UseNative)
         {
-            if (Compiled && !Machine.CollectionPending && Runtime.NativeEntries[SitePc()])
+            if (Compiled && (!Machine.CollectionPending || !Runtime.Code) &&
+                Runtime.NativeEntries[Runtime.Code ? SitePc() : 0u])
             {
-                const auto Exit = RunNative(Activation, SitePc());
+                const auto Exit = RunNative(Activation, Runtime.Code ? SitePc() : 0u);
                 if (Exit == FEATHER_NATIVE_TAIL_EXIT)
                 {
                     ResumeCold = false;
@@ -6780,6 +6853,9 @@ ResumeFrame:
                     NativeTail = false;
                     goto ResumeFrame;
                 }
+                if (!Runtime.Code)
+                    throw std::runtime_error(
+                        "bytecode-free .fnc attempted interpreter fallback; recompile with --keep-bytecode");
                 Registers = R;
                 // Interpret the missed PC through normal dispatch so FastIndex and the VM site caches stay in play.
                 Fetched = Ip = Runtime.Code + Exit;
@@ -6809,6 +6885,9 @@ ResumeFrame:
         }
     InterpretSite:
 #endif
+        if (!Runtime.Code)
+            throw std::runtime_error(
+                "bytecode-free .fnc cannot run in interpreter/debugger mode; recompile with --keep-bytecode");
         const auto& I = *Ip++;
         const auto Instruction = I.Code;
 #if FEATHER_ENABLE_CODEGEN
@@ -7578,15 +7657,22 @@ uint64_t RuntimeBridge::WorkerOp(FeatherNativeActivation* A, uint32_t Function, 
             if (I.Code == Op::ReadRef || I.Code == Op::WriteRef)
             {
                 bool Write = I.Code == Op::WriteRef;
-                auto* Slot = LocalReference::Resolve(VmValue{Operands[Write]});
-                if (!Slot || !Slot->In(Machine))
-                    return UINT64_MAX;
-                auto Value = Write ? VmValue{Operands[0]} : Slot->Load(Machine);
-                if (Value.IsRaised())
-                    return UINT64_MAX;
-                if (Write && !Slot->TryStoreScalar(Value))
-                    return UINT64_MAX;
-                return Value.Bits;
+                const VmValue RefVal{Operands[Write]};
+                if (RefVal.IsRaised())
+                    return FailNativeErrorValue(A, Machine, Fn, Pc, RefVal);
+                auto* Slot = LocalReference::Resolve(RefVal);
+                if (!Slot)
+                    throw std::runtime_error("byref requires a live local variable");
+                if (Write)
+                {
+                    const VmValue Val{Operands[0]};
+                    if (Val.IsRaised())
+                        return FailNativeErrorValue(A, Machine, Fn, Pc, Val);
+                    auto Stored = Slot->Store(Machine, Val);
+                    return Stored.IsRaised() ? FailNativeErrorValue(A, Machine, Fn, Pc, Stored) : Val.Bits;
+                }
+                auto Loaded = Slot->Load(Machine);
+                return Loaded.IsRaised() ? FailNativeErrorValue(A, Machine, Fn, Pc, Loaded) : Loaded.Bits;
             }
             if (I.Code == Op::StoreSlot || I.Code == Op::SetField)
             {
@@ -7697,6 +7783,19 @@ uint64_t RuntimeBridge::WorkerOp(FeatherNativeActivation* A, uint32_t Function, 
                 return Machine
                     .ImportValue(Value::FromObject(std::make_shared<ErrorObject>(std::string(Message.AsString()))))
                     .Bits;
+            }
+            if (I.Code == Op::MakeCallback)
+            {
+#ifdef FEATHER_ENABLE_FFI
+                const VmValue Target{Operands[0]};
+                if (Target.IsRaised())
+                    return FailNativeErrorValue(A, Machine, Fn, Pc, Target);
+                const auto& Expected = Fn.Constants[I.Bx].AsString();
+                auto Res = Foreign::CallbackAddress(Machine, Machine.ExportValue(Target), Expected);
+                return Res.IsError() ? FailNativeError(A, Machine, Fn, Pc, Res) : Machine.ImportValue(Res).Bits;
+#else
+                return FailNativeError(A, Machine, Fn, Pc, Value::Error("FFI is disabled"));
+#endif
             }
             if (I.Code == Op::MethodRef)
                 return Machine
@@ -7846,15 +7945,16 @@ uint64_t RuntimeBridge::WorkerOp(FeatherNativeActivation* A, uint32_t Function, 
             if (I.Code == Op::BindFactory)
             {
                 VmValue Target{Operands[0]};
-                if (!Target.IsNativeObject() || !CallablePrototype(Target.AsNativeObject()))
-                    return UINT64_MAX;
+                if (Target.IsRaised())
+                    return FailNativeErrorValue(A, Machine, Fn, Pc, Target);
                 auto& Owner = *Fn.Function->GetOwner();
                 auto* Env = static_cast<const TypeDescriptor*>(Hidden);
                 if (!Env && !Owner.IsClosedType(I.Bx) && Fn.Body->ParameterCount &&
                     VmValue{Operands[1]}.IsScriptObject())
                     Env = VmValue{Operands[1]}.AsScriptObject()->GetTypeDescriptor();
                 auto Type = Machine.BindType(Owner, static_cast<TypeId>(I.Bx), Env);
-                return Machine.ImportValue(BindFactory(Machine, Machine.ExportValue(Target), *Type)).Bits;
+                auto Bound = BindFactory(Machine, Machine.ExportValue(Target), *Type);
+                return Bound.IsError() ? FailNativeError(A, Machine, Fn, Pc, Bound) : Machine.ImportValue(Bound).Bits;
             }
             if (I.Code == Op::MakeClosure)
                 return MaterializeClosure(A, I.BC.B, Operands, nullptr);
@@ -8840,6 +8940,10 @@ uint64_t RuntimeBridge::CallAny(FeatherNativeActivation* A, uint32_t Function, u
         return UINT64_MAX;
     const auto I = ResolveInstruction(A, Fn, Pc);
     const unsigned Head = Method && VmValue{Window[0]}.IsNull();
+    // SSA supplies default operands to workers, but reflection and the caller
+    // window describe only the arguments actually present at this bytecode PC.
+    if (I.Code == Op::Call || I.Code == Op::CallGlobal || I.Code == Op::CallDirect)
+        Count = std::min<uint32_t>(Count, Head + 1u + I.BC.C);
     if (Head >= Count)
         return UINT64_MAX;
     auto& D = *static_cast<Vm::Dispatch*>(A->Context);
@@ -9073,6 +9177,10 @@ uint32_t RuntimeBridge::PrepareTailCall(FeatherNativeActivation* A, uint32_t Fun
     const auto& Fn = *Entry.NativeBox()->Script;
     const auto I = ResolveInstruction(A, Fn, Pc);
     const unsigned Head = Method && VmValue{Window[0]}.IsNull();
+    // SSA supplies default operands to workers, but reflection and the caller
+    // window describe only the arguments actually present at this bytecode PC.
+    if (I.Code == Op::Call || I.Code == Op::CallGlobal || I.Code == Op::CallDirect)
+        Count = std::min<uint32_t>(Count, Head + 1u + I.BC.C);
     if (Head >= Count)
         return Pc;
     auto& D = *static_cast<Vm::Dispatch*>(A->Context);
@@ -9233,7 +9341,7 @@ uint32_t RuntimeBridge::ResumeDirect(FeatherNativeActivation* A, uint32_t CallPc
     E.DirectFrames.clear();
     E.DirectValues.clear();
     auto& D = *static_cast<Vm::Dispatch*>(A->Context);
-    if (!E.NativeException && Codegen::FallbackStats::Track(IsAotFunction(D.Context))) [[unlikely]]
+    if (!E.NativeException && D.Context->Code && Codegen::FallbackStats::Track(IsAotFunction(D.Context))) [[unlikely]]
         Codegen::FallbackStats::Instance().RecordResumeDirect(D.Context->Code[CallPc].Code);
     return E.NativeException ? FEATHER_NATIVE_TRANSFER : ResumeAt(A, CallPc);
 }
@@ -9243,8 +9351,16 @@ uint32_t RuntimeBridge::ResumeAt(FeatherNativeActivation* A, uint32_t Pc) noexce
     auto& D = *static_cast<Vm::Dispatch*>(A->Context);
     try
     {
-        D.ResumeIp = D.Fetched = D.Context->Code + Pc;
-        D.Current->SavedIp = D.Fetched + 1;
+        if (D.Context->Code)
+        {
+            D.ResumeIp = D.Fetched = D.Context->Code + Pc;
+            D.Current->SavedIp = D.Fetched + 1;
+        }
+        else
+        {
+            D.ResumeIp = D.Fetched = nullptr;
+            D.Current->SavedIp = nullptr;
+        }
     }
     catch (...)
     {
@@ -9311,7 +9427,7 @@ void* RuntimeBridge::RestoreFrame(FeatherNativeActivation* A, uint32_t CallPc, c
 uint32_t RuntimeBridge::UnwindAt(FeatherNativeActivation* A, uint32_t Pc) noexcept
 {
     auto& D = *static_cast<Vm::Dispatch*>(A->Context);
-    if (Codegen::FallbackStats::Track(IsAotFunction(D.Context))) [[unlikely]]
+    if (D.Context->Code && Codegen::FallbackStats::Track(IsAotFunction(D.Context))) [[unlikely]]
         Codegen::FallbackStats::Instance().RecordUnwindAt(D.Context->Code[Pc].Code);
     ResumeAt(A, Pc);
     if (!D.Execution.NativeException)
@@ -9358,7 +9474,7 @@ void* RuntimeBridge::StepState(FeatherNativeActivation* A, uint32_t Pc, const ui
     } RestoreRoots{D.Execution, Span.Parent};
 
     D.Execution.NativeRoots = &Span;
-    if (Codegen::FallbackStats::Track(IsAotFunction(D.Context))) [[unlikely]]
+    if (D.Context->Code && Codegen::FallbackStats::Track(IsAotFunction(D.Context))) [[unlikely]]
         Codegen::FallbackStats::Instance().RecordStepState(D.Context->Code[Pc].Code, PollOnly != 0);
     ResumeAt(A, Pc);
     if (D.Execution.NativeException)

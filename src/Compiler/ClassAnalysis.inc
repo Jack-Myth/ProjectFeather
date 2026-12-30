@@ -1756,8 +1756,9 @@ public:
             if (!Resolve) continue;
             auto Dependency = Resolve(Import.Name);
             if (!Dependency) continue;
-            auto Fingerprint = Module::Fingerprint(SerializeProgram(*Dependency));
             const auto& Module = *Dependency->Program;
+            auto Fingerprint = Module.BytecodeStripped ? Module.OriginalProgramFingerprint
+                                                       : Module::Fingerprint(SerializeProgram(*Dependency));
             auto Exported = [&](const std::string& Name) {
                 return std::ranges::find(Dependency->Exports, Name.substr(0, Name.find('.'))) != Dependency->Exports.end();
             };

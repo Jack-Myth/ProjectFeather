@@ -335,8 +335,10 @@ if AotEnabled
   GuardImage = custom_target('guard-bytecode', input : 'fixtures/aot.fe', output : ['guard.fbc', 'guard.fbs'],
     command : [FeatherTests, 'Aot', 'prepare', '@INPUT@', '@OUTPUT0@', '@OUTPUT1@'])
   AotFixture = custom_target('aot-fixture', input : GuardImage[0], output : 'fixture.fnc', build_by_default : true,
-    command : [FeatherCompilerCli, '--aot', '@INPUT@', '-o', '@OUTPUT@'])
-  test('aot-equivalence', FeatherTests, args : ['Aot', AotFixture, GuardImage[1]])
+    command : [FeatherCompilerCli, '--aot', '--keep-bytecode', '@INPUT@', '-o', '@OUTPUT@'])
+  AotPureFixture = custom_target('aot-fixture-pure', input : GuardImage[0], output : 'fixture-pure.fnc',
+    build_by_default : true, command : [FeatherCompilerCli, '--aot', '@INPUT@', '-o', '@OUTPUT@'])
+  test('aot-equivalence', FeatherTests, args : ['Aot', AotFixture, GuardImage[1], AotPureFixture])
 endif
 
 if not BuildModules

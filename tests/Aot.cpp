@@ -309,6 +309,23 @@ void Test(const std::filesystem::path& File, const char* Symbols)
     }
     auto Loop = Loaded->Program.Functions.at("Loop");
     auto Descriptor = OriginalDescriptor;
+    for (uint32_t BadFlags : {2u, Descriptor.Flags ^ Aot::FncFlagHasBytecode})
+    {
+        auto Invalid = Descriptor;
+        Invalid.Flags = BadFlags;
+        auto BadHeader = Header;
+        BadHeader.Modules = &Invalid;
+        bool FlagRejected = false;
+        try
+        {
+            Aot::ImageLoader::Open(&BadHeader, {});
+        }
+        catch (const std::runtime_error&)
+        {
+            FlagRejected = true;
+        }
+        Check(FlagRejected, "accepted invalid .fnc bytecode flags");
+    }
     std::ifstream Input(Symbols, std::ios::binary);
     std::vector<uint8_t> DebugInfo(std::istreambuf_iterator<char>(Input), {});
     Descriptor.Symbols = DebugInfo.data();
@@ -691,6 +708,135 @@ void Test(const std::filesystem::path& File, const char* Symbols)
     }
     throw std::runtime_error("budget did not expire");
 }
+void TestPureBytecodeFree(const std::filesystem::path& PureFile, const std::filesystem::path& KeepFile,
+                          const char* Symbols)
+{
+    auto Loaded = Aot::NativeImage::Load(PureFile);
+    Check(Loaded->Program.Program->BytecodeStripped, "default .fnc should be bytecode-stripped");
+    Check(std::filesystem::file_size(PureFile) < std::filesystem::file_size(KeepFile),
+          "bytecode-free .fnc should be smaller than --keep-bytecode .fnc");
+    for (const auto& C : Loaded->Program.Program->Constants)
+    {
+        if (C.Type == Constant::Kind::Function)
+            Check(C.Function->Code.empty() && C.Function->OriginalInstructionCount > 0,
+                  "stripped .fnc retained bytecode or lost instruction count");
+    }
+    const auto& OriginalDescriptor = Aot::ImageLoader::Descriptor(*Loaded);
+    auto Runtime = FeatherGetRuntimeAbi();
+    auto Descriptor = OriginalDescriptor;
+    std::ifstream Input(Symbols, std::ios::binary);
+    std::vector<uint8_t> DebugInfo(std::istreambuf_iterator<char>(Input), {});
+    Descriptor.Symbols = DebugInfo.data();
+    Descriptor.SymbolSize = static_cast<uint32_t>(DebugInfo.size());
+    FeatherAotHeader Header{Aot::Magic,
+                            Aot::FormatVersion,
+                            Aot::CurrentTarget(),
+                            Runtime->Version,
+                            Runtime->StructSize,
+                            1,
+                            1,
+                            &Descriptor,
+                            NativeObjectLayout::Fingerprint()};
+    auto Image = Aot::ImageLoader::Open(&Header, {});
+    const auto& Program = Image->Program;
+
+    // Build an interpreter reference from the --keep-bytecode image (with symbols attached for error offset checks).
+    auto KeepLoaded = Aot::NativeImage::Load(KeepFile);
+    auto KeepDescriptor = Aot::ImageLoader::Descriptor(*KeepLoaded);
+    KeepDescriptor.Symbols = DebugInfo.data();
+    KeepDescriptor.SymbolSize = static_cast<uint32_t>(DebugInfo.size());
+    FeatherAotHeader KeepHeader{Aot::Magic,
+                                Aot::FormatVersion,
+                                Aot::CurrentTarget(),
+                                Runtime->Version,
+                                Runtime->StructSize,
+                                1,
+                                1,
+                                &KeepDescriptor,
+                                NativeObjectLayout::Fingerprint()};
+    auto KeepImage = Aot::ImageLoader::Open(&KeepHeader, {});
+    Vm Reference(KeepImage->Program.Program, 48);
+    Reference.SetJitMode(JitMode::Off);
+    RegisterGuardFixtureImports(Reference);
+    Check(!KeepImage->Program.Initialize(Reference).IsError(), "reference initializer");
+
+    Vm PureVm(Program.Program, 48);
+    PureVm.SetJitMode(JitMode::Off);
+    Image->Bind(PureVm);
+    RegisterGuardFixtureImports(PureVm);
+    Check(!Program.Initialize(PureVm).IsError(), "pure initializer");
+
+    auto Compare = [&](const char* Name, std::vector<Value> Inputs = {})
+    {
+        auto Index = Program.Functions.at(Name);
+        auto A = Reference.Run(Index, Inputs), B = PureVm.Run(Index, Inputs);
+        if (A.GetType() == ValueType::Number)
+            Check(B.GetType() == ValueType::Number &&
+                      std::bit_cast<uint64_t>(A.AsNumber()) == std::bit_cast<uint64_t>(B.AsNumber()),
+                  Name);
+        else
+            Check(A.Equals(B), Name);
+    };
+    Compare("Loop");
+    Compare("Fib", {Value::Number(10)});
+    for (bool Start : {false, true})
+        for (double N : {0., 13., 40.})
+            Compare("Toggle", {Value::Number(N), Value::Bool(Start)});
+    Compare("Caught");
+    Compare("CastConvert");
+    Compare("Apply", {Value::Number(5)});
+    Compare("ApplyMutable", {Value::Number(5)});
+    Compare("Stress");
+    Compare("Add", {Value::Byte(7), Value::Number(5)});
+    Compare("Add", {Value::String("feath"), Value::String("er")});
+    for (double A : {-0., 0., -2., double(NAN), double(INFINITY)})
+        for (double B : {-0., 1., double(NAN)})
+            Compare("Divide", {Value::Number(A), Value::Number(B)});
+    Compare("ScalarLoop", {Value::Number(1000)});
+    Compare("ScalarDiamond", {Value::Bool(true), Value::Number(7)});
+    Compare("ScalarDiamond", {Value::Bool(false), Value::Number(7)});
+    Compare("ScalarArray", {Value::Number(5), Value::Number(7)});
+    Compare("ScalarCatch", {Value::String("bad")});
+    Compare("ScalarRecoveryOnly", {Value::Number(2)});
+    Check(Reference.Run(Program.Functions.at("ScalarRecoveryOnly"), {Value::String("bad")}).IsError() &&
+              PureVm.Run(Program.Functions.at("ScalarRecoveryOnly"), {Value::String("bad")}).IsError(),
+          "ScalarRecoveryOnly error");
+
+    auto Fail = Program.Functions.at("Fail");
+    auto Error = PureVm.Run(Fail);
+    auto Source = PureVm.GetErrorLocation(Error);
+    auto ReferenceSite = Reference.GetErrorLocation(Reference.Run(Fail));
+    Check(Error.IsError() && Source && ReferenceSite && Source->ByteOffset == ReferenceSite->ByteOffset,
+          "pure throw site");
+
+    auto ExpectKeepBytecodeError = [&](auto Fn, const char* What)
+    {
+        try
+        {
+            Fn();
+        }
+        catch (const std::runtime_error& E)
+        {
+            if (std::string_view(E.what()).find("--keep-bytecode") != std::string_view::npos)
+                return;
+            throw std::runtime_error(std::string(What) + ": unexpected error: " + E.what());
+        }
+        throw std::runtime_error(std::string(What) + ": expected --keep-bytecode rejection");
+    };
+
+#if FEATHER_ENABLE_DEBUGGER
+    auto DebugTrace = std::make_shared<Trace>();
+    PureVm.SetDebugController(DebugTrace);
+    ExpectKeepBytecodeError([&] { PureVm.Run(Program.Functions.at("Loop")); }, "pure debugger rejection");
+    PureVm.SetDebugController({});
+#endif
+    Vm LimitedPure(Program.Program, 48, 12);
+    Image->Bind(LimitedPure);
+    ExpectKeepBytecodeError([&] { LimitedPure.Run(Program.Functions.at("Loop")); }, "pure budget rejection");
+
+    Vm UnboundPure(Program.Program);
+    ExpectKeepBytecodeError([&] { UnboundPure.Run(Program.Functions.at("Loop")); }, "pure unbound rejection");
+}
 } // namespace
 
 int RunAotTests(int Count, char** Args)
@@ -710,9 +856,11 @@ int RunAotTests(int Count, char** Args)
             Write(Args[4], SerializeSymbols(Program));
             return 0;
         }
-        if (Count != 3)
+        if (Count != 3 && Count != 4)
             return 2;
         Test(Args[1], Args[2]);
+        if (Count == 4)
+            TestPureBytecodeFree(Args[3], Args[1], Args[2]);
         return 0;
     }
     catch (const std::exception& E)

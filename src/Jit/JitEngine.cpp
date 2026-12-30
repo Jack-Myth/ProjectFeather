@@ -13,7 +13,7 @@ const NativeFunction* Engine::Warm(const FunctionRuntime& Runtime, const bool* C
         return nullptr;
     // 无论编译成功与否，每个函数仅尝试编译一次，避免热点路径反复失败开销
     Runtime.CompileAttempted = true;
-    if (Runtime.Body->Code.size() > MaxInstructions || CodeBytes >= MaxCodeBytes)
+    if (Runtime.Body->Code.empty() || Runtime.Body->Code.size() > MaxInstructions || CodeBytes >= MaxCodeBytes)
         return nullptr;
     try
     {
