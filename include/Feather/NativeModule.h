@@ -57,6 +57,7 @@ public:
 
 private:
     friend class Vm;
+    friend struct RuntimeBridge;
     void AddMember(std::string Name, Value Member);
     static bool IsNamespace(const NativeObject& Object);
     static void LinkEnums(const NativeObject& Object, const Feather::Module& Consumer, const std::string& Alias);

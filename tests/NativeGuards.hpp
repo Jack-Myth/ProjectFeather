@@ -867,7 +867,11 @@ template <class WithProbe> void TestOpenObjectGuard(Vm& Machine, WithProbe Obser
         Value Result;
         Observe(Fn, 0, [&] { Result = Machine.Call(Cast, {Input}); });
         auto Exit = NativeFrameProbe::Exit;
-        if (Exit >= Fn.Body->Code.size() || Fn.Code[Exit].Code != (Accepted ? Op::Return : Op::Cast))
+        if (!Accepted && Exit == FEATHER_NATIVE_ERROR_EXIT)
+        {
+            // Native error channel exited without interpreter frame reconstruction.
+        }
+        else if (Exit >= Fn.Body->Code.size() || Fn.Code[Exit].Code != (Accepted ? Op::Return : Op::Cast))
             throw std::runtime_error("unexpected native exit for object cast");
         if (Accepted
                 ? !Result.Equals(Input)
@@ -1326,9 +1330,10 @@ template <class WithProbe> void TestNativeFrames(Vm& Machine, Vm& Reference, Wit
                         "compact bounds error location");
             });
     Require(NativeFrameProbe::Visits > Visits && Trace->Frames.size() == 1 &&
-                (NativeFrameProbe::Exit == FEATHER_NATIVE_TRANSFER
-                     ? Trace->Frames == NativeFrameProbe::Fault
-                     : Trace->Frames.front().second == NativeFrameProbe::Exit),
+                ((NativeFrameProbe::Exit == FEATHER_NATIVE_ERROR_EXIT && NativeFrameProbe::Fault.empty()) ||
+                 (NativeFrameProbe::Exit == FEATHER_NATIVE_TRANSFER
+                      ? Trace->Frames == NativeFrameProbe::Fault
+                      : Trace->Frames.front().second == NativeFrameProbe::Exit)),
             "compact bounds error PC");
     Trace->Frames.clear();
     Reference.SetDebugController(Trace);

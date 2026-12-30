@@ -424,9 +424,7 @@ struct Builder
             break;
         }
         case Op::IsBuiltinBuffer:
-            // 冷路径退出时宿主走常规成员查找逻辑。
-            Emit(K::GuardBuffer, Repr::Boxed, {Read(B)});
-            Write(A, Box(Emit(K::Constant, Repr::Bool, {}, 1, {Kind::Bool})));
+            Write(A, Generic({Read(B)}));
             break;
         case Op::CheckStringReceiver:
             Write(A, Emit(K::GuardString, Repr::Boxed, {Read(A)}, 0, {Kind::String}));

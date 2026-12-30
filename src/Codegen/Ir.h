@@ -245,6 +245,7 @@ inline bool UsesWorkerOp(Op Code)
     case Op::GetIndex:
     case Op::GetIndexOffset:
     case Op::SetIndex:
+    case Op::IsBuiltinBuffer:
         return true;
     default:
         return false;

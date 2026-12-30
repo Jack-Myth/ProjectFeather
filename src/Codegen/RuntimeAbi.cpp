@@ -138,7 +138,20 @@ extern "C"
                 if (L.IsRaised() || R.IsRaised())
                     return UINT32_MAX;
                 return L.Equals(R) ? 1u : 0u;
-            }};
+            },
+            Feather::RuntimeBridge::WarmShapeCache,
+            Feather::RuntimeBridge::ResolveExportSlow,
+            Feather::RuntimeBridge::CastSlow,
+            Feather::RuntimeBridge::RaiseRuntimeError,
+            Feather::RuntimeBridge::CheckFieldStoreSlow,
+            [](uint64_t Receiver, uint64_t Index, uint64_t Byte) -> void
+            {
+                auto* Owner = Feather::VmValue{Receiver}.NativeBox()->Buffer->Owner;
+                Owner->WriteRange(static_cast<size_t>(Index), 1).front() = static_cast<char>(Byte);
+            },
+            Feather::RuntimeBridge::CallVirtualSlow,
+            Feather::RuntimeBridge::CallForeignSlow,
+            Feather::RuntimeBridge::RaiseParamError};
         return &Abi;
     }
 }

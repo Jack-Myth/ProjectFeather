@@ -41,9 +41,9 @@ AsmJit JIT 与 LLVM AOT 均从冻结且通过验证的函数出发，经由 `Bui
 
 ---
 
-## 3. Runtime ABI（v48）
+## 3. Runtime ABI（v52）
 
-JIT 与 AOT 共用固定宽度的 C 兼容运行时跳转表 `FeatherRuntimeAbi`（当前版本 **48**，定义于 [RuntimeAbi.h](src/Codegen/RuntimeAbi.h)），并嵌入与 VM 一致的对象布局指纹。加载器拒绝 ABI 版本、表大小或布局指纹不匹配的 `.fnc`。
+JIT 与 AOT 共用固定宽度的 C 兼容运行时跳转表 `FeatherRuntimeAbi`（当前版本 **52**，定义于 [RuntimeAbi.h](src/Codegen/RuntimeAbi.h)），并嵌入与 VM 一致的对象布局指纹。加载器拒绝 ABI 版本、表大小或布局指纹不匹配的 `.fnc`。
 
 ### 3.1 数组、字符串与缓冲区
 
@@ -74,7 +74,7 @@ JIT 与 AOT 共用固定宽度的 C 兼容运行时跳转表 `FeatherRuntimeAbi`
 
 `.fnc` 导出符号 `FeatherAotQueryModule`，返回 `FeatherAotHeader`：
 - 魔数 `FNC1`、格式版本 **18**、目标平台标识（Windows/Linux x64）、x86-64 psABI ISA 等级
-- `AbiVersion`（**48**）、`AbiSize` 与对象布局指纹 `Layout`
+- `AbiVersion`（**52**）、`AbiSize` 与对象布局指纹 `Layout`
 - 模块表：内嵌 `.fbc` 字节码镜像、可选非空符号段及函数表（常量索引、指令数、物理入口、回调入口、直调入口与 `MayCollect` 标志）
 
 加载器在绑定任何入口前完整核对头部、布局指纹、内嵌字节码及函数表；每个 VM 独立维护常量与内联缓存。LLVM 在验证模块后以 O3 优化输出目标文件并链接为独立 `.fnc`。

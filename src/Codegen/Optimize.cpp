@@ -87,7 +87,7 @@ void SimplifyPhis(FunctionIR& IR)
             {
                 auto P = IR.Blocks[E.To].Params[J], A = E.Args[J], Input = A;
                 while (IR.Nodes[Input].Op == K::GuardNonNull || IR.Nodes[Input].Op == K::CheckValue ||
-                       IR.Nodes[Input].Op == K::GuardType)
+                       (IR.Nodes[Input].Op == K::GuardType && InstructionOf(IR, IR.Nodes[Input]).Code == Op::CheckType))
                     Input = IR.Nodes[Input].Inputs.front();
                 Incoming[P].push_back(Input == P ? P : A);
             }

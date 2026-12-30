@@ -197,6 +197,8 @@ unsigned RequiredEffects(const IrNode& N, const Instruction& I)
         }
         if (I.Code == Op::MethodRef || I.Code == Op::NewObject)
             return MayGC;
+        if (I.Code == Op::IsBuiltinBuffer)
+            return MayDeopt;
         // 分支判定与数值比较虽可能读取装箱值，但绝不会调用脚本方法。
         if (Bytecode::Describe(I.Code).Control == Bytecode::Flow::Branch || Bytecode::IsNumericCompare(I.Code))
             return MayThrow | MayGC;
@@ -227,8 +229,9 @@ unsigned RequiredEffects(const IrNode& N, const Instruction& I)
     case K::StringQuery:
     case K::LookupStringSlot:
     case K::LoadDictionaryValue:
-    case K::CheckStore:
         return MayDeopt;
+    case K::CheckStore:
+        return MayDeopt | MayThrow;
     case K::StoreSlot:
     case K::StoreArrayElem:
         return MayWrite;
@@ -250,7 +253,7 @@ unsigned RequiredEffects(const IrNode& N, const Instruction& I)
     case K::CheckReturn:
         return MayThrow;
     case K::CallScalar:
-        return N.Inputs.size() == 1u + I.BC.C ? MayCall : (MayCall | MayDeopt);
+        return MayCall | MayGC | MayThrow | MayDeopt;
     case K::ResolveScalar:
         return MayDeopt;
     case K::GuardAllocation:

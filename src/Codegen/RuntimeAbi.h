@@ -30,7 +30,18 @@ typedef struct FeatherFrame FeatherFrame;
 
     enum
     {
-        FeatherRuntimeAbiVersion = 48
+        FeatherRuntimeAbiVersion = 52
+    };
+
+    enum
+    {
+        FEATHER_ERR_NULL_MEMBER = 0,
+        FEATHER_ERR_ARRAY_INDEX = 1,
+        FEATHER_ERR_BUFFER_INDEX = 2,
+        FEATHER_ERR_BUFFER_RANGE = 3,
+        FEATHER_ERR_STRING_INDEX = 4,
+        FEATHER_ERR_IMPORT_UNINIT = 5,
+        FEATHER_ERR_DIV_BY_ZERO = 6
     };
 
 #define FEATHER_NATIVE_TRANSFER UINT32_MAX
@@ -171,6 +182,29 @@ typedef struct FeatherFrame FeatherFrame;
         uint64_t (*PrepareThrow)(FeatherNativeActivation*, uint32_t Function, uint32_t Pc, uint64_t Value);
         // 通用装箱值相等比较叶函数：0 = false，1 = true，UINT32_MAX = 含 Raised 错误。
         uint32_t (*EqualValues)(uint64_t Left, uint64_t Right);
+        // 预热动态字段的 ShapeCache[Pc]：若接收者为含该字段的 ScriptObject 则填充缓存并返回 1，否则返回 0。
+        uint32_t (*WarmShapeCache)(FeatherNativeActivation*, uint32_t Function, uint32_t Pc, uint64_t Receiver);
+        // 冷路径解析原生命名空间/宿主类导出并填充 ExportSites[Pc]；返回 Callable Bits、FEATHER_NATIVE_ERROR 或 UINT64_MAX。
+        uint64_t (*ResolveExportSlow)(FeatherNativeActivation*, uint32_t Function, uint32_t Pc, uint64_t Receiver);
+        // 完整运行期 Cast / CheckType 慢路径（含基础类型转换与显式错误上报）；返回转换后 Bits、FEATHER_NATIVE_ERROR 或 UINT64_MAX。
+        uint64_t (*CastSlow)(FeatherNativeActivation*, uint32_t Function, uint32_t Pc, uint64_t Value,
+                             const void* Hidden, uint64_t Receiver);
+        // 按预定义错误码构造 Error、记录 ErrorLocation 并写入 Activation->PendingError。
+        void (*RaiseRuntimeError)(FeatherNativeActivation*, uint32_t Function, uint32_t Pc, uint32_t Kind);
+        // SetField CheckStore 慢路径：校验类字段类型契约并缓存 AcceptedInstance，失败写入 PendingError 返回 FEATHER_NATIVE_ERROR。
+        uint64_t (*CheckFieldStoreSlow)(FeatherNativeActivation*, uint32_t Function, uint32_t GuardPc, uint32_t StorePc,
+                                        uint64_t Self, uint64_t Value);
+        // 含 FFI PointerFields 的 ByteBuffer 写字节慢路径（不触发 GC，索引与字节范围已在调用前校验）。
+        void (*StoreBufferByteSlow)(uint64_t Receiver, uint64_t Index, uint64_t Byte);
+        // CallVirtual 慢路径：处理 null/非脚本接收者报错、宿主类方法调用及动态虚派发。
+        uint64_t (*CallVirtualSlow)(FeatherNativeActivation*, uint32_t Function, uint32_t Pc, const uint64_t* Args,
+                                    uint32_t Count);
+        // CallForeign 慢路径：处理首次冷解析、非直调签名、byref 写回与 FFI 报错。
+        uint64_t (*CallForeignSlow)(FeatherNativeActivation*, uint32_t Function, uint32_t Pc, uint64_t* Args,
+                                    uint32_t Count);
+        // 内联调用形参校验失败报错：在调用点记录 ErrorLocation 并写入 Activation->PendingError。
+        void (*RaiseParamError)(FeatherNativeActivation*, uint32_t Function, uint32_t Pc, uint32_t Target,
+                                uint32_t Param, uint64_t Receiver, const void* Closure);
     } FeatherRuntimeAbi;
 
     FEATHER_API const FeatherRuntimeAbi* FeatherGetRuntimeAbi(void);

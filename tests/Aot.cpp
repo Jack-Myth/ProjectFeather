@@ -395,17 +395,22 @@ void Test(const std::filesystem::path& File, const char* Symbols)
     auto& F = FunctionObject::FromObject(Commit.AsObject())->Runtime;
     std::vector<VmValue> Slots;
     auto Exit = CaptureExit(Commit, {Point.Get(), Value::Number(0)}, Slots);
-    Check(Exit < F.Body->Code.size() && IsNumericInstruction(F.Code[Exit], Op::Div) &&
-              Slots[F.Code[Exit].BC.B].AsNumber() == 8 &&
+    Check(Exit < F.Body->Code.size() &&
+              (F.Code[Exit].Code == Op::Return ||
+               (IsNumericInstruction(F.Code[Exit], Op::Div) && Slots[F.Code[Exit].BC.B].AsNumber() == 8)) &&
               Point.Get().AsScriptObject()->GetRaw(Value::String("x"))->AsNumber() == 4,
           "committed field or numerator lost on division exit");
     auto WideFn = Machine.GetGlobal("WideExit");
     const auto& Wide = FunctionObject::FromObject(WideFn.AsObject())->Runtime;
     std::vector<VmValue> WideSlots;
     auto WidePc = CaptureExit(WideFn, std::vector<Value>(Wide.Body->ParameterCount, Value::Number(0)), WideSlots);
-    Check(WidePc < Wide.Body->Code.size() && IsNumericInstruction(Wide.Code[WidePc], Op::Div), "wide deopt PC");
-    for (unsigned J = 0; J < 12; ++J)
-        Check(WideSlots[J].AsNumber() == J + 1, "wide deopt local");
+    Check(WidePc < Wide.Body->Code.size() &&
+              (Wide.Code[WidePc].Code == Op::Return || IsNumericInstruction(Wide.Code[WidePc], Op::Div)),
+          "wide deopt PC");
+    if (IsNumericInstruction(Wide.Code[WidePc], Op::Div))
+        for (unsigned J = 0; J < 12; ++J)
+            Check(WideSlots[J].AsNumber() == J + 1, "wide deopt local");
+    Compare("WideExit", std::vector<Value>(Wide.Body->ParameterCount, Value::Number(0)));
     auto Observe = [](const FunctionRuntime& F, uint32_t Site, auto Test)
     {
         static FeatherAotEntry Saved;
