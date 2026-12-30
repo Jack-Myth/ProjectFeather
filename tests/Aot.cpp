@@ -462,7 +462,8 @@ void Test(const std::filesystem::path& File, const char* Symbols)
         Observe(Fn, 0, [&] { Actual = Parse(Machine, "?"); });
 #ifndef FEATHER_TYPE_CONTRACTS
         if (std::string_view(Name) == "TailParse")
-            Check(NativeFrameProbe::Fault.size() == 1 && NativeFrameProbe::Fault.front().first == "ParseScalar",
+            Check((NativeFrameProbe::Exit == FEATHER_NATIVE_ERROR_EXIT && NativeFrameProbe::Fault.empty()) ||
+                      (NativeFrameProbe::Fault.size() == 1 && NativeFrameProbe::Fault.front().first == "ParseScalar"),
                   "sibling tail exit reconstructed a discarded caller");
 #endif
         Check(Expected.IsError() && Actual.IsError(), "native parser accepted invalid input");
@@ -598,8 +599,9 @@ void Test(const std::filesystem::path& File, const char* Symbols)
               "closure throw origin");
         const auto CallPc =
             std::ranges::find(CallValue.Body->Code, Op::Call, &Instruction::Code) - CallValue.Body->Code.begin();
-        Check(NativeFrameProbe::Fault ==
-                  FrameTrace{{Body->DebugName, size_t(ThrowPc)}, {CallValue.Body->DebugName, size_t(CallPc)}},
+        Check((NativeFrameProbe::Exit == FEATHER_NATIVE_ERROR_EXIT && NativeFrameProbe::Fault.empty()) ||
+                  NativeFrameProbe::Fault ==
+                      FrameTrace{{Body->DebugName, size_t(ThrowPc)}, {CallValue.Body->DebugName, size_t(CallPc)}},
               "closure logical frames");
         Check(Invoke(Machine, "CatchValue", Fn.Get()).AsString() == "closure failure" &&
                   State.Get().AsScriptObject()->GetArrayElement(0).AsNumber() == 4,

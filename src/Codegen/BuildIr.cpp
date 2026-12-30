@@ -299,12 +299,10 @@ struct Builder
         }
         case Op::IsType:
         {
-            const auto& Type = IR.Owner->Types[Inst.Bx];
-            if ((Type.Kind == TypeKind::Primitive && Type.Name != "void" && PrimitiveRange(Type.Name).Limit) ||
-                ArrayContractMask(*IR.Owner, Type))
-                Write(A, Box(Emit(K::IsType, Repr::Bool, {Read(A)}, Inst.Bx, {Kind::Bool})));
-            else
-                Write(A, Generic({Read(A)}));
+            std::vector<ValueId> Inputs{Read(A)};
+            if (!IR.Owner->IsClosedType(static_cast<TypeId>(Inst.Bx)) && F.ParameterCount)
+                Inputs.push_back(Read(0));
+            Write(A, Box(Emit(K::IsType, Repr::Bool, std::move(Inputs), Inst.Bx, {Kind::Bool})));
             break;
         }
         case Op::Move:
@@ -587,7 +585,11 @@ struct Builder
                 }
                 break;
             }
-            if (!Site || Site->Tag != IrSite::Kind::Array)
+            if (const auto ReceiverFact = At(*Facts, B);
+                !Site || Site->Tag != IrSite::Kind::Array || ReceiverFact.Tag == Kind::Class ||
+                ReceiverFact.Tag == Kind::NonNullClass ||
+                (ReceiverFact.Tag == Kind::Contract && IR.Owner->Types[ReceiverFact.Id].Kind == TypeKind::DeclRef &&
+                 IsOpenObjectContract(*IR.Owner, IR.Owner->Types[ReceiverFact.Id].Name)))
             {
                 auto Self = Read(B), Index = Read(C);
                 if (O != Op::SetIndex)

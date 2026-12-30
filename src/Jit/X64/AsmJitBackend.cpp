@@ -2393,12 +2393,40 @@ void Emitter::Emit(ValueId V)
             A.bind(Done);
             break;
         }
-        auto Range = PrimitiveRange(T.Name);
-        if (Range.First)
-            A.sub(rax, LiteralWord(Range.First));
-        A.cmp(rax, LiteralWord(Range.Limit - Range.First));
-        A.setb(al);
-        A.movzx(eax, al);
+        auto Range = T.IsScalarContract() ? PrimitiveRange(T.Name) : BoxedTypeRange{};
+        if (Range.Limit)
+        {
+            if (Range.First)
+                A.sub(rax, LiteralWord(Range.First));
+            A.cmp(rax, LiteralWord(Range.Limit - Range.First));
+            A.setb(al);
+            A.movzx(eax, al);
+            break;
+        }
+        auto& Site = Fn(N.Function).TypeGuards[Key];
+        bool Open = !F.Owner->IsClosedType(static_cast<TypeId>(Key));
+        bool PhysicalEnv =
+            Open && (InlineClosure(F, N.State) != NoId || ((!Fast || Capturing()) && F.States[N.State].Caller == NoId));
+        ImmArg(0, reinterpret_cast<uintptr_t>(&Site));
+        Left();
+        Arg(1, rax);
+        if (PhysicalEnv)
+        {
+            ReadEnvironment(N);
+            Arg(2, rax);
+        }
+        else
+            ImmArg(2, 0);
+        if (N.Inputs.size() == 2)
+        {
+            Read(rax, Input(1));
+            Arg(3, rax);
+        }
+        else
+            ImmArg(3, VmValue::NullTag);
+        Call(Abi->IsType, 4);
+        A.cmp(eax, -1);
+        A.je(Miss());
         break;
     }
     case K::GuardBuffer:
@@ -2553,10 +2581,12 @@ void Emitter::Emit(ValueId V)
         A.mov(rax, qword_ptr(r11, Layout::Count));
         A.cmp(rax, qword_ptr(r11, Layout::Capacity));
         A.jb(Ready);
+        RootSpan(N, true);
         ActivationArg();
         Read(rax, Input(0));
         Arg(1, rax);
         Call(Abi->TryGrowArray, 2);
+        RootSpan(N, false);
         A.test(eax, eax);
         A.jz(Miss());
         ObjectPointer(N.Inputs[0]);
@@ -2730,25 +2760,17 @@ void Emitter::Emit(ValueId V)
         {
             if (N.Op == K::LoadDynField)
             {
-                auto Slow = A.new_label(), Done = A.new_label();
-                Left();
-                GuardRange(VmValue::NativeTag, VmValue::RaisedTag, Slow);
                 RootSpan(N, true);
                 ActivationArg();
                 ImmArg(1, N.Function);
                 ImmArg(2, N.Pc);
                 Left();
                 Arg(3, rax);
-                ImmArg(4, 0);
-                Call(Abi->TryNativeMember, 5);
+                Call(Abi->GetMemberSlow, 4);
                 RootSpan(N, false);
                 A.cmp(rax, -1);
-                A.je(Slow);
+                A.je(Miss());
                 Result();
-                A.jmp(Done);
-                A.bind(Slow);
-                Step(V);
-                A.bind(Done);
                 return;
             }
             Step(V);
@@ -2935,12 +2957,23 @@ void Emitter::Emit(ValueId V)
         break;
     case K::LoadGlobal:
     {
+        auto Slow = A.new_label(), Done = A.new_label();
         A.mov(r11, reinterpret_cast<uintptr_t>(&Fn(N.Function).GlobalCache.at(N.Pc)));
         A.mov(r11, qword_ptr(r11));
         A.test(r11, r11);
-        A.jz(Miss());
+        A.jz(Slow);
         A.mov(rax, qword_ptr(r11));
         GuardRange(0, VmValue::RaisedTag, Miss());
+        A.jmp(Done);
+        A.bind(Slow);
+        ActivationArg();
+        ImmArg(1, N.Function);
+        ImmArg(2, N.Pc);
+        ImmArg(3, Key);
+        Call(Abi->LoadGlobalSlow, 4);
+        A.cmp(rax, -1);
+        A.je(Miss());
+        A.bind(Done);
         break;
     }
     case K::RuntimeOp:
@@ -3073,10 +3106,10 @@ void Emitter::Emit(ValueId V)
         }
         if (I.Code == Op::ResolveMethod)
         {
-            auto Native = A.new_label(), Done = A.new_label();
+            auto Slow = A.new_label(), Done = A.new_label();
             auto Out = Outputs.find({V, I.A + 1u});
             Left();
-            ScriptObject(Native);
+            ScriptObject(Slow);
             A.mov(r11, qword_ptr(r10, Layout::Shape));
             auto KeyReady = A.new_label(), TryArray = A.new_label();
             A.test(r11, r11);
@@ -3085,18 +3118,17 @@ void Emitter::Emit(ValueId V)
             A.jmp(KeyReady);
             A.bind(TryArray);
             A.test(byte_ptr(r10, Layout::State), ScriptIndexed);
-            A.je(Miss());
+            A.je(Slow);
             A.mov(r11, reinterpret_cast<uintptr_t>(Fn(N.Function).Sites.ArrayReceiver));
             A.bind(KeyReady);
-            CachedMethod(N, Miss());
+            CachedMethod(N, Slow);
             if (Out != Outputs.end())
             {
                 Read(r10, Input(0));
                 A.mov(Word(OutputsBase + 8 * Out->second), r10);
             }
             A.jmp(Done);
-            A.bind(Native);
-            GuardRange(VmValue::NativeTag, VmValue::RaisedTag, Miss());
+            A.bind(Slow);
             const auto SecondOff = unsigned(N.Roots.size()) * 8;
             RootSpan(N, true);
             ActivationArg();
@@ -3105,7 +3137,7 @@ void Emitter::Emit(ValueId V)
             Left();
             Arg(3, rax);
             AddrArg(4, Scratch + SecondOff);
-            Call(Abi->TryNativeMember, 5);
+            Call(Abi->ResolveMethodSlow, 5);
             RootSpan(N, false);
             A.cmp(rax, -1);
             A.je(Miss());

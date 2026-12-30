@@ -427,6 +427,7 @@ struct TypeBindings
 };
 
 bool MatchesGuard(Codegen::TypeGuard& Guard, VmValue Value, const TypeDescriptor* Environment);
+std::uint32_t MatchesIsType(Codegen::TypeGuard& Guard, VmValue Value, const TypeDescriptor* Environment);
 
 // 已加载模块的运行时实例：持有常量池、全局变量表、导出表、类型守卫缓存及初始化状态机。
 struct ModuleInstance

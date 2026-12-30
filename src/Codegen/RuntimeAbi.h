@@ -30,10 +30,12 @@ typedef struct FeatherFrame FeatherFrame;
 
     enum
     {
-        FeatherRuntimeAbiVersion = 44
+        FeatherRuntimeAbiVersion = 48
     };
 
 #define FEATHER_NATIVE_TRANSFER UINT32_MAX
+#define FEATHER_NATIVE_ERROR_EXIT (UINT32_MAX - 1u)
+#define FEATHER_NATIVE_ERROR (UINT64_MAX - 2ull)
 
     // 栈上串接的 GC 根片段链表，使本地帧中的活跃对象在跨辅助调用期间对 GC 可见。
     typedef struct FeatherRootSpan
@@ -53,6 +55,8 @@ typedef struct FeatherFrame FeatherFrame;
         const void* TypeEnvironment;
         // Worker 使用的常量索引相对于当前活跃模块。
         const void* Constants;
+        // 显式原生错误通道：非 0 时存放未捕获的脚本 Error（未带 Raised 标志的 VmValue::FromNative）。
+        uint64_t PendingError;
     } FeatherNativeActivation;
 
     // 本地代码单步回退或返回时的状态码。
@@ -138,6 +142,8 @@ typedef struct FeatherFrame FeatherFrame;
         uint32_t (*TryGrowArray)(FeatherNativeActivation*, uint64_t Owner);
         // 命中时保留原装箱值；返回 0 表示恢复执行原始类型转换/检查指令。
         uint32_t (*MatchType)(void* Guard, uint64_t Value, const void* Environment, uint64_t Receiver);
+        // 完整运行时 `is` 类型判断：0 = false，1 = true，UINT32_MAX = 异常或需回退。
+        uint32_t (*IsType)(void* Guard, uint64_t Value, const void* Environment, uint64_t Receiver);
         // 执行单条受支持的非调用类操作；未命中发生在任何可见写入之前。
         uint64_t (*WorkerOp)(FeatherNativeActivation*, uint32_t Function, uint32_t Pc, const void* Environment,
                              const uint64_t* Operands, uint32_t StorageHint);
@@ -149,6 +155,22 @@ typedef struct FeatherFrame FeatherFrame;
                                      const void* Hidden, uint64_t Self);
         // 超多态虚调用 PIC 未命中时的轻量查表回退，不触发 GC 或进入脚本；失败返回 UINT64_MAX。
         uint64_t (*LookupVirtual)(FeatherNativeActivation*, uint32_t Function, uint32_t Pc, uint64_t Receiver);
+        // 全局变量缓存未命中时原地解析并填充 GlobalCache[Pc]；未定义或已抛出 Error 返回 UINT64_MAX。
+        uint64_t (*LoadGlobalSlow)(FeatherNativeActivation*, uint32_t Function, uint32_t Pc, uint32_t NameIndex);
+        // 原地解析方法并填充 MethodCache[Pc]（将接收者或成员写入 Second）；需走元方法或报错返回 UINT64_MAX。
+        uint64_t (*ResolveMethodSlow)(FeatherNativeActivation*, uint32_t Function, uint32_t Pc, uint64_t Receiver,
+                                      uint64_t* Second);
+        // 原地执行非脚本元方法的 GetField 并填充 ShapeCache[Pc]；需走脚本 meta:index 或报错返回 UINT64_MAX。
+        uint64_t (*GetMemberSlow)(FeatherNativeActivation*, uint32_t Function, uint32_t Pc, uint64_t Receiver);
+        // 通用原生调用：支持所有宿主 NativeObject、脚本函数/闭包、GenericFactory、BoundFunction、Invoke 与 meta:call。
+        // 正常返回结果 Bits；脚本 Error 写入 Activation->PendingError 并返回 FEATHER_NATIVE_ERROR；需回退返回 UINT64_MAX。
+        uint64_t (*CallAny)(FeatherNativeActivation*, uint32_t Function, uint32_t Pc, const uint64_t* Window,
+                            uint32_t Count, uint32_t Method);
+        // 准备显式 throw：校验操作数为 Error（否则构造 Error("throw requires Error")），记录 ErrorLocation，
+        // 并将未带 Raised 标志的 Error 写入 Activation->PendingError 后返回其 Bits。
+        uint64_t (*PrepareThrow)(FeatherNativeActivation*, uint32_t Function, uint32_t Pc, uint64_t Value);
+        // 通用装箱值相等比较叶函数：0 = false，1 = true，UINT32_MAX = 含 Raised 错误。
+        uint32_t (*EqualValues)(uint64_t Left, uint64_t Right);
     } FeatherRuntimeAbi;
 
     FEATHER_API const FeatherRuntimeAbi* FeatherGetRuntimeAbi(void);

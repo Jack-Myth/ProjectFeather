@@ -223,8 +223,32 @@ struct IrNode
 // 这些辅助指令按序接收装箱输入并返回单个结果，无需发布物理解释器栈帧（走 WorkerOp 路径）。
 inline bool UsesWorkerOp(Op Code)
 {
-    return Code == Op::MakeClosure || Code == Op::BindFactory || Code == Op::NewObject || Code == Op::LocalRef ||
-           Code == Op::ReadRef || Code == Op::WriteRef || Code == Op::CallArrayMethod;
+    switch (Code)
+    {
+    case Op::MakeClosure:
+    case Op::BindFactory:
+    case Op::NewObject:
+    case Op::LocalRef:
+    case Op::ReadRef:
+    case Op::WriteRef:
+    case Op::CallArrayMethod:
+    case Op::CallStringMethod:
+    case Op::CallBufferMethod:
+    case Op::PublishDef:
+    case Op::SetGlobal:
+    case Op::BindImport:
+    case Op::ClassValue:
+    case Op::EnumValue:
+    case Op::MethodRef:
+    case Op::ToByte:
+    case Op::MakeError:
+    case Op::GetIndex:
+    case Op::GetIndexOffset:
+    case Op::SetIndex:
+        return true;
+    default:
+        return false;
+    }
 }
 
 // CFG 普通控制流边，携带传入目标块参数（Phi）的实参列表与可选的提交后状态。

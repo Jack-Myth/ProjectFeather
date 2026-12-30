@@ -331,6 +331,39 @@ bool MatchesGuard(Codegen::TypeGuard& G, VmValue Value, const TypeDescriptor* En
     return true;
 }
 
+// 完整运行时 `is` 判断：严格遵守 `null` 仅匹配 `null` 类型的语义，不触发 GC 也不回退解释器。
+std::uint32_t MatchesIsType(Codegen::TypeGuard& G, VmValue Value, const TypeDescriptor* Environment)
+{
+    if (Value.IsRaised())
+        return UINT32_MAX;
+    auto* Expected = G.Expected;
+    if (!Expected || (G.Open && Environment != G.Environment))
+        Expected = G.Machine->BindType(*G.Owner, G.Id, Environment);
+    if (Value.IsNull())
+        return Expected->Name == "null" ? 1u : 0u;
+    auto* Instance = Value.IsScriptObject() ? Value.AsScriptObject()->GetTypeDescriptor() : nullptr;
+    if (Instance)
+    {
+        if (Instance == Expected || Instance == G.AcceptedInstance)
+            return 1u;
+        if (G.Bindings->InstanceProofs.contains({Expected, Instance}))
+        {
+            G.AcceptedInstance = Instance;
+            return 1u;
+        }
+    }
+    if (Value.IsNativeObject() && Value.NativeBox()->VerifiedSignature == Expected)
+        return 1u;
+    if (!G.Machine->Accepts(*Expected, Vm::ExportValue(Value)))
+        return 0u;
+    if (G.Expected == Expected && Instance)
+    {
+        G.Bindings->InstanceProofs.emplace(Expected, Instance);
+        G.AcceptedInstance = Instance;
+    }
+    return 1u;
+}
+
 // 权威运行时类型验收：依次处理脚本类、泛型实例化（Apply）、函数签名（含默认参数尾缀兼容）、原生类及模块声明回退。
 bool Vm::Accepts(const TypeDescriptor& Type, const Value& Input)
 {

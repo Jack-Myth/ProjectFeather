@@ -25,6 +25,12 @@ struct RuntimeBridge
     static uint64_t ClosurePrototype(FeatherNativeActivation*, uint32_t, uint32_t, uint32_t, const void*,
                                      uint64_t) noexcept;
     static uint64_t LookupVirtual(FeatherNativeActivation*, uint32_t, uint32_t, uint64_t) noexcept;
+    static uint64_t LoadGlobalSlow(FeatherNativeActivation*, uint32_t, uint32_t, uint32_t) noexcept;
+    static uint64_t ResolveMethodSlow(FeatherNativeActivation*, uint32_t, uint32_t, uint64_t, uint64_t*) noexcept;
+    static uint64_t GetMemberSlow(FeatherNativeActivation*, uint32_t, uint32_t, uint64_t) noexcept;
+    static uint64_t CallAny(FeatherNativeActivation*, uint32_t, uint32_t, const uint64_t*, uint32_t, uint32_t) noexcept;
+    static uint64_t PrepareThrow(FeatherNativeActivation*, uint32_t, uint32_t, uint64_t) noexcept;
+    static void RecordErrorOrigin(Vm&, const FunctionRuntime&, uint32_t, VmValue);
     static void SetStorageHint(ScriptObject&, uint32_t);
     static void CacheSlot(const FunctionRuntime&, unsigned, ScriptObject&, unsigned, VmValue);
     static uint32_t AcceptsArrayElement(ScriptObject*, uint64_t) noexcept;

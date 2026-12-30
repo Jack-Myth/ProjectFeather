@@ -25,22 +25,6 @@ uint32_t Feather::RuntimeBridge::AcceptsArrayElement(ScriptObject* Owner, uint64
     } // 返回失败后回退执行原始 VM 指令以按标准语义报错。
 }
 
-uint32_t Feather::RuntimeBridge::TryGrowArray(FeatherNativeActivation* A, uint64_t Owner) noexcept
-{
-    if (!A || !A->Context || A->Context->Machine.CollectionPending)
-        return 0;
-    // GrowArray 仅替换底层本地存储，不会触发 GC 也不会置位收集标志。
-    try
-    {
-        VmValue{Owner}.AsScriptObject()->GrowArray();
-    }
-    catch (...)
-    {
-        return 0;
-    }
-    return 1;
-}
-
 extern "C"
 {
     // 为大型栈帧发布预留或释放堆上临时缓冲区（Count == 0 时释放）。
@@ -122,11 +106,39 @@ extern "C"
                     return 0;
                 }
             },
+            [](void* Site, uint64_t Bits, const void* Hidden, uint64_t Self) -> uint32_t
+            {
+                auto& G = *static_cast<Feather::Codegen::TypeGuard*>(Site);
+                auto* Env = static_cast<const Feather::TypeDescriptor*>(Hidden);
+                Feather::VmValue Receiver{Self};
+                if (!Env && G.Open && Receiver.IsScriptObject())
+                    Env = Receiver.AsScriptObject()->GetTypeDescriptor();
+                try
+                {
+                    return Feather::MatchesIsType(G, Feather::VmValue{Bits}, Env);
+                }
+                catch (...)
+                {
+                    return UINT32_MAX;
+                }
+            },
             Feather::RuntimeBridge::WorkerOp,
             Feather::RuntimeBridge::Poll,
             Feather::RuntimeBridge::MaterializeClosure,
             Feather::RuntimeBridge::ClosurePrototype,
-            Feather::RuntimeBridge::LookupVirtual};
+            Feather::RuntimeBridge::LookupVirtual,
+            Feather::RuntimeBridge::LoadGlobalSlow,
+            Feather::RuntimeBridge::ResolveMethodSlow,
+            Feather::RuntimeBridge::GetMemberSlow,
+            Feather::RuntimeBridge::CallAny,
+            Feather::RuntimeBridge::PrepareThrow,
+            [](uint64_t Left, uint64_t Right) -> uint32_t
+            {
+                Feather::VmValue L{Left}, R{Right};
+                if (L.IsRaised() || R.IsRaised())
+                    return UINT32_MAX;
+                return L.Equals(R) ? 1u : 0u;
+            }};
         return &Abi;
     }
 }

@@ -236,7 +236,7 @@ unsigned RequiredEffects(const IrNode& N, const Instruction& I)
     case K::HomeStore:
         return MayWrite;
     case K::GuardAppendCapacity:
-        return MayThrow | MayDeopt | MayResize;
+        return MayGC | MayThrow | MayDeopt | MayResize;
     case K::ArrayAppend:
         return MayWrite | MayResize;
     case K::NewInstance:
@@ -690,12 +690,12 @@ void Signature(const FunctionIR& IR, const IrNode& N)
         break;
     case K::IsType:
         Require(InstructionOf(IR, N).Code == Op::IsType && InstructionOf(IR, N).Bx == N.Key &&
-                    N.Key < IR.Owner->Types.size() &&
-                    ((IR.Owner->Types[N.Key].Kind == TypeKind::Primitive &&
-                      PrimitiveRange(IR.Owner->Types[N.Key].Name).Limit) ||
-                     ArrayContractMask(*IR.Owner, IR.Owner->Types[N.Key])),
+                    N.Key < IR.Owner->Types.size(),
                 "native type test");
-        Match(R::Bool, {R::Boxed});
+        if (N.Inputs.size() == 2)
+            Match(R::Bool, {R::Boxed, R::Boxed});
+        else
+            Match(R::Bool, {R::Boxed});
         break;
     case K::StringLength:
     case K::BufferLength:
