@@ -144,7 +144,7 @@ struct BuiltinEffects
 BuiltinEffects DescribeBuiltin(const Instruction&);
 
 // 模块级共享的类型验证缓存（闭合类型标记、内置声明及一元泛型应用表）。
-struct VerificationTypes
+struct FEATHER_API VerificationTypes
 {
     std::vector<bool> Closed;
     std::optional<TypeId> ObjectType;
@@ -189,15 +189,15 @@ struct VerifiedFunction
 
 FEATHER_API VerifiedFunction VerifyFunction(const Module& Owner, const FunctionPrototype& Body,
                                             std::shared_ptr<const VerificationTypes> Types = {}, bool Prepare = true);
-void SummarizeWrites(const Module& Owner, std::span<const std::shared_ptr<VerifiedFunction>> Functions);
+FEATHER_API void SummarizeWrites(const Module& Owner, std::span<const std::shared_ptr<VerifiedFunction>> Functions);
 // 在冻结模块镜像上重放指定可达基本块，重建某 PC 执行前的寄存器类型状态。
 FEATHER_API RegisterState StateAt(const Module& Owner, const FunctionPrototype& Body, unsigned Pc);
 Fact RegisterAt(const Module& Owner, const FunctionPrototype& Body, unsigned Pc, unsigned Reg);
 // 重放已收敛的基本块，返回块内每条指令及出边上的寄存器快照。
 using RegisterSnapshot = std::vector<std::pair<unsigned, Fact>>;
 std::vector<RegisterSnapshot> BlockStates(const Module&, const FunctionPrototype&, const VerifiedBlock&);
-void RemoveInstructions(FunctionPrototype& Body, const std::vector<bool>& Removed);
-void Specialize(Module& Owner);
+FEATHER_API void RemoveInstructions(FunctionPrototype& Body, const std::vector<bool>& Removed);
+FEATHER_API void Specialize(Module& Owner);
 
 // 模块级已绑定的类布局、字段/方法槽位表及字段存储位置映射。
 struct BoundLayouts
@@ -207,5 +207,5 @@ struct BoundLayouts
     std::vector<FieldLocation> FieldLocations;
 };
 
-BoundLayouts BindLayouts(const Module& Owner);
+FEATHER_API BoundLayouts BindLayouts(const Module& Owner);
 } // namespace Feather::Bytecode

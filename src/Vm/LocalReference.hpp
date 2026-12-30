@@ -121,4 +121,6 @@ private:
     std::size_t Slot;
     const TypeDescriptor* Contract = nullptr;
 };
+
+FEATHER_API Value ReadLocalReference(const Value& V);
 } // namespace Feather

@@ -8,7 +8,8 @@
 
 JIT 与 AOT 开关默认关闭，可独立启用：
 - **JIT**：`-Djit=enabled`，使用内置 pinned AsmJit 子项目静态编入 `libfeather`。
-- **AOT**：`-Daot=enabled`，在 `libfeather` 中启用 `.fnc` 加载与绑定（无 LLVM 依赖），并同时构建无解释器静态运行时 `libfeather_runtime` 与精简执行器 `feathervm-aot`（强制 `FEATHER_ENABLE_INTERPRETER=0`、`FEATHER_ENABLE_COMPILER=0`、`FEATHER_ENABLE_JIT=0`、`FEATHER_ENABLE_DEBUGGER=0`，移除解释器分派、字节码验证器、SSA IR 管线、AsmJit 与调试器，仅加载并运行无字节码 `.fnc`）；仅当同时启用 `compiler=true` 与 `build_cli=true` 时，由 `featherc` 链接 **LLVM 23+** 的 X86 后端及本机链接器生成 `.fnc`。
+- **AOT**：`-Daot=enabled`，在 `libfeather` 中启用 `.fnc` 加载与绑定（无 LLVM 依赖），并同时构建无解释器静态运行时 `libfeather_runtime` 与精简执行器 `feathervm-aot`（强制 `FEATHER_ENABLE_INTERPRETER=0`、`FEATHER_ENABLE_COMPILER=0`、`FEATHER_ENABLE_JIT=0`、`FEATHER_ENABLE_DEBUGGER=0`，移除解释器分派、字节码验证器、SSA IR 管线、AsmJit 与调试器，仅加载并运行无字节码 `.fnc`）；仅当同时启用 `compiler=true` 与 `build_cli=true` 时，单独构建动态加载插件 **`feather_llvm.dll` / `libfeather_llvm.so`**（通过纯 C ABI `FeatherQueryLlvmBackend` 链接 **LLVM 23+** 的 X86 后端及本机链接器）。`featherc` 本身不链接 LLVM，运行时按相对路径动态加载 `feather_llvm`；若缺失则仅禁用 `--aot` 与 `--build-standalone`，其余字节码编译与 LSP 功能正常可用。
+- **共享库分层**：默认 `default_library=shared`，拆分为 `libfeather`（核心 VM / GC / 对象 / 验证器 / SSA IR / JIT / FFI / `.fnc` 加载）、`feather_compiler`（源码编译器与自定义语法）、`feather_debug`（`DebugTarget` 与 `DapAdapter`）以及按需动态加载的 `feather_llvm` 插件；全部 `.felib` 原生模块统一动态链接 `libfeather`。
 - **纯 AOT 运行时构建**：`-Dinterpreter=false -Dcompiler=false -Djit=disabled -Ddebugger=false -Daot=enabled` 可将整个构建配置为无解释器运行时。
 
 ```text
@@ -23,11 +24,11 @@ featherc --aot main.fe          # 或 featherc --aot main.fbc -o compiled.fnc（
 featherc --aot --keep-bytecode main.fe -o main-bc.fnc  # 保留字节码与 .resume 入口供调试器/指令预算回退
 feathervm main.fnc
 feathervm-aot main.fnc          # 使用无解释器 libfeather_runtime 运行无字节码 .fnc
-featherc --build-exe main.fe -o app.exe   # 将入口及全部本地脚本依赖静态链接为独立可执行文件
+featherc --build-standalone main.fe -o app.exe   # 将入口及全部本地脚本依赖静态链接为独立单文件可执行文件
 feather run main.fnc
 ```
 
-- `--build-exe` 收集入口与传递引用的本地脚本依赖，关闭 freestanding CRT 桩（Windows 不发射重复的 `__chkstk` / `_fltused`），将所有模块的无字节码描述符打成单一 `FeatherAotHeader` 并导出 `FeatherAotQueryStaticBundle`，随后与 `libfeather_exe_main.a`（`StaticMain` + `Runner` + `ModuleLoader`）及无解释器 `libfeather_runtime.a` 静态链接成独立可执行文件；不支持 `--keep-bytecode`。
+- `--build-standalone` 收集入口与传递引用的本地脚本依赖，关闭 freestanding CRT 桩（Windows 不发射重复的 `__chkstk` / `_fltused`），将所有模块的无字节码描述符打成单一 `FeatherAotHeader` 并导出 `FeatherAotQueryStaticBundle`，随后与 `libfeather_exe_main.a`（`StaticMain` + `Runner` + `ModuleLoader`）及无解释器 `libfeather_runtime.a` 静态链接成独立单文件可执行文件；不支持 `--keep-bytecode`。
 - 静态包内模块（含 `threads` 跨 VM Worker 调度）直接通过 `NativeBundle::OpenStatic` 从内存表加载与绑定，无需磁盘上的 `.fe`/`.fbc`/`.fnc`；未打入静态包的相对 `.fnc` 仍按需从磁盘动态加载，支持混合模式与插件热更新。
 - 独立可执行文件启动后将全部命令行参数直接透传给脚本的 `os.Args()`（无需 `--` 分隔）。
 

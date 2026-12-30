@@ -31,4 +31,5 @@ if IsWindows
 endif
 Config.set_quoted('FEATHER_WINDOWS_LIB_PATHS', WinLibPaths)
 AotConfig = configure_file(input : 'AotConfig.h.in', output : 'AotConfig.h', configuration : Config)
-AotCompilerSources = files('Compiler.cpp', 'LlvmEmitter.cpp', 'Linker.cpp') + [AotConfig]
+AotCompilerSources = files('Compiler.cpp', 'LlvmEmitter.cpp', 'Linker.cpp', 'LlvmPlugin.cpp') + [AotConfig]
+AotLoaderSources = files('LlvmLoader.cpp')

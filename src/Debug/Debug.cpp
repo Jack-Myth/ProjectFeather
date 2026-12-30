@@ -383,7 +383,7 @@ struct DebugTarget::Impl final
             if (I)
                 Source += ',';
             Source += Names[I] + ":";
-            Source += ExpressionType(LocalReference::Read(Frame.Locals[Plan->LocalSlots[I]]));
+            Source += ExpressionType(ReadLocalReference(Frame.Locals[Plan->LocalSlots[I]]));
         }
         Source += "): dynamic { return (";
         Source += EffectiveExpression;
@@ -417,7 +417,7 @@ struct DebugTarget::Impl final
         {
             if (Slot >= Frame.Locals.size())
                 throw std::logic_error("debug local slot is invalid");
-            Arguments.push_back(LocalReference::Read(Frame.Locals[Slot]));
+            Arguments.push_back(ReadLocalReference(Frame.Locals[Slot]));
         }
         return Context.Evaluate(FrameId, Plan->Compiled.Program, Plan->Compiled.Functions.at("__debug_expression"),
                                 Arguments);
@@ -545,7 +545,7 @@ struct DebugTarget::Impl final
                 Variables.reserve(Frame.Locals.size());
                 for (std::size_t I = 0; I < Frame.Locals.size(); ++I)
                 {
-                    auto Summary = ValueSummary(LocalReference::Read(Frame.Locals[I]));
+                    auto Summary = ValueSummary(ReadLocalReference(Frame.Locals[I]));
                     Summary.emplace("name", Json("$" + std::to_string(I)));
                     Variables.emplace_back(std::move(Summary));
                 }
@@ -560,7 +560,7 @@ struct DebugTarget::Impl final
                         continue;
                     if (!SeenNames.insert(Variable.Name).second)
                         continue;
-                    auto Summary = ValueSummary(LocalReference::Read(Frame.Locals[Variable.Slot]));
+                    auto Summary = ValueSummary(ReadLocalReference(Frame.Locals[Variable.Slot]));
                     Summary.emplace("name", Json(Variable.Name));
                     Variables.emplace_back(std::move(Summary));
                 }

@@ -11,7 +11,7 @@ namespace Feather
 {
 
 // 宿主提供的调试传输通道：每次调用携带一条完整的 UTF-8 JSON 协议消息，可能来自传输分发线程或 VM 线程。
-class FEATHER_API DebugChannel
+class FEATHER_DEBUG_API DebugChannel
 {
 public:
     virtual ~DebugChannel() = default;
@@ -31,7 +31,7 @@ struct DebugTargetOptions
 
 // 可嵌入的 Feather 调试协议端点：栈帧 PC 对应指令槽位，变量作用域暴露已声明局部变量与模块全局变量。
 // DispatchProtocolMessage 线程安全且不会直接访问 VM 状态。
-class FEATHER_API DebugTarget final : public VmDebugController
+class FEATHER_DEBUG_API DebugTarget final : public VmDebugController
 {
 public:
     explicit DebugTarget(std::shared_ptr<DebugChannel> Channel, DebugTargetOptions Options = {});

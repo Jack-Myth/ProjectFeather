@@ -1,8 +1,18 @@
-param($Compiler, $Feather, $Vm, $Invalid, $Runtime)
+param(
+    $Compiler,
+    $Feather,
+    $Vm,
+    $Invalid,
+    $LlvmPlugin,
+    [Parameter(ValueFromRemainingArguments)]$SharedDeps
+)
 $ErrorActionPreference = 'Stop'
-$Compiler, $Feather, $Vm, $Invalid = @($Compiler, $Feather, $Vm, $Invalid) | ForEach-Object { (Resolve-Path $_).Path }
+$Compiler, $Feather, $Vm, $Invalid, $LlvmPlugin = @($Compiler, $Feather, $Vm, $Invalid, $LlvmPlugin) | ForEach-Object { (Resolve-Path $_).Path }
+$ResolvedDeps = @()
+if ($SharedDeps) {
+    $ResolvedDeps = @($SharedDeps | ForEach-Object { (Resolve-Path $_).Path })
+}
 $Temp = Join-Path ([IO.Path]::GetTempPath()) ('feather aot ' + [guid]::NewGuid())
-if ($Runtime) { $Runtime = (Resolve-Path $Runtime).Path }
 $Source = New-Item -Type Directory (Join-Path $Temp 'project')
 $Run = New-Item -Type Directory (Join-Path $Temp 'isolated')
 function Invoke-Process($Bin, $Arguments) {
@@ -35,11 +45,19 @@ try {
     Push-Location $Source
     try {
         'export def Twice(n:number):number { return n * 2; }' | Set-Content a.fe -Encoding ascii
-        # A distributed featherc carries its AOT backend. Supply the runtime for shared builds.
+        # Isolated featherc WITHOUT feather_llvm.dll: bytecode compile works, AOT modes fail gracefully.
         $IsolatedCompiler = Join-Path $Run (Split-Path -Leaf $Compiler)
         Copy-Item $Compiler $IsolatedCompiler
-        if ($Runtime) { Copy-Item $Runtime $Run }
+        foreach ($Dep in $ResolvedDeps) { Copy-Item $Dep $Run }
         Invoke-Checked $IsolatedCompiler @('a.fe', '-o', 'isolated.fbc', '--symbols', 'isolated.fbs')
+        foreach ($Mode in @(@('--aot', 'isolated.fbc', '-o', 'no-llvm.fnc'), @('--build-standalone', 'a.fe', '-o', 'no-llvm.exe'))) {
+            $Missing = Invoke-Process $IsolatedCompiler $Mode
+            if ($Missing.ExitCode -eq 0 -or $Missing.StdErr -notmatch 'AOT compilation is unavailable') {
+                throw "Expected AOT unavailable error for '$($Mode -join ' ')', got exit=$($Missing.ExitCode) stderr='$($Missing.StdErr)'"
+            }
+        }
+        # Now provide feather_llvm plugin next to isolated featherc and verify AOT succeeds.
+        Copy-Item $LlvmPlugin $Run
         $Dump = Invoke-Process $IsolatedCompiler @('--aot', '--dump-ir=Twice', '--cpu=native', 'isolated.fbc', '-o', 'isolated.fnc')
         if ($Dump.ExitCode -ne 0) { throw $Dump.StdErr }
         foreach ($Marker in @('Optimized Feather IR', 'Pre-O3 LLVM IR', 'internal fastcc', 'Post-O3 LLVM IR',

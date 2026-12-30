@@ -4818,7 +4818,7 @@ void EmitBundleObject(std::span<const BundleUnit> Modules, const std::filesystem
         throw std::invalid_argument("cannot emit empty AOT bundle");
     if (Options.KeepBytecode)
         throw std::invalid_argument(
-            "--build-exe links against interpreter-free libfeather_runtime and does not support --keep-bytecode");
+            "--build-standalone links against interpreter-free libfeather_runtime and does not support --keep-bytecode");
     llvm::LLVMContext Context;
     llvm::Module M("feather_bundle", Context);
     auto Target = ConfigureTarget(M, Options.Cpu, false);

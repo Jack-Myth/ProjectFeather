@@ -9916,4 +9916,9 @@ void Vm::NotifyDebugExecutionFinished(bool Faulted)
 }
 #endif
 
+Value ReadLocalReference(const Value& V)
+{
+    return LocalReference::Read(V);
+}
+
 } // namespace Feather

@@ -2,7 +2,8 @@ param(
     [Parameter(Mandatory)][string]$Featherc,
     [Parameter(Mandatory)][string]$RuntimeDir,
     [Parameter(Mandatory)][string]$FixturesDir,
-    [Parameter(Mandatory)][string]$ModulesDir
+    [Parameter(Mandatory)][string]$ModulesDir,
+    [string]$SharedRuntimeDll = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -25,13 +26,13 @@ $Work = Join-Path ([System.IO.Path]::GetTempPath()) ("feather-exe-test-" + [Guid
 New-Item -ItemType Directory -Path $Work | Out-Null
 
 try {
-    # 1. Standalone multi-module executable (zero .fe/.fbc/.fnc files in runtime dir)
+    # 1. Standalone multi-module executable (zero .dll/.fe/.fbc/.fnc files in runtime dir)
     $OopRunDir = Join-Path $Work 'oop-run'
     New-Item -ItemType Directory -Path $OopRunDir | Out-Null
     $OopExe = Join-Path $OopRunDir 'oop-main.exe'
-    Invoke-Checked $Featherc @('--build-exe', (Join-Path $FixturesDir 'oop-main.fe'), '-o', $OopExe, '--runtime-dir', $RuntimeDir) | Out-Null
-    if ((Get-ChildItem $OopRunDir -File | Where-Object { $_.Extension -in '.fe', '.fbc', '.fnc' }).Count -ne 0) {
-        throw 'Expected zero script/bytecode/.fnc files in standalone oop-run directory'
+    Invoke-Checked $Featherc @('--build-standalone', (Join-Path $FixturesDir 'oop-main.fe'), '-o', $OopExe, '--runtime-dir', $RuntimeDir) | Out-Null
+    if ((Get-ChildItem $OopRunDir -File | Where-Object { $_.Extension -in '.dll', '.fe', '.fbc', '.fnc' }).Count -ne 0) {
+        throw 'Expected zero DLL/script/bytecode/.fnc files in standalone oop-run directory'
     }
     Invoke-Checked $OopExe @() | Out-Null
     Write-Output "standalone oop-main.exe size: $((Get-Item $OopExe).Length) B"
@@ -40,10 +41,11 @@ try {
     $ThreadsRunDir = Join-Path $Work 'threads-run'
     $ThreadsModules = Join-Path $ThreadsRunDir 'modules'
     New-Item -ItemType Directory -Path $ThreadsModules | Out-Null
+    if ($SharedRuntimeDll) { Copy-Item $SharedRuntimeDll $ThreadsRunDir }
     Copy-Item (Join-Path $ModulesDir 'threads.felib.dll') $ThreadsModules
     Copy-Item (Join-Path $ModulesDir 'stdio.felib.dll') $ThreadsModules
     $ThreadsExe = Join-Path $ThreadsRunDir 'threads-root.exe'
-    Invoke-Checked $Featherc @('--build-exe', (Join-Path $FixturesDir 'threads-root.fe'), '-o', $ThreadsExe, '--runtime-dir', $RuntimeDir) | Out-Null
+    Invoke-Checked $Featherc @('--build-standalone', (Join-Path $FixturesDir 'threads-root.fe'), '-o', $ThreadsExe, '--runtime-dir', $RuntimeDir) | Out-Null
     if ((Get-ChildItem $ThreadsRunDir -Recurse -File | Where-Object { $_.Extension -in '.fe', '.fbc', '.fnc' }).Count -ne 0) {
         throw 'Expected zero script/bytecode/.fnc files in standalone threads-run directory'
     }
@@ -58,6 +60,7 @@ try {
     $HybridRun = Join-Path $Work 'hybrid-run'
     $HybridModules = Join-Path $HybridRun 'modules'
     New-Item -ItemType Directory -Path $HybridSrc, $HybridModules | Out-Null
+    if ($SharedRuntimeDll) { Copy-Item $SharedRuntimeDll $HybridRun }
     Copy-Item (Join-Path $ModulesDir 'stdio.felib.dll') $HybridModules
 
     $PluginSrc = Join-Path $HybridSrc 'plugin.fe'
@@ -78,7 +81,7 @@ def main() {
 }
 '@
     $HostExe = Join-Path $HybridRun 'host.exe'
-    Invoke-Checked $Featherc @('--build-exe', $HostSrc, '-o', $HostExe, '--runtime-dir', $RuntimeDir) | Out-Null
+    Invoke-Checked $Featherc @('--build-standalone', $HostSrc, '-o', $HostExe, '--runtime-dir', $RuntimeDir) | Out-Null
     Copy-Item $PluginBuildFnc (Join-Path $HybridRun 'plugin.fnc')
 
     $OutV1 = Invoke-Checked $HostExe @()
@@ -121,7 +124,7 @@ def main() {
 }
 '@
     $DynHostExe = Join-Path $HybridRun 'dyn-host.exe'
-    Invoke-Checked $Featherc @('--build-exe', $DynamicHostSrc, '-o', $DynHostExe, '--runtime-dir', $RuntimeDir) | Out-Null
+    Invoke-Checked $Featherc @('--build-standalone', $DynamicHostSrc, '-o', $DynHostExe, '--runtime-dir', $RuntimeDir) | Out-Null
     Copy-Item $DynPluginBuildFnc (Join-Path $HybridRun 'dynamic-plugin.fnc')
     $DynOutV2 = Invoke-Checked $DynHostExe @()
     if ($DynOutV2 -ne '42') {
@@ -151,23 +154,24 @@ def main() {
     $ArgsRun = Join-Path $Work 'args-run'
     $ArgsModules = Join-Path $ArgsRun 'modules'
     New-Item -ItemType Directory -Path $ArgsModules | Out-Null
+    if ($SharedRuntimeDll) { Copy-Item $SharedRuntimeDll $ArgsRun }
     Copy-Item (Join-Path $ModulesDir 'stdio.felib.dll') $ArgsModules
     Copy-Item (Join-Path $ModulesDir 'os.felib.dll') $ArgsModules
     $ArgsExe = Join-Path $ArgsRun 'args-demo.exe'
-    Invoke-Checked $Featherc @('--build-exe', $ArgsSrc, '-o', $ArgsExe, '--runtime-dir', $RuntimeDir) | Out-Null
+    Invoke-Checked $Featherc @('--build-standalone', $ArgsSrc, '-o', $ArgsExe, '--runtime-dir', $RuntimeDir) | Out-Null
     $ArgsOut = Invoke-Checked $ArgsExe @('alpha', '--beta', '123')
     if ($ArgsOut -ne 'alpha|--beta|123') {
         throw "Expected forwarded args 'alpha|--beta|123', got '$ArgsOut'"
     }
 
-    # 5. Reject --build-exe --keep-bytecode
+    # 5. Reject --build-standalone --keep-bytecode
     $PrevPref = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
-    $RejectedOut = (& $Featherc '--build-exe' '--keep-bytecode' $ArgsSrc '-o' (Join-Path $Work 'bad.exe') 2>&1) -join "`n"
+    $RejectedOut = (& $Featherc '--build-standalone' '--keep-bytecode' $ArgsSrc '-o' (Join-Path $Work 'bad.exe') 2>&1) -join "`n"
     $RejectedCode = $LASTEXITCODE
     $ErrorActionPreference = $PrevPref
     if ($RejectedCode -eq 0 -or $RejectedOut -notmatch 'does not support --keep-bytecode') {
-        throw "Expected --build-exe --keep-bytecode to fail, got exit=$RejectedCode out='$RejectedOut'"
+        throw "Expected --build-standalone --keep-bytecode to fail, got exit=$RejectedCode out='$RejectedOut'"
     }
 }
 finally {

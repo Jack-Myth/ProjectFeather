@@ -3,7 +3,7 @@
 #include "ExternalLoader.h"
 #include "LspServer.h"
 #if FEATHER_ENABLE_AOT
-#include "../Aot/Compiler.h"
+#include "../Aot/LlvmLoader.h"
 #endif
 
 #include <filesystem>
@@ -74,12 +74,13 @@ int CompileNative(std::span<const std::filesystem::path> Arguments)
     else
         throw std::invalid_argument("AOT input must be .fe or .fbc");
 
-    Feather::Aot::Compile(Program, Feather::Cli::PathText(Input.filename()), Output, Options);
+    Feather::Aot::CompileViaLlvm(Program, Feather::Cli::PathText(Input.filename()), Output,
+                               Feather::Cli::ExecutablePath().parent_path(), Options);
     return 0;
 }
 
-// 处理 --build-exe 子命令：编译入口及其本地脚本依赖图，并与 libfeather_runtime + libfeather_exe_main 静态链接为独立可执行文件。
-int BuildExecutable(std::span<const std::filesystem::path> Arguments)
+// 处理 --build-standalone 子命令：编译入口及其本地脚本依赖图，并与 libfeather_runtime + libfeather_exe_main 静态链接为独立单文件可执行文件。
+int BuildStandalone(std::span<const std::filesystem::path> Arguments)
 {
     std::filesystem::path Input, Output, RuntimeDir;
     Feather::Aot::EmitOptions Options;
@@ -114,7 +115,7 @@ int BuildExecutable(std::span<const std::filesystem::path> Arguments)
         else if (Text == "--keep-bytecode")
         {
             throw std::invalid_argument(
-                "--build-exe links against interpreter-free libfeather_runtime and does not support --keep-bytecode");
+                "--build-standalone links against interpreter-free libfeather_runtime and does not support --keep-bytecode");
         }
         else if (A == "-o")
         {
@@ -123,15 +124,15 @@ int BuildExecutable(std::span<const std::filesystem::path> Arguments)
             Output = Arguments[I];
         }
         else if (A.native().starts_with('-'))
-            throw std::invalid_argument("unknown --build-exe option");
+            throw std::invalid_argument("unknown --build-standalone option");
         else if (Input.empty())
             Input = A;
         else
-            throw std::invalid_argument("expected one --build-exe input");
+            throw std::invalid_argument("expected one --build-standalone input");
     }
     if (Input.empty())
         throw std::invalid_argument(
-            "usage: featherc --build-exe <entry.fe|entry.fbc> [-o output] [--dump-ir=<fn>] [--cpu=generic|v3|native] [--runtime-dir=<dir>]");
+            "usage: featherc --build-standalone <entry.fe|entry.fbc> [-o output] [--dump-ir=<fn>] [--cpu=generic|v3|native] [--runtime-dir=<dir>]");
     if (Output.empty())
     {
         Output = std::filesystem::path(Input);
@@ -161,11 +162,11 @@ int BuildExecutable(std::span<const std::filesystem::path> Arguments)
     }
     else
     {
-        throw std::invalid_argument("--build-exe input must be .fe or .fbc");
+        throw std::invalid_argument("--build-standalone input must be .fe or .fbc");
     }
 
     auto CompilerDir = Feather::Cli::ExecutablePath().parent_path();
-    Feather::Aot::CompileExecutable(Units, Output, RuntimeDir, CompilerDir, Options);
+    Feather::Aot::CompileStandaloneViaLlvm(Units, Output, RuntimeDir, CompilerDir, Options);
     return 0;
 }
 #endif
@@ -222,11 +223,11 @@ int main(int ArgCount, char** Arguments)
             return 1;
         }
     }
-    if (ArgCount > 1 && std::filesystem::path(Arguments[1]) == "--build-exe")
+    if (ArgCount > 1 && std::filesystem::path(Arguments[1]) == "--build-standalone")
     {
         try
         {
-            return BuildExecutable(std::vector<std::filesystem::path>(Arguments + 2, Arguments + ArgCount));
+            return BuildStandalone(std::vector<std::filesystem::path>(Arguments + 2, Arguments + ArgCount));
         }
         catch (const std::exception& Error)
         {
@@ -296,7 +297,7 @@ int main(int ArgCount, char** Arguments)
 #if FEATHER_ENABLE_AOT
         std::cerr << "       featherc --aot <entry.fe|entry.fbc> [-o output.fnc] [--dump-ir=<fn>] "
                      "[--cpu=generic|v3|native] [--keep-bytecode]\n";
-        std::cerr << "       featherc --build-exe <entry.fe|entry.fbc> [-o output] [--dump-ir=<fn>] "
+        std::cerr << "       featherc --build-standalone <entry.fe|entry.fbc> [-o output] [--dump-ir=<fn>] "
                      "[--cpu=generic|v3|native] [--runtime-dir=<dir>]\n";
 #endif
         return 2;

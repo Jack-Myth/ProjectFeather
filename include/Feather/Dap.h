@@ -13,7 +13,7 @@ namespace Feather
 
 // 宿主提供的双向消息通道，连接 IDE 侧 DAP 传输与 Feather 调试目标传输。
 // 消息为完整的 UTF-8 JSON 对象；Content-Length 分帧、套接字及进程生命周期由宿主管理。
-class FEATHER_API DapChannel
+class FEATHER_DEBUG_API DapChannel
 {
 public:
     virtual ~DapChannel() = default;
@@ -31,7 +31,7 @@ struct DapAdapterOptions
 
 // 传输无关的 DAP 协议转换器，不持有 VM 也不主动建立连接。
 // Dispatch* 方法线程安全；通道回调（DapChannel）不得抛出异常。
-class FEATHER_API DapAdapter final
+class FEATHER_DEBUG_API DapAdapter final
 {
 public:
     explicit DapAdapter(std::shared_ptr<DapChannel> Channel, DapAdapterOptions Options = {});

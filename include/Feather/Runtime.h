@@ -453,7 +453,7 @@ private:
         bool operator==(const VmString& Other) const;
     };
 
-    struct KeyHash
+    struct FEATHER_API KeyHash
     {
         using is_transparent = void;
         std::size_t operator()(const Key& Input) const;
