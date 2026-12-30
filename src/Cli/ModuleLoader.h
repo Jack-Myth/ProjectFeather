@@ -21,6 +21,7 @@ public:
                  std::size_t ObjectLimit = std::numeric_limits<std::size_t>::max());
 #if FEATHER_ENABLE_AOT
     void SetEntryImage(std::shared_ptr<const Aot::NativeImage> Input);
+    void SetStaticModules(std::shared_ptr<const StaticModuleMap> Input);
 #endif
     void InstallImport();
     void FinishNativeModules();
@@ -30,6 +31,9 @@ public:
 private:
     Value Resolve(std::string_view Caller, std::string_view Specifier);
     Value LoadFile(const std::filesystem::path& Path, bool Initialize = true);
+#if FEATHER_ENABLE_AOT
+    Value LoadStatic(const std::string& Id, bool Initialize = true);
+#endif
     Value LoadFunctionModule(const ScriptFunctionAddress& Address);
     void RunWorker(std::vector<std::string> Paths, NativeModuleGuid Owner, void* State,
                    const WorkerMain& Main) const override;
@@ -39,6 +43,7 @@ private:
 
 #if FEATHER_ENABLE_AOT
     std::shared_ptr<const Aot::NativeImage> EntryImage;
+    std::shared_ptr<const StaticModuleMap> StaticModules;
 #endif
     Vm& Machine;
     std::filesystem::path RootPath;

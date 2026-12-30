@@ -3,6 +3,8 @@
 
 #include <Feather/Program.h>
 #include <filesystem>
+#include <span>
+#include <string>
 
 namespace Feather::Aot
 {
@@ -17,7 +19,19 @@ struct EmitOptions
     bool KeepBytecode = false;
 };
 
+// 静态可执行文件打包中的单个脚本模块单元（第 0 项为入口模块）。
+struct BundleUnit
+{
+    std::string ModuleId;
+    CompiledProgram Program;
+};
+
 // 将已编译的字节码程序通过 LLVM 后端发射目标文件并链接为原生 .fnc 模块
 void Compile(const CompiledProgram& Program, std::string_view ModuleName, const std::filesystem::path& Output,
              const EmitOptions& Options = {});
+
+// 将入口模块及其依赖脚本模块编译为多模块目标文件，并与 libfeather_runtime + libfeather_exe_main 链接为独立可执行文件。
+void CompileExecutable(std::span<const BundleUnit> Modules, const std::filesystem::path& Output,
+                       const std::filesystem::path& RuntimeDir = {}, const std::filesystem::path& CompilerDir = {},
+                       const EmitOptions& Options = {});
 } // namespace Feather::Aot

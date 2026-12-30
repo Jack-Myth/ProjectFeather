@@ -23,8 +23,13 @@ featherc --aot main.fe          # 或 featherc --aot main.fbc -o compiled.fnc（
 featherc --aot --keep-bytecode main.fe -o main-bc.fnc  # 保留字节码与 .resume 入口供调试器/指令预算回退
 feathervm main.fnc
 feathervm-aot main.fnc          # 使用无解释器 libfeather_runtime 运行无字节码 .fnc
+featherc --build-exe main.fe -o app.exe   # 将入口及全部本地脚本依赖静态链接为独立可执行文件
 feather run main.fnc
 ```
+
+- `--build-exe` 收集入口与传递引用的本地脚本依赖，关闭 freestanding CRT 桩（Windows 不发射重复的 `__chkstk` / `_fltused`），将所有模块的无字节码描述符打成单一 `FeatherAotHeader` 并导出 `FeatherAotQueryStaticBundle`，随后与 `libfeather_exe_main.a`（`StaticMain` + `Runner` + `ModuleLoader`）及无解释器 `libfeather_runtime.a` 静态链接成独立可执行文件；不支持 `--keep-bytecode`。
+- 静态包内模块（含 `threads` 跨 VM Worker 调度）直接通过 `NativeBundle::OpenStatic` 从内存表加载与绑定，无需磁盘上的 `.fe`/`.fbc`/`.fnc`；未打入静态包的相对 `.fnc` 仍按需从磁盘动态加载，支持混合模式与插件热更新。
+- 独立可执行文件启动后将全部命令行参数直接透传给脚本的 `os.Args()`（无需 `--` 分隔）。
 
 - 启用 JIT 的 VM 默认处于 `auto` 模式：函数入口与解释器回边累计热度，达到阈值 **32** 后触发编译；`eager` 模式在首次进入函数时即编译；`off` 强制走解释器。
 - 宿主可在 VM 空闲时调用 `Vm::SetJitMode` 切换模式。工作线程（`threads`）继承该模式并各自管理独立的可执行内存。

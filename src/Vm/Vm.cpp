@@ -7776,14 +7776,7 @@ uint64_t RuntimeBridge::WorkerOp(FeatherNativeActivation* A, uint32_t Function, 
                 const auto& Name = Owner.Constants[I.Bx].Text;
                 if (I.Code == Op::BindImport)
                 {
-                    try
-                    {
-                        Machine.BindImport(Owner, Name, Val);
-                    }
-                    catch (const std::runtime_error&)
-                    {
-                        return UINT64_MAX;
-                    }
+                    Machine.BindImport(Owner, Name, Val);
                 }
                 auto& Slot = (*FnPtr->Globals)[Name];
                 Slot = Val;
@@ -9571,7 +9564,7 @@ static void RecordDisabledInterpreterFallback(FeatherNativeActivation* A) noexce
     if (!A || !A->Context)
         return;
     auto& E = A->Context->Execution;
-    if (!E.NativeException)
+    if (!E.NativeException && !E.AllocationException)
         E.NativeException = std::make_exception_ptr(
             std::runtime_error("interpreter fallback is disabled in libfeather_runtime"));
 }

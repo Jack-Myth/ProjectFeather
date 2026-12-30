@@ -56,6 +56,7 @@ int RunProgram(const CompiledProgram& Program, const std::filesystem::path& Entr
     auto Loader = std::make_shared<ModuleLoader>(Machine, EntryPath, Kind, Native, &Program, MaxCliScriptObjects);
 #if FEATHER_ENABLE_AOT
     Loader->SetEntryImage(std::move(Options.EntryImage));
+    Loader->SetStaticModules(std::move(Options.StaticModules));
 #endif
     NativeExecutionGuard Guard{*Loader, Native};
     Loader->InstallImport();

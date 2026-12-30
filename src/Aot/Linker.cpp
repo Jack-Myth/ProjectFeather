@@ -15,10 +15,11 @@
 #include <llvm/Target/TargetMachine.h>
 #include <llvm/TargetParser/Host.h>
 #include <llvm/Transforms/Utils/Cloning.h>
+#include <cstdlib>
 
 namespace Feather::Aot
 {
-ObjectTarget ConfigureTarget(llvm::Module& M, std::string_view Cpu)
+ObjectTarget ConfigureTarget(llvm::Module& M, std::string_view Cpu, bool Freestanding)
 {
     llvm::InitializeNativeTarget();
     llvm::InitializeNativeTargetAsmPrinter();
@@ -45,7 +46,7 @@ ObjectTarget ConfigureTarget(llvm::Module& M, std::string_view Cpu)
         throw std::runtime_error("cannot create LLVM target machine");
     M.setTargetTriple(Triple);
     M.setDataLayout(Machine->createDataLayout());
-    if (Triple.isOSWindows())
+    if (Triple.isOSWindows() && Freestanding)
     {
         // 独立（freestanding）原生镜像不链接 CRT，因此需要内联提供 x64 栈探测函数 __chkstk：
         // RAX 传入所需栈帧大小，在调用方调整 RSP 前按 4 KiB 步长触碰每个保护页，并保持参数寄存器与 RAX 不变。
@@ -189,5 +190,86 @@ void Link(const std::filesystem::path& Object, const std::filesystem::path& Outp
     std::string Error;
     if (llvm::sys::ExecuteAndWait(Args.front(), Refs, {}, {}, 0, 0, &Error) != 0)
         throw std::runtime_error("native linker failed" + (Error.empty() ? Error : ": " + Error));
+}
+
+void LinkExecutable(const std::filesystem::path& Object, const std::filesystem::path& ExeMainLib,
+                    const std::filesystem::path& RuntimeLib, const std::filesystem::path& Output)
+{
+    std::vector<std::string> Args;
+#ifdef _WIN32
+    auto Linker = std::filesystem::path(FEATHER_LLD_PATH);
+    if (!std::filesystem::is_regular_file(Linker))
+    {
+        auto Found = llvm::sys::findProgramByName("lld-link");
+        if (!Found)
+            Found = llvm::sys::findProgramByName("link.exe");
+        if (!Found)
+            throw std::runtime_error("cannot locate lld-link or MSVC link.exe");
+        Linker = *Found;
+    }
+    Args = {FileModulePath::ToUtf8(Linker),
+            "/nologo",
+            "/machine:x64",
+            "/incremental:no",
+            "/release",
+            "/opt:ref",
+            "/subsystem:console",
+            "/include:wmain",
+            "/out:" + FileModulePath::ToUtf8(Output),
+            FileModulePath::ToUtf8(Object),
+            FileModulePath::ToUtf8(ExeMainLib),
+            FileModulePath::ToUtf8(RuntimeLib),
+            "kernel32.lib",
+            "user32.lib",
+            "gdi32.lib",
+            "winspool.lib",
+            "shell32.lib",
+            "ole32.lib",
+            "oleaut32.lib",
+            "uuid.lib",
+            "comdlg32.lib",
+            "advapi32.lib"};
+    char* RawLibEnv = nullptr;
+    size_t RawLibLen = 0;
+    const bool HasLibEnv = _dupenv_s(&RawLibEnv, &RawLibLen, "LIB") == 0 && RawLibEnv && *RawLibEnv;
+    std::unique_ptr<char, decltype(&std::free)> LibEnvGuard(RawLibEnv, &std::free);
+    if (!HasLibEnv)
+    {
+        std::string_view Paths = FEATHER_WINDOWS_LIB_PATHS;
+        while (!Paths.empty())
+        {
+            const auto Sep = Paths.find(';');
+            const auto Entry = Sep == Paths.npos ? Paths : Paths.substr(0, Sep);
+            if (!Entry.empty() && std::filesystem::is_directory(FileModulePath::FromUtf8(Entry)))
+                Args.push_back("/libpath:" + std::string(Entry));
+            if (Sep == Paths.npos)
+                break;
+            Paths.remove_prefix(Sep + 1);
+        }
+    }
+#else
+    auto Driver = llvm::sys::findProgramByName("c++");
+    if (!Driver)
+        Driver = llvm::sys::findProgramByName("clang++");
+    if (!Driver)
+        Driver = llvm::sys::findProgramByName("g++");
+    if (!Driver)
+        throw std::runtime_error("cannot locate C++ linker driver (c++, clang++, or g++)");
+    Args = {*Driver,
+            "-Wl,--gc-sections",
+            "-u",
+            "main",
+            "-o",
+            FileModulePath::ToUtf8(Output),
+            FileModulePath::ToUtf8(Object),
+            FileModulePath::ToUtf8(ExeMainLib),
+            FileModulePath::ToUtf8(RuntimeLib),
+            "-ldl",
+            "-lpthread"};
+#endif
+    std::vector<llvm::StringRef> Refs(Args.begin(), Args.end());
+    std::string Error;
+    if (llvm::sys::ExecuteAndWait(Args.front(), Refs, {}, {}, 0, 0, &Error) != 0)
+        throw std::runtime_error("executable linker failed" + (Error.empty() ? Error : ": " + Error));
 }
 } // namespace Feather::Aot

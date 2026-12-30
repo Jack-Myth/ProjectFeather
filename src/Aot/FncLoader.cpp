@@ -3,6 +3,7 @@
 #include "FncLoader.h"
 #include "Cpu.h"
 #include "../Codegen/ObjectLayout.h"
+#include <unordered_set>
 #ifdef _WIN32
 #define NOMINMAX
 #include <windows.h>
@@ -40,17 +41,31 @@ std::shared_ptr<const NativeImage> NativeImage::Load(const std::filesystem::path
     return ImageLoader::Open(reinterpret_cast<Query>(Symbol)(), std::move(Owner));
 }
 
-std::shared_ptr<const NativeImage> ImageLoader::Open(const FeatherAotHeader* Info, std::shared_ptr<void> Owner)
+namespace
+{
+void ValidateHeader(const FeatherAotHeader* Info, bool AllowMultiple)
 {
     // 校验文件魔数、格式版本、目标平台、Runtime ABI、对象内存布局指纹及宿主 CPU ISA 等级
     constexpr auto Target = CurrentTarget();
+    const bool CountOk = Info && (AllowMultiple ? Info->ModuleCount >= 1 : Info->ModuleCount == 1);
     if (!Info || !Target || Info->Magic != Magic || Info->Version != FormatVersion || Info->Target != Target ||
         Info->AbiVersion != FeatherRuntimeAbiVersion || Info->AbiSize != sizeof(FeatherRuntimeAbi) ||
-        Info->Layout != NativeObjectLayout::Fingerprint() || Info->ModuleCount != 1 || !Info->Modules)
+        Info->Layout != NativeObjectLayout::Fingerprint() || !CountOk || !Info->Modules)
         throw std::runtime_error("incompatible .fnc format, target or runtime ABI");
     if (Info->IsaLevel != 1 && (Info->IsaLevel < 2 || Info->IsaLevel > HostIsaLevel()))
         throw std::runtime_error("unsupported .fnc x86-64 ISA level");
-    const auto& M = *Info->Modules;
+}
+
+std::shared_ptr<const FeatherAotModule> AliasDescriptor(std::shared_ptr<void> Owner, const FeatherAotModule* Module)
+{
+    if (Owner)
+        return std::shared_ptr<const FeatherAotModule>(std::move(Owner), Module);
+    return std::shared_ptr<const FeatherAotModule>(Module, [](const FeatherAotModule*) {});
+}
+
+std::pair<CompiledProgram, std::shared_ptr<const FeatherAotModule>> OpenModule(const FeatherAotModule& M,
+                                                                               std::shared_ptr<void> Owner)
+{
     if (!M.Path || !*M.Path || !M.Image || !M.ImageSize || M.ImageSize > (64u << 20) || M.SymbolSize > (64u << 20) ||
         (M.SymbolSize && !M.Symbols) || !M.Functions || (M.Flags & ~FncFlagHasBytecode))
         throw std::runtime_error("invalid .fnc module");
@@ -74,8 +89,39 @@ std::shared_ptr<const NativeImage> ImageLoader::Open(const FeatherAotHeader* Inf
     }
     if (Index != M.FunctionCount)
         throw std::runtime_error("excess .fnc functions");
-    return std::shared_ptr<const NativeImage>(
-        new NativeImage(std::move(Program), std::shared_ptr<const FeatherAotModule>(std::move(Owner), &M)));
+    return {std::move(Program), AliasDescriptor(std::move(Owner), &M)};
+}
+} // namespace
+
+std::shared_ptr<const NativeImage> ImageLoader::Open(const FeatherAotHeader* Info, std::shared_ptr<void> Owner)
+{
+    ValidateHeader(Info, false);
+    auto [Program, Descriptor] = OpenModule(*Info->Modules, std::move(Owner));
+    return std::shared_ptr<const NativeImage>(new NativeImage(std::move(Program), std::move(Descriptor)));
+}
+
+NativeBundle NativeBundle::OpenStatic(const FeatherAotHeader* Info)
+{
+    ValidateHeader(Info, true);
+    NativeBundle Bundle;
+    {
+        auto [Program, Descriptor] = OpenModule(Info->Modules[0], {});
+        Bundle.Entry = std::shared_ptr<const NativeImage>(new NativeImage(std::move(Program), std::move(Descriptor)));
+    }
+    std::unordered_set<std::string> Seen;
+    for (uint32_t I = 1; I < Info->ModuleCount; ++I)
+    {
+        const auto& M = Info->Modules[I];
+        if (!M.Path || !*M.Path)
+            throw std::runtime_error("invalid .fnc module");
+        std::string Id(M.Path);
+        if (!Seen.insert(Id).second)
+            throw std::runtime_error("duplicate static AOT module: " + Id);
+        auto [Program, Descriptor] = OpenModule(M, {});
+        auto Image = std::shared_ptr<const NativeImage>(new NativeImage(std::move(Program), std::move(Descriptor)));
+        Bundle.Modules.emplace_back(std::move(Id), std::move(Image));
+    }
+    return Bundle;
 }
 
 void NativeImage::Bind(Vm& Machine, const std::string& Id) const

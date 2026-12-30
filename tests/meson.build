@@ -76,10 +76,16 @@ if JitEnabled
   test('class-calls-jit', FeatherCli, args : ['run', '--jit=eager', ClassCalls])
 endif
 if AotEnabled
+  RunBuiltExe = IsWindows ? find_program('cmd') : find_program('sh')
+  RunBuiltExePrefix = IsWindows ? ['/c'] : ['-c', 'exec "$1"', '_']
   ClassCallsNative = custom_target('class-calls-fnc', input : ClassCalls, output : 'class-calls.fnc',
     command : [FeatherCompilerCli, '--aot', '@INPUT@', '-o', '@OUTPUT@'])
   test('class-calls-aot', FeatherVmCli, args : [ClassCallsNative])
   test('class-calls-aot-runtime', FeatherVmAotCli, args : [ClassCallsNative])
+  ClassCallsExe = custom_target('class-calls-exe', input : ClassCalls, output : 'class-calls-aot.exe',
+    depends : [FeatherRuntimeLibrary, FeatherExeMainLibrary],
+    command : [FeatherCompilerCli, '--build-exe', '@INPUT@', '-o', '@OUTPUT@', '--runtime-dir', meson.project_build_root()])
+  test('class-calls-exe', RunBuiltExe, args : RunBuiltExePrefix + [ClassCallsExe], depends : ClassCallsExe)
 endif
 GenericBytecode = custom_target('generics-bytecode', input : 'fixtures/generics.fe', output : 'generics.fbc',
   command : [FeatherCompilerCli, '@INPUT@', '-o', '@OUTPUT@'])
@@ -161,6 +167,14 @@ if AotEnabled
   endforeach
   test('class-calls-aot-import', FeatherVmCli, args : [OopNative[1]], depends : OopNative)
   test('class-calls-aot-import-runtime', FeatherVmAotCli, args : [OopNative[1]], depends : OopNative)
+  OopMainExe = custom_target('oop-main-exe', input : 'fixtures/oop-main.fe', output : 'oop-main-aot.exe',
+    depends : [FeatherRuntimeLibrary, FeatherExeMainLibrary],
+    command : [FeatherCompilerCli, '--build-exe', '@INPUT@', '-o', '@OUTPUT@', '--runtime-dir', meson.project_build_root()])
+  test('oop-main-exe', RunBuiltExe, args : RunBuiltExePrefix + [OopMainExe], depends : OopMainExe)
+  NestedRootExe = custom_target('nested-root-exe', input : 'fixtures/nested-root.fe', output : 'nested-root-aot.exe',
+    depends : [FeatherRuntimeLibrary, FeatherExeMainLibrary],
+    command : [FeatherCompilerCli, '--build-exe', '@INPUT@', '-o', '@OUTPUT@', '--runtime-dir', meson.project_build_root()])
+  test('nested-root-exe', RunBuiltExe, args : RunBuiltExePrefix + [NestedRootExe], depends : NestedRootExe)
 endif
 test('cli-transitive-types', FeatherVmCli, args : [ClassArtifacts[2]], depends : ClassArtifacts)
 
@@ -285,6 +299,10 @@ if AotEnabled
   test('core-syntax-aot', FeatherVmCli, args : ['--jit=off', CoreNative])
   test('core-syntax-aot-runtime', FeatherVmAotCli, args : [CoreNative])
   test('aot-runtime-rejects-fbc', FeatherVmAotCli, args : [CoreBytecode], should_fail : true)
+  CoreSyntaxExe = custom_target('core-syntax-exe', input : CoreSyntax, output : 'core-syntax-aot.exe',
+    depends : [FeatherRuntimeLibrary, FeatherExeMainLibrary],
+    command : [FeatherCompilerCli, '--build-exe', '@INPUT@', '-o', '@OUTPUT@', '--runtime-dir', meson.project_build_root()])
+  test('core-syntax-exe', RunBuiltExe, args : RunBuiltExePrefix + [CoreSyntaxExe], depends : CoreSyntaxExe)
 endif
 
 NestedSource = files('fixtures/nested-types.fe')
@@ -305,6 +323,10 @@ if AotEnabled
     command : [FeatherCompilerCli, '--aot', '@INPUT@', '-o', '@OUTPUT@'])
   test('nested-types-aot', FeatherVmCli, args : ['--jit=off', NestedNative], depends : NestedLibraryNative)
   test('nested-types-aot-runtime', FeatherVmAotCli, args : [NestedNative], depends : NestedLibraryNative)
+  NestedTypesExe = custom_target('nested-types-exe', input : NestedSource, output : 'nested-types-aot.exe',
+    depends : [FeatherRuntimeLibrary, FeatherExeMainLibrary],
+    command : [FeatherCompilerCli, '--build-exe', '@INPUT@', '-o', '@OUTPUT@', '--runtime-dir', meson.project_build_root()])
+  test('nested-types-exe', RunBuiltExe, args : RunBuiltExePrefix + [NestedTypesExe], depends : NestedTypesExe)
 endif
 
 StringSource = files('fixtures/strings.fe')
@@ -317,6 +339,10 @@ if AotEnabled
     command : [FeatherCompilerCli, '--aot', '@INPUT@', '-o', '@OUTPUT@'], build_by_default : true)
   test('string-aot', FeatherVmCli, args : ['--jit=off', StringNative])
   test('string-aot-runtime', FeatherVmAotCli, args : [StringNative])
+  StringExe = custom_target('string-exe', input : StringSource, output : 'strings-aot.exe',
+    depends : [FeatherRuntimeLibrary, FeatherExeMainLibrary],
+    command : [FeatherCompilerCli, '--build-exe', '@INPUT@', '-o', '@OUTPUT@', '--runtime-dir', meson.project_build_root()])
+  test('string-exe', RunBuiltExe, args : RunBuiltExePrefix + [StringExe], depends : StringExe)
 endif
 
 ExceptionSource = files('fixtures/exceptions.fe')
@@ -479,6 +505,11 @@ if AotEnabled
     test('aot-artifacts', PowerShell, args : ['-NoProfile', '-ExecutionPolicy', 'Bypass',
       '-File', files('AotCli.ps1'), FeatherCompilerCli, FeatherCli, FeatherVmCli, AotInvalid] + (StaticConsumer ? [] : [FeatherLibrary]),
       depends : [StdioNativeModule] + NativeDeclarationFiles, timeout : 90)
+    test('aot-build-exe', PowerShell, args : ['-NoProfile', '-ExecutionPolicy', 'Bypass',
+      '-File', files('AotExeCli.ps1'), FeatherCompilerCli, meson.project_build_root(),
+      meson.current_source_dir() / 'fixtures', meson.project_build_root() / 'modules'],
+      depends : [FeatherRuntimeLibrary, FeatherExeMainLibrary, ThreadsNativeModule, StdioNativeModule] + SystemModuleTargets + NativeDeclarationFiles,
+      timeout : 120)
   endif
 endif
 

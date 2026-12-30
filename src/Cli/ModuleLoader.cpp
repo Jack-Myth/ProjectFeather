@@ -43,6 +43,24 @@ void ModuleLoader::SetEntryImage(std::shared_ptr<const Aot::NativeImage> Input)
     if (EntryImage)
         EntryImage->Bind(Machine);
 }
+
+void ModuleLoader::SetStaticModules(std::shared_ptr<const StaticModuleMap> Input)
+{
+    StaticModules = std::move(Input);
+}
+
+static std::string ResolveLogicalModuleId(std::string_view Caller, const std::filesystem::path& Relative)
+{
+    auto Base = Caller.empty() ? std::filesystem::path(".") : FileModulePath::FromUtf8(Caller).parent_path();
+    auto Combined = (Base / Relative).lexically_normal();
+    auto Text = FileModulePath::ToUtf8(Combined);
+#ifdef _WIN32
+    std::replace(Text.begin(), Text.end(), '\\', '/');
+#endif
+    if (!Text.starts_with("./") && !Text.starts_with("../"))
+        Text.insert(0, "./");
+    return Text;
+}
 #endif
 
 // 启动隔离的 Worker VM：派生原生模块环境、复用入口程序与 AOT 镜像，并在完成后执行原生模块收尾
@@ -58,6 +76,7 @@ void ModuleLoader::RunWorker(std::vector<std::string> Paths, NativeModuleGuid Ow
     auto Loader = std::make_shared<ModuleLoader>(WorkerVm, RootPath, Kind, WorkerNative, EntryProgram, ObjectLimit);
 #if FEATHER_ENABLE_AOT
     Loader->SetEntryImage(EntryImage);
+    Loader->SetStaticModules(StaticModules);
 #endif
     NativeExecutionGuard Guard{*Loader, WorkerNative};
     Loader->WorkerOwner = Owner;
@@ -138,10 +157,19 @@ Value ModuleLoader::LoadFunctionModule(const ScriptFunctionAddress& Address)
         throw std::invalid_argument("message module has no program identity");
     if (!Cache.contains(Id))
     {
-        auto Path = FileModulePath::Resolve(RootDirectory, Id);
-        if (!Path)
-            throw std::invalid_argument("message module has no file location: " + Id);
-        LoadFile(*Path, false);
+#if FEATHER_ENABLE_AOT
+        if (StaticModules && StaticModules->contains(Id))
+        {
+            LoadStatic(Id, false);
+        }
+        else
+#endif
+        {
+            auto Path = FileModulePath::Resolve(RootDirectory, Id);
+            if (!Path)
+                throw std::invalid_argument("message module has no file location: " + Id);
+            LoadFile(*Path, false);
+        }
     }
     if (!Machine.IsModuleBuiltFrom(Id, nullptr, *Address.ModuleIdentity))
         throw std::runtime_error("message module differs from the sender's program: " + Id);
@@ -186,6 +214,10 @@ Value ModuleLoader::Resolve(std::string_view Caller, std::string_view Specifier)
     {
         if (!IsIdentifier(Specifier))
             return Value::Error("invalid module name: " + std::string(Specifier));
+#if FEATHER_ENABLE_AOT
+        if (StaticModules && StaticModules->contains(std::string(Specifier)))
+            return LoadStatic(std::string(Specifier));
+#endif
         std::vector<std::filesystem::path> Paths;
         for (const auto& Directory : Machine.GetModulePaths())
             Paths.push_back(FileModulePath::FromUtf8(Directory));
@@ -243,6 +275,14 @@ Value ModuleLoader::Resolve(std::string_view Caller, std::string_view Specifier)
     }
 
     auto Candidate = CallerPath.parent_path() / Relative;
+#if FEATHER_ENABLE_AOT
+    if (StaticModules)
+    {
+        auto LogicalId = ResolveLogicalModuleId(Caller, Relative);
+        if (StaticModules->contains(LogicalId))
+            return LoadStatic(LogicalId);
+    }
+#endif
 #if FEATHER_ENABLE_AOT && FEATHER_ENABLE_INTERPRETER
     if (!IsExternalImport && !std::filesystem::is_regular_file(Candidate))
     {
@@ -320,5 +360,35 @@ Value ModuleLoader::LoadFile(const std::filesystem::path& Candidate, bool Initia
     PathsById.emplace(Id, Path);
     return Namespace(Found->second);
 }
+
+#if FEATHER_ENABLE_AOT
+Value ModuleLoader::LoadStatic(const std::string& Id, bool Initialize)
+{
+    auto Namespace = [&](const CompiledProgram& Module)
+    {
+        if (Initialize)
+        {
+            auto Result = Machine.InitializeModule(Id, Module.Initializer);
+            if (Result.IsError())
+                return Result;
+        }
+        return Machine.GetModuleNamespace(Id);
+    };
+    if (auto Found = Cache.find(Id); Found != Cache.end())
+        return Namespace(Found->second);
+    const auto& Image = StaticModules->at(Id);
+    CompiledProgram Program = Image->Program;
+    if (Program.UsesQuickOperators)
+        throw std::runtime_error("module " + Id +
+                                 ": quick operators require host-provided __quick_operator_ functions");
+    Program.LoadInto(Machine, Id);
+    Image->Bind(Machine, Id);
+    auto [Found, Inserted] = Cache.emplace(Id, std::move(Program));
+    (void)Inserted;
+    if (auto VirtualPath = FileModulePath::Resolve(RootDirectory, Id))
+        PathsById.emplace(Id, *VirtualPath);
+    return Namespace(Found->second);
+}
+#endif
 
 } // namespace Feather::Cli

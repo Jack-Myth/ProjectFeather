@@ -4525,10 +4525,10 @@ std::vector<ExportBindingInfo> CollectExportBindings(const Module& Owner, const 
     return Result;
 }
 
-// 构建完整 LLVM Module：对所有函数生成优化 SSA IR、发射各类入口与适配器，并嵌入字节码镜像、符号表及
-// FeatherAotQueryModule 导出函数
-void BuildModule(llvm::Module& M, const CompiledProgram& Program, std::string_view ModuleName,
-                 const ObjectTarget& Target, std::string_view DumpFunction, bool KeepBytecode)
+// 为单个编译程序生成优化 SSA IR、发射各类入口与适配器，并构建 FeatherAotModule 常量描述符。
+C* EmitModuleDescriptor(llvm::Module& M, llvm::StructType* Image, const CompiledProgram& Program,
+                        std::string_view ModuleName, const ObjectTarget& Target, std::string_view DumpFunction,
+                        bool KeepBytecode)
 {
     if (Program.Program->BytecodeStripped)
         throw std::invalid_argument("cannot AOT-compile a bytecode-stripped module");
@@ -4537,8 +4537,6 @@ void BuildModule(llvm::Module& M, const CompiledProgram& Program, std::string_vi
     auto U32 = B.getInt32Ty();
     auto Entry = llvm::FunctionType::get(U32, {P, P, P, P, P, P, U32}, false);
     auto Binding = llvm::StructType::get(U32, U32, P, P, P, U32);
-    auto Image = llvm::StructType::get(P, P, P, P, P, U32, U32, U32, U32);
-    auto Header = llvm::StructType::get(U32, U32, U32, U32, U32, U32, U32, P, B.getInt64Ty());
     auto Owner = Program.Program->FreezeModule();
     const auto Profile = PredictIrSites(*Owner);
     Graphs Functions(Owner->Constants.size());
@@ -4717,20 +4715,26 @@ void BuildModule(llvm::Module& M, const CompiledProgram& Program, std::string_vi
         return Data(M, llvm::ConstantDataArray::get(M.getContext(), llvm::ArrayRef<uint8_t>(S)));
     };
     auto Path = Data(M, llvm::ConstantDataArray::getString(M.getContext(), ModuleName));
-    auto Module = Data(M, llvm::ConstantStruct::get(
-                              Image, Path, llvm::ConstantPointerNull::get(P), Blob(Bytes),
-                              Symbols.empty() ? static_cast<C*>(llvm::ConstantPointerNull::get(P)) : Blob(Symbols),
-                              Array(M, Binding, Table), B.getInt32(static_cast<uint32_t>(Bytes.size())),
-                              B.getInt32(static_cast<uint32_t>(Symbols.size())),
-                              B.getInt32(static_cast<uint32_t>(Table.size())),
-                              B.getInt32(KeepBytecode ? FncFlagHasBytecode : 0u)));
+    return llvm::ConstantStruct::get(
+        Image, Path, llvm::ConstantPointerNull::get(P), Blob(Bytes),
+        Symbols.empty() ? static_cast<C*>(llvm::ConstantPointerNull::get(P)) : Blob(Symbols),
+        Array(M, Binding, Table), B.getInt32(static_cast<uint32_t>(Bytes.size())),
+        B.getInt32(static_cast<uint32_t>(Symbols.size())), B.getInt32(static_cast<uint32_t>(Table.size())),
+        B.getInt32(KeepBytecode ? FncFlagHasBytecode : 0u));
+}
+
+void EmitQueryFunction(llvm::Module& M, llvm::StructType* Header, const ObjectTarget& Target, C* ModulesArray,
+                       uint32_t ModuleCount, llvm::StringRef QueryName)
+{
+    IR B(M.getContext());
+    auto P = B.getPtrTy();
     auto Descriptor =
         Data(M, llvm::ConstantStruct::get(Header, B.getInt32(Magic), B.getInt32(FormatVersion), B.getInt32(Target.Id),
                                           B.getInt32(FeatherRuntimeAbiVersion), B.getInt32(sizeof(FeatherRuntimeAbi)),
-                                          B.getInt32(1), B.getInt32(Target.IsaLevel), Module,
+                                          B.getInt32(ModuleCount), B.getInt32(Target.IsaLevel), ModulesArray,
                                           B.getInt64(Layout::Fingerprint())));
-    auto Query = llvm::Function::Create(llvm::FunctionType::get(P, false), llvm::GlobalValue::ExternalLinkage,
-                                        "FeatherAotQueryModule", M);
+    auto Query =
+        llvm::Function::Create(llvm::FunctionType::get(P, false), llvm::GlobalValue::ExternalLinkage, QueryName, M);
     Query->addFnAttr("target-cpu", "x86-64"); // 在加载器校验 IsaLevel 前即会被调用，因此必须限制为基线 x86-64 指令集。
     B.SetInsertPoint(Block::Create(M.getContext(), "entry", Query));
     B.CreateRet(Descriptor);
@@ -4758,16 +4762,10 @@ void DumpLlvm(const llvm::Module& M, std::string_view Filter, llvm::StringRef St
             Fn.eraseFromParent();
     Copy->print(llvm::errs(), nullptr);
 }
-} // namespace
 
-// AOT 目标文件发射主入口：配置目标机器 -> 构建并验证 LLVM IR -> 执行 O3 默认优化管线 -> 输出目标文件
-void EmitObject(const CompiledProgram& Program, std::string_view ModuleName, const std::filesystem::path& Path,
-                const EmitOptions& Options)
+void FinalizeAndWrite(llvm::Module& M, const ObjectTarget& Target, const std::filesystem::path& Path,
+                      const EmitOptions& Options)
 {
-    llvm::LLVMContext Context;
-    llvm::Module M("feather", Context);
-    auto Target = ConfigureTarget(M, Options.Cpu);
-    BuildModule(M, Program, ModuleName, Target, Options.DumpFunction, Options.KeepBytecode);
     if (llvm::verifyModule(M, &llvm::errs()))
         throw std::runtime_error("invalid generated LLVM IR");
     if (!Options.DumpFunction.empty())
@@ -4789,5 +4787,53 @@ void EmitObject(const CompiledProgram& Program, std::string_view ModuleName, con
         DumpAssembly(M, *Target.Machine, Options.DumpFunction);
     }
     WriteObject(M, *Target.Machine, Path);
+}
+
+} // namespace
+
+// AOT 目标文件发射主入口：配置目标机器 -> 构建并验证 LLVM IR -> 执行 O3 默认优化管线 -> 输出目标文件
+void EmitObject(const CompiledProgram& Program, std::string_view ModuleName, const std::filesystem::path& Path,
+                const EmitOptions& Options)
+{
+    llvm::LLVMContext Context;
+    llvm::Module M("feather", Context);
+    auto Target = ConfigureTarget(M, Options.Cpu, true);
+    IR B(M.getContext());
+    auto P = B.getPtrTy();
+    auto U32 = B.getInt32Ty();
+    auto Image = llvm::StructType::get(P, P, P, P, P, U32, U32, U32, U32);
+    auto Header = llvm::StructType::get(U32, U32, U32, U32, U32, U32, U32, P, B.getInt64Ty());
+    auto* ModuleDesc = Data(M, EmitModuleDescriptor(M, Image, Program, ModuleName, Target, Options.DumpFunction,
+                                                    Options.KeepBytecode));
+    EmitQueryFunction(M, Header, Target, ModuleDesc, 1, "FeatherAotQueryModule");
+    FinalizeAndWrite(M, Target, Path, Options);
+}
+
+// 多模块静态可执行文件目标文件发射入口：禁用 freestanding CRT 桩，按顺序发射所有模块描述符并导出
+// FeatherAotQueryStaticBundle。
+void EmitBundleObject(std::span<const BundleUnit> Modules, const std::filesystem::path& Path,
+                      const EmitOptions& Options)
+{
+    if (Modules.empty())
+        throw std::invalid_argument("cannot emit empty AOT bundle");
+    if (Options.KeepBytecode)
+        throw std::invalid_argument(
+            "--build-exe links against interpreter-free libfeather_runtime and does not support --keep-bytecode");
+    llvm::LLVMContext Context;
+    llvm::Module M("feather_bundle", Context);
+    auto Target = ConfigureTarget(M, Options.Cpu, false);
+    IR B(M.getContext());
+    auto P = B.getPtrTy();
+    auto U32 = B.getInt32Ty();
+    auto Image = llvm::StructType::get(P, P, P, P, P, U32, U32, U32, U32);
+    auto Header = llvm::StructType::get(U32, U32, U32, U32, U32, U32, U32, P, B.getInt64Ty());
+    std::vector<C*> Descriptors;
+    Descriptors.reserve(Modules.size());
+    for (const auto& Unit : Modules)
+        Descriptors.push_back(
+            EmitModuleDescriptor(M, Image, Unit.Program, Unit.ModuleId, Target, Options.DumpFunction, false));
+    EmitQueryFunction(M, Header, Target, Array(M, Image, Descriptors), static_cast<uint32_t>(Descriptors.size()),
+                      "FeatherAotQueryStaticBundle");
+    FinalizeAndWrite(M, Target, Path, Options);
 }
 } // namespace Feather::Aot

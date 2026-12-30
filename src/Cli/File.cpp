@@ -15,6 +15,7 @@
 #include <fstream>
 #include <map>
 #include <set>
+#include <unordered_set>
 #include <Feather/FileModulePath.hpp>
 #include <stdexcept>
 
@@ -22,7 +23,7 @@ namespace Feather::Cli
 {
 
 // 获取当前 CLI 可执行文件的规范路径（Windows/macOS/Linux 平台各自实现）
-static std::filesystem::path ExecutablePath()
+std::filesystem::path ExecutablePath()
 {
 #ifdef _WIN32
     std::wstring Buffer(260, L'\0');
@@ -134,12 +135,38 @@ void WriteFile(const std::filesystem::path& Path, std::span<const std::uint8_t> 
 
 #ifdef FEATHER_CLI_SOURCE_LOADER
 // 递归编译入口 .fe 源码及其依赖模块；支持原生声明(.fdecl/.felib)、.fnc/.fbc/.fe 解析，并通过 Active
-// 集合防止循环依赖与过深嵌套
-CompiledProgram CompileSourceFile(const std::filesystem::path& SourcePath, std::optional<std::string_view> Source,
-                                  std::optional<std::string_view> GrammarConfig)
+// 集合防止循环依赖与过深嵌套。返回的 Dependencies 收集所有非剥离脚本依赖（以逻辑模块 ID 标识）。
+CompiledBundle CompileSourceBundle(const std::filesystem::path& SourcePath, std::optional<std::string_view> Source,
+                                   std::optional<std::string_view> GrammarConfig)
 {
+    const auto RootCanonical = std::filesystem::canonical(SourcePath);
+    const auto RootDirectory = RootCanonical.parent_path();
     std::map<std::filesystem::path, CompiledProgram> Cache;
     std::set<std::filesystem::path> Active;
+    std::vector<std::pair<std::string, CompiledProgram>> Dependencies;
+    std::unordered_set<std::string> BundledIds;
+    auto RecordDependency = [&](const std::string& Id, const CompiledProgram& Program)
+    {
+        if (Id.empty() || !Program.Program || Program.Program->BytecodeStripped)
+            return;
+        if (BundledIds.insert(Id).second)
+            Dependencies.emplace_back(Id, Program);
+    };
+    auto NormalizeRelativeId = [&](const std::filesystem::path& DepPath)
+    {
+        auto CanonicalDep = std::filesystem::canonical(DepPath);
+        auto Id = FileModulePath::Id(RootDirectory, CanonicalDep);
+        auto Logical = FileModulePath::FromUtf8(Id);
+        if (Logical.extension() == ".fe" || Logical.extension() == ".fbc" || Logical.extension().empty())
+            Logical.replace_extension(".fnc");
+        auto Text = FileModulePath::ToUtf8(Logical);
+#ifdef _WIN32
+        std::replace(Text.begin(), Text.end(), '\\', '/');
+#endif
+        if (!Text.starts_with("./") && !Text.starts_with("../"))
+            Text.insert(0, "./");
+        return Text;
+    };
     auto Load = [&](auto&& Self, const std::filesystem::path& Path, std::string_view ImportSpec) -> CompiledProgram
     {
         auto Canonical = std::filesystem::canonical(Path);
@@ -163,9 +190,10 @@ CompiledProgram CompileSourceFile(const std::filesystem::path& SourcePath, std::
         }
         auto Resolve = [&](std::string_view Spec) -> std::optional<CompiledProgram>
         {
+            const bool IsRelative = Spec.starts_with("./") || Spec.starts_with("../");
             auto Candidate = Canonical.parent_path() / FileModulePath::FromUtf8(Spec);
             // 非相对路径导入：按模块名依次查找默认目录下的 .fdecl 声明、原生库导出声明或普通模块文件
-            if (!Spec.starts_with("./") && !Spec.starts_with("../"))
+            if (!IsRelative)
             {
                 if (Spec.empty() ||
                     Spec.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789") !=
@@ -189,15 +217,21 @@ CompiledProgram CompileSourceFile(const std::filesystem::path& SourcePath, std::
             if (Candidate.extension() == ".fnc" && std::filesystem::is_regular_file(Candidate))
                 return Aot::NativeImage::Load(Candidate)->Program;
 #endif
+            auto Capture = [&](const std::filesystem::path& ResolvedPath, CompiledProgram Dep) -> CompiledProgram
+            {
+                if (std::filesystem::canonical(ResolvedPath) != RootCanonical)
+                    RecordDependency(IsRelative ? NormalizeRelativeId(ResolvedPath) : std::string(Spec), Dep);
+                return Dep;
+            };
             if (Candidate.extension() == ".fbc" && std::filesystem::is_regular_file(Candidate))
-                return DeserializeProgram(ReadFile(Candidate));
+                return Capture(Candidate, DeserializeProgram(ReadFile(Candidate)));
             if (Candidate.extension() != ".fe")
             {
                 if (HasExternalLoader(Candidate) && std::filesystem::is_regular_file(Candidate))
                 {
                     if (Active.contains(std::filesystem::canonical(Candidate)))
                         return {};
-                    return Self(Self, Candidate, Spec);
+                    return Capture(Candidate, Self(Self, Candidate, Spec));
                 }
                 return {};
             }
@@ -205,7 +239,7 @@ CompiledProgram CompileSourceFile(const std::filesystem::path& SourcePath, std::
             {
                 Candidate.replace_extension(".fbc");
                 if (std::filesystem::is_regular_file(Candidate))
-                    return DeserializeProgram(ReadFile(Candidate));
+                    return Capture(Candidate, DeserializeProgram(ReadFile(Candidate)));
 #if FEATHER_ENABLE_AOT
                 Candidate.replace_extension(".fnc");
                 if (std::filesystem::is_regular_file(Candidate))
@@ -215,7 +249,7 @@ CompiledProgram CompileSourceFile(const std::filesystem::path& SourcePath, std::
             }
             if (Active.contains(std::filesystem::canonical(Candidate)))
                 return {};
-            return Self(Self, Candidate, Spec);
+            return Capture(Candidate, Self(Self, Candidate, Spec));
         };
         auto P = [&]() -> CompiledProgram
         {
@@ -239,7 +273,14 @@ CompiledProgram CompileSourceFile(const std::filesystem::path& SourcePath, std::
         Cache.emplace(Canonical, P);
         return P;
     };
-    return Load(Load, SourcePath, {});
+    auto Entry = Load(Load, RootCanonical, {});
+    return {std::move(Entry), std::move(Dependencies)};
+}
+
+CompiledProgram CompileSourceFile(const std::filesystem::path& SourcePath, std::optional<std::string_view> Source,
+                                  std::optional<std::string_view> GrammarConfig)
+{
+    return CompileSourceBundle(SourcePath, Source, GrammarConfig).Entry;
 }
 
 // 加载源码程序：若存在有效且未过期、且不含外部 Import 绑定的同目录 .fbc 缓存则直接反序列化，否则重新编译

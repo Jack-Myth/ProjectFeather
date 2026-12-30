@@ -19,6 +19,7 @@ namespace Feather::Cli
 // CLI 读写单个输入/输出文件的最大字节数上限（64 MiB）
 constexpr std::size_t MaxFileBytes = 64 * 1024 * 1024;
 
+std::filesystem::path ExecutablePath();
 std::filesystem::path DefaultModulePath();
 std::filesystem::path DefaultSyntaxPath();
 std::filesystem::path ResolveSyntaxConfigPath(const std::filesystem::path& BaseDir, std::string_view Spec);
@@ -27,8 +28,16 @@ std::vector<std::uint8_t> ReadFile(const std::filesystem::path& Path);
 std::string ReadSource(const std::filesystem::path& Path);
 void WriteFile(const std::filesystem::path& Path, std::span<const std::uint8_t> Bytes);
 #ifdef FEATHER_CLI_SOURCE_LOADER
+struct CompiledBundle
+{
+    CompiledProgram Entry;
+    std::vector<std::pair<std::string, CompiledProgram>> Dependencies;
+};
+
 // 优先复用经过校验的同目录 .fbc 缓存（需匹配源码字节数且修改时间不早于 SourcePath）；
 // 若缓存缺失、过期、不可读或校验失败，则回退到直接编译源码。
+CompiledBundle CompileSourceBundle(const std::filesystem::path& SourcePath, std::optional<std::string_view> Source = {},
+                                   std::optional<std::string_view> GrammarConfig = {});
 CompiledProgram CompileSourceFile(const std::filesystem::path& SourcePath, std::optional<std::string_view> Source = {},
                                   std::optional<std::string_view> GrammarConfig = {});
 CompiledProgram LoadSourceProgram(const std::filesystem::path& SourcePath);
@@ -65,7 +74,11 @@ inline JitMode ParseJitMode(const std::filesystem::path& Option)
     throw std::invalid_argument("expected --jit=off, --jit=auto or --jit=eager");
 }
 
-// 传递给 RunProgram 的运行期配置（JIT 模式、脚本参数、调试器控制器与 AOT 入口镜像）
+#if FEATHER_ENABLE_AOT
+using StaticModuleMap = std::unordered_map<std::string, std::shared_ptr<const Aot::NativeImage>>;
+#endif
+
+// 传递给 RunProgram 的运行期配置（JIT 模式、脚本参数、调试器控制器与 AOT 入口镜像/静态模块包）
 struct RunOptions
 {
     std::optional<JitMode> Mode;
@@ -76,6 +89,7 @@ struct RunOptions
 #endif
 #if FEATHER_ENABLE_AOT
     std::shared_ptr<const Aot::NativeImage> EntryImage;
+    std::shared_ptr<const StaticModuleMap> StaticModules;
 #endif
 };
 

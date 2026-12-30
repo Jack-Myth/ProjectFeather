@@ -21,5 +21,14 @@ LlvmDependency = declare_dependency(include_directories : include_directories('.
 Config = configuration_data()
 LldName = IsWindows ? 'lld-link.exe' : 'ld.lld'
 Config.set_quoted('FEATHER_LLD_PATH', run_command(LlvmConfig, '--bindir', check : true).stdout().strip().replace('\\', '/') / LldName)
+Config.set_quoted('FEATHER_BUILD_LIB_DIR', meson.project_build_root().replace('\\', '/'))
+WinLibPaths = ''
+if IsWindows
+  LibEnv = run_command('cmd', '/c', 'echo %LIB%', check : false).stdout().strip()
+  if LibEnv != '' and LibEnv != '%LIB%'
+    WinLibPaths = LibEnv.replace('\\', '/')
+  endif
+endif
+Config.set_quoted('FEATHER_WINDOWS_LIB_PATHS', WinLibPaths)
 AotConfig = configure_file(input : 'AotConfig.h.in', output : 'AotConfig.h', configuration : Config)
 AotCompilerSources = files('Compiler.cpp', 'LlvmEmitter.cpp', 'Linker.cpp') + [AotConfig]

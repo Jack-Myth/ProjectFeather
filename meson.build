@@ -270,6 +270,13 @@ if get_option('build_cli')
       implicit_include_directories : false, link_args : PgoLinkArgs,
       dependencies : [FeatherRuntimeDependency, NativeLoaderSystemDependency],
       install : true)
+    FeatherExeMainLibrary = static_library('libfeather_exe_main',
+      files('src/Cli/StaticMain.cpp') + RunnerSources,
+      name_prefix : '',
+      cpp_args : AotRuntimeArgs,
+      implicit_include_directories : false,
+      include_directories : include_directories('include'),
+      install : true)
   endif
 
   if DebuggerEnabled
