@@ -42,7 +42,8 @@ typedef struct FeatherFrame FeatherFrame;
         FEATHER_ERR_STRING_INDEX = 4,
         FEATHER_ERR_IMPORT_UNINIT = 5,
         FEATHER_ERR_DIV_BY_ZERO = 6,
-        FEATHER_ERR_ARRAY_ELEMENT = 7
+        FEATHER_ERR_ARRAY_ELEMENT = 7,
+        FEATHER_ERR_TYPE_MISMATCH = 8
     };
 
 #define FEATHER_NATIVE_TRANSFER UINT32_MAX

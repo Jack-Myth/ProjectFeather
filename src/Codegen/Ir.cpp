@@ -931,7 +931,8 @@ void Signature(const FunctionIR& IR, const IrNode& N)
     case K::InlineEnter:
     case K::RuntimeOp:
         if (N.Op != K::RuntimeOp)
-            Require(N.Type == (N.Op == K::GuardCallable || N.Op == K::InlineEnter ? R::Void : R::Boxed),
+            Require(N.Type == (N.Op == K::GuardCallable || N.Op == K::InlineEnter ? R::Void : R::Boxed) ||
+                        (IR.DeoptFree && N.Op == K::GuardCallable && N.Type == R::Bool),
                     "call ABI result");
         for (auto V : N.Inputs)
             Require(IR.Nodes.at(V).Type == R::Boxed, "boxed helper ABI");

@@ -545,7 +545,7 @@ void Inline(FunctionIR& IR, const IrProfile& Profile, const InlineOptions& Optio
             const auto& CallInst = InstructionOf(IR, N);
             const auto CallOp = CallInst.Code;
             bool GuardedLeafVirtual = false;
-            if (!Options.DeoptFree && CallOp == Op::CallVirtual && N.Op == K::CallDirect && N.Guarded && Exact == NoId)
+            if (CallOp == Op::CallVirtual && N.Op == K::CallDirect && N.Guarded && Exact == NoId)
             {
                 const auto& Ref = IR.Owner->MethodRefs[CallInst.BC.B];
                 auto Targets = PredictMethodTargets(*IR.Owner, Ref.Owner, Ref.Name, 1);
@@ -637,6 +637,65 @@ void Inline(FunctionIR& IR, const IrProfile& Profile, const InlineOptions& Optio
             if (Count > Budget || Growth + Count > GrowthLimit)
                 continue;
             Growth += Count;
+            if (Options.DeoptFree && GuardedLeafVirtual)
+            {
+                if (P == 0 || IR.Nodes[IR.Blocks[B].Code[P - 1]].Op != K::GuardCallable)
+                    continue;
+                auto GuardId = IR.Blocks[B].Code[P - 1];
+                IR.Nodes[GuardId].Type = Repr::Bool;
+
+                auto SlowCallId = static_cast<ValueId>(IR.Nodes.size());
+                auto SlowCall = N;
+                SlowCall.Op = K::CallVirtual;
+                SlowCall.Guarded = false;
+                SlowCall.Target = NoId;
+                SlowCall.Effects = RequiredEffects(SlowCall, Inst);
+                if (SlowCall.Committed != NoId)
+                {
+                    auto CommittedCopy = IR.States[SlowCall.Committed];
+                    for (auto& Slot : CommittedCopy.Slots)
+                    {
+                        if (!Slot.Home && Slot.Value == CallId)
+                            Slot.Value = SlowCallId;
+                        if (Slot.Present == CallId)
+                            Slot.Present = SlowCallId;
+                    }
+                    for (auto& A : CommittedCopy.Arguments)
+                        if (A == CallId)
+                            A = SlowCallId;
+                    SlowCall.Committed = static_cast<StateId>(IR.States.size());
+                    IR.States.push_back(std::move(CommittedCopy));
+                }
+                IR.Nodes.push_back(std::move(SlowCall));
+
+                auto SlowBlockId = static_cast<BlockId>(IR.Blocks.size());
+                auto FastBlockId = SlowBlockId + 1;
+                auto ContBlockId = FastBlockId + 1;
+
+                Values TailCode(IR.Blocks[B].Code.begin() + P + 1, IR.Blocks[B].Code.end());
+                auto TailEnd = std::move(IR.Blocks[B].End);
+                IR.Blocks[B].Code.resize(P);
+                IR.Blocks[B].End = {Exit::CondBranch, GuardId, NoId, {{SlowBlockId, {}}, {FastBlockId, {}}}};
+
+                IrBlock SlowBlock;
+                SlowBlock.Code.push_back(SlowCallId);
+                SlowBlock.End = {Exit::Jump, NoId, NoId, {{ContBlockId, {SlowCallId}}}};
+                IR.Blocks.push_back(std::move(SlowBlock));
+
+                IrBlock FastBlock;
+                FastBlock.Code.push_back(CallId);
+                FastBlock.Code.insert(FastBlock.Code.end(), TailCode.begin(), TailCode.end());
+                FastBlock.End = std::move(TailEnd);
+                IR.Blocks.push_back(std::move(FastBlock));
+
+                N.Guarded = false;
+                IR.Nodes[CallId] = std::move(N);
+                Incoming.resize(IR.Nodes.size());
+                Incoming[CallId].push_back(SlowCallId);
+                InlineAt(IR, FastBlockId, 0, std::move(Child), std::move(Args), Captures, Incoming);
+                ++Stats.CallsInlined;
+                break;
+            }
             if (Exact != NoId && IR.Nodes[CallId].Guarded)
             {
                 auto& Code = IR.Blocks[B].Code;
@@ -717,12 +776,24 @@ struct Scope
 
     explicit Scope(const FunctionIR& F) : IR(F), Dom(Dominators(F)), Loc(F.Nodes.size())
     {
-        for (BlockId B = 0; B < F.Blocks.size(); ++B)
+        RefreshLoc();
+    }
+
+    void Refresh()
+    {
+        Dom = Dominators(IR);
+        Loc.assign(IR.Nodes.size(), {});
+        RefreshLoc();
+    }
+
+    void RefreshLoc()
+    {
+        for (BlockId B = 0; B < IR.Blocks.size(); ++B)
         {
-            for (auto V : F.Blocks[B].Params)
+            for (auto V : IR.Blocks[B].Params)
                 Loc[V] = {B, 0};
             unsigned P = 0;
-            for (auto V : F.Blocks[B].Code)
+            for (auto V : IR.Blocks[B].Code)
                 Loc[V] = {B, ++P};
         }
     }
@@ -875,8 +946,14 @@ void SpecializeLocalArrays(FunctionIR& IR)
 }
 
 // 对已有受守卫字段写入的脚本对象，为其同对象的无守卫动态字段读取补充 GuardShape 快速路径。
-void SpecializeScriptReads(FunctionIR& IR)
+void SpecializeScriptReads(FunctionIR& IR, bool DeoptFree = false)
 {
+    if (DeoptFree)
+    {
+        for (const auto& Cls : IR.Owner->Classes)
+            if (Cls.Methods.contains("meta:index"))
+                return;
+    }
     std::set<ValueId> Receivers;
     for (const auto& N : IR.Nodes)
         if (N.Op == K::StoreDynField && N.Guarded)
@@ -892,6 +969,15 @@ void SpecializeScriptReads(FunctionIR& IR)
             if (N.Op == K::LoadDynField && !N.Guarded && Receivers.contains(Identity(IR, N.Inputs[0])))
             {
                 const auto& I = InstructionOf(IR, N);
+                if (DeoptFree)
+                {
+                    const auto& FieldName = IR.Owner->Constants[I.BC.C].Text;
+                    if (FieldName == "Length" || FieldName == "ByteLength")
+                    {
+                        Code.push_back(V);
+                        continue;
+                    }
+                }
                 auto Key = (uint64_t(N.Function) << 32) | (uint64_t(I.BC.C) << 1);
                 IrNode Guard{K::GuardShape, Repr::Boxed, N.Function, N.Pc, N.Inputs, Key};
                 Guard.State = N.State;
@@ -1029,8 +1115,13 @@ void NumberValues(FunctionIR& IR, bool Guards, bool DeoptFree = false)
                 continue;
             if (N.Effects & MayCall)
                 continue;
+            const auto InstCode = InstructionOf(IR, N).Code;
+            const bool IsDynIndexOp = InstCode == Feather::Op::GetIndex ||
+                                      InstCode == Feather::Op::GetIndexOffset ||
+                                      InstCode == Feather::Op::SetIndex;
             if (N.Op == K::StoreArrayElem || N.Op == K::GuardCallable ||
-                (DeoptFree && (N.Op == K::GuardShape || N.Op == K::F64ToI64Checked || N.Op == K::Unbox)))
+                (DeoptFree && IsDynIndexOp &&
+                 (N.Op == K::GuardShape || N.Op == K::F64ToI64Checked || N.Op == K::Unbox)))
                 continue;
             auto Inputs = N.Inputs;
             if (Field(N.Op) || N.Op == K::LookupStringSlot || Guards)
@@ -1239,7 +1330,10 @@ void Hoist(FunctionIR& IR, IrOptimizationStats& Stats, bool DeoptFree = false)
                               if (std::ranges::any_of(N.Inputs, [&](auto A) { return Variant.contains(A); }))
                                   return false;
                               // 投机外提的守卫失败时仅物化循环入口状态，由原始字节码按正常顺序决定是否及何时抛出异常。
-                              if (!DeoptFree &&
+                              // 在 DeoptFree AOT 下 ResolveForeign / ResolveScalar 仅为纯表项加载（空指针由调用点慢路径兜底），可安全外提。
+                              const bool SafeDeoptFreeHoist =
+                                  N.Op == K::ResolveForeign || N.Op == K::ResolveScalar;
+                              if ((!DeoptFree || SafeDeoptFreeHoist) &&
                                   (N.Op == K::GuardNonNull || N.Op == K::ResolveForeign || N.Op == K::ResolveScalar) &&
                                   !N.Speculative && EntryState != NoId && C.Exceptions.empty())
                               {
@@ -1613,13 +1707,23 @@ void LowerRecoveryPhis(FunctionIR& IR)
                 Slot.Present = Presence[Slot.Value];
 }
 
+// 前向声明：为单入口自然循环生成无去优化快/慢双版本（定义位于 GuardIndexWindows 之前）。
+struct VersionedLoop
+{
+    std::map<BlockId, BlockId> Blocks;
+    std::map<ValueId, ValueId> Values;
+};
+std::optional<VersionedLoop> VersionLoop(FunctionIR& IR, BlockId Pre, BlockId Header,
+                                         const std::set<BlockId>& LoopBlocks, const Values& Conds);
+
 // 顶部检测仿射循环的整数化降级：允许运行时初值、上界与正不变步长，入口处通过 CounterStart
 // 限制在 binary64 精确整数范围的一半以内，确保末次加法仍精确；同时识别单步次级游标。
 void LowerAffineLoops(FunctionIR& IR, IntegerRanges& Exact, IrOptimizationStats& Stats, bool DeoptFree = false)
 {
     constexpr int64_t Half = MaxExact / 2 - 1;
     Scope S(IR);
-    for (BlockId H = 0; H < IR.Blocks.size(); ++H)
+    const BlockId OriginalBlocks = static_cast<BlockId>(IR.Blocks.size());
+    for (BlockId H = 0; H < OriginalBlocks; ++H)
     {
         auto& Header = IR.Blocks[H];
         if (Header.End.Kind != Exit::CondBranch || Header.Pred.size() != 2)
@@ -1664,18 +1768,186 @@ void LowerAffineLoops(FunctionIR& IR, IntegerRanges& Exact, IrOptimizationStats&
                 return N.Inputs[0];
             return NoId;
         };
+        auto StaticExact = [&](ValueId V, int64_t Min) -> bool
+        {
+            if (auto K = FloatLiteral(IR, V))
+                return !std::signbit(*K) && *K >= Min && *K <= Half && std::floor(*K) == *K;
+            return Min == 0 && ExactNonNeg(V) != NoId && V < S.Loc.size() && S.Dom.Dominates(S.Loc[V].Block, Pre) &&
+                   IR.Blocks[S.Loc[V].Block].Exceptions.empty();
+        };
         auto Invariant = [&](ValueId V, int64_t Min)
         {
             if (auto K = FloatLiteral(IR, V))
                 return !std::signbit(*K) && *K >= Min && *K <= Half && std::floor(*K) == *K;
-            if (DeoptFree)
-                return Min == 0 && ExactNonNeg(V) != NoId && V < S.Loc.size() && S.Dom.Dominates(S.Loc[V].Block, Pre) &&
-                       IR.Blocks[S.Loc[V].Block].Exceptions.empty();
             return V < S.Loc.size() && S.Dom.Dominates(S.Loc[V].Block, Pre) &&
                    IR.Blocks[S.Loc[V].Block].Exceptions.empty();
         };
         if (!Invariant(Step, 1) || !Invariant(Limit, 0) || !Invariant(Entry.Args[Col], 0))
             continue;
+        if (DeoptFree && (!StaticExact(Step, 1) || !StaticExact(Limit, 0) || !StaticExact(Entry.Args[Col], 0)))
+        {
+            // 收集自然循环体并收集可整数化的游标列。
+            std::set<BlockId> LoopBlocks{H};
+            std::vector<BlockId> Work{Latch};
+            while (!Work.empty())
+            {
+                auto Cur = Work.back();
+                Work.pop_back();
+                if (!LoopBlocks.insert(Cur).second)
+                    continue;
+                for (auto Pred : IR.Blocks[Cur].Pred)
+                    Work.push_back(Pred);
+            }
+            const auto Unit = FloatLiteral(IR, Step) == 1.0;
+            struct CursorPlan
+            {
+                size_t Col;
+                std::map<ValueId, bool> Family;
+            };
+            std::vector<CursorPlan> Plans;
+            for (size_t J = 0; J < Header.Params.size(); ++J)
+            {
+                auto Phi = Header.Params[J];
+                if (IR.Nodes[Phi].Type != Repr::F64 || (J != Col && !Unit) || !Invariant(Entry.Args[J], 0))
+                    continue;
+                std::map<ValueId, bool> Family;
+                std::map<std::pair<ValueId, bool>, bool> Proved;
+                auto Trace = [&](auto& Self, ValueId V, bool CanAdd) -> bool
+                {
+                    if (V == Phi)
+                        return true;
+                    if (V >= S.Loc.size() || !S.Dom.Dominates(Body, S.Loc[V].Block))
+                        return false;
+                    auto [Proof, New] = Proved.try_emplace({V, CanAdd}, false);
+                    if (!New)
+                        return Proof->second;
+                    const auto& N = IR.Nodes[V];
+                    if (N.Op == K::F64Bin && N.Key == unsigned(Op::Add) && CanAdd &&
+                        (J == Col ? N.Inputs[1] == Step : FloatLiteral(IR, N.Inputs[1]) == 1.0))
+                    {
+                        if (!Self(Self, N.Inputs[0], false))
+                            return false;
+                        Family[V] = true;
+                        Proof->second = true;
+                        return true;
+                    }
+                    if (N.Op != K::Phi)
+                        return false;
+                    const auto& Blk = IR.Blocks[S.Loc[V].Block];
+                    auto Idx = std::ranges::find(Blk.Params, V) - Blk.Params.begin();
+                    for (auto Pred : Blk.Pred)
+                        for (const auto& E : IR.Blocks[Pred].End.Edges)
+                            if (E.To == S.Loc[V].Block && !Self(Self, E.Args[Idx], CanAdd))
+                                return false;
+                    Family[V] = false;
+                    Proof->second = true;
+                    return true;
+                };
+                if (!Trace(Trace, Back.Args[J], true) || Family.empty())
+                    continue;
+                Family[Phi] = false;
+                Plans.push_back({J, std::move(Family)});
+            }
+            if (std::ranges::none_of(Plans, [&](const auto& P) { return P.Col == Col; }))
+                continue;
+            // 在 Pre 中发射非去优化 CounterStart 与下界检查。
+            auto State = IR.States[Entry.State];
+            Values Conds;
+            auto CheckAtEntry = [&](ValueId V, int64_t Min) -> ValueId
+            {
+                if (auto Number = FloatLiteral(IR, V))
+                    return AddNode(IR, Pre, {K::Constant, Repr::I64, Test.Function, Test.Pc, {}, uint64_t(*Number)});
+                if (Min == 0)
+                    if (auto E = ExactNonNeg(V); E != NoId)
+                        return E;
+                auto Low = AddNode(IR, Pre, {K::Constant, Repr::I64, State.Function, State.Pc, {}, uint64_t(Min)});
+                auto CntState = State;
+                CntState.Stage = Phase::BeforeOp;
+                IrNode Cnt{K::CounterStart, Repr::I64, State.Function, State.Pc, {V, Low}, uint64_t(Half)};
+                Cnt.State = static_cast<StateId>(IR.States.size());
+                IR.States.push_back(std::move(CntState));
+                Cnt.Effects = MayDeopt;
+                Cnt.Speculative = false;
+                auto Id = AddNode(IR, Pre, std::move(Cnt));
+                auto Ok = AddNode(IR, Pre,
+                                  {K::I64Cmp, Repr::Bool, State.Function, State.Pc, {Low, Id}, unsigned(Op::LessEqual)});
+                Conds.push_back(Ok);
+                return Id;
+            };
+            auto Stride = CheckAtEntry(Step, 1);
+            auto Bound = CheckAtEntry(Limit, 0);
+            Values EntryArgsCopy = Entry.Args;
+            std::vector<ValueId> Seeds;
+            Seeds.reserve(Plans.size());
+            for (const auto& Plan : Plans)
+                Seeds.push_back(CheckAtEntry(EntryArgsCopy[Plan.Col], 0));
+            auto Ver = VersionLoop(IR, Pre, H, LoopBlocks, Conds);
+            if (!Ver)
+                continue;
+            // 找到连向快速循环入口的唯一非循环内前驱边。
+            std::set<BlockId> FastBlocks;
+            for (auto [OrigB, FastB] : Ver->Blocks)
+                FastBlocks.insert(FastB);
+            BlockId FastH = Ver->Blocks.at(H);
+            Edge* FastEntry = nullptr;
+            for (auto Pred : IR.Blocks[FastH].Pred)
+                if (!FastBlocks.contains(Pred))
+                    for (auto& E : IR.Blocks[Pred].End.Edges)
+                        if (E.To == FastH)
+                            FastEntry = &E;
+            if (!FastEntry)
+                continue;
+            for (size_t Pi = 0; Pi < Plans.size(); ++Pi)
+            {
+                const auto& Plan = Plans[Pi];
+                std::map<ValueId, ValueId> Integer;
+                for (auto [OrigV, Add] : Plan.Family)
+                {
+                    auto FastV = Ver->Values.at(OrigV);
+                    auto N = IR.Nodes[FastV];
+                    Integer[FastV] = static_cast<ValueId>(IR.Nodes.size());
+                    IR.Nodes.push_back({Add ? K::I64Bin : K::Phi, Repr::I64, N.Function, N.Pc});
+                    Exact[Integer[FastV]] = {0, MaxExact};
+                }
+                auto Seed = Seeds[Pi];
+                for (auto [OrigV, Add] : Plan.Family)
+                {
+                    auto FastV = Ver->Values.at(OrigV);
+                    auto Id = Integer.at(FastV);
+                    BlockId BlkId = Ver->Blocks.at(S.Loc[OrigV].Block);
+                    auto& Blk = IR.Blocks[BlkId];
+                    auto N = IR.Nodes[FastV];
+                    if (Add)
+                    {
+                        IR.Nodes[Id].Inputs = {Integer.at(N.Inputs[0]), Stride};
+                        IR.Nodes[Id].Key = unsigned(Op::Add);
+                        Blk.Code.insert(std::ranges::find(Blk.Code, FastV), Id);
+                    }
+                    else
+                    {
+                        auto Param = std::ranges::find(Blk.Params, FastV);
+                        auto Index = Param - Blk.Params.begin();
+                        *Param = Id;
+                        for (auto Pred : Blk.Pred)
+                            for (auto& E : IR.Blocks[Pred].End.Edges)
+                                if (E.To == BlkId)
+                                    E.Args[Index] = &E == FastEntry ? Seed : Integer.at(E.Args[Index]);
+                        Blk.Code.insert(Blk.Code.begin(), FastV);
+                    }
+                    IR.Nodes[FastV] = {K::I64ToF64, Repr::F64, N.Function, N.Pc, {Id}, 0, {Bytecode::Kind::Number}};
+                }
+                if (Plan.Col == Col)
+                {
+                    auto FastTest = Ver->Values.at(TestId);
+                    auto& Compare = IR.Nodes[FastTest];
+                    Compare.Op = K::I64Cmp;
+                    Compare.Inputs = {Integer.at(Ver->Values.at(Counter)), Bound};
+                }
+                ++Stats.IntegerCounters;
+            }
+            S.Refresh();
+            continue;
+        }
         auto AtEntry = [&](ValueId V, int64_t Min)
         {
             if (auto Number = FloatLiteral(IR, V))
@@ -1691,7 +1963,8 @@ void LowerAffineLoops(FunctionIR& IR, IntegerRanges& Exact, IrOptimizationStats&
         for (size_t J = 0; J < Header.Params.size(); ++J)
         {
             auto Phi = Header.Params[J];
-            if (IR.Nodes[Phi].Type != Repr::F64 || (J != Col && !Unit) || !Invariant(Entry.Args[J], 0))
+            if (IR.Nodes[Phi].Type != Repr::F64 || (J != Col && !Unit) ||
+                !(DeoptFree ? StaticExact(Entry.Args[J], 0) : Invariant(Entry.Args[J], 0)))
                 continue;
             std::map<ValueId, bool> Family;
             std::map<std::pair<ValueId, bool>, bool> Proved;
@@ -2063,7 +2336,304 @@ std::vector<IndexLoop> FindIndexLoops(const FunctionIR& IR, const Scope& S, cons
     return Loops;
 }
 
-void GuardIndexWindows(FunctionIR& IR, IntegerRanges& Exact, const std::vector<IndexLoop>& Loops)
+// 为单入口自然循环生成无去优化快/慢双版本：Pre 中所有 Conds 均成立时进入克隆的快速循环，
+// 任一条件不成立时走原循环。若循环内部定义的值逃逸至循环外，仅在唯一出口块且其前驱均在循环内时自动补充出口 Phi。
+std::optional<VersionedLoop> VersionLoop(FunctionIR& IR, BlockId Pre, BlockId Header,
+                                         const std::set<BlockId>& LoopBlocks, const Values& Conds)
+{
+    if (Conds.empty() || LoopBlocks.empty() || LoopBlocks.size() > 8 || !LoopBlocks.contains(Header))
+        return std::nullopt;
+    auto& PreBlock = IR.Blocks[Pre];
+    if (PreBlock.End.Kind != Exit::Jump || PreBlock.End.Edges.size() != 1 || PreBlock.End.Edges[0].To != Header)
+        return std::nullopt;
+    for (auto B : LoopBlocks)
+    {
+        if (!IR.Blocks[B].Exceptions.empty())
+            return std::nullopt;
+        if (B != Header)
+            for (auto Pred : IR.Blocks[B].Pred)
+                if (!LoopBlocks.contains(Pred))
+                    return std::nullopt;
+    }
+
+    std::set<ValueId> DefinedInLoop;
+    std::set<BlockId> ExitBlocks;
+    std::set<StateId> LoopStates;
+    auto RecordState = [&](StateId S)
+    {
+        if (S != NoId)
+            LoopStates.insert(S);
+    };
+    for (auto B : LoopBlocks)
+    {
+        const auto& Blk = IR.Blocks[B];
+        DefinedInLoop.insert(Blk.Params.begin(), Blk.Params.end());
+        DefinedInLoop.insert(Blk.Code.begin(), Blk.Code.end());
+        for (auto V : Blk.Code)
+        {
+            RecordState(IR.Nodes[V].State);
+            RecordState(IR.Nodes[V].Committed);
+        }
+        RecordState(Blk.End.State);
+        for (const auto& E : Blk.End.Edges)
+        {
+            RecordState(E.State);
+            if (!LoopBlocks.contains(E.To))
+                ExitBlocks.insert(E.To);
+        }
+    }
+
+    // 收集被循环外使用的循环内定义值。
+    std::set<ValueId> Escaping;
+    auto CheckVal = [&](ValueId V)
+    {
+        if (DefinedInLoop.contains(V))
+            Escaping.insert(V);
+    };
+    auto CheckState = [&](StateId S)
+    {
+        if (S == NoId)
+            return;
+        for (StateId Cur = S; Cur != NoId; Cur = IR.States[Cur].Caller)
+        {
+            const auto& St = IR.States[Cur];
+            for (const auto& Slot : St.Slots)
+            {
+                if (!Slot.Home)
+                    CheckVal(Slot.Value);
+                if (Slot.Present != NoId)
+                    CheckVal(Slot.Present);
+            }
+            for (auto A : St.Arguments)
+                CheckVal(A);
+        }
+    };
+    for (BlockId B = 0; B < IR.Blocks.size(); ++B)
+    {
+        if (LoopBlocks.contains(B))
+            continue;
+        const auto& Blk = IR.Blocks[B];
+        for (auto V : Blk.Code)
+        {
+            const auto& N = IR.Nodes[V];
+            for (auto A : N.Inputs)
+                CheckVal(A);
+            CheckState(N.State);
+            CheckState(N.Committed);
+        }
+        if (Blk.End.Input != NoId)
+            CheckVal(Blk.End.Input);
+        CheckState(Blk.End.State);
+        for (const auto& E : Blk.End.Edges)
+        {
+            for (auto A : E.Args)
+                CheckVal(A);
+            CheckState(E.State);
+        }
+    }
+
+    if (!Escaping.empty())
+    {
+        if (ExitBlocks.size() != 1)
+            return std::nullopt;
+        BlockId ExitB = *ExitBlocks.begin();
+        for (auto Pred : IR.Blocks[ExitB].Pred)
+            if (!LoopBlocks.contains(Pred))
+                return std::nullopt;
+
+        std::map<ValueId, ValueId> ExitPhi;
+        for (auto V : Escaping)
+        {
+            auto PhiId = static_cast<ValueId>(IR.Nodes.size());
+            IrNode Phi{K::Phi, IR.Nodes[V].Type, IR.Nodes[V].Function, IR.Nodes[V].Pc};
+            Phi.Fact = IR.Nodes[V].Fact;
+            IR.Nodes.push_back(std::move(Phi));
+            IR.Blocks[ExitB].Params.push_back(PhiId);
+            ExitPhi[V] = PhiId;
+        }
+        for (auto B : LoopBlocks)
+            for (auto& E : IR.Blocks[B].End.Edges)
+                if (E.To == ExitB)
+                    for (auto V : Escaping)
+                        E.Args.push_back(V);
+
+        auto ReplaceOutVal = [&](ValueId& V)
+        {
+            if (auto It = ExitPhi.find(V); It != ExitPhi.end())
+                V = It->second;
+        };
+        std::map<StateId, StateId> OutStateClone;
+        auto RemapOutState = [&](StateId& S)
+        {
+            if (S == NoId)
+                return;
+            if (auto It = OutStateClone.find(S); It != OutStateClone.end())
+            {
+                S = It->second;
+                return;
+            }
+            bool Needs = false;
+            for (StateId Cur = S; Cur != NoId && !Needs; Cur = IR.States[Cur].Caller)
+            {
+                const auto& St = IR.States[Cur];
+                for (const auto& Slot : St.Slots)
+                {
+                    if (!Slot.Home && ExitPhi.contains(Slot.Value))
+                        Needs = true;
+                    if (Slot.Present != NoId && ExitPhi.contains(Slot.Present))
+                        Needs = true;
+                }
+                for (auto A : St.Arguments)
+                    if (ExitPhi.contains(A))
+                        Needs = true;
+            }
+            if (!Needs)
+                return;
+            // 仅克隆最外层或整条链，避免修改循环内部仍在使用的状态。
+            auto CloneChain = [&](auto&& Self, StateId Cur) -> StateId
+            {
+                if (Cur == NoId)
+                    return NoId;
+                if (auto It = OutStateClone.find(Cur); It != OutStateClone.end())
+                    return It->second;
+                auto Copy = IR.States[Cur];
+                Copy.Caller = Self(Self, Copy.Caller);
+                for (auto& Slot : Copy.Slots)
+                {
+                    if (!Slot.Home)
+                        ReplaceOutVal(Slot.Value);
+                    if (Slot.Present != NoId)
+                        ReplaceOutVal(Slot.Present);
+                }
+                for (auto& A : Copy.Arguments)
+                    ReplaceOutVal(A);
+                auto NewId = static_cast<StateId>(IR.States.size());
+                IR.States.push_back(std::move(Copy));
+                OutStateClone[Cur] = NewId;
+                return NewId;
+            };
+            S = CloneChain(CloneChain, S);
+        };
+        for (BlockId B = 0; B < IR.Blocks.size(); ++B)
+        {
+            if (LoopBlocks.contains(B))
+                continue;
+            auto& Blk = IR.Blocks[B];
+            for (auto V : Blk.Code)
+            {
+                auto& N = IR.Nodes[V];
+                for (auto& A : N.Inputs)
+                    ReplaceOutVal(A);
+                RemapOutState(N.State);
+                RemapOutState(N.Committed);
+            }
+            if (Blk.End.Input != NoId)
+                ReplaceOutVal(Blk.End.Input);
+            RemapOutState(Blk.End.State);
+            for (auto& E : Blk.End.Edges)
+            {
+                for (auto& A : E.Args)
+                    ReplaceOutVal(A);
+                RemapOutState(E.State);
+            }
+        }
+    }
+
+    VersionedLoop Result;
+    for (auto B : LoopBlocks)
+    {
+        auto NewB = static_cast<BlockId>(IR.Blocks.size());
+        Result.Blocks[B] = NewB;
+        IR.Blocks.push_back({});
+    }
+    for (auto V : DefinedInLoop)
+    {
+        auto NewV = static_cast<ValueId>(IR.Nodes.size());
+        Result.Values[V] = NewV;
+        IR.Nodes.push_back(IR.Nodes[V]);
+    }
+    auto MapV = [&](ValueId V) -> ValueId
+    {
+        auto It = Result.Values.find(V);
+        return It != Result.Values.end() ? It->second : V;
+    };
+    std::map<StateId, StateId> StateMap;
+    auto MapS = [&](auto&& Self, StateId S) -> StateId
+    {
+        if (S == NoId)
+            return NoId;
+        if (auto It = StateMap.find(S); It != StateMap.end())
+            return It->second;
+        auto Copy = IR.States[S];
+        Copy.Caller = Self(Self, Copy.Caller);
+        for (auto& Slot : Copy.Slots)
+        {
+            if (!Slot.Home)
+                Slot.Value = MapV(Slot.Value);
+            if (Slot.Present != NoId)
+                Slot.Present = MapV(Slot.Present);
+        }
+        for (auto& A : Copy.Arguments)
+            A = MapV(A);
+        auto NewS = static_cast<StateId>(IR.States.size());
+        IR.States.push_back(std::move(Copy));
+        StateMap[S] = NewS;
+        return NewS;
+    };
+    for (auto B : LoopBlocks)
+    {
+        auto& Src = IR.Blocks[B];
+        auto& Dst = IR.Blocks[Result.Blocks.at(B)];
+        for (auto P : Src.Params)
+            Dst.Params.push_back(MapV(P));
+        for (auto V : Src.Code)
+        {
+            auto NewV = MapV(V);
+            auto& N = IR.Nodes[NewV];
+            for (auto& A : N.Inputs)
+                A = MapV(A);
+            N.State = MapS(MapS, N.State);
+            N.Committed = MapS(MapS, N.Committed);
+            Dst.Code.push_back(NewV);
+        }
+        Dst.End = Src.End;
+        if (Dst.End.Input != NoId)
+            Dst.End.Input = MapV(Dst.End.Input);
+        Dst.End.State = MapS(MapS, Dst.End.State);
+        for (auto& E : Dst.End.Edges)
+        {
+            if (auto It = Result.Blocks.find(E.To); It != Result.Blocks.end())
+                E.To = It->second;
+            for (auto& A : E.Args)
+                A = MapV(A);
+            E.State = MapS(MapS, E.State);
+        }
+    }
+
+    auto OrigEdge = IR.Blocks[Pre].End.Edges[0];
+    auto FastEdge = OrigEdge;
+    FastEdge.To = Result.Blocks.at(Header);
+    BlockId Cur = Pre;
+    for (size_t J = 0; J < Conds.size(); ++J)
+    {
+        if (J + 1 == Conds.size())
+        {
+            IR.Blocks[Cur].End = {Exit::CondBranch, Conds[J], NoId, {OrigEdge, FastEdge}};
+        }
+        else
+        {
+            auto Next = static_cast<BlockId>(IR.Blocks.size());
+            IR.Blocks.push_back({});
+            IR.Blocks[Cur].End = {Exit::CondBranch, Conds[J], NoId, {OrigEdge, {Next, {}}}};
+            Cur = Next;
+        }
+    }
+    RebuildLinks(IR);
+    return Result;
+}
+
+void GuardIndexWindows(FunctionIR& IR, IntegerRanges& Exact, const std::vector<IndexLoop>& Loops,
+                       bool DeoptFree = false)
 {
     Scope Lowered(IR);
     auto Source = [&](ValueId V)
@@ -2078,6 +2648,183 @@ void GuardIndexWindows(FunctionIR& IR, IntegerRanges& Exact, const std::vector<I
     {
         auto Pre = Loop.Pre;
         auto& Entry = IR.Blocks[Pre].End.Edges.front();
+        if (DeoptFree)
+        {
+            // 若 Base 是循环内仅透传单一外部不变量的 Phi 环（如 Compress 中 pos），追溯其外部入口值。
+            auto InvariantBase = [&](ValueId V) -> ValueId
+            {
+                if (V < Lowered.Loc.size() && !Loop.Blocks.contains(Lowered.Loc[V].Block) &&
+                    Lowered.Dom.Dominates(Lowered.Loc[V].Block, Pre) &&
+                    IR.Blocks[Lowered.Loc[V].Block].Exceptions.empty())
+                    return V;
+                if (IR.Nodes[V].Op != K::Phi || !Loop.Blocks.contains(Lowered.Loc[V].Block))
+                    return NoId;
+                std::set<ValueId> Visited;
+                std::vector<ValueId> Work{V};
+                ValueId Ext = NoId;
+                while (!Work.empty())
+                {
+                    auto Cur = Work.back();
+                    Work.pop_back();
+                    if (!Visited.insert(Cur).second)
+                        continue;
+                    if (Cur >= Lowered.Loc.size())
+                        return NoId;
+                    BlockId BId = Lowered.Loc[Cur].Block;
+                    if (!Loop.Blocks.contains(BId))
+                    {
+                        if (!Lowered.Dom.Dominates(BId, Pre) || !IR.Blocks[BId].Exceptions.empty())
+                            return NoId;
+                        if (Ext == NoId)
+                            Ext = Cur;
+                        else if (Ext != Cur)
+                            return NoId;
+                        continue;
+                    }
+                    if (IR.Nodes[Cur].Op != K::Phi)
+                        return NoId;
+                    const auto& Blk = IR.Blocks[BId];
+                    auto It = std::ranges::find(Blk.Params, Cur);
+                    if (It == Blk.Params.end())
+                        return NoId;
+                    auto Idx = size_t(It - Blk.Params.begin());
+                    for (auto Pred : Blk.Pred)
+                        for (const auto& E : IR.Blocks[Pred].End.Edges)
+                            if (E.To == BId && Idx < E.Args.size())
+                                Work.push_back(E.Args[Idx]);
+                }
+                return Ext;
+            };
+            struct WindowCandidate
+            {
+                ValueId GuardV;
+                ValueId LocalBase;
+                ValueId ExtBase;
+                ValueId Offset;
+                int64_t Max;
+                ValueId Length;
+                unsigned Function;
+                unsigned Pc;
+            };
+            std::vector<WindowCandidate> Candidates;
+            for (auto B : Loop.Blocks)
+                for (auto V : IR.Blocks[B].Code)
+                {
+                    auto N = IR.Nodes[V];
+                    if (N.Op != K::GuardBounds)
+                        continue;
+                    auto Index = IR.Nodes[N.Inputs[0]];
+                    if (Index.Op != K::F64ToI64Checked)
+                        continue;
+                    auto Sum = IR.Nodes[Index.Inputs[0]];
+                    if (Sum.Op != K::F64Bin || Sum.Key != unsigned(Op::Add))
+                        continue;
+                    auto Base = Source(Sum.Inputs[0]), Offset = Source(Sum.Inputs[1]);
+                    if (Base >= Lowered.Loc.size() || Offset >= Lowered.Loc.size())
+                        continue;
+                    if (!Exact.contains(Offset) || !Loop.Blocks.contains(Lowered.Loc[Offset].Block))
+                        std::swap(Base, Offset);
+                    if (!Exact.contains(Offset) || Exact.at(Offset).Min < 0 || Exact.at(Offset).Max >= MaxExact ||
+                        !Loop.Blocks.contains(Lowered.Loc[Offset].Block))
+                        continue;
+                    auto ExtBase = InvariantBase(Base);
+                    if (ExtBase == NoId)
+                        continue;
+                    auto Length = N.Inputs[1];
+                    if (IR.Nodes[Length].Op != K::LoadArrayLen ||
+                        !Lowered.Dom.Dominates(Lowered.Loc[Length].Block, Pre) ||
+                        !IR.Blocks[Lowered.Loc[Length].Block].Exceptions.empty() ||
+                        !std::ranges::all_of(Loop.Blocks,
+                                             [&](auto L)
+                                             {
+                                                 return std::ranges::none_of(
+                                                     IR.Blocks[L].Code, [&](auto A)
+                                                     { return Invalidates(IR, IR.Nodes[A], IR.Nodes[Length]); });
+                                             }))
+                        continue;
+                    Candidates.push_back({V, Base, ExtBase, Offset, Exact.at(Offset).Max, Length, Sum.Function, Sum.Pc});
+                }
+            if (Candidates.empty())
+                continue;
+            // 在 Pre 中发射非去优化的 CounterStart（失败返回 -1）与上界 I64Cmp，再通过 VersionLoop 克隆快速循环。
+            auto State = IR.States[Entry.State];
+            Values Conds;
+            std::map<ValueId, ValueId> CheckedF64;
+            std::map<ValueId, ValueId> CheckedI64;
+            auto Zero = AddNode(IR, Pre, {K::Constant, Repr::I64, State.Function, State.Pc, {}, 0});
+            for (const auto& C : Candidates)
+            {
+                ValueId BaseI64 = NoId;
+                if (auto It = CheckedI64.find(C.ExtBase); It != CheckedI64.end())
+                {
+                    BaseI64 = It->second;
+                }
+                else
+                {
+                    auto Limit = uint64_t(MaxExact - 1 - C.Max);
+                    auto Low = AddNode(IR, Pre, {K::Constant, Repr::I64, State.Function, State.Pc, {}, 0});
+                    auto CntState = State;
+                    CntState.Stage = Phase::BeforeOp;
+                    IrNode Cnt{K::CounterStart, Repr::I64, State.Function, State.Pc, {C.ExtBase, Low}, Limit};
+                    Cnt.State = static_cast<StateId>(IR.States.size());
+                    IR.States.push_back(std::move(CntState));
+                    Cnt.Effects = MayDeopt;
+                    Cnt.Speculative = false;
+                    BaseI64 = AddNode(IR, Pre, std::move(Cnt));
+                    auto BaseF64 = AddNode(
+                        IR, Pre,
+                        {K::I64ToF64, Repr::F64, C.Function, C.Pc, {BaseI64}, 0, {Bytecode::Kind::Number}});
+                    auto NonNeg = AddNode(
+                        IR, Pre,
+                        {K::I64Cmp, Repr::Bool, State.Function, State.Pc, {Zero, BaseI64}, unsigned(Op::LessEqual)});
+                    Conds.push_back(NonNeg);
+                    CheckedI64[C.ExtBase] = BaseI64;
+                    CheckedF64[C.ExtBase] = BaseF64;
+                }
+                auto End = AddNode(IR, Pre, {K::Constant, Repr::I64, State.Function, State.Pc, {}, uint64_t(C.Max)});
+                auto Last =
+                    AddNode(IR, Pre, {K::I64Bin, Repr::I64, State.Function, State.Pc, {BaseI64, End}, unsigned(Op::Add)});
+                auto InBounds = AddNode(
+                    IR, Pre,
+                    {K::I64Cmp, Repr::Bool, State.Function, State.Pc, {Last, C.Length}, unsigned(Op::Less)});
+                Conds.push_back(InBounds);
+            }
+            auto Ver = VersionLoop(IR, Pre, Loop.Header, Loop.Blocks, Conds);
+            if (!Ver)
+                continue;
+            // 在快速循环中记录精确区间、替换 Base 并删除已证明安全的 GuardBounds。
+            for (const auto& C : Candidates)
+            {
+                auto BaseI64 = CheckedI64.at(C.ExtBase);
+                Exact[BaseI64] = {0, MaxExact - 1 - C.Max};
+            }
+            for (auto [OrigV, FastV] : Ver->Values)
+                if (auto It = Exact.find(OrigV); It != Exact.end())
+                    Exact[FastV] = It->second;
+            std::map<std::pair<ValueId, ValueId>, ValueId> FastSums;
+            Drop.resize(IR.Nodes.size());
+            for (const auto& C : Candidates)
+            {
+                auto FastBase = Ver->Values.contains(C.LocalBase) ? Ver->Values.at(C.LocalBase) : C.LocalBase;
+                auto FastOff = Ver->Values.contains(C.Offset) ? Ver->Values.at(C.Offset) : C.Offset;
+                FastSums[{FastBase, FastOff}] = CheckedF64.at(C.ExtBase);
+                Drop[Ver->Values.at(C.GuardV)] = true;
+            }
+            for (auto [OrigB, FastB] : Ver->Blocks)
+                for (auto V : IR.Blocks[FastB].Code)
+                {
+                    auto& N = IR.Nodes[V];
+                    if (N.Op != K::F64Bin || N.Key != unsigned(Op::Add))
+                        continue;
+                    auto L = Source(N.Inputs[0]), R = Source(N.Inputs[1]);
+                    if (auto I = FastSums.find({L, R}); I != FastSums.end())
+                        N.Inputs[0] = I->second;
+                    else if (auto J = FastSums.find({R, L}); J != FastSums.end())
+                        N.Inputs = {J->second, N.Inputs[0]};
+                }
+            Lowered.Refresh();
+            continue;
+        }
         std::map<ValueId, ValueId> Checked;
         std::map<std::pair<ValueId, ValueId>, ValueId> Sums;
         for (auto B : Loop.Blocks)
@@ -2340,8 +3087,7 @@ void LowerIndexPhis(FunctionIR& IR, IntegerRanges& Exact, bool DeoptFree = false
                     E.Args[J] = Int.at(E.Args[J]);
 
     SimplifyPhis(IR);
-    if (!DeoptFree)
-        GuardIndexWindows(IR, Exact, Loops);
+    GuardIndexWindows(IR, Exact, Loops, DeoptFree);
 }
 
 // 若传给直调 FFI 函数的整数参数已知在目标 C 整数类型范围内，则直接传入非装箱 I64。
@@ -2456,6 +3202,13 @@ void SimplifyBounds(FunctionIR& IR, const IntegerRanges& Exact, bool DeoptFree =
         }
     R.Apply(IR);
     std::set<std::tuple<BlockId, ValueId, ValueId, bool, StateId>> EntryChecks;
+    struct BoundsVersionGroup
+    {
+        BlockId Header;
+        Values Guards;
+        std::set<std::tuple<ValueId, ValueId, bool>> Checks;
+    };
+    std::map<BlockId, BoundsVersionGroup> VersionGroups;
     for (BlockId B = 0; B < IR.Blocks.size(); ++B)
     {
         const auto& OrderedPairs = Orders[B];
@@ -2518,7 +3271,18 @@ void SimplifyBounds(FunctionIR& IR, const IntegerRanges& Exact, bool DeoptFree =
                         !S.Dom.Dominates(S.Loc[Limit].Block, Pre) || !S.Dom.Dominates(S.Loc[Length].Block, Pre) ||
                         !IR.Blocks[S.Loc[Length].Block].Exceptions.empty() || !S.Stable(Length, V, IR.Nodes[Length]))
                         continue;
-                    if (DeoptFree || (Cap.Op != K::Constant && Cap.Op != K::CounterStart))
+                    if (DeoptFree)
+                    {
+                        if (Cap.Op != K::Constant && Cap.Op != K::CounterStart &&
+                            (!Exact.contains(Limit) || Exact.at(Limit).Min < 0))
+                            continue;
+                        auto& Group = VersionGroups[Pre];
+                        Group.Header = H;
+                        Group.Guards.push_back(V);
+                        Group.Checks.emplace(Limit, Length, Inclusive);
+                        break;
+                    }
+                    if (Cap.Op != K::Constant && Cap.Op != K::CounterStart)
                         continue;
                     EntryChecks.emplace(Pre, Limit, Length, Inclusive, Edges[0].State);
                     Drop[V] = true;
@@ -2554,6 +3318,47 @@ void SimplifyBounds(FunctionIR& IR, const IntegerRanges& Exact, bool DeoptFree =
         Guard.State = static_cast<StateId>(IR.States.size());
         IR.States.push_back(std::move(State));
         AddNode(IR, Pre, std::move(Guard));
+    }
+    if (DeoptFree && !VersionGroups.empty())
+    {
+        for (const auto& [Pre, Group] : VersionGroups)
+        {
+            if (IR.Blocks[Pre].End.Kind != Exit::Jump || IR.Blocks[Pre].End.Edges.size() != 1 ||
+                IR.Blocks[Pre].End.Edges[0].To != Group.Header)
+                continue;
+            // 收集 Header 的自然循环体。
+            std::set<BlockId> LoopBlocks{Group.Header};
+            std::vector<BlockId> Work;
+            for (auto Pred : IR.Blocks[Group.Header].Pred)
+                if (S.Dom.Dominates(Group.Header, Pred))
+                    Work.push_back(Pred);
+            while (!Work.empty())
+            {
+                auto Cur = Work.back();
+                Work.pop_back();
+                if (!LoopBlocks.insert(Cur).second)
+                    continue;
+                for (auto Pred : IR.Blocks[Cur].Pred)
+                    Work.push_back(Pred);
+            }
+            if (!std::ranges::all_of(Group.Guards, [&](ValueId G) { return LoopBlocks.contains(S.Loc[G].Block); }))
+                continue;
+            const auto& Entry = IR.Blocks[Pre].End.Edges[0];
+            auto State = IR.States[Entry.State];
+            Values Conds;
+            for (auto [Limit, Length, Inclusive] : Group.Checks)
+            {
+                auto CmpOp = Inclusive ? unsigned(Op::Less) : unsigned(Op::LessEqual);
+                auto Ok = AddNode(IR, Pre, {K::I64Cmp, Repr::Bool, State.Function, State.Pc, {Limit, Length}, CmpOp});
+                Conds.push_back(Ok);
+            }
+            auto Ver = VersionLoop(IR, Pre, Group.Header, LoopBlocks, Conds);
+            if (!Ver)
+                continue;
+            Drop.resize(IR.Nodes.size());
+            for (auto G : Group.Guards)
+                Drop[Ver->Values.at(G)] = true;
+        }
     }
     Drop.resize(IR.Nodes.size());
     RemoveNodes(IR, Drop);
@@ -2908,11 +3713,9 @@ IrOptimizationStats OptimizeIr(FunctionIR& IR, const IrProfile& Profile, const I
     SimplifyPhis(IR);
     SpecializeLocalArrays(IR);
     const bool DeoptFree = Inlining.DeoptFree;
-    if (!DeoptFree)
-        SpecializeScriptReads(IR);
+    SpecializeScriptReads(IR, DeoptFree);
     NumberValues(IR, false, DeoptFree);
-    if (!DeoptFree)
-        SpecializeNumericFieldReads(IR);
+    SpecializeNumericFieldReads(IR);
     Hoist(IR, Stats, DeoptFree);
     NumberValues(IR, true, DeoptFree);
     PruneBlocks(IR);

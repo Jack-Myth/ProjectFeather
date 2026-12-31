@@ -8866,6 +8866,9 @@ void RuntimeBridge::RaiseRuntimeError(FeatherNativeActivation* A, uint32_t Funct
     case FEATHER_ERR_ARRAY_ELEMENT:
         Message = "invalid array element";
         break;
+    case FEATHER_ERR_TYPE_MISMATCH:
+        Message = "type mismatch";
+        break;
     default:
         break;
     }

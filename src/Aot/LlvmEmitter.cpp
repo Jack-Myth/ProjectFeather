@@ -368,6 +368,45 @@ struct FunctionEmitter
                 return nullptr;
             }
             auto Mask = At(Site, offsetof(ShapeSite, AcceptedTypes), B.getInt8Ty());
+            if (F.DeoptFree)
+            {
+                auto CheckBits = NewBlock("field.num.bits"), Miss = NewBlock("field.num.miss"),
+                     Done = NewBlock("field.num.done");
+                B.CreateCondBr(B.CreateIsNotNull(B.CreateAnd(Mask, B.getInt8(TypeBit(ValueType::Number)))), CheckBits,
+                               Miss, llvm::MDBuilder(B.getContext()).createBranchWeights(1024, 1));
+                B.SetInsertPoint(CheckBits);
+                auto Bits = Load(Address, B.getInt64Ty(), Tag);
+                auto FastVal = B.CreateBitCast(Bits, B.getDoubleTy());
+                auto FastFrom = B.GetInsertBlock();
+                B.CreateCondBr(B.CreateICmpULT(Bits, B.getInt64(VmValue::NullTag)), Done, Miss,
+                               llvm::MDBuilder(B.getContext()).createBranchWeights(1024, 1));
+                B.SetInsertPoint(Miss);
+                auto Kind = At(Site, offsetof(ShapeSite, FieldKind), B.getInt8Ty());
+                auto SlowBits = DispatchStorage(Kind, true,
+                                                [&](StorageKind Knd) -> V*
+                                                { return ReadCell(Address, Knd, Repr::Boxed, Tag); });
+                auto IsByte = NewBlock("field.num.byte"), NotByte = NewBlock("field.num.err");
+                B.CreateCondBr(Tagged(SlowBits, VmValue::ByteTag), IsByte, NotByte, ColdWeights());
+                B.SetInsertPoint(IsByte);
+                auto ByteF64 = B.CreateSIToFP(B.CreateAnd(SlowBits, B.getInt64(255)), B.getDoubleTy());
+                auto ByteFrom = B.GetInsertBlock();
+                B.CreateBr(Done);
+                B.SetInsertPoint(NotByte);
+                auto IsRaised = NewBlock("field.num.raised"), BadType = NewBlock("field.num.badtype");
+                B.CreateCondBr(B.CreateICmpUGE(SlowBits, B.getInt64(VmValue::RaisedTag)), IsRaised, BadType,
+                               ColdWeights());
+                B.SetInsertPoint(IsRaised);
+                Helper(offsetof(FeatherRuntimeAbi, PrepareThrow), B.getInt64Ty(),
+                       {Arg(4), B.getInt32(N.Function), B.getInt32(N.Pc), SlowBits});
+                DispatchNativeError(CurrentBlock, CurrentNode);
+                B.SetInsertPoint(BadType);
+                EmitRaiseRuntimeError(N, FEATHER_ERR_TYPE_MISMATCH);
+                B.SetInsertPoint(Done);
+                auto Phi = B.CreatePHI(B.getDoubleTy(), 2, "field.num");
+                Phi->addIncoming(FastVal, FastFrom);
+                Phi->addIncoming(ByteF64, ByteFrom);
+                return Phi;
+            }
             auto Miss = ExitBlock(N.State);
             Continue(B.CreateIsNotNull(B.CreateAnd(Mask, B.getInt8(TypeBit(ValueType::Number)))), Miss);
             auto Bits = Load(Address, B.getInt64Ty(), Tag);
@@ -2408,6 +2447,44 @@ struct FunctionEmitter
         case K::CounterStart:
         {
             auto Lower = F.Nodes[N.Inputs[1]].Key;
+            if (F.DeoptFree && !N.Speculative)
+            {
+                auto Fail = NewBlock("cnt.fail"), Done = NewBlock("cnt.done");
+                if (F.Nodes[N.Inputs[0]].Type == Repr::I64)
+                {
+                    auto Ok = B.CreateICmpULE(B.CreateSub(L, B.getInt64(Lower)), B.getInt64(N.Key - Lower));
+                    auto OkFrom = B.GetInsertBlock();
+                    B.CreateCondBr(Ok, Done, Fail, llvm::MDBuilder(B.getContext()).createBranchWeights(1024, 1));
+                    B.SetInsertPoint(Fail);
+                    B.CreateBr(Done);
+                    B.SetInsertPoint(Done);
+                    auto Phi = B.CreatePHI(U64, 2, "cnt");
+                    Phi->addIncoming(L, OkFrom);
+                    Phi->addIncoming(B.getInt64(UINT64_MAX), Fail);
+                    return Phi;
+                }
+                auto Bits = B.CreateBitCast(L, U64);
+                V* InRange = B.CreateICmpULE(Bits, B.getInt64(std::bit_cast<uint64_t>(double(N.Key))));
+                if (Lower)
+                    InRange = B.CreateAnd(
+                        B.CreateICmpUGE(Bits, B.getInt64(std::bit_cast<uint64_t>(double(Lower)))), InRange);
+                auto CheckExact = NewBlock("cnt.exact");
+                B.CreateCondBr(InRange, CheckExact, Fail,
+                               llvm::MDBuilder(B.getContext()).createBranchWeights(1024, 1));
+                B.SetInsertPoint(CheckExact);
+                auto Number = B.CreateBitCast(Bits, B.getDoubleTy());
+                auto Index = B.CreateFPToSI(Number, U64);
+                auto Exact = B.CreateFCmpOEQ(Number, B.CreateSIToFP(Index, B.getDoubleTy()));
+                auto ExactFrom = B.GetInsertBlock();
+                B.CreateCondBr(Exact, Done, Fail, llvm::MDBuilder(B.getContext()).createBranchWeights(1024, 1));
+                B.SetInsertPoint(Fail);
+                B.CreateBr(Done);
+                B.SetInsertPoint(Done);
+                auto Phi = B.CreatePHI(U64, 2, "cnt");
+                Phi->addIncoming(Index, ExactFrom);
+                Phi->addIncoming(B.getInt64(UINT64_MAX), Fail);
+                return Phi;
+            }
             if (F.Nodes[N.Inputs[0]].Type == Repr::I64)
             {
                 Guard(B.CreateICmpULE(B.CreateSub(L, B.getInt64(Lower)), B.getInt64(N.Key - Lower)));
@@ -2748,6 +2825,33 @@ struct FunctionEmitter
             if (DynamicArrays.contains(L) &&
                 (I.Code == Op::GetIndex || I.Code == Op::GetIndexOffset || I.Code == Op::SetIndex))
                 return L;
+            if (F.DeoptFree && I.Code == Op::GetField)
+            {
+                auto Script = NewBlock("shape.script"), Warm = NewBlock("shape.warm"),
+                     Miss = NewBlock("shape.miss"), Done = NewBlock("shape.ok");
+                B.CreateCondBr(Tagged(L, VmValue::ScriptTag), Script, Miss,
+                               llvm::MDBuilder(B.getContext()).createBranchWeights(1024, 1));
+                B.SetInsertPoint(Script);
+                auto Shape = At(Cache(N), offsetof(ShapeSite, Shape), P);
+                auto Match = B.CreateAnd(B.CreateIsNotNull(Shape), B.CreateICmpEQ(Shape, Field(L, Layout::Shape, P)));
+                B.CreateCondBr(Match, Done, Warm, llvm::MDBuilder(B.getContext()).createBranchWeights(1024, 1));
+                B.SetInsertPoint(Warm);
+                SetEncodedInst(I);
+                auto Ok = Helper(offsetof(FeatherRuntimeAbi, WarmShapeCache), B.getInt32Ty(),
+                                 {Arg(4), B.getInt32(N.Function), B.getInt32(N.Pc), L});
+                B.CreateCondBr(B.CreateIsNotNull(Ok), Done, Miss,
+                               llvm::MDBuilder(B.getContext()).createBranchWeights(1024, 1));
+                B.SetInsertPoint(Miss);
+                auto Parent = PushRoots(N);
+                SetEncodedInst(I);
+                auto SlowBits = Helper(offsetof(FeatherRuntimeAbi, GetMemberSlow), U64,
+                                       {Arg(4), B.getInt32(N.Function), B.getInt32(N.Pc), L});
+                PopRoots(Parent);
+                CheckNativeResult(N, SlowBits);
+                B.CreateBr(ExitBlock(N.State));
+                B.SetInsertPoint(Done);
+                return L;
+            }
             Guard(Tagged(L, VmValue::ScriptTag));
             if (I.Code == Op::GetIndex || I.Code == Op::GetIndexOffset || I.Code == Op::SetIndex)
                 Guard(IsArray(L));
@@ -3064,6 +3168,7 @@ struct FunctionEmitter
                 auto Hit0 = B.CreateAnd(B.CreateICmpEQ(Key, At(Cache, offsetof(MethodEntry, Receiver), P)),
                                         B.CreateICmpEQ(Expected, At(Cache, offsetof(MethodEntry, Target), U64)));
                 auto Slow = NewBlock("guard.pic"), Lookup = NewBlock("guard.lookup"), Done = NewBlock();
+                auto Hit0From = B.GetInsertBlock();
                 B.CreateCondBr(Hit0, Done, Slow, llvm::MDBuilder(B.getContext()).createBranchWeights(1024, 1));
                 B.SetInsertPoint(Slow);
                 V* Hit = B.getFalse();
@@ -3074,11 +3179,24 @@ struct FunctionEmitter
                                      B.CreateAnd(B.CreateICmpEQ(Key, At(E, offsetof(MethodEntry, Receiver), P)),
                                                  B.CreateICmpEQ(Expected, At(E, offsetof(MethodEntry, Target), U64))));
                 }
+                auto SlowFrom = B.GetInsertBlock();
                 B.CreateCondBr(Hit, Done, Lookup);
                 B.SetInsertPoint(Lookup);
                 auto LookedUp = Helper(offsetof(FeatherRuntimeAbi, LookupVirtual), U64,
                                        {Arg(4), B.getInt32(N.Function), B.getInt32(N.Pc), L});
-                B.CreateCondBr(B.CreateICmpEQ(LookedUp, Expected), Done, ExitBlock(N.State));
+                auto Matched = B.CreateICmpEQ(LookedUp, Expected);
+                if (N.Type == Repr::Bool)
+                {
+                    auto LookupFrom = B.GetInsertBlock();
+                    B.CreateBr(Done);
+                    B.SetInsertPoint(Done);
+                    auto Phi = B.CreatePHI(B.getInt1Ty(), 3, "guard.callable");
+                    Phi->addIncoming(B.getTrue(), Hit0From);
+                    Phi->addIncoming(B.getTrue(), SlowFrom);
+                    Phi->addIncoming(Matched, LookupFrom);
+                    return Phi;
+                }
+                B.CreateCondBr(Matched, Done, ExitBlock(N.State));
                 B.SetInsertPoint(Done);
             }
             else
