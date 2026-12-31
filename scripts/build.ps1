@@ -2,7 +2,7 @@ param(
     [Alias('DebugBuild')][switch]$Debug,
     [Alias('WithoutPgo')][switch]$NoPgo,
     [string]$BuildDirectory,
-    [ValidateSet('static', 'shared', 'both')][string]$Library = 'static',
+    [ValidateSet('static', 'shared', 'both')][string]$Library = 'shared',
     [switch]$LibraryOnly,
     [switch]$WithoutCompiler,
     [switch]$WithoutModules,
@@ -33,7 +33,7 @@ build.ps1 [-Debug] [-NoPgo] [-BuildDirectory PATH] [-Jobs N] [-WithoutDebugger]
                    Re-running the script reconfigures the same directory.
                    license.txt contains the notices for the configured build.
   -Jobs N          Parallel compile and test jobs, 0 (default) uses tool defaults.
-  -Library         Build static (default), shared or both forms of libfeather.
+  -Library         Build shared (default), static or both forms of libfeather.
   -LibraryOnly     Build libfeather without CLI, modules, tests or PGO.
   -WithoutCompiler Omit the source compiler and source tools.
   -WithoutModules  Skip native and script modules.
@@ -103,6 +103,9 @@ $Settings = [ordered]@{
     type_contracts = 'auto'
     build_tests = (-not $ProjectOnly).ToString().ToLowerInvariant()
 }
+if ($Settings.aot -eq 'enabled' -and $Settings.ffi -ne 'disabled') {
+    $Settings['libffi:b_lto'] = 'false'
+}
 foreach ($Key in $Overrides.Keys) { $Settings[$Key] = $Overrides[$Key] }
 if ($LibraryOnly) {
     $Settings.build_cli = 'false'
@@ -163,27 +166,43 @@ function Build-WithPgo {
     foreach ($Tool in @('pgomgr.exe', 'pgort140.dll', 'dumpbin.exe')) {
         if (-not (Test-Path -LiteralPath (Join-Path $ToolDirectory $Tool))) { throw "Missing $Tool in $ToolDirectory." }
     }
-    $Images = @('feather', 'feathervm', 'featherc', 'benchmarks\runtime-bench')
+    $Images = @(
+        @{ Base = 'feather'; Ext = '.exe' }
+        @{ Base = 'feathervm'; Ext = '.exe' }
+        @{ Base = 'featherc'; Ext = '.exe' }
+        @{ Base = 'benchmarks\runtime-bench'; Ext = '.exe' }
+    )
+    if ($Settings.default_library -ne 'static') {
+        $Images += @(
+            @{ Base = 'libfeather'; Ext = '.dll' }
+            @{ Base = 'feather_codegen'; Ext = '.dll' }
+            @{ Base = 'feather_compiler'; Ext = '.dll' }
+        )
+    }
     $TrainingArtifacts = @()
     $PreviousProfilePath = $env:VCPROFILE_PATH
+    $PreviousPath = $env:PATH
 
     try {
         Write-Host 'Building instrumented executables'
         # A retry after interrupted training must start with fresh matching images and databases.
         $env:VCPROFILE_PATH = $null
+        $env:PATH = "$Build;$PreviousPath"
         foreach ($Image in $Images) {
-            $Base = Join-Path $Build $Image
-            foreach ($Path in @("$Base.exe", "$Base.pgd")) {
+            $Base = Join-Path $Build $Image.Base
+            foreach ($Path in @("$Base$($Image.Ext)", "$Base.pgd")) {
                 if (Test-Path -LiteralPath $Path) { Remove-Item -LiteralPath $Path }
             }
         }
-        Invoke-Checked meson ($CompileArguments + @('feather', 'featherc', 'feathervm', 'runtime-bench',
-            'stdio-declarations', 'time-declarations', 'text-declarations', 'json-declarations', 'os-declarations'))
+        $InstrumentedTargets = @('feather', 'featherc', 'feathervm', 'runtime-bench',
+            'stdio-declarations', 'time-declarations', 'text-declarations', 'json-declarations', 'os-declarations')
+        if ($Settings.aot -eq 'enabled') { $InstrumentedTargets += 'feather_llvm' }
+        Invoke-Checked meson ($CompileArguments + $InstrumentedTargets)
 
         Write-Host 'Training and merging profiles'
         # Exclude counters from earlier runs and the build-time declaration exports.
         foreach ($Image in $Images) {
-            $Base = Join-Path $Build $Image
+            $Base = Join-Path $Build $Image.Base
             Get-ChildItem -LiteralPath (Split-Path $Base) -Filter "$(Split-Path $Base -Leaf)!*.pgc" -File | Remove-Item
         }
         foreach ($Workload in @('mixed\workloads.fe', 'extended\workloads.fe', 'pgo\features.fe', 'comprehensive\workloads.fe')) {
@@ -211,11 +230,11 @@ function Build-WithPgo {
             Invoke-Checked "$Build\benchmarks\runtime-bench.exe" @()
         }
         foreach ($Image in $Images) {
-            $Base = Join-Path $Build $Image
+            $Base = Join-Path $Build $Image.Base
             $Counters = @(Get-ChildItem -LiteralPath (Split-Path $Base) -Filter "$(Split-Path $Base -Leaf)!*.pgc" -File)
-            if (-not $Counters.Count -or @($Counters | Where-Object Length -eq 0).Count) { throw "Missing training data for $Image." }
+            if (-not $Counters.Count -or @($Counters | Where-Object Length -eq 0).Count) { throw "Missing training data for $($Image.Base)$($Image.Ext)." }
             Invoke-Checked "$ToolDirectory\pgomgr.exe" (@('/merge') + $Counters.FullName + "$Base.pgd")
-            if ((Get-Item -LiteralPath "$Base.pgd").Length -eq 0) { throw "Empty profile for $Image." }
+            if ((Get-Item -LiteralPath "$Base.pgd").Length -eq 0) { throw "Empty profile for $($Image.Base)$($Image.Ext)." }
             # /USEPROFILE automatically tries to merge any remaining counters.
             $Counters | Remove-Item
         }
@@ -225,11 +244,13 @@ function Build-WithPgo {
         Invoke-Checked meson $CompileArguments
         Invoke-Checked meson ($CompileArguments + 'runtime-bench')
         foreach ($Image in $Images) {
-            $Imports = Invoke-Checked "$ToolDirectory\dumpbin.exe" @('/nologo', '/imports', "$Build\$Image.exe")
-            if ($Imports -match 'pgort\d+\.dll') { throw "Instrumentation remains in $Image." }
+            $Binary = "$Build\$($Image.Base)$($Image.Ext)"
+            $Imports = Invoke-Checked "$ToolDirectory\dumpbin.exe" @('/nologo', '/imports', $Binary)
+            if ($Imports -match 'pgort\d+\.dll') { throw "Instrumentation remains in $($Image.Base)$($Image.Ext)." }
         }
     } finally {
         $env:VCPROFILE_PATH = $PreviousProfilePath
+        $env:PATH = $PreviousPath
         foreach ($Bytecode in $TrainingArtifacts) {
             if (Test-Path -LiteralPath $Bytecode) { Remove-Item -LiteralPath $Bytecode }
         }

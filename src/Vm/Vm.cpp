@@ -8072,6 +8072,52 @@ uint64_t RuntimeBridge::WorkerOp(FeatherNativeActivation* A, uint32_t Function, 
                     return FailNativeError(A, Machine, Fn, Pc, Value::Error(E.what()));
                 }
             }
+            if (I.Code == Op::Negate)
+            {
+                const VmValue Left{Operands[0]};
+                if (Left.IsRaised())
+                    return FailNativeErrorValue(A, Machine, Fn, Pc, Left);
+                if (!Left.IsNumeric())
+                    return FailNativeError(A, Machine, Fn, Pc, Value::Error("invalid operands"));
+                return VmValue::FromNumber(-Left.NumericValue()).Bits;
+            }
+            if (I.Code == Op::Add || I.Code == Op::Sub || I.Code == Op::Mul || I.Code == Op::Div ||
+                I.Code == Op::Mod || I.Code == Op::BitAnd || I.Code == Op::BitOr || I.Code == Op::BitXor ||
+                I.Code == Op::ShiftLeft || I.Code == Op::ShiftRight || I.Code == Op::AddConst ||
+                I.Code == Op::SubConst || I.Code == Op::MulConst || I.Code == Op::Less || I.Code == Op::LessEqual)
+            {
+                const VmValue Left{Operands[0]}, Right{Operands[1]};
+                if (Left.IsRaised())
+                    return FailNativeErrorValue(A, Machine, Fn, Pc, Left);
+                if (Right.IsRaised())
+                    return FailNativeErrorValue(A, Machine, Fn, Pc, Right);
+                if (I.Code == Op::Less || I.Code == Op::LessEqual)
+                {
+                    if (!Left.IsNumeric() || !Right.IsNumeric())
+                        return FailNativeError(A, Machine, Fn, Pc, Value::Error("invalid operands"));
+                    return VmValue::FromBool(I.Code == Op::Less ? Left.NumericValue() < Right.NumericValue()
+                                                                : Left.NumericValue() <= Right.NumericValue())
+                        .Bits;
+                }
+                if (Left.IsNumeric() && Right.IsNumeric())
+                {
+                    if (I.Code == Op::Mod || I.Code == Op::BitAnd || I.Code == Op::BitOr || I.Code == Op::BitXor ||
+                        I.Code == Op::ShiftLeft || I.Code == Op::ShiftRight)
+                        return IntegerOrModulo(Left.NumericValue(), Right.NumericValue(), I.Code);
+                    return VmValue::FromNumber(ArithmeticResult(I.Code, Left.NumericValue(), Right.NumericValue()))
+                        .Bits;
+                }
+                if (I.Code == Op::Add && Left.IsString() && Right.IsString())
+                {
+                    std::string Combined;
+                    auto L = Left.StringBox()->View(), R = Right.StringBox()->View();
+                    Combined.reserve(L.size() + R.size());
+                    Combined.append(L);
+                    Combined.append(R);
+                    return Machine.ImportValue(Value::String(std::move(Combined))).Bits;
+                }
+                return FailNativeError(A, Machine, Fn, Pc, Value::Error("invalid operands"));
+            }
             return UINT64_MAX;
         });
     if (Codegen::FallbackStats::Track(IsAotFunction(&Fn))) [[unlikely]]
@@ -9440,6 +9486,8 @@ uint32_t RuntimeBridge::ResumeAt(FeatherNativeActivation* A, uint32_t Pc) noexce
         {
             D.ResumeIp = D.Fetched = nullptr;
             D.Current->SavedIp = nullptr;
+            D.Execution.NativeException = std::make_exception_ptr(
+                std::runtime_error("bytecode-free .fnc attempted interpreter fallback; recompile with --keep-bytecode"));
         }
     }
     catch (...)
@@ -9554,16 +9602,27 @@ void* RuntimeBridge::StepState(FeatherNativeActivation* A, uint32_t Pc, const ui
     } RestoreRoots{D.Execution, Span.Parent};
 
     D.Execution.NativeRoots = &Span;
+    if (PollOnly)
+    {
+        try
+        {
+            D.Machine.MaybeCollectGarbage();
+            return D.R;
+        }
+        catch (...)
+        {
+            D.Execution.NativeException = std::current_exception();
+            return nullptr;
+        }
+    }
     if (D.Context->Code && Codegen::FallbackStats::Track(IsAotFunction(D.Context))) [[unlikely]]
-        Codegen::FallbackStats::Instance().RecordStepState(D.Context->Code[Pc].Code, PollOnly != 0);
+        Codegen::FallbackStats::Instance().RecordStepState(D.Context->Code[Pc].Code, false);
     ResumeAt(A, Pc);
     if (D.Execution.NativeException)
         return nullptr;
     try
     {
         D.Machine.MaybeCollectGarbage();
-        if (PollOnly)
-            return D.R;
         auto& I = *D.Fetched;
         *Next = Pc + 1;
         if (I.Code == Op::ArrayAppend)
@@ -9881,7 +9940,7 @@ Value Vm::Execute(ExecutionState& Execution, bool CheckedCallback)
     {
         D.PublishFaultPc();
         auto Thrown = std::current_exception();
-        if (!FaultLocation)
+        if (FaultObject != &Fault || !FaultLocation)
         {
             FaultLocation = D.InstructionLocation();
         }

@@ -267,7 +267,10 @@ struct Builder
             auto V = Literal(Index);
             return Number(V, IR.Nodes[V].Fact);
         };
-        if (O == Op::Add && (At(*Facts, B).Tag == Kind::String || At(*Facts, C).Tag == Kind::String))
+        auto ProvenNumeric = [](Kind K) { return K == Kind::Number || K == Kind::Byte; };
+        if (O == Op::Add &&
+            ((At(*Facts, B).Tag == Kind::String && At(*Facts, C).Tag == Kind::String) ||
+             (!DeoptFree && (At(*Facts, B).Tag == Kind::String || At(*Facts, C).Tag == Kind::String))))
         {
             auto String = [&](unsigned Reg)
             {
@@ -276,9 +279,23 @@ struct Builder
             Write(A, Emit(K::TryConcat, Repr::Boxed, {String(B), String(C)}, 0, Out));
             return;
         }
+        if (DeoptFree && O == Op::Add && (At(*Facts, B).Tag == Kind::String || At(*Facts, C).Tag == Kind::String))
+        {
+            Write(A, Generic({Read(B), Read(C)}));
+            return;
+        }
         if (IsNumericBinary(O) || (IsNumericCompare(O) && Site && Site->Tag == IrSite::Kind::Number) ||
             O == Op::NumBin || O == Op::NumCmp || O == Op::AddConst || O == Op::SubConst || O == Op::MulConst)
         {
+            const bool GuaranteedNumeric =
+                (O == Op::NumBin || O == Op::NumCmp) ||
+                (ProvenNumeric(At(*Facts, B).Tag) &&
+                 (Describe(O).C == Role::Numeric || ProvenNumeric(At(*Facts, C).Tag)));
+            if (DeoptFree && !GuaranteedNumeric)
+            {
+                Write(A, Generic({Read(B), Describe(O).C == Role::Numeric ? Literal(C) : Read(C)}));
+                return;
+            }
             // 动态数值特化遇到 byte、string 或重载操作数时在指令前去优化，交由解释器执行一次。
             auto L = Num(B);
             auto R = Describe(O).C == Role::Numeric ? NumConst(C) : Num(C);
@@ -329,8 +346,13 @@ struct Builder
             Write(A, Null);
             break;
         case Op::NumNeg:
-        case Op::Negate:
             Write(A, Box(Emit(K::F64Neg, Repr::F64, {Num(B)}, 0, {Kind::Number})));
+            break;
+        case Op::Negate:
+            if (DeoptFree && !ProvenNumeric(At(*Facts, B).Tag))
+                Write(A, Generic({Read(B)}));
+            else
+                Write(A, Box(Emit(K::F64Neg, Repr::F64, {Num(B)}, 0, {Kind::Number})));
             break;
         case Op::ByteToNum:
             Write(A, Box(Num(B)));

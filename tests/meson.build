@@ -269,10 +269,10 @@ if BuildModules and RenderModuleAvailable
     env : {'SDL_VIDEO_DRIVER': 'dummy'})
 endif
 ModuleLoaderTests = executable('module-loader-tests', 'ModuleLoader.cpp',
-  '../src/Cli/File.cpp', '../src/Cli/ModuleLoader.cpp', '../src/Cli/NativeModules.cpp',
+  '../src/Cli/File.cpp', '../src/Cli/ExternalLoader.cpp', '../src/Cli/ModuleLoader.cpp', '../src/Cli/NativeModules.cpp',
   cpp_args : '-DFEATHER_CLI_SOURCE_LOADER=1',
   override_options : TestOptions, link_args : TestLinkArgs,
-  dependencies : [FeatherCompilerDependency, NativeLoaderSystemDependency])
+  dependencies : [FeatherCompilerDependency, NativeLoaderSystemDependency] + SocketSystemDependencies)
 test('module-loader-relative-id', ModuleLoaderTests,
   args : [meson.current_source_dir() / 'fixtures/multi-root.fe'])
 if get_option('debugger')

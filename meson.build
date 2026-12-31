@@ -23,7 +23,7 @@ FfiDependencies = []
 if FfiEnabled
   add_languages('c', native : false)
   FfiDependencies += dependency('libffi', static : IsWindows,
-    default_options : ['default_library=static', 'tests=false'], allow_fallback : true)
+    default_options : ['default_library=static', 'tests=false', 'b_lto=false'], allow_fallback : true)
 endif
 
 BuildModules = get_option('build_modules')
@@ -172,15 +172,26 @@ foreach Dep : FfiDependencies
     RuntimeSystemDependencies += Dep
   endif
 endforeach
+PgoLinkArgs = []
+if get_option('msvc_pgo') != 'off'
+  assert(meson.get_compiler('cpp').get_id() == 'msvc' and get_option('b_lto'),
+    'MSVC PGO requires cl.exe and b_lto=true')
+  # LINK derives a separate PGD from each executable or DLL's output filename.
+  PgoLinkArgs = get_option('msvc_pgo') == 'generate' ? ['/GENPROFILE'] : ['/USEPROFILE']
+endif
+
+LibraryKind = get_option('default_library')
+StaticConsumer = LibraryKind == 'static' or (LibraryKind == 'both' and get_option('default_both_libraries') == 'static')
+SharedPgoLinkArgs = StaticConsumer ? [] : PgoLinkArgs
+
 FeatherLibrary = library('libfeather', FeatherSources,
   name_prefix : '',
+  link_args : SharedPgoLinkArgs,
   cpp_static_args : ['-DFEATHER_STATIC'],
   cpp_shared_args : ['-DFEATHER_BUILD'],
   include_directories : include_directories('include'),
   dependencies : RuntimeDependencies + RuntimeSystemDependencies,
   install : true)
-LibraryKind = get_option('default_library')
-StaticConsumer = LibraryKind == 'static' or (LibraryKind == 'both' and get_option('default_both_libraries') == 'static')
 FeatherDependency = declare_dependency(link_with : FeatherLibrary,
   compile_args : StaticConsumer ? ['-DFEATHER_STATIC'] : [],
   include_directories : include_directories('include'))
@@ -191,6 +202,7 @@ if InterpreterEnabled
   FeatherCodegenLibrary = library('feather_codegen', CodegenSources,
     name_prefix : SharedLibraryPrefix,
     link_whole : JitLibraries,
+    link_args : SharedPgoLinkArgs,
     cpp_args : JitArguments,
     cpp_static_args : ['-DFEATHER_STATIC'],
     cpp_shared_args : ['-DFEATHER_CODEGEN_BUILD'],
@@ -204,6 +216,7 @@ endif
 if CompilerEnabled
   FeatherCompilerLibrary = library('feather_compiler', CompilerSources,
     name_prefix : SharedLibraryPrefix,
+    link_args : SharedPgoLinkArgs,
     cpp_static_args : ['-DFEATHER_STATIC'],
     cpp_shared_args : ['-DFEATHER_COMPILER_BUILD'],
     include_directories : include_directories('include'),
@@ -242,6 +255,7 @@ if AotEnabled
   )
   FeatherRuntimeLibrary = static_library('libfeather_runtime', FeatherRuntimeSources,
     name_prefix : '',
+    override_options : ['b_lto=false'],
     cpp_args : AotRuntimeArgs,
     include_directories : include_directories('include'),
     dependencies : RuntimeDependencies + RuntimeSystemDependencies,
@@ -290,14 +304,6 @@ if host_machine.system() == 'windows'
   SocketSystemDependencies += meson.get_compiler('cpp').find_library('ws2_32', required : true)
 endif
 
-PgoLinkArgs = []
-if get_option('msvc_pgo') != 'off'
-  assert(meson.get_compiler('cpp').get_id() == 'msvc' and get_option('b_lto'),
-    'MSVC PGO requires cl.exe and b_lto=true')
-  # LINK derives a separate PGD from each executable's output filename.
-  PgoLinkArgs = get_option('msvc_pgo') == 'generate' ? ['/GENPROFILE'] : ['/USEPROFILE']
-endif
-
 if get_option('build_cli')
   RunnerSources = files('src/Cli/File.cpp', 'src/Cli/Runner.cpp', 'src/Cli/ModuleLoader.cpp', 'src/Cli/NativeModules.cpp')
   if CompilerEnabled
@@ -336,12 +342,13 @@ if get_option('build_cli')
 
   if AotEnabled
     FeatherVmAotCli = executable('feathervm-aot', 'src/Cli/VmMain.cpp', RunnerSources,
-      implicit_include_directories : false, link_args : PgoLinkArgs,
+      implicit_include_directories : false,
       dependencies : [FeatherRuntimeDependency, NativeLoaderSystemDependency],
       install : true)
     FeatherExeMainLibrary = static_library('libfeather_exe_main',
       files('src/Cli/StaticMain.cpp') + RunnerSources,
       name_prefix : '',
+      override_options : ['b_lto=false'],
       cpp_args : AotRuntimeArgs,
       implicit_include_directories : false,
       include_directories : include_directories('include'),

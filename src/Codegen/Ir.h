@@ -247,6 +247,22 @@ inline bool UsesWorkerOp(Op Code)
     case Op::GetIndexOffset:
     case Op::SetIndex:
     case Op::IsBuiltinBuffer:
+    case Op::Add:
+    case Op::Sub:
+    case Op::Mul:
+    case Op::Div:
+    case Op::Mod:
+    case Op::BitAnd:
+    case Op::BitOr:
+    case Op::BitXor:
+    case Op::ShiftLeft:
+    case Op::ShiftRight:
+    case Op::AddConst:
+    case Op::SubConst:
+    case Op::MulConst:
+    case Op::Negate:
+    case Op::Less:
+    case Op::LessEqual:
         return true;
     default:
         return false;

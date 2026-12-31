@@ -54,6 +54,7 @@ ENGINES = (
     "F-JIT",
     "F-AOT",
     "LuaJIT",
+    "LuaJIT-NoJIT",
     "PUC-Lua",
     "CPython",
     "Node-JIT",
@@ -239,6 +240,7 @@ def main():
                     "F-JIT": [vm, "--jit=auto", compiled["extended"][0]],
                     "F-AOT": [vm, compiled["extended"][1]],
                     "LuaJIT": [luajit, ext_lj],
+                    "LuaJIT-NoJIT": [luajit, "-joff", ext_lj],
                     "PUC-Lua": [puc, ext_puc],
                     "CPython": [py, BENCH / "extended/workloads.py"],
                     "Node-JIT": [node, BENCH / "extended/workloads.js"],
@@ -253,6 +255,7 @@ def main():
                     "F-JIT": [vm, "--jit=auto", compiled["mixed"][0]],
                     "F-AOT": [vm, compiled["mixed"][1]],
                     "LuaJIT": [luajit, mix_lj],
+                    "LuaJIT-NoJIT": [luajit, "-joff", mix_lj],
                     "PUC-Lua": [puc, mix_puc],
                     "CPython": [py, BENCH / "mixed/workloads.py"],
                     "Node-JIT": [node, BENCH / "mixed/workloads.js"],
@@ -267,6 +270,7 @@ def main():
                     "F-JIT": [vm, "--jit=auto", compiled["comp"][0]],
                     "F-AOT": [vm, compiled["comp"][1]],
                     "LuaJIT": [luajit, BENCH / "comprehensive/workloads.lua"],
+                    "LuaJIT-NoJIT": [luajit, "-joff", BENCH / "comprehensive/workloads.lua"],
                     "PUC-Lua": [puc, BENCH / "comprehensive/workloads.lua"],
                     "CPython": [py, BENCH / "comprehensive/workloads.py"],
                     "Node-JIT": [node, BENCH / "comprehensive/workloads.js"],
@@ -293,6 +297,7 @@ def main():
                     "F-JIT": [vm, "--jit=auto", compiled["ffi"][0]],
                     "F-AOT": [vm, compiled["ffi"][1]],
                     "LuaJIT": [luajit, BENCH / "comprehensive/ffi_workloads.lua"],
+                    "LuaJIT-NoJIT": [luajit, "-joff", BENCH / "comprehensive/ffi_workloads.lua"],
                     "CPython": [py, BENCH / "comprehensive/ffi_workloads.py"],
                 },
             ),
@@ -326,13 +331,13 @@ def main():
         print(f"| {w} | " + " | ".join(cells) + " |")
 
     def print_geomean(title, wlist, engs):
-        base_lj = [medians[w]["LuaJIT"] for w in wlist]
-        base_node = [medians[w]["Node-JIT"] for w in wlist]
-        print(f"\n**{title} (Geomean vs LuaJIT / vs Node-V8-JIT):**")
+        print(f"\n**{title} (Geomean ratio, lower is faster):**")
         for e in engs:
             r_lj = geomean([medians[w][e] / medians[w]["LuaJIT"] for w in wlist])
+            r_nj = geomean([medians[w][e] / medians[w]["LuaJIT-NoJIT"] for w in wlist])
+            r_pc = geomean([medians[w][e] / medians[w]["PUC-Lua"] for w in wlist])
             r_nd = geomean([medians[w][e] / medians[w]["Node-JIT"] for w in wlist])
-            print(f"- {e}: {r_lj:.3f}x LuaJIT | {r_nd:.3f}x Node-V8-JIT")
+            print(f"- {e}: {r_lj:.3f}x LuaJIT | {r_nj:.3f}x LJ-NoJIT | {r_pc:.3f}x PUC-Lua | {r_nd:.3f}x Node-JIT")
 
     std11 = list(EXTENDED_EXPECTED) + list(MIXED_EXPECTED)
     print_geomean("Standard 11 Workloads", std11, ENGINES)

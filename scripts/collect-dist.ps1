@@ -126,6 +126,7 @@ function Collect-Build([string]$Build, [string]$Output, [bool]$UseVariantDirecto
     if ($UseVariantDirectory) { $Output = Join-Path $Output $Variant }
 
     $Executables = @('feathervm')
+    if ($Options['aot'] -eq 'enabled') { $Executables += 'feathervm-aot' }
     if ($Options['compiler']) { $Executables += 'feather', 'featherc' }
     if ($Options['debugger']) { $Executables += 'featherdbg' }
     $Modules = @()
@@ -136,8 +137,15 @@ function Collect-Build([string]$Build, [string]$Output, [bool]$UseVariantDirecto
 
     $Files = @()
     $Libraries = @()
-    if ($Options['default_library'] -ne 'static') { $Libraries += 'libfeather' }
-    foreach ($Name in ($Executables + $Modules + $Libraries)) {
+    if ($Options['default_library'] -ne 'static') {
+        $Libraries += 'libfeather'
+        if ($Options['interpreter']) { $Libraries += 'feather_codegen' }
+        if ($Options['compiler']) { $Libraries += 'feather_compiler' }
+        if ($Options['debugger']) { $Libraries += 'feather_debug' }
+    }
+    $Plugins = @()
+    if ($Options['aot'] -eq 'enabled' -and $Options['compiler']) { $Plugins += 'feather_llvm' }
+    foreach ($Name in ($Executables + $Modules + $Libraries + $Plugins)) {
         $Candidates = @($Targets | Where-Object {
             $_.name -eq $Name -and $_.type -ne 'static library' -and $_.installed -and -not $_.subproject
         })
@@ -145,8 +153,9 @@ function Collect-Build([string]$Build, [string]$Output, [bool]$UseVariantDirecto
 
         $Target = $Candidates[0]
         $IsModule = $Modules -contains $Name
-        $IsDll = $IsModule -or $Libraries -contains $Name
-        $ExpectedType = if ($Name -eq 'libfeather') { 'shared library' } elseif ($IsDll) { 'shared module' } else { 'executable' }
+        $IsPlugin = $Plugins -contains $Name
+        $IsDll = $IsModule -or $IsPlugin -or $Libraries -contains $Name
+        $ExpectedType = if ($Libraries -contains $Name) { 'shared library' } elseif ($IsDll) { 'shared module' } else { 'executable' }
         $Extension = if ($IsDll) { '.dll' } else { '.exe' }
         if ($Target.type -ne $ExpectedType -or @($Target.filename).Count -ne 1) {
             throw "Unexpected product target layout: $Name"

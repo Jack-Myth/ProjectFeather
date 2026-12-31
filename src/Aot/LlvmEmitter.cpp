@@ -792,15 +792,28 @@ struct FunctionEmitter
         B.SetInsertPoint(OkBlock);
     }
 
-    // 在不含 MayGC 的冷慢路径上，按 FrameState 临时打包所有活跃非 Home 槽位作为 GC 根。
+    // 在不含 MayGC 的冷慢路径上，按整个 FrameState Caller 链打包所有活跃非 Home 槽位与参数作为 GC 根。
     V* PushStateRoots(StateId S)
     {
         if (S == NoId)
             return nullptr;
         std::vector<ValueId> Live;
-        for (const auto& Slot : F.States[S].Slots)
-            if (!Slot.Home && Slot.Value != NoId && Values[Slot.Value])
-                Live.push_back(Slot.Value);
+        auto Add = [&](ValueId Id)
+        {
+            if (Id == NoId || Id >= Values.size() || !Values[Id] || F.Nodes[Id].Type != Repr::Boxed)
+                return;
+            if (std::ranges::find(Live, Id) == Live.end())
+                Live.push_back(Id);
+        };
+        for (StateId Cur = S; Cur != NoId; Cur = F.States[Cur].Caller)
+        {
+            const auto& State = F.States[Cur];
+            for (const auto& Slot : State.Slots)
+                if (!Slot.Home)
+                    Add(Slot.Value);
+            for (auto ArgId : State.Arguments)
+                Add(ArgId);
+        }
         if (Live.empty())
             return nullptr;
         PackRoots(Live);
@@ -1116,7 +1129,7 @@ struct FunctionEmitter
                 EmitTailCall(N, Win, CallI.Code == Op::CallMethod);
                 B.CreateUnreachable();
             }
-            EmitPoll(N.State);
+            EmitPoll(N.State, &N);
             if (Fast)
             {
                 for (unsigned J = 0; J < N.Inputs.size(); ++J)
@@ -3077,12 +3090,12 @@ struct FunctionEmitter
             return nullptr;
         }
         case K::GuardAllocation:
-            EmitPoll(N.State);
+            EmitPoll(N.State, &N);
             return nullptr;
         case K::InlineEnter:
         {
             unsigned Depth = CallDepth(F, N.State);
-            EmitPoll(N.State);
+            EmitPoll(N.State, &N);
             if (!Fast)
                 Continue(B.CreateICmpUGE(this->Depth(), B.getInt32(Depth)), ExitBlock(N.State));
             if (CanDispatchError(CurrentBlock, CurrentNode, N))
@@ -3327,6 +3340,86 @@ struct FunctionEmitter
                 Phi->addIncoming(B.getFalse(), Start);
                 Phi->addIncoming(Match, Check);
                 return B.CreateOr(B.CreateZExt(Phi, U64), B.getInt64(VmValue::BoolTag));
+            }
+            if (I.Code == Op::Negate && N.Type == Repr::Boxed && N.Inputs.size() == 1)
+            {
+                auto LB = Box(N.Inputs[0]);
+                auto FastBB = NewBlock("neg.fast"), SlowBB = NewBlock("neg.slow"), DoneBB = NewBlock("neg.done");
+                B.CreateCondBr(B.CreateICmpULT(LB, B.getInt64(VmValue::NullTag)), FastBB, SlowBB,
+                               llvm::MDBuilder(B.getContext()).createBranchWeights(1024, 1));
+                B.SetInsertPoint(FastBB);
+                auto FastBits = BoxDouble(B.CreateFNeg(B.CreateBitCast(LB, B.getDoubleTy())));
+                auto FastFrom = B.GetInsertBlock();
+                B.CreateBr(DoneBB);
+                B.SetInsertPoint(SlowBB);
+                auto SlowBits = WorkerOperation(N, N.Inputs);
+                auto SlowFrom = B.GetInsertBlock();
+                B.CreateBr(DoneBB);
+                B.SetInsertPoint(DoneBB);
+                auto Phi = B.CreatePHI(U64, 2, "neg");
+                Phi->addIncoming(FastBits, FastFrom);
+                Phi->addIncoming(SlowBits, SlowFrom);
+                return Phi;
+            }
+            if (N.Type == Repr::Boxed && N.Inputs.size() == 2 &&
+                (I.Code == Op::Add || I.Code == Op::Sub || I.Code == Op::Mul || I.Code == Op::Div ||
+                 I.Code == Op::AddConst || I.Code == Op::SubConst || I.Code == Op::MulConst ||
+                 I.Code == Op::Less || I.Code == Op::LessEqual))
+            {
+                auto LB = Box(N.Inputs[0]), RB = Box(N.Inputs[1]);
+                auto BothNum = B.CreateAnd(B.CreateICmpULT(LB, B.getInt64(VmValue::NullTag)),
+                                           B.CreateICmpULT(RB, B.getInt64(VmValue::NullTag)));
+                auto FastBB = NewBlock("arith.fast"), SlowBB = NewBlock("arith.slow"),
+                     DoneBB = NewBlock("arith.done");
+                B.CreateCondBr(BothNum, FastBB, SlowBB,
+                               llvm::MDBuilder(B.getContext()).createBranchWeights(1024, 1));
+                B.SetInsertPoint(FastBB);
+                auto LD = B.CreateBitCast(LB, B.getDoubleTy()), RD = B.CreateBitCast(RB, B.getDoubleTy());
+                if (I.Code == Op::Div)
+                {
+                    auto DivOkBB = NewBlock("div.ok");
+                    B.CreateCondBr(B.CreateFCmpONE(RD, llvm::ConstantFP::get(B.getDoubleTy(), 0.0)), DivOkBB, SlowBB,
+                                   llvm::MDBuilder(B.getContext()).createBranchWeights(1024, 1));
+                    B.SetInsertPoint(DivOkBB);
+                }
+                V* FastBits = nullptr;
+                switch (I.Code)
+                {
+                case Op::Add:
+                case Op::AddConst:
+                    FastBits = BoxDouble(B.CreateFAdd(LD, RD));
+                    break;
+                case Op::Sub:
+                case Op::SubConst:
+                    FastBits = BoxDouble(B.CreateFSub(LD, RD));
+                    break;
+                case Op::Mul:
+                case Op::MulConst:
+                    FastBits = BoxDouble(B.CreateFMul(LD, RD));
+                    break;
+                case Op::Div:
+                    FastBits = BoxDouble(B.CreateFDiv(LD, RD));
+                    break;
+                case Op::Less:
+                    FastBits = B.CreateOr(B.CreateZExt(B.CreateFCmpOLT(LD, RD), U64), B.getInt64(VmValue::BoolTag));
+                    break;
+                case Op::LessEqual:
+                    FastBits = B.CreateOr(B.CreateZExt(B.CreateFCmpOLE(LD, RD), U64), B.getInt64(VmValue::BoolTag));
+                    break;
+                default:
+                    throw std::logic_error("unexpected numeric opcode");
+                }
+                auto FastFrom = B.GetInsertBlock();
+                B.CreateBr(DoneBB);
+                B.SetInsertPoint(SlowBB);
+                auto SlowBits = WorkerOperation(N, N.Inputs);
+                auto SlowFrom = B.GetInsertBlock();
+                B.CreateBr(DoneBB);
+                B.SetInsertPoint(DoneBB);
+                auto Phi = B.CreatePHI(U64, 2, "arith");
+                Phi->addIncoming(FastBits, FastFrom);
+                Phi->addIncoming(SlowBits, SlowFrom);
+                return Phi;
             }
             if (N.IsLeafArrayCall())
             {
@@ -3632,8 +3725,28 @@ struct FunctionEmitter
                 MaxOperands = std::max(MaxOperands, 2u + unsigned(N.Inputs.size()));
         }
         RootRecord = Stack(B.getInt64Ty(), sizeof(FeatherRootSpan) / 8);
-        for (auto& S : F.States)
-            Capacity = std::max(Capacity, unsigned(S.Arguments.size()));
+        std::vector<ValueId> UniqueRoots;
+        for (StateId S = 0; S < F.States.size(); ++S)
+        {
+            UniqueRoots.clear();
+            auto Count = [&](ValueId Id)
+            {
+                if (Id == NoId || F.Nodes[Id].Type != Repr::Boxed)
+                    return;
+                if (std::ranges::find(UniqueRoots, Id) == UniqueRoots.end())
+                    UniqueRoots.push_back(Id);
+            };
+            for (StateId Cur = S; Cur != NoId; Cur = F.States[Cur].Caller)
+            {
+                const auto& State = F.States[Cur];
+                for (const auto& Slot : State.Slots)
+                    if (!Slot.Home)
+                        Count(Slot.Value);
+                for (auto ArgId : State.Arguments)
+                    Count(ArgId);
+            }
+            Capacity = std::max(Capacity, unsigned(UniqueRoots.size()));
+        }
         constexpr unsigned StackWords = 128;
         const unsigned Words = Capacity + MaxOperands;
         const bool HeapBuffer = Words > StackWords && (!Fast || MaxOperands);
