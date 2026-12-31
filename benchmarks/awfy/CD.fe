@@ -324,7 +324,7 @@ class RedBlackTree<V> {
 
   def FindNode(key: Ordered): Node<V> {
     for (var current = this.root; current != null;) {
-      var comparisonResult = (key.CompareTo(current.key) as number);
+      var comparisonResult = key.CompareTo(current.key);
       if (comparisonResult == 0) {
         return current;
       }
@@ -342,7 +342,7 @@ class RedBlackTree<V> {
     var x = this.root;
     while (x != null) {
       y = x;
-      var comparisonResult = (key.CompareTo(x.key) as number);
+      var comparisonResult = key.CompareTo(x.key);
       if (comparisonResult < 0) {
         x = x.left;
       } else if (comparisonResult > 0) {
@@ -362,7 +362,7 @@ class RedBlackTree<V> {
     z.SetParent(y);
     if (!y) {
       this.root = z;
-    } else if ((key.CompareTo(y.key) as number) < 0) {
+    } else if (key.CompareTo(y.key) < 0) {
       y.left = z;
     } else {
       y.right = z;

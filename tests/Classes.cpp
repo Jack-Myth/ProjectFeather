@@ -575,8 +575,6 @@ int RunClassesTests(int, char**)
                          "class A { var x = A(); }",
                          "class A { var x = B(); } class B { var y = A(); }",
                          "class A { var x = { child: B() }; } class B : A {}",
-                         "class Bad { var x: Array; }",
-                         "class Bad { var cb: (number)->number; }",
                          "def Bad(x: Map) {}",
                          "class Map {} var m = Map(); m[0] = 1;",
                          "def Bad(x: Typo) {}",

@@ -117,13 +117,32 @@ const FeatherLlvmBackendV1* LoadBackend(const std::filesystem::path& CompilerDir
     return Table;
 }
 
-FeatherLlvmEmitOptions PackOptions(const EmitOptions& Options) noexcept
+struct PackedEmitOptions
 {
-    return {
+    std::string MainLibUtf8;
+    std::string ExtraLibsUtf8;
+    FeatherLlvmEmitOptions Raw{};
+};
+
+PackedEmitOptions PackOptions(const EmitOptions& Options)
+{
+    PackedEmitOptions Out;
+    Out.MainLibUtf8 = Utf8Path(Options.MainLib);
+    for (std::size_t I = 0; I < Options.ExtraLibs.size(); ++I)
+    {
+        if (I > 0)
+            Out.ExtraLibsUtf8.push_back(';');
+        Out.ExtraLibsUtf8 += Utf8Path(Options.ExtraLibs[I]);
+    }
+    Out.Raw = {
         Options.DumpFunction.c_str(),
         Options.Cpu.c_str(),
         Options.KeepBytecode ? std::uint8_t{1} : std::uint8_t{0},
+        Out.MainLibUtf8.c_str(),
+        Out.ExtraLibsUtf8.c_str(),
+        Options.GuiSubsystem ? std::uint8_t{1} : std::uint8_t{0},
     };
+    return Out;
 }
 
 void ThrowIfFailed(const FeatherLlvmBackendV1* Backend, int Status, char* ErrorMessage, const char* Fallback)
@@ -147,7 +166,7 @@ void CompileViaLlvm(const CompiledProgram& Program, std::string_view ModuleName,
     std::string OutputUtf8 = Utf8Path(Output);
     auto Packed = PackOptions(Options);
     char* ErrorMessage = nullptr;
-    int Status = Backend->CompileModule(Bytes.data(), Bytes.size(), Name.c_str(), OutputUtf8.c_str(), &Packed,
+    int Status = Backend->CompileModule(Bytes.data(), Bytes.size(), Name.c_str(), OutputUtf8.c_str(), &Packed.Raw,
                                         &ErrorMessage);
     ThrowIfFailed(Backend, Status, ErrorMessage, "LLVM AOT compilation failed");
 }
@@ -173,7 +192,7 @@ void CompileStandaloneViaLlvm(std::span<const BundleUnit> Modules, const std::fi
     auto Packed = PackOptions(Options);
     char* ErrorMessage = nullptr;
     int Status = Backend->CompileStandalone(Units.data(), Units.size(), OutputUtf8.c_str(), RuntimeDirUtf8.c_str(),
-                                            CompilerDirUtf8.c_str(), &Packed, &ErrorMessage);
+                                            CompilerDirUtf8.c_str(), &Packed.Raw, &ErrorMessage);
     ThrowIfFailed(Backend, Status, ErrorMessage, "standalone AOT build failed");
 }
 

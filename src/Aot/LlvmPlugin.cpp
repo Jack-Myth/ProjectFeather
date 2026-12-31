@@ -56,6 +56,26 @@ Feather::Aot::EmitOptions ReadOptions(const FeatherLlvmEmitOptions* Raw)
     if (Raw->Cpu && Raw->Cpu[0] != '\0')
         Options.Cpu = Raw->Cpu;
     Options.KeepBytecode = Raw->KeepBytecode != 0;
+    if (Raw->MainLibUtf8 && Raw->MainLibUtf8[0] != '\0')
+        Options.MainLib = PathFromUtf8(Raw->MainLibUtf8);
+    if (Raw->ExtraLibsUtf8 && Raw->ExtraLibsUtf8[0] != '\0')
+    {
+        std::string_view List(Raw->ExtraLibsUtf8);
+        while (!List.empty())
+        {
+            const auto Sep = List.find(';');
+            auto Item = Sep == List.npos ? List : List.substr(0, Sep);
+            if (!Item.empty())
+            {
+                std::string Copy(Item);
+                Options.ExtraLibs.push_back(PathFromUtf8(Copy.c_str()));
+            }
+            if (Sep == List.npos)
+                break;
+            List.remove_prefix(Sep + 1);
+        }
+    }
+    Options.GuiSubsystem = Raw->GuiSubsystem != 0;
     return Options;
 }
 

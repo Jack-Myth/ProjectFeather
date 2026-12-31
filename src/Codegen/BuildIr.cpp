@@ -613,7 +613,8 @@ struct Builder
             if (const auto ReceiverFact = At(*Facts, B);
                 !Site || Site->Tag != IrSite::Kind::Array || ReceiverFact.Tag == Kind::Class ||
                 ReceiverFact.Tag == Kind::NonNullClass ||
-                (ReceiverFact.Tag == Kind::Contract && IR.Owner->Types[ReceiverFact.Id].Kind == TypeKind::DeclRef &&
+                ((ReceiverFact.Tag == Kind::Contract || ReceiverFact.Tag == Kind::NonNullContract) &&
+                 IR.Owner->Types[ReceiverFact.Id].Kind == TypeKind::DeclRef &&
                  IsOpenObjectContract(*IR.Owner, IR.Owner->Types[ReceiverFact.Id].Name)))
             {
                 auto Self = Read(B), Index = Read(C);
@@ -927,8 +928,10 @@ bool ProvenReturn(const FunctionIR& F, unsigned Function, ValueId V)
         auto Id = F.Owner->Types[*Body.DeclaredType].Children.back();
         const auto& Result = F.Owner->Types[Id];
         if (Result.Kind == TypeKind::FunctionSignature)
-            return N.Fact == Bytecode::Fact{Bytecode::Kind::Contract, Id} && IsLocalContract(*F.Owner, Id) &&
-                   F.Owner->TypeName(Id) == Type;
+            return ((N.Fact.Tag == Bytecode::Kind::Contract || N.Fact.Tag == Bytecode::Kind::NonNullContract) &&
+                        N.Fact.Id == Id ||
+                    N.Fact.Tag == Bytecode::Kind::Null) &&
+                   IsLocalContract(*F.Owner, Id) && F.Owner->TypeName(Id) == Type;
         if (Bytecode::PlainValue(N.Fact.Tag) && Result.Name == Type &&
             (Result.Kind == TypeKind::Primitive || Result.Kind == TypeKind::DeclRef))
             return true;
@@ -1111,7 +1114,7 @@ unsigned ProvenCallSignature(const FunctionIR& F, const IrNode& N)
         return NoId;
     const auto& M = *F.Owner;
     auto Callable = F.Nodes[N.Inputs.front()].Fact;
-    if (Callable.Tag != Bytecode::Kind::Contract)
+    if (Callable.Tag != Bytecode::Kind::Contract && Callable.Tag != Bytecode::Kind::NonNullContract)
         return NoId;
     auto Id = static_cast<TypeId>(Callable.Id);
     const auto& T = M.Types[Id];

@@ -2,7 +2,7 @@
 // unused capacity contains the element type's default value.
 class Vector<T> {
   // Upstream keeps an unallocated backing store until the first insertion.
-  private var storage: dynamic;
+  private var storage: Array<T>;
 
   var empty: T;
   var firstIdx: number;
@@ -13,65 +13,90 @@ class Vector<T> {
   }
 
   def Resize(capacity: number): void {
-    if (this.storage is null) {
-      var data: Array<T> = [];
-      this.storage = data;
+    var data = this.storage;
+    if (data == null) {
+      var fresh: Array<T> = [];
+      fresh.SetLength(capacity, this.empty);
+      this.storage = fresh;
+      return;
     }
-    (this.storage as Array<T>).SetLength(capacity, this.empty);
+    data.SetLength(capacity, this.empty);
   }
 
   def Size(): number { return this.lastIdx - this.firstIdx; }
   def IsEmpty(): bool { return this.firstIdx == this.lastIdx; }
 
   def At(idx: number): T {
-    if (this.storage is null || idx >= (this.storage as Array<T>).Length) { return this.empty; }
-    return (this.storage as Array<T>)[idx];
+    var data = this.storage;
+    if (data == null) { return this.empty; }
+    if (idx >= data.Length) { return this.empty; }
+    return data[idx];
   }
 
   def AtPut(idx: number, value: T): void {
-    if (this.storage is null) {
+    var data = this.storage;
+    if (data == null) {
       var capacity = idx + 1;
       if (capacity < 10) { capacity = 10; }
-      this.Resize(capacity);
-    } else if (idx >= (this.storage as Array<T>).Length) {
-      var capacity = (this.storage as Array<T>).Length;
-      while (capacity <= idx) { capacity *= 2; }
-      this.Resize(capacity);
+      var fresh: Array<T> = [];
+      fresh.SetLength(capacity, this.empty);
+      this.storage = fresh;
+      fresh[idx] = value;
+      if (this.lastIdx < idx + 1) { this.lastIdx = idx + 1; }
+      return;
     }
-    (this.storage as Array<T>)[idx] = value;
+    if (idx >= data.Length) {
+      var capacity = data.Length;
+      while (capacity <= idx) { capacity *= 2; }
+      data.SetLength(capacity, this.empty);
+    }
+    data[idx] = value;
     if (this.lastIdx < idx + 1) { this.lastIdx = idx + 1; }
   }
 
   def Append(value: T): void {
-    if (this.storage is null) { this.Resize(10); }
-    else if (this.lastIdx >= (this.storage as Array<T>).Length) {
-      this.Resize((this.storage as Array<T>).Length * 2);
+    var data = this.storage;
+    if (data == null) {
+      var fresh: Array<T> = [];
+      fresh.SetLength(10, this.empty);
+      this.storage = fresh;
+      fresh[this.lastIdx] = value;
+      this.lastIdx += 1;
+      return;
     }
-    (this.storage as Array<T>)[this.lastIdx] = value;
+    if (this.lastIdx >= data.Length) {
+      data.SetLength(data.Length * 2, this.empty);
+    }
+    data[this.lastIdx] = value;
     this.lastIdx += 1;
   }
 
   def ForEach(fn: (T)->void): void {
-    for (var i = this.firstIdx; i < this.lastIdx; i += 1) { fn((this.storage as Array<T>)[i]); }
+    var data = this.storage;
+    if (data == null) { return; }
+    for (var i = this.firstIdx; i < this.lastIdx; i += 1) { fn(data[i]); }
   }
 
   def HasSome(fn: (T)->bool): bool {
+    var data = this.storage;
+    if (data == null) { return false; }
     for (var i = this.firstIdx; i < this.lastIdx; i += 1) {
-      if (fn((this.storage as Array<T>)[i])) { return true; }
+      if (fn(data[i])) { return true; }
     }
     return false;
   }
 
   def RemoveFirst(): T {
     if (this.IsEmpty()) { return this.empty; }
+    var data = this.storage;
     this.firstIdx += 1;
-    return (this.storage as Array<T>)[this.firstIdx - 1];
+    return data[this.firstIdx - 1];
   }
 
   def Remove(obj: T): bool {
     if (this.IsEmpty()) { return false; }
     var data: Array<T> = [];
-    var previous = this.storage as Array<T>;
+    var previous = this.storage;
     data.SetLength(previous.Length, this.empty);
     var last = 0;
     var found = false;
@@ -88,8 +113,9 @@ class Vector<T> {
   def RemoveAll(): void {
     this.firstIdx = 0;
     this.lastIdx = 0;
-    if (!(this.storage is null)) {
-      var capacity = (this.storage as Array<T>).Length;
+    var data = this.storage;
+    if (data != null) {
+      var capacity = data.Length;
       this.storage = null;
       this.Resize(capacity);
     }
@@ -107,7 +133,7 @@ class Vector<T> {
   def SortRange(i: number, j: number, compare: (T, T)->bool): void {
     var n = j + 1 - i;
     if (n <= 1) { return; }
-    var data = this.storage as Array<T>;
+    var data = this.storage;
     var di = data[i];
     var dj = data[j];
     if (compare(di, dj)) {

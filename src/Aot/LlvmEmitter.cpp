@@ -2280,7 +2280,7 @@ struct FunctionEmitter
             if (auto Mask = ArrayContractMask(*F.Owner, T))
             {
                 auto Slow = NewBlock("cast.arr.slow"), Done = NewBlock("cast.arr.done");
-                auto Cond = MatchesArray(L, *Mask);
+                auto Cond = B.CreateOr(B.CreateICmpEQ(L, B.getInt64(VmValue::NullTag)), MatchesArray(L, *Mask));
                 auto FastFrom = B.GetInsertBlock();
                 B.CreateCondBr(Cond, Done, Slow,
                                llvm::MDBuilder(B.getContext()).createBranchWeights(1024, 1));

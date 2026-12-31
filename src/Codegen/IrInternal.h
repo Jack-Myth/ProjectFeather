@@ -49,7 +49,7 @@ const char* IrName(IrOp);
 // 判断静态事实是否为精确的 Array<dynamic> 契约（Array<T> 在类型系统中不变，因此其底层存储恒为 Boxed 且接受任意普通值）。
 inline bool IsDynamicArray(const Module& Owner, Bytecode::Fact Receiver)
 {
-    if (Receiver.Tag != Bytecode::Kind::Contract)
+    if (Receiver.Tag != Bytecode::Kind::Contract && Receiver.Tag != Bytecode::Kind::NonNullContract)
         return false;
     const auto& T = Owner.Types.at(Receiver.Id);
     return T.Kind == TypeKind::Apply && Owner.Types.at(T.Children.at(1)).Kind == TypeKind::Dynamic;
@@ -58,7 +58,7 @@ inline bool IsDynamicArray(const Module& Owner, Bytecode::Fact Receiver)
 // 根据接收者的静态数组契约推导紧凑存储布局；无法确定时退回 Runtime。
 inline ArrayLayout ArrayStorageFor(const Module& Owner, Bytecode::Fact Receiver)
 {
-    if (Receiver.Tag != Bytecode::Kind::Contract)
+    if (Receiver.Tag != Bytecode::Kind::Contract && Receiver.Tag != Bytecode::Kind::NonNullContract)
         return ArrayLayout::Runtime;
     const auto& T = Owner.Types.at(Receiver.Id);
     if (T.Kind != TypeKind::Apply)

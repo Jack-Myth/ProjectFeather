@@ -6,7 +6,7 @@
 extern "C"
 {
 
-inline constexpr std::uint32_t FeatherLlvmAbiVersion = 1;
+inline constexpr std::uint32_t FeatherLlvmAbiVersion = 2;
 inline constexpr const char* FeatherLlvmEntryName = "FeatherQueryLlvmBackend";
 
 struct FeatherLlvmEmitOptions
@@ -14,6 +14,9 @@ struct FeatherLlvmEmitOptions
     const char* DumpFunction;
     const char* Cpu;
     std::uint8_t KeepBytecode;
+    const char* MainLibUtf8;
+    const char* ExtraLibsUtf8;
+    std::uint8_t GuiSubsystem;
 };
 
 struct FeatherLlvmBundleUnit

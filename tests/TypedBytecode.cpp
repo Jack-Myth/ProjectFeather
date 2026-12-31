@@ -633,7 +633,7 @@ void Execution()
             if (!(n < 0 || n >= k) && k > 0) { return true; }
             return false;
         }
-        def indexed(a:Array<bool>, n:number):bool { return a[n - 1]; }
+        def indexed(a:Array<bool>, n:number):bool { if (a == null) { return false; } return a[n - 1]; }
         def negate(n:number):number { return -n; }
         def bytes(n:byte,m:number):number {return n+m;}
         def less(n:number,m:number):bool {return n<m;}

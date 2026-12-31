@@ -386,8 +386,12 @@ bool Vm::Accepts(const TypeDescriptor& Type, const Value& Input)
         const auto* Actual = TypeOfInstance(Input);
         return Actual == &Type || (Actual && ProjectType(*Actual, Type.Base()) == &Type);
     }
-    if (Type.Kind == TypeKind::FunctionSignature && Input.GetType() == ValueType::Object)
+    if (Type.Kind == TypeKind::FunctionSignature)
     {
+        if (Input.GetType() == ValueType::Null)
+            return true;
+        if (Input.GetType() != ValueType::Object)
+            return false;
         if (auto* Host = dynamic_cast<const TypedNativeCallable*>(Input.AsObject()))
             return Host->Matches(Type);
         auto* Fn = CallablePrototype(Input.AsObject());

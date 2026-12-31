@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <span>
 #include <string>
+#include <vector>
 
 namespace Feather::Aot
 {
@@ -17,6 +18,12 @@ struct EmitOptions
     std::string Cpu = "generic";
     // 为 true 时保留函数字节码与 .resume 入口，供调试器/指令预算回退使用；默认生成无字节码纯原生 .fnc。
     bool KeepBytecode = false;
+    // 可选：覆盖默认入口静态库（libfeather_exe_main.a），例如 FeatherPack 静态 AOT stub。
+    std::filesystem::path MainLib;
+    // 可选：附加静态库或系统库（如 libzstd.a、ws2_32.lib）。
+    std::vector<std::filesystem::path> ExtraLibs;
+    // Windows 下是否使用 GUI 子系统（/subsystem:windows /include:wWinMain）。
+    bool GuiSubsystem = false;
 };
 
 // 静态可执行文件打包中的单个脚本模块单元（第 0 项为入口模块）。

@@ -2525,8 +2525,10 @@ void VmDebugContext::SetLocal(std::size_t FrameId, std::size_t Slot, Value Input
                         Machine->Accepts(*Machine->BindType(Owner, static_cast<TypeId>(Fact.Application), Env), Input);
                 break;
             case Kind::Contract:
+            case Kind::NonNullContract:
             {
-                Accept = Machine->Accepts(*Machine->BindType(Owner, static_cast<TypeId>(Fact.Id), Env), Input);
+                Accept = Machine->Accepts(*Machine->BindType(Owner, static_cast<TypeId>(Fact.Id), Env), Input) &&
+                         (Fact.Tag == Kind::Contract || Input.GetType() != ValueType::Null);
                 break;
             }
             default:

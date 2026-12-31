@@ -1414,10 +1414,13 @@ void VerifyIr(const FunctionIR& IR)
                 const auto& Input = IR.Nodes[E.Args[J]];
                 if (Implies(*IR.Owner, Input, Phi.Fact))
                     continue;
-                // 仅允许在被测值与 null 不等的分支边上收紧类非空事实，并校验实际 SSA 操作数。
+                // 仅允许在被测值与 null 不等的分支边上收紧类或契约非空事实，并校验实际 SSA 操作数。
                 auto Nullable = Phi.Fact;
-                Nullable.Tag = Bytecode::Kind::Class;
-                Require(T.Kind == Exit::CondBranch && Phi.Fact.Tag == Bytecode::Kind::NonNullClass &&
+                Nullable.Tag = Phi.Fact.Tag == Bytecode::Kind::NonNullClass ? Bytecode::Kind::Class
+                                                                            : Bytecode::Kind::Contract;
+                Require(T.Kind == Exit::CondBranch &&
+                            (Phi.Fact.Tag == Bytecode::Kind::NonNullClass ||
+                             Phi.Fact.Tag == Bytecode::Kind::NonNullContract) &&
                             Implies(*IR.Owner, Input, Nullable),
                         "phi semantic type");
                 const auto& Test = IR.Nodes[T.Input];

@@ -2876,18 +2876,31 @@ private:
             auto Standard = Buffer ? Reserve() : 0;
             auto Base = Buffer ? Reserve() : 0;
             auto Self = Reserve();
-            EmitExpr(*Target.Children[0], Self);
-            if (Buffer)
+            if (N.ArrayReceiver && PlainLocal(*Target.Children[0]) && !AddressTaken.contains(Target.Children[0]->Name))
             {
-                ABC(Op::IsBuiltinBuffer, Standard, Self);
-                auto Ready = Jump(Op::JumpIfTrue, Standard);
-                ABC(Op::ResolveMethod, Base, Self, ConstantFor(Target.Children[1]->Literal, Target.At));
-                Code.PatchJump(Ready, Code.Offset());
+                auto Local = *PlainLocal(*Target.Children[0]);
+                ABx(Op::CheckType, Local, *N.ArrayReceiver);
+                ABC(Op::CheckNonNull, Local);
+                ABC(Op::Move, Self, Local);
             }
-            else if (N.ArrayReceiver)
-                ABx(Op::CheckType, Self, *N.ArrayReceiver);
             else
-                ABC(Op::CheckStringReceiver, Self);
+            {
+                EmitExpr(*Target.Children[0], Self);
+                if (Buffer)
+                {
+                    ABC(Op::IsBuiltinBuffer, Standard, Self);
+                    auto Ready = Jump(Op::JumpIfTrue, Standard);
+                    ABC(Op::ResolveMethod, Base, Self, ConstantFor(Target.Children[1]->Literal, Target.At));
+                    Code.PatchJump(Ready, Code.Offset());
+                }
+                else if (N.ArrayReceiver)
+                {
+                    ABx(Op::CheckType, Self, *N.ArrayReceiver);
+                    ABC(Op::CheckNonNull, Self);
+                }
+                else
+                    ABC(Op::CheckStringReceiver, Self);
+            }
             for (unsigned I = 1; I <= Count; ++I)
                 EmitArgument(*N.Children[I], Reserve());
 
@@ -2918,6 +2931,7 @@ private:
             const auto& Receiver = *Target.Children[0];
             auto Self = Operand(Receiver, CanDefer(Receiver, *N.Children[1]));
             ABx(Op::CheckType, Self, *N.ArrayReceiver);
+            ABC(Op::CheckNonNull, Self);
             auto Value = Operand(*N.Children[1]);
             ABC(Op::ArrayAppend, Self, Value);
             if (!Discard)
@@ -3177,6 +3191,7 @@ private:
         else if (Target.ArrayReceiver)
         {
             ABx(Op::CheckType, Receiver, *Target.ArrayReceiver);
+            ABC(Op::CheckNonNull, Receiver);
             if (Named)
                 ABC(Op::ArrayLength, Value, Receiver);
             else

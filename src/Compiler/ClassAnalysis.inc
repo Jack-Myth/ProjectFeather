@@ -489,8 +489,6 @@ class ClassAnalysis {
                 Default = F->Children.front()->Literal;
             }
             if (F->Children.empty()) {
-                if (!Decl.NativeModule && BaseName(F->Type) == "Array")
-                    Fail(F->At, "array field requires an empty array initializer (= [])");
                 if (Enums.contains(F->Type)) Default = Value::Number(Enums.at(F->Type)->Entries.front().Value);
                 if (F->Type == "number") Default = Value::Number(0);
                 if (F->Type == "bool") Default = Value::Bool(false);
@@ -642,7 +640,9 @@ class ClassAnalysis {
             }
         }
         if (Expected == "descriptor:Descriptor" && Actual.starts_with("descriptor:")) return true;
-        if ((Expected == "pointer" || Expected == "ByteBuffer" || Expected == "object") && Actual == "null") return true;
+        if ((Expected == "pointer" || Expected == "ByteBuffer" || Expected == "object" ||
+             Expected == "Array" || Expected.starts_with("Array<") ||
+             Expected == "Function" || Expected.starts_with("(")) && Actual == "null") return true;
         if (Expected != Actual && Expected == BaseName(Actual) && !TypeParametersOf(Program, Expected).empty()) return true;
         if ((Actual == "null" && Types.contains(BaseName(Expected))) || SameType(Expected, Actual) || Expected == "dynamic") return true;
         auto It = Types.find(BaseName(Actual));
@@ -1485,6 +1485,7 @@ class ClassAnalysis {
                 auto Index = Analyze(Key);
                 if (Owner == "Array" && Index != "byte") Check(Key.At, "number", Index);
                 if (Call) Fail(Key.At, "cast member to a function signature or use vm.Invoke");
+                if (Owner == "Array") Member->ArrayReceiver = Contract(Owner);
                 return "dynamic";
             }
             Fail(Key.At, "unknown member of " + Owner);

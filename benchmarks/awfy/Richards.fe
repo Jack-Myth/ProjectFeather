@@ -171,7 +171,7 @@ class TaskControlBlock extend TaskState {
   var priority: number;
   var input: Packet;
   var handle: RBObject;
-  private var action: dynamic;
+  private var action: TaskFunction;
 
   def TaskControlBlock(link: TaskControlBlock, identity: number, priority: number, initialWorkQueue: Packet, initialState: TaskState, privateData: RBObject, fn: TaskFunction) {
     this.link = link;
@@ -209,7 +209,7 @@ class TaskControlBlock extend TaskState {
     } else {
       message = null;
     }
-    var action = this.action as TaskFunction;
+    var action = this.action;
     return action(message, this.handle);
   }
 }

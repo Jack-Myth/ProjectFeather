@@ -24,12 +24,14 @@ meson compile -C build/native
 build\native\feather run --jit=auto main.fe
 build\native\featherc --aot main.fe
 build\native\feathervm main.fnc
+build\native\feathervm-aot main.fnc
+build\native\featherc --build-standalone main.fe -o app.exe
 build\native\feather run main.fnc
 ```
 
-四个 CLI 均通过公开 C++ 接口链接同一配置的 `libfeather`。库负责 VM、字节码与符号读写，以及按配置启用的源码编译器、调试器和 `.fnc` 加载绑定。只有启用 AOT 的 `featherc` 链接 LLVM 并调用链接器生成 `.fnc`；静态库与动态库均无 LLVM 依赖。
+项目默认按职责拆分为多层共享库：`libfeather`（核心 VM、GC、解释器、对象、FFI 与 `.fnc` 加载绑定）、`feather_codegen`（字节码验证器、SSA IR、优化器与 AsmJit JIT）、`feather_compiler`（源码编译器与自定义语法）、`feather_debug`（调试器与 DAP）以及独立的 LLVM AOT 插件 **`feather_llvm.dll` / `libfeather_llvm.so`**。`featherc` 运行时按相对路径动态加载 `feather_llvm`（缺失时仅禁用 `--aot` / `--build-standalone`，其余编译与 LSP 功能不受影响）；`libfeather` 及全部 `.felib` 原生模块均无 LLVM 依赖。启用 AOT 时同时构建无解释器静态运行时 `libfeather_runtime.a` 与纯 AOT 执行器 `feathervm-aot`。
 
-`featherc --aot` 接受 `.fe` 和 `.fbc`，默认生成同名 `.fnc`。每个 `.fnc` 内含可执行本机代码及对应模块的字节码，应仅加载可信产物。多模块可分别编译后按原目录结构存放。调试器和有限指令预算自动回退至内嵌字节码执行。JIT 模式 `off`、`auto`、`eager` 控制即时编译时机，详见 [JIT 与 AOT 规范](SPEC-jit-aot.md)。
+`featherc --aot` 接受 `.fe` 和 `.fbc`，默认生成剥离字节码的同名 `.fnc`（零解释器回退，应仅加载可信产物）；多模块可分别编译后按原目录结构存放，支持热更新。若需要调试器或有限指令预算回退，可传入 `--keep-bytecode` 保留内嵌字节码。`featherc --build-standalone` 可将入口及所有本地脚本依赖静态链接进单个无解释器可执行文件（未打入静态包的相对 `.fnc` 仍可按需从磁盘动态加载）。JIT 模式 `off`、`auto`、`eager` 控制即时编译时机，详见 [JIT 与 AOT 规范](SPEC-jit-aot.md)。
 
 ### PowerShell 统一构建与打包脚本
 
@@ -71,8 +73,8 @@ build\debug\feathervm.exe hello.fbc
 ```
 
 - `feather run` 支持 `.fe`、`.fbc` 与 `.fnc`；源码模式会复用不早于源码、记录字节数匹配且验证通过的同名 `.fbc` 缓存。
-- `featherc` 逐文件编译源码（支持 `--aot`、`--symbols`、`--syntax` 与 `--lsp`）。
-- `feathervm` 是仅运行预编译模块的精简运行器。
+- `featherc` 逐文件编译源码（支持 `--aot`、`--keep-bytecode`、`--build-standalone`、`--symbols`、`--syntax` 与 `--lsp`）。
+- `feathervm` 是运行预编译 `.fbc` / `.fnc` 模块的精简运行器；`feathervm-aot` 是基于无解释器 `libfeather_runtime` 的纯 AOT 运行器。
 
 运行器先执行顶层初始化，再调用可选的无参数 `main()`（返回值不自动打印）。脚本可通过 `os.Args()` 读取参数（例如 `feather run main.fe -- arg1`），通过 `os.SetExitCode(code)` 设置退出码。用法错误退出码为 2，读取、编译或运行失败退出码为 1。产物格式详见 [编译产物规范](SPEC-artifacts.md)。
 
@@ -89,7 +91,7 @@ build\debug\featherdbg.exe --connect 127.0.0.1:4711
 
 ## 嵌入 C++ 应用
 
-默认 `libfeather` 为包含源码编译器与调试器的静态库。可通过 Meson 安装不同裁剪配置的 SDK：
+默认 `default_library=shared`，安装分层共享库与对应导入库；也可通过 `-Ddefault_library=static` 或 `both` 构建静态库 SDK：
 
 ```text
 meson setup build/sdk --prefix=C:/SDK/feather --buildtype=release -Ddefault_library=both
@@ -102,6 +104,7 @@ meson install -C build/sdk
 | `-Ddefault_library=static / shared / both` | 静态库、动态库或两者 |
 | `-Dbuild_cli=false` | 跳过 CLI、测试与基准 |
 | `-Dbuild_modules=false` | 跳过随附模块；配合 `-Dbuild_cli=false` 可仅构建库 |
+| `-Dinterpreter=false` | 移除字节码解释器、验证器与 SSA/JIT，仅保留纯 AOT 运行时（须配合 `-Daot=enabled`） |
 | `-Dcompiler=false` | 去掉源码编译器，保留纯 VM 与 `feathervm` |
 | `-Dcustom_syntax=false` | 去掉 `.fgrammar` 可配置语法前端 |
 | `-Ddebugger=false` | 去掉调试会话、DAP、VM 调试钩子与 `featherdbg` |

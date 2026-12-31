@@ -327,6 +327,18 @@ static void VerifyStructure(const Module& Program, const FunctionPrototype& Func
     }
 }
 
+static bool IsNullableContract(const Module& M, unsigned Id)
+{
+    const auto& T = M.Types.at(Id);
+    if (T.Kind == TypeKind::FunctionSignature)
+        return true;
+    const auto& Base = T.Kind == TypeKind::Apply ? M.Types.at(T.Children.front()) : T;
+    if (Base.Kind != TypeKind::DeclRef && Base.Kind != TypeKind::Primitive)
+        return false;
+    return Base.Name == "Array" || Base.Name == "Function" || Base.Name == "ByteBuffer" ||
+           Base.Name == "object" || Base.Name == "pointer";
+}
+
 // 抽象事实偏序关系：判断 Actual 所代表的所有运行时值是否均满足 Expected 约束。
 bool Implies(const Module& M, Fact A, Fact Expected)
 {
@@ -357,13 +369,19 @@ bool Implies(const Module& M, Fact A, Fact Expected)
         return (Expected.Application == UINT32_MAX || Expected.Application == A.Application) &&
                (A.Id == Expected.Id || std::ranges::find(Bases, M.Classes.at(Expected.Id).Name) != Bases.end());
     }
-    if (Expected.Tag == Kind::Contract && A.Tag == Kind::Import)
+    if (Expected.Tag == Kind::Contract || Expected.Tag == Kind::NonNullContract)
     {
-        const auto& Ref = M.ImportedFunctions.at(A.Id);
-        return !Ref.Rest && Ref.Signature == Expected.Id;
-    }
-    if (Expected.Tag == Kind::Contract && A.Tag == Kind::Contract)
-    {
+        if (A.Tag == Kind::Null)
+            return Expected.Tag == Kind::Contract && IsNullableContract(M, Expected.Id);
+        if (A.Tag == Kind::Import)
+        {
+            const auto& Ref = M.ImportedFunctions.at(A.Id);
+            return !Ref.Rest && Ref.Signature == Expected.Id;
+        }
+        if (A.Tag != Kind::NonNullContract && (Expected.Tag == Kind::NonNullContract || A.Tag != Kind::Contract))
+            return false;
+        if (A.Id == Expected.Id)
+            return true;
         const auto& Actual = M.Types.at(A.Id);
         return Actual.Kind == TypeKind::Apply && Actual.Children.front() == Expected.Id;
     }
@@ -472,14 +490,25 @@ Fact Join(const Module& M, Fact A, Fact B)
             Id = static_cast<unsigned>(Parent - M.Classes.begin());
         }
     }
-    if (A.Tag == Kind::Contract && B.Tag == Kind::Contract)
+    auto ContractLike = [](Fact F)
     {
+        return F.Tag == Kind::Contract || F.Tag == Kind::NonNullContract;
+    };
+    if (ContractLike(A) && B.Tag == Kind::Null && IsNullableContract(M, A.Id))
+        return {Kind::Contract, A.Id};
+    if (ContractLike(B) && A.Tag == Kind::Null && IsNullableContract(M, B.Id))
+        return {Kind::Contract, B.Id};
+    if (ContractLike(A) && ContractLike(B))
+    {
+        auto Tag = A.Tag == B.Tag ? A.Tag : Kind::Contract;
+        if (A.Id == B.Id)
+            return {Tag, A.Id};
         auto Base = [&](unsigned Id)
         {
             return M.Types[Id].Kind == TypeKind::Apply ? unsigned(M.Types[Id].Children.front()) : Id;
         };
         if (Base(A.Id) == Base(B.Id))
-            return {Kind::Contract, Base(A.Id)};
+            return {Tag, Base(A.Id)};
     }
     return {Kind::Dynamic};
 }
@@ -787,9 +816,9 @@ struct Analysis
         Budget -= N;
     }
 
-    bool HasBuiltinReceiver(Fact Receiver, Op Allocation) const
+    bool HasBuiltinReceiver(Fact Receiver, Op Allocation, bool RequireNonNull = true) const
     {
-        if (Receiver.Tag != Kind::Contract)
+        if (Receiver.Tag != Kind::NonNullContract && (RequireNonNull || Receiver.Tag != Kind::Contract))
             return false;
         const auto& Type = M.Types[Receiver.Id];
         auto Base = Type.Kind == TypeKind::Apply ? Type.Children.front() : Receiver.Id;
@@ -1091,10 +1120,13 @@ struct Analysis
             Out = {Kind::Number};
             break;
         case Op::CheckNonNull:
-            if (Rewrite && V.Tag == Kind::NonNullClass)
+            if (Rewrite && (V.Tag == Kind::NonNullClass || V.Tag == Kind::NonNullContract))
                 Redundant[Pc] = true;
-            Require(V.Tag == Kind::Class || V.Tag == Kind::NonNullClass);
-            Put(S, A, {Kind::NonNullClass, V.Id, V.Application});
+            Require(V.Tag == Kind::Class || V.Tag == Kind::NonNullClass || V.Tag == Kind::Contract ||
+                    V.Tag == Kind::NonNullContract);
+            Put(S, A,
+                {V.Tag == Kind::Class || V.Tag == Kind::NonNullClass ? Kind::NonNullClass : Kind::NonNullContract,
+                 V.Id, V.Application});
             return;
         case Op::LoadSlot:
         case Op::StoreSlot:
@@ -1222,7 +1254,8 @@ struct Analysis
                         }
                     }
                     // The entry contract is erased. The callee checks its applied element type.
-                    bool BuiltinArray = Name == "Array" && HasBuiltinReceiver(Actual, Op::NewArray);
+                    bool BuiltinArray =
+                        Name == "Array" && (HasBuiltinReceiver(Actual, Op::NewArray, false) || Actual.Tag == Kind::Null);
                     bool Buffer = Name == "ByteBuffer" && Actual.Tag == Kind::Contract &&
                                   M.Types[Actual.Id].Kind == TypeKind::Primitive && M.Types[Actual.Id].Name == Name;
                     Proven &= (BuiltinArray || Buffer) &&
@@ -1376,6 +1409,8 @@ struct Analysis
             {
                 auto It = Types.UnaryApplications.find({Decl->second, static_cast<TypeId>(I.Bx)});
                 Out = Contract(M, It != Types.UnaryApplications.end() ? It->second : Decl->second);
+                if (Out.Tag == Kind::Contract)
+                    Out.Tag = Kind::NonNullContract;
             }
             break;
         }
@@ -1534,10 +1569,10 @@ struct Analysis
                 if (auto Test = TestNull(Last, A.Tag, B.Tag))
                 {
                     auto Value = Test->Operand ? B : A;
-                    if (Value.Tag == Kind::Class)
+                    if (Value.Tag == Kind::Class || Value.Tag == Kind::Contract)
                     {
                         Merge(Block.Successors[1 - Test->Edge], S);
-                        Value.Tag = Kind::NonNullClass;
+                        Value.Tag = Value.Tag == Kind::Class ? Kind::NonNullClass : Kind::NonNullContract;
                         Put(S, Test->Operand ? Last.BC.B : Last.A, Value);
                         Merge(Block.Successors[Test->Edge], S);
                         continue;
@@ -1567,7 +1602,7 @@ struct Analysis
                     if (I.Code == Op::Move && I.A >= F.LocalCount && !Result.AddressTaken.contains(I.BC.B))
                     {
                         auto Source = Read(S, I.BC.B);
-                        Plain = PlainValue(Source.Tag) || HasBuiltinReceiver(Source, Op::NewArray);
+                        Plain = PlainValue(Source.Tag) || HasBuiltinReceiver(Source, Op::NewArray, false);
                     }
                     Transfer(S, P, &I);
                     if (!Redundant[P])

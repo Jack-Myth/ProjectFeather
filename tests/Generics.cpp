@@ -52,8 +52,6 @@ int RunGenericsTests(int Count, char** Args)
                "var x=V<number>(); x.Each(@[](s:string):void{});",
                "expected (number)->void");
         Reject("class Bad {var values:Array<number>=[1];}", "field initializer requires a literal");
-        Reject("class Bad {var values:Array<number>;}", "array field requires an empty array initializer");
-        Reject("class Bad<T> {var values:Array<T>;}", "array field requires an empty array initializer");
         auto Library = Compile(R"(
             export interface Reader<T> { def Read(): T; }
             export class Holder<U> : Reader<U> {
@@ -257,7 +255,7 @@ int RunGenericsTests(int Count, char** Args)
             def write(b: Box, x: dynamic) { b.Item = x; }
             def fresh() { return Box<number>(); }
             def invalidDefault() {
-                try { var bad = Box<Array<number>>(); } catch (e) { return true; }
+                try { var bad = Box<Error>(); } catch (e) { return true; }
                 return false;
             }
             def stringBox() { return Box<string>(); }
@@ -312,9 +310,11 @@ int RunGenericsTests(int Count, char** Args)
                 field.Put(wrong);
                 try { field.Get(); } catch(e) { errors+=1; }
                 field.Put(null);
-                try { field.Get(); } catch(e) { errors+=1; }
+                if (field.Get() != null) { return false; }
                 var nums=GuardField<number>();
                 var words=GuardField<string>();
+                nums.Put(null);
+                try { nums.Get(); } catch(e) { errors+=1; }
                 nums.Put(42); words.Put("word");
                 var good=nums.Getter(); var bad=words.Getter();
                 if (numberGetter(good)()!=42) { return false; }
@@ -401,6 +401,68 @@ int RunGenericsTests(int Count, char** Args)
                 try { named.StoreRaw(0, Enemy()); } catch (e) { errs += 1; }
                 try { bn.StoreRaw(0, "bad"); } catch (e) { errs += 1; }
                 return errs == 4 && bn.Peek(0) == 10 && bs.Peek(0) == "hi";
+            }
+
+            class NullableBox<T> {
+                var items: Array<T>;
+                var raw: Array;
+                var cb: (T)->number;
+                var anyFn: Function;
+                def Count(): number {
+                    var data = this.items;
+                    if (data == null) { return -1; }
+                    return data.Length;
+                }
+                def Push(v: T): void {
+                    if (this.items == null) { this.items = []; }
+                    this.items.Add(v);
+                }
+                def CallCb(v: T): number {
+                    var f = this.cb;
+                    if (f == null) { return -1; }
+                    return f(v);
+                }
+            }
+            def acceptNullableArray(a: Array<number> = null): number {
+                if (a == null) { return -1; }
+                return a.Length;
+            }
+            def returnNullArray(): Array<number> { return null; }
+            def acceptNullableFn(f: (number)->number = null): number {
+                if (f == null) { return -1; }
+                return f(7);
+            }
+            def returnNullFn(): (number)->number { return null; }
+            def nullableArraysAndFunctions(): bool {
+                var box = NullableBox<number>();
+                if (box.items != null || box.raw != null || box.cb != null || box.anyFn != null) { return false; }
+                if (box.Count() != -1 || box.CallCb(5) != -1) { return false; }
+                var localArr: Array<number>;
+                var localFn: (number)->number;
+                var dynNull: dynamic = null;
+                if (localArr != null || localFn != null) { return false; }
+                if ((dynNull is Array<number>) || (dynNull is (number)->number)) { return false; }
+                if ((dynNull as Array<number>) != null || (dynNull as (number)->number) != null) { return false; }
+                if (acceptNullableArray() != -1 || acceptNullableArray(null) != -1 || returnNullArray() != null) { return false; }
+                if (acceptNullableFn() != -1 || acceptNullableFn(null) != -1 || returnNullFn() != null) { return false; }
+
+                box.Push(10);
+                box.Push(20);
+                box.cb = @[](x: number): number { return x * 2; };
+                if (box.Count() != 2 || box.items[0] != 10 || box.items[1] != 20) { return false; }
+                if (box.CallCb(5) != 10 || acceptNullableArray(box.items) != 2 || acceptNullableFn(box.cb) != 14) { return false; }
+
+                // Re-assign null and verify safe runtime errors (no crash) across all array/fn ops.
+                box.items = null;
+                box.cb = null;
+                var errs = 0;
+                try { var n = box.items.Length; } catch (e) { errs += 1; }
+                try { var v = box.items[0]; } catch (e) { errs += 1; }
+                try { box.items[0] = 1; } catch (e) { errs += 1; }
+                try { box.items.Add(1); } catch (e) { errs += 1; }
+                try { box.items.Pop(); } catch (e) { errs += 1; }
+                try { var f = box.cb; f(1); } catch (e) { errs += 1; }
+                return errs == 6;
             }
         )",
                          Resolve);
@@ -529,6 +591,12 @@ int RunGenericsTests(int Count, char** Args)
         auto PhaseA = Machine.Run(Image.Functions.at("phaseAPolymorphicDispatch"), {});
         if (PhaseA.IsError() || !PhaseA.Equals(Value::Bool(true)))
             throw std::runtime_error("phase A polymorphic generic dispatch or CheckStore contract failed");
+        for (int I = 0; I < 3; ++I)
+        {
+            auto Nullable = Machine.Run(Image.Functions.at("nullableArraysAndFunctions"), {});
+            if (Nullable.IsError() || !Nullable.Equals(Value::Bool(true)))
+                throw std::runtime_error("nullable Array<T> or Function contract failed");
+        }
         return 0;
     }
     catch (const std::exception& E)

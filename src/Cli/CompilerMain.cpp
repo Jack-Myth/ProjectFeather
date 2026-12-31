@@ -1,5 +1,6 @@
 // `featherc` 编译器命令行入口：将 .fe 源码编译为 .fbc 字节码（可选输出 .fbs 符号表），并支持 --aot 生成 .fnc 原生镜像。
 #include "Support.h"
+#include <Feather/FileModulePath.hpp>
 #include "ExternalLoader.h"
 #include "LspServer.h"
 #if FEATHER_ENABLE_AOT
@@ -82,7 +83,7 @@ int CompileNative(std::span<const std::filesystem::path> Arguments)
 // 处理 --build-standalone 子命令：编译入口及其本地脚本依赖图，并与 libfeather_runtime + libfeather_exe_main 静态链接为独立单文件可执行文件。
 int BuildStandalone(std::span<const std::filesystem::path> Arguments)
 {
-    std::filesystem::path Input, Output, RuntimeDir;
+    std::filesystem::path Input, Output, RuntimeDir, Manifest;
     Feather::Aot::EmitOptions Options;
     for (size_t I = 0; I < Arguments.size(); ++I)
     {
@@ -112,6 +113,40 @@ int BuildStandalone(std::span<const std::filesystem::path> Arguments)
         {
             RuntimeDir = std::filesystem::path(Text.substr(14));
         }
+        else if (Text == "--manifest")
+        {
+            if (++I == Arguments.size())
+                throw std::invalid_argument("missing path after --manifest");
+            Manifest = Arguments[I];
+        }
+        else if (Text.starts_with("--manifest="))
+        {
+            Manifest = std::filesystem::path(Text.substr(11));
+        }
+        else if (Text == "--main-lib")
+        {
+            if (++I == Arguments.size())
+                throw std::invalid_argument("missing path after --main-lib");
+            Options.MainLib = Arguments[I];
+        }
+        else if (Text.starts_with("--main-lib="))
+        {
+            Options.MainLib = std::filesystem::path(Text.substr(11));
+        }
+        else if (Text == "--extra-lib")
+        {
+            if (++I == Arguments.size())
+                throw std::invalid_argument("missing path after --extra-lib");
+            Options.ExtraLibs.push_back(Arguments[I]);
+        }
+        else if (Text.starts_with("--extra-lib="))
+        {
+            Options.ExtraLibs.emplace_back(Text.substr(12));
+        }
+        else if (Text == "--gui")
+        {
+            Options.GuiSubsystem = true;
+        }
         else if (Text == "--keep-bytecode")
         {
             throw std::invalid_argument(
@@ -130,12 +165,15 @@ int BuildStandalone(std::span<const std::filesystem::path> Arguments)
         else
             throw std::invalid_argument("expected one --build-standalone input");
     }
-    if (Input.empty())
+    if (Input.empty() && Manifest.empty())
         throw std::invalid_argument(
-            "usage: featherc --build-standalone <entry.fe|entry.fbc> [-o output] [--dump-ir=<fn>] [--cpu=generic|v3|native] [--runtime-dir=<dir>]");
+            "usage: featherc --build-standalone <entry.fe|entry.fbc|--manifest file> [-o output] [--dump-ir=<fn>] "
+            "[--cpu=generic|v3|native] [--runtime-dir=<dir>] [--main-lib=<lib>] [--extra-lib=<lib>] [--gui]");
+    if (!Input.empty() && !Manifest.empty())
+        throw std::invalid_argument("cannot pass both an input file and --manifest");
     if (Output.empty())
     {
-        Output = std::filesystem::path(Input);
+        Output = std::filesystem::path(!Input.empty() ? Input : Manifest);
 #ifdef _WIN32
         Output.replace_extension(".exe");
 #else
@@ -143,11 +181,39 @@ int BuildStandalone(std::span<const std::filesystem::path> Arguments)
 #endif
     }
     Output = std::filesystem::absolute(Output);
-    if (std::filesystem::exists(Output) && std::filesystem::equivalent(Input, Output))
+    if (!Input.empty() && std::filesystem::exists(Output) && std::filesystem::equivalent(Input, Output))
         throw std::invalid_argument("input and output need distinct paths");
 
     std::vector<Feather::Aot::BundleUnit> Units;
-    if (Input.extension() == ".fe")
+    if (!Manifest.empty())
+    {
+        auto Raw = Feather::Cli::ReadFile(Manifest);
+        std::string_view Text(reinterpret_cast<const char*>(Raw.data()), Raw.size());
+        while (!Text.empty())
+        {
+            auto End = Text.find('\n');
+            auto Line = End == Text.npos ? Text : Text.substr(0, End);
+            if (!Line.empty() && Line.back() == '\r')
+                Line.remove_suffix(1);
+            if (!Line.empty())
+            {
+                auto Tab = Line.find('\t');
+                if (Tab == Line.npos || Tab == 0 || Tab + 1 >= Line.size())
+                    throw std::invalid_argument("invalid --manifest line (expected <module_id>\\t<fbc_path>)");
+                std::string Id(Line.substr(0, Tab));
+                std::string PathStr(Line.substr(Tab + 1));
+                auto FbcPath = Feather::FileModulePath::FromUtf8(PathStr);
+                auto Program = Feather::DeserializeProgram(Feather::Cli::ReadFile(FbcPath));
+                Units.push_back({std::move(Id), std::move(Program)});
+            }
+            if (End == Text.npos)
+                break;
+            Text.remove_prefix(End + 1);
+        }
+        if (Units.empty())
+            throw std::invalid_argument("--manifest contains no modules");
+    }
+    else if (Input.extension() == ".fe")
     {
         auto Bundle = Feather::Cli::CompileSourceBundle(Input);
         Units.reserve(1 + Bundle.Dependencies.size());

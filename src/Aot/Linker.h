@@ -2,6 +2,7 @@
 #pragma once
 #include <filesystem>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <cstdint>
@@ -31,7 +32,8 @@ void DumpAssembly(llvm::Module&, llvm::TargetMachine&, std::string_view Function
 void WriteObject(llvm::Module&, llvm::TargetMachine&, const std::filesystem::path&);
 // 调用平台链接器（lld-link/link.exe 或 ld.lld/ld）将目标文件链接为无 CRT 依赖的原生 .fnc 共享库
 void Link(const std::filesystem::path& Object, const std::filesystem::path& Output);
-// 将多模块目标文件与无解释器静态运行时（libfeather_runtime + libfeather_exe_main）链接为独立可执行文件
+// 将多模块目标文件与无解释器静态运行时（libfeather_runtime + 入口静态库）链接为独立可执行文件
 void LinkExecutable(const std::filesystem::path& Object, const std::filesystem::path& ExeMainLib,
-                    const std::filesystem::path& RuntimeLib, const std::filesystem::path& Output);
+                    const std::filesystem::path& RuntimeLib, const std::filesystem::path& Output,
+                    std::span<const std::filesystem::path> ExtraLibs = {}, bool GuiSubsystem = false);
 } // namespace Feather::Aot

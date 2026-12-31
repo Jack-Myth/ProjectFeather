@@ -1101,7 +1101,8 @@ void NumberValues(FunctionIR& IR, bool Guards, bool DeoptFree = false)
                 if (ExactContract || (N.Op == K::GuardNumber && Tag == Bytecode::Kind::Number) ||
                     (N.Op == K::GuardBool && Tag == Bytecode::Kind::Bool) ||
                     (N.Op == K::GuardString && Tag == Bytecode::Kind::String) ||
-                    (N.Op == K::GuardNonNull && Tag == Bytecode::Kind::NonNullClass) ||
+                    (N.Op == K::GuardNonNull &&
+                     (Tag == Bytecode::Kind::NonNullClass || Tag == Bytecode::Kind::NonNullContract)) ||
                     (N.Op == K::CheckValue && Bytecode::PlainValue(Tag)))
                 {
                     R.Map[V] = Input;

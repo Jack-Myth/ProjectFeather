@@ -113,7 +113,7 @@ def HashBytes(bytes: Array<number>): number {
     return h;
 }
 
-def CheckBytes(a: Array<number>, b: Array<number>) {
+def CheckBytes(a: Array<number>, b: Array<number>): void {
     if (a.Length != b.Length) { throw Error("LZSS length"); }
     for (var i = 0; i < a.Length; i += 1) {
         if (a[i] != b[i]) { throw Error("LZSS data"); }
@@ -130,7 +130,7 @@ class Member {
 class JsonObject {
     var first: Member;
     var last: Member;
-    def Add(key: string, value: dynamic) {
+    def Add(key: string, value: dynamic): void {
         var p = this.first;
         while (p != null) {
             if (p.key == key) { throw Error("duplicate key"); }
@@ -149,15 +149,15 @@ class Reader {
         if (this.pos == this.source.Length) { return -1; }
         return this.source.ByteAt(this.pos) + 0;
     }
-    def Space() {
+    def Space(): void {
         var c = this.Peek();
         while (c == 32 || c == 9 || c == 10 || c == 13) { this.pos += 1; c = this.Peek(); }
     }
-    def Take(c: number) {
+    def Take(c: number): void {
         if (this.Peek() != c) { throw Error("unexpected JSON token"); }
         this.pos += 1;
     }
-    def Literal(token: string) {
+    def Literal(token: string): void {
         if (this.source.Substring(this.pos, token.Length) != token) { throw Error("invalid literal"); }
         this.pos += token.Length;
     }
@@ -209,7 +209,7 @@ class Reader {
         }
         return value;
     }
-    def Digits() {
+    def Digits(): void {
         var start = this.pos;
         var c = this.Peek();
         while (c >= 48 && c <= 57) { this.pos += 1; c = this.Peek(); }

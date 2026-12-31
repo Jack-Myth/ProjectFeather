@@ -17,6 +17,7 @@ enum class Kind
     Class,
     NonNullClass,
     Contract,
+    NonNullContract,
     Ref,
     Import,
     Dynamic

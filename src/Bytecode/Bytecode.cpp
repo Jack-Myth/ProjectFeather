@@ -176,7 +176,8 @@ bool Module::Accepts(std::string_view Type, const Value& Input, bool ResolveImpo
     }
     if (Type == "Function")
     {
-        return Input.GetType() == ValueType::Object && Input.GetObjectType() == ObjectType::Function;
+        return Input.GetType() == ValueType::Null ||
+               (Input.GetType() == ValueType::Object && Input.GetObjectType() == ObjectType::Function);
     }
     for (const auto& E : Enums)
     {
@@ -206,7 +207,7 @@ bool Module::Accepts(std::string_view Type, const Value& Input, bool ResolveImpo
                (Input.IsScriptObject() && !Input.AsScriptObject()->GetTypeDescriptor());
     if (Type == "Array")
     {
-        return Input.IsScriptObject() && Input.AsScriptObject()->IsArray();
+        return Input.GetType() == ValueType::Null || (Input.IsScriptObject() && Input.AsScriptObject()->IsArray());
     }
     if (Type == "ByteBuffer")
     {
@@ -235,6 +236,8 @@ bool Module::Accepts(std::string_view Type, const Value& Input, bool ResolveImpo
     };
     if (Type.starts_with("("))
     {
+        if (Input.GetType() == ValueType::Null)
+            return true;
         if (Input.GetType() != ValueType::Object)
         {
             return false;

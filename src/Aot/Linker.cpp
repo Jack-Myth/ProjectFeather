@@ -193,7 +193,8 @@ void Link(const std::filesystem::path& Object, const std::filesystem::path& Outp
 }
 
 void LinkExecutable(const std::filesystem::path& Object, const std::filesystem::path& ExeMainLib,
-                    const std::filesystem::path& RuntimeLib, const std::filesystem::path& Output)
+                    const std::filesystem::path& RuntimeLib, const std::filesystem::path& Output,
+                    std::span<const std::filesystem::path> ExtraLibs, bool GuiSubsystem)
 {
     std::vector<std::string> Args;
 #ifdef _WIN32
@@ -213,22 +214,16 @@ void LinkExecutable(const std::filesystem::path& Object, const std::filesystem::
             "/incremental:no",
             "/release",
             "/opt:ref",
-            "/subsystem:console",
-            "/include:wmain",
+            GuiSubsystem ? "/subsystem:windows" : "/subsystem:console",
+            GuiSubsystem ? "/include:wWinMain" : "/include:wmain",
             "/out:" + FileModulePath::ToUtf8(Output),
             FileModulePath::ToUtf8(Object),
             FileModulePath::ToUtf8(ExeMainLib),
-            FileModulePath::ToUtf8(RuntimeLib),
-            "kernel32.lib",
-            "user32.lib",
-            "gdi32.lib",
-            "winspool.lib",
-            "shell32.lib",
-            "ole32.lib",
-            "oleaut32.lib",
-            "uuid.lib",
-            "comdlg32.lib",
-            "advapi32.lib"};
+            FileModulePath::ToUtf8(RuntimeLib)};
+    for (const auto& Extra : ExtraLibs)
+        Args.push_back(FileModulePath::ToUtf8(Extra));
+    Args.insert(Args.end(), {"kernel32.lib", "user32.lib", "gdi32.lib", "winspool.lib", "shell32.lib", "ole32.lib",
+                             "oleaut32.lib", "uuid.lib", "comdlg32.lib", "advapi32.lib"});
     char* RawLibEnv = nullptr;
     size_t RawLibLen = 0;
     const bool HasLibEnv = _dupenv_s(&RawLibEnv, &RawLibLen, "LIB") == 0 && RawLibEnv && *RawLibEnv;
@@ -248,6 +243,7 @@ void LinkExecutable(const std::filesystem::path& Object, const std::filesystem::
         }
     }
 #else
+    (void)GuiSubsystem;
     auto Driver = llvm::sys::findProgramByName("c++");
     if (!Driver)
         Driver = llvm::sys::findProgramByName("clang++");
@@ -263,9 +259,10 @@ void LinkExecutable(const std::filesystem::path& Object, const std::filesystem::
             FileModulePath::ToUtf8(Output),
             FileModulePath::ToUtf8(Object),
             FileModulePath::ToUtf8(ExeMainLib),
-            FileModulePath::ToUtf8(RuntimeLib),
-            "-ldl",
-            "-lpthread"};
+            FileModulePath::ToUtf8(RuntimeLib)};
+    for (const auto& Extra : ExtraLibs)
+        Args.push_back(FileModulePath::ToUtf8(Extra));
+    Args.insert(Args.end(), {"-ldl", "-lpthread"});
 #endif
     std::vector<llvm::StringRef> Refs(Args.begin(), Args.end());
     std::string Error;
