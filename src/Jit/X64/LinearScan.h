@@ -34,7 +34,7 @@ struct Copy
 };
 
 // 将一组并发的块边拷贝（parallel moves）序列化为无覆盖冲突的顺序拷贝序列，必要时借助 Temporary 破环
-FEATHER_API std::vector<Copy> ResolveMoves(std::vector<Copy> Moves);
+FEATHER_CODEGEN_API std::vector<Copy> ResolveMoves(std::vector<Copy> Moves);
 
 // 同一个 SSA 值在控制流边的两侧可以位于不同的物理位置；
 // 每个基本块内的局部活跃区间（Segment）覆盖该块完整的传递性 live-in/live-out 集合。
@@ -47,7 +47,7 @@ struct Segment
 // 整函数的线性扫描寄存器分配结果
 struct Allocation
 {
-    FEATHER_API explicit Allocation(const FunctionIR&, bool DirectEntry = false);
+    FEATHER_CODEGEN_API explicit Allocation(const FunctionIR&, bool DirectEntry = false);
     // 按基本块索引的值位置映射表
     std::vector<std::map<ValueId, Segment>> Blocks;
     // 各基本块的入口活跃值集合

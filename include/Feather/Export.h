@@ -18,14 +18,21 @@
 #else
 #define FEATHER_DEBUG_API __declspec(dllimport)
 #endif
+#ifdef FEATHER_CODEGEN_BUILD
+#define FEATHER_CODEGEN_API __declspec(dllexport)
+#else
+#define FEATHER_CODEGEN_API __declspec(dllimport)
+#endif
 #elif defined(__GNUC__) && !defined(FEATHER_STATIC) && FEATHER_SHARED
 #define FEATHER_API __attribute__((visibility("default")))
 #define FEATHER_COMPILER_API __attribute__((visibility("default")))
 #define FEATHER_DEBUG_API __attribute__((visibility("default")))
+#define FEATHER_CODEGEN_API __attribute__((visibility("default")))
 #else
 #define FEATHER_API
 #define FEATHER_COMPILER_API
 #define FEATHER_DEBUG_API
+#define FEATHER_CODEGEN_API
 #endif
 
 #if defined(_WIN32)

@@ -1,3 +1,7 @@
+#include <Feather/Config.h>
+#if FEATHER_ENABLE_INTERPRETER
+#include "../src/Codegen/CodegenHooks.h"
+#endif
 #include <iostream>
 #include <string_view>
 
@@ -22,6 +26,9 @@ constexpr TestCase Cases[] = {
 
 int main(int argc, char** argv)
 {
+#if FEATHER_ENABLE_INTERPRETER
+    Feather::Codegen::EnsureCodegenRegistered();
+#endif
     if (argc < 2)
     {
         std::cerr << "Usage: feather-tests <case> [args...]\n";

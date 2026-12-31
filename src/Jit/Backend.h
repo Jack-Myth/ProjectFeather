@@ -6,8 +6,8 @@
 namespace Feather::Jit
 {
 // 在不进入脚本执行且不触发 GC 的前提下解析装箱调用；未命中时保持调用未执行状态。
-const NativeFunction* ResolveCall(FeatherNativeActivation*, const VmValue* Constants, const VmValue* Window,
-                                  unsigned Count) noexcept;
+FEATHER_API const NativeFunction* ResolveCall(FeatherNativeActivation*, const VmValue* Constants, const VmValue* Window,
+                                              unsigned Count) noexcept;
 
 // 已编译原生函数的元数据与入口描述
 struct NativeFunction
@@ -37,5 +37,5 @@ public:
                                                     size_t ByteBudget) = 0;
 };
 
-FEATHER_API std::unique_ptr<Backend> CreateX64Backend();
+FEATHER_CODEGEN_API std::unique_ptr<Backend> CreateX64Backend();
 } // namespace Feather::Jit

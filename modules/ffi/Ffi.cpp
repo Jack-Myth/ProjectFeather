@@ -7,6 +7,7 @@
 #include "../../src/Vm/Internal.h"
 #include "../../src/ForeignRuntime.h"
 #if FEATHER_ENABLE_JIT
+#include "../../src/Codegen/CodegenHooks.h"
 #include "../../src/Codegen/RuntimeBridge.h"
 #endif
 #include <Feather/FileModulePath.hpp>
@@ -146,7 +147,10 @@ public:
         if (UseStub)
         {
             if (!F.CallbackCode)
-                F.CallbackCode = Jit::CreateCallbackArena();
+            {
+                if (auto Create = Codegen::GetCodegenHooks().CreateCallbackArena)
+                    F.CallbackCode = Create();
+            }
             for (unsigned J = 0; J < Params.size(); ++J)
                 if (Params[J].Base == Kind::Ptr || Params[J].Base == Kind::Word)
                     CheckedInputs.push_back(J);
@@ -157,7 +161,7 @@ public:
                 Direct.OwnerThreadId = GetCurrentThreadId();
             }
 #endif
-            Stub = F.CallbackCode->Compile(Params, Result.Base, this, Direct, EnterScalars);
+            Stub = F.CallbackCode ? F.CallbackCode->Compile(Params, Result.Base, this, Direct, EnterScalars) : nullptr;
             if (Stub)
             {
                 Address = Stub.get();

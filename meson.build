@@ -54,6 +54,7 @@ FeatherRuntimeCoreSources = files(
   'src/Vm/MessageArchive.cpp',
   'src/Object/Object.cpp',
   'src/Embed/Import.cpp',
+  'src/Codegen/CodegenHooks.cpp',
 )
 FeatherSources = FeatherRuntimeCoreSources
 
@@ -72,13 +73,15 @@ if not InterpreterEnabled
   assert(not DebuggerEnabled, 'Disabling the interpreter requires -Ddebugger=false')
 endif
 
+CodegenSources = []
 if InterpreterEnabled
-  FeatherSources += files(
+  CodegenSources += files(
     'src/Bytecode/Verifier.cpp',
     'src/Codegen/Ir.cpp',
     'src/Codegen/BuildIr.cpp',
     'src/Codegen/Optimize.cpp',
     'src/Codegen/ScalarReplacement.cpp',
+    'src/Codegen/CodegenInit.cpp',
   )
 endif
 
@@ -124,7 +127,7 @@ if JitEnabled
   JitIncludes += AsmProject.include_directories('asmjit')
   JitArguments += ['-DASMJIT_STATIC', '-DASMJIT_NO_AARCH64', '-DASMJIT_NO_COMPILER',
     '-DASMJIT_NO_BUILDER', '-DASMJIT_NO_UJIT']
-  FeatherSources += files('src/Jit/JitEngine.cpp', 'src/Jit/X64/LinearScan.cpp', 'src/Jit/X64/AsmJitBackend.cpp')
+  CodegenSources += files('src/Jit/JitEngine.cpp', 'src/Jit/X64/LinearScan.cpp', 'src/Jit/X64/AsmJitBackend.cpp')
 endif
 
 FeatherFfiRuntimeSources = []
@@ -132,7 +135,7 @@ if FfiEnabled
   FeatherFfiRuntimeSources = files('modules/ffi/Ffi.cpp', 'modules/ffi/BufferPointer.cpp')
   FeatherSources += FeatherFfiRuntimeSources
   if JitEnabled
-    FeatherSources += files('src/Jit/X64/Callback.cpp')
+    CodegenSources += files('src/Jit/X64/Callback.cpp')
   endif
 endif
 
@@ -170,11 +173,10 @@ foreach Dep : FfiDependencies
   endif
 endforeach
 FeatherLibrary = library('libfeather', FeatherSources,
-  name_prefix : '', link_whole : JitLibraries,
-  cpp_args : JitArguments,
+  name_prefix : '',
   cpp_static_args : ['-DFEATHER_STATIC'],
   cpp_shared_args : ['-DFEATHER_BUILD'],
-  include_directories : [include_directories('include')] + JitIncludes,
+  include_directories : include_directories('include'),
   dependencies : RuntimeDependencies + RuntimeSystemDependencies,
   install : true)
 LibraryKind = get_option('default_library')
@@ -185,17 +187,31 @@ FeatherDependency = declare_dependency(link_with : FeatherLibrary,
 meson.override_dependency('feather', FeatherDependency)
 
 SharedLibraryPrefix = IsWindows ? '' : 'lib'
+if InterpreterEnabled
+  FeatherCodegenLibrary = library('feather_codegen', CodegenSources,
+    name_prefix : SharedLibraryPrefix,
+    link_whole : JitLibraries,
+    cpp_args : JitArguments,
+    cpp_static_args : ['-DFEATHER_STATIC'],
+    cpp_shared_args : ['-DFEATHER_CODEGEN_BUILD'],
+    include_directories : [include_directories('include')] + JitIncludes,
+    dependencies : [FeatherDependency],
+    install : true)
+  FeatherCodegenDependency = declare_dependency(link_with : FeatherCodegenLibrary,
+    compile_args : StaticConsumer ? ['-DFEATHER_STATIC'] : [],
+    dependencies : [FeatherDependency])
+endif
 if CompilerEnabled
   FeatherCompilerLibrary = library('feather_compiler', CompilerSources,
     name_prefix : SharedLibraryPrefix,
     cpp_static_args : ['-DFEATHER_STATIC'],
     cpp_shared_args : ['-DFEATHER_COMPILER_BUILD'],
     include_directories : include_directories('include'),
-    dependencies : [FeatherDependency],
+    dependencies : [FeatherCodegenDependency],
     install : true)
   FeatherCompilerDependency = declare_dependency(link_with : FeatherCompilerLibrary,
     compile_args : StaticConsumer ? ['-DFEATHER_STATIC'] : [],
-    dependencies : [FeatherDependency])
+    dependencies : [FeatherCodegenDependency])
 endif
 if DebuggerEnabled
   FeatherDebugLibrary = library('feather_debug', DebugSources,
@@ -236,6 +252,9 @@ if AotEnabled
 endif
 Pkg = import('pkgconfig')
 PkgLibraries = [FeatherLibrary]
+if InterpreterEnabled
+  PkgLibraries += FeatherCodegenLibrary
+endif
 if CompilerEnabled
   PkgLibraries += FeatherCompilerLibrary
 endif
@@ -246,6 +265,9 @@ endif
 if meson.get_compiler('cpp').get_argument_syntax() == 'msvc'
   PkgExt = LibraryKind == 'static' ? '.a' : '.lib'
   PkgLibraries = ['${libdir}/libfeather' + PkgExt]
+  if InterpreterEnabled
+    PkgLibraries += '${libdir}/feather_codegen' + PkgExt
+  endif
   if CompilerEnabled
     PkgLibraries += '${libdir}/feather_compiler' + PkgExt
   endif
@@ -296,7 +318,7 @@ if get_option('build_cli')
       subdir('src/Aot')
       FeatherLlvmModule = shared_module('feather_llvm', AotCompilerSources,
         name_prefix : SharedLibraryPrefix,
-        dependencies : [FeatherDependency, LlvmDependency],
+        dependencies : [FeatherCodegenDependency, LlvmDependency],
         build_by_default : true,
         install : true,
         install_dir : IsWindows ? get_option('bindir') : get_option('libdir'))
@@ -309,7 +331,7 @@ if get_option('build_cli')
   endif
   FeatherVmCli = executable('feathervm', 'src/Cli/VmMain.cpp', RunnerSources,
     implicit_include_directories : false, link_args : PgoLinkArgs,
-    dependencies : [FeatherDependency, NativeLoaderSystemDependency],
+    dependencies : [InterpreterEnabled ? FeatherCodegenDependency : FeatherDependency, NativeLoaderSystemDependency],
     install : true)
 
   if AotEnabled

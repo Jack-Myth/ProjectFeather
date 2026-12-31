@@ -46,6 +46,9 @@ endforeach
 configure_file(input : 'TestCases.inc.in', output : 'TestCases.inc',
   configuration : {'TEST_ENTRIES': '\n'.join(TestEntries)})
 TestDependencies = [FeatherDependency, ThreadDependency]
+if InterpreterEnabled
+  TestDependencies += FeatherCodegenDependency
+endif
 if CompilerEnabled
   TestDependencies += FeatherCompilerDependency
 endif
@@ -520,7 +523,7 @@ if AotEnabled
   PowerShell = find_program('pwsh', 'powershell', required : false)
   if PowerShell.found()
     AotInvalid = shared_module('aot-wrong-abi', 'AotInvalid.cpp', include_directories : include_directories('../include'))
-    SharedAotDeps = StaticConsumer ? [] : [FeatherLibrary, FeatherCompilerLibrary]
+    SharedAotDeps = StaticConsumer ? [] : [FeatherLibrary, FeatherCodegenLibrary, FeatherCompilerLibrary]
     test('aot-artifacts', PowerShell, args : ['-NoProfile', '-ExecutionPolicy', 'Bypass',
       '-File', files('AotCli.ps1'), FeatherCompilerCli, FeatherCli, FeatherVmCli, AotInvalid, FeatherLlvmModule] + SharedAotDeps,
       depends : [StdioNativeModule, FeatherLlvmModule] + NativeDeclarationFiles, timeout : 90)

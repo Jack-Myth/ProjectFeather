@@ -24,7 +24,8 @@
 #include "../Codegen/RuntimeBridge.h"
 #endif
 #if FEATHER_ENABLE_JIT
-#include "../Jit/JitEngine.h"
+#include "../Codegen/CodegenHooks.h"
+#include "../Jit/Backend.h"
 #include "../Jit/Callback.h"
 #endif
 #include "LocalReference.hpp"
@@ -59,7 +60,53 @@ struct VmLifetime
     int RootAnchor = 0;
 #if FEATHER_ENABLE_JIT
     uint32_t CallbackBudget = 0;
-    Jit::Engine Jit;
+
+    struct JitHandle
+    {
+        const Codegen::CodegenHooks* Hooks = &Codegen::GetCodegenHooks();
+        void* Engine = nullptr;
+        JitMode FallbackMode = JitMode::Off;
+
+        JitHandle()
+        {
+            if (Hooks->CreateJitEngine && Hooks->DestroyJitEngine)
+                Engine = Hooks->CreateJitEngine();
+        }
+
+        ~JitHandle()
+        {
+            if (Engine && Hooks->DestroyJitEngine)
+                Hooks->DestroyJitEngine(Engine);
+        }
+
+        JitHandle(const JitHandle&) = delete;
+        JitHandle& operator=(const JitHandle&) = delete;
+
+        bool HasEngine() const noexcept
+        {
+            return Engine != nullptr;
+        }
+
+        JitMode* ModeSlot() noexcept
+        {
+            return Engine && Hooks->JitModePtr ? Hooks->JitModePtr(Engine) : &FallbackMode;
+        }
+
+        JitMode CurrentMode() const noexcept
+        {
+            return Engine && Hooks->JitModePtr ? *Hooks->JitModePtr(Engine) : JitMode::Off;
+        }
+
+        std::size_t Count() const noexcept
+        {
+            return Engine && Hooks->JitCompiledCount ? Hooks->JitCompiledCount(Engine) : 0;
+        }
+
+        const Jit::NativeFunction* Warm(const FunctionRuntime& Fn, const bool* CollectionPending)
+        {
+            return Engine && Hooks->JitWarm ? Hooks->JitWarm(Engine, Fn, CollectionPending) : nullptr;
+        }
+    } Jit;
 #endif
 };
 
@@ -2276,7 +2323,10 @@ void Vm::SetJitMode(JitMode Mode)
     if (ActiveRuns || ActiveNativeCalls)
         throw std::logic_error("change JIT mode while the VM is idle");
 #if FEATHER_ENABLE_JIT
-    Lifetime->Jit.Mode = Mode;
+    if (Lifetime->Jit.HasEngine())
+        *Lifetime->Jit.ModeSlot() = Mode;
+    else if (Mode != JitMode::Off)
+        throw std::invalid_argument("JIT support is disabled in this build");
 #else
     if (Mode != JitMode::Off)
         throw std::invalid_argument("JIT support is disabled in this build");
@@ -2286,7 +2336,7 @@ void Vm::SetJitMode(JitMode Mode)
 JitMode Vm::GetJitMode() const
 {
 #if FEATHER_ENABLE_JIT
-    return Lifetime->Jit.Mode;
+    return Lifetime->Jit.CurrentMode();
 #else
     return JitMode::Off;
 #endif
@@ -2446,7 +2496,10 @@ void VmDebugContext::SetLocal(std::size_t FrameId, std::size_t Slot, Value Input
     if (Owner.Verification(Body).HasTypedInstructions)
     {
         auto Pc = FrameId == 0 && TopFramePc ? static_cast<unsigned>(*TopFramePc) : Frame.SitePc();
-        auto Fact = Bytecode::RegisterAt(Owner, Body, Pc, static_cast<unsigned>(Slot));
+        const auto& Hooks = Codegen::GetCodegenHooks();
+        if (!Hooks.RegisterAt)
+            throw std::runtime_error("bytecode verifier is not loaded");
+        auto Fact = Hooks.RegisterAt(Owner, Body, Pc, static_cast<unsigned>(Slot));
         using Bytecode::Kind;
         bool Accept = true;
         auto* Env = FrameTypeEnvironment(Frame, Execution->Values.data() + Frame.LocalsBase);
@@ -3315,7 +3368,7 @@ void RuntimeBridge::BindCallback(Vm& M, const FunctionRuntime& Target, Jit::Call
 #if FEATHER_ENABLE_AOT
     if (!Target.AotEntry)
 #endif
-        D.Mode = &M.Lifetime->Jit.Mode;
+        D.Mode = M.Lifetime->Jit.ModeSlot();
     D.Context = &Target.CallbackContext;
     Target.CallbackContext = {FeatherGetRuntimeAbi(), reinterpret_cast<const void* const*>(Target.Sites.Functions),
                               reinterpret_cast<const uint64_t*>(Target.Constants),
@@ -5210,7 +5263,7 @@ bool Vm::Dispatch::HasNative(const FunctionRuntime& Function) const
         return true;
 #endif
 #if FEATHER_ENABLE_JIT
-    return Function.Sites.Native && Machine.Lifetime->Jit.Mode != JitMode::Off;
+    return Function.Sites.Native && Machine.Lifetime->Jit.CurrentMode() != JitMode::Off;
 #else
     return false;
 #endif
@@ -9776,7 +9829,7 @@ Value Vm::Execute(ExecutionState& Execution, bool CheckedCallback)
 #endif
 #if FEATHER_ENABLE_JIT
                 if (!HasDebugger() && InstructionsRemaining == std::numeric_limits<size_t>::max() &&
-                    Lifetime->Jit.Mode != JitMode::Off)
+                    Lifetime->Jit.CurrentMode() != JitMode::Off)
                     return D.Run<false, true>(OuterRun);
 #endif
                 return D.Run(OuterRun);

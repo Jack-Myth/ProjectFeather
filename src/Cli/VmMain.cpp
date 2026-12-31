@@ -1,5 +1,8 @@
 // `feathervm` 独立虚拟机命令行入口：直接加载并执行预编译的 .fbc 字节码或 .fnc AOT 原生镜像（不包含源码编译器）。
 #include "Support.h"
+#if FEATHER_ENABLE_INTERPRETER
+#include "../Codegen/CodegenHooks.h"
+#endif
 #include <filesystem>
 #include <iostream>
 
@@ -16,6 +19,9 @@ int main(int ArgCount, char** Arguments)
         std::cerr << "usage: feathervm [--jit=off|auto|eager] <" << Feather::Cli::BinaryInputs << "> [--] [args...]\n";
         return 2;
     }
+#if FEATHER_ENABLE_INTERPRETER
+    Feather::Codegen::EnsureCodegenRegistered();
+#endif
     auto ArtifactPath = std::filesystem::path(Arguments[ArgCount - 1]);
     try
     {

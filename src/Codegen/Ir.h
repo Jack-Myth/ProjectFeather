@@ -331,28 +331,28 @@ struct IrSite
 // InlineEnter 校验真实帧深度预算与被调入口契约。未命中时物化 BeforeOp 并回退执行一次原始 VM 指令。
 using IrProfile = std::map<std::pair<unsigned, unsigned>, IrSite>;
 // 基于静态字节码绑定生成可移植站点预测（所有命中仍需运行时守卫保障）。
-FEATHER_API std::vector<unsigned> PredictMethodTargets(const Module& Owner, uint16_t OwnerClass, std::string_view Name,
+FEATHER_CODEGEN_API std::vector<unsigned> PredictMethodTargets(const Module& Owner, uint16_t OwnerClass, std::string_view Name,
                                                        size_t Limit = 4);
-FEATHER_API IrProfile PredictIrSites(const Module& Owner);
-FEATHER_API FunctionIR BuildIr(std::shared_ptr<const Module> Owner, unsigned Function,
+FEATHER_CODEGEN_API IrProfile PredictIrSites(const Module& Owner);
+FEATHER_CODEGEN_API FunctionIR BuildIr(std::shared_ptr<const Module> Owner, unsigned Function,
                                const Bytecode::VerifiedFunction& Verified, const IrProfile& Profile = {},
                                bool ResumeBlocks = false, bool DeoptFree = false);
 // 两个后端共用经验证的调用窗口与不可变目标原型。
 inline constexpr unsigned OrdinaryInlineDepth = 3;
 // 嵌套遍历及其字面量回调额外允许两层逻辑内联深度。
 inline constexpr unsigned MaxInlineDepth = OrdinaryInlineDepth + 2;
-FEATHER_API bool ProvenReturn(const FunctionIR&, unsigned Function, ValueId);
-FEATHER_API bool ReplayableCallback(const FunctionIR&);
-FEATHER_API bool MayCollectOnDirectPath(const FunctionIR&);
-FEATHER_API ValueId LiteralDefinition(const FunctionIR&, ValueId);
-FEATHER_API ValueId InlineClosure(const FunctionIR&, StateId);
-FEATHER_API std::vector<const FrameState*> FrameChain(const FunctionIR&, StateId);
-FEATHER_API bool HasInlineTailCaller(const FunctionIR&, StateId);
-FEATHER_API unsigned CallDepth(const FunctionIR&, StateId);
-FEATHER_API bool HasDirectEntry(const Module&, unsigned Function);
-FEATHER_API std::span<const ValueId> CallArguments(const FunctionIR&, const IrNode&);
-FEATHER_API bool CanReuseTailFrame(const FunctionIR&, const IrNode&);
-FEATHER_API bool CallArgumentProven(const FunctionIR&, const IrNode&, unsigned Index);
+FEATHER_CODEGEN_API bool ProvenReturn(const FunctionIR&, unsigned Function, ValueId);
+FEATHER_CODEGEN_API bool ReplayableCallback(const FunctionIR&);
+FEATHER_CODEGEN_API bool MayCollectOnDirectPath(const FunctionIR&);
+FEATHER_CODEGEN_API ValueId LiteralDefinition(const FunctionIR&, ValueId);
+FEATHER_CODEGEN_API ValueId InlineClosure(const FunctionIR&, StateId);
+FEATHER_CODEGEN_API std::vector<const FrameState*> FrameChain(const FunctionIR&, StateId);
+FEATHER_CODEGEN_API bool HasInlineTailCaller(const FunctionIR&, StateId);
+FEATHER_CODEGEN_API unsigned CallDepth(const FunctionIR&, StateId);
+FEATHER_CODEGEN_API bool HasDirectEntry(const Module&, unsigned Function);
+FEATHER_CODEGEN_API std::span<const ValueId> CallArguments(const FunctionIR&, const IrNode&);
+FEATHER_CODEGEN_API bool CanReuseTailFrame(const FunctionIR&, const IrNode&);
+FEATHER_CODEGEN_API bool CallArgumentProven(const FunctionIR&, const IrNode&, unsigned Index);
 
 inline bool NeedsArgumentChecks(const FunctionIR& F, const IrNode& N)
 {
@@ -376,8 +376,8 @@ inline bool IsBoundImport(const FunctionIR& F, const IrNode& N)
            F.Nodes[N.Inputs.front()].Fact.Tag == Bytecode::Kind::Import && InstructionOf(F, N).Code == Op::Call;
 }
 
-FEATHER_API unsigned ProvenCallSignature(const FunctionIR&, const IrNode&);
-FEATHER_API bool CanCallDirect(const FunctionIR&, const IrNode&);
+FEATHER_CODEGEN_API unsigned ProvenCallSignature(const FunctionIR&, const IrNode&);
+FEATHER_CODEGEN_API bool CanCallDirect(const FunctionIR&, const IrNode&);
 
 // 记录单次 OptimizeIr 管线执行的各项优化计数统计。
 struct IrOptimizationStats
@@ -398,8 +398,8 @@ struct InlineOptions
     bool DeoptFree = false;
 };
 
-FEATHER_API IrOptimizationStats OptimizeIr(FunctionIR& IR, const IrProfile& Profile = {},
-                                           const InlineOptions& Inlining = {});
-FEATHER_API void VerifyIr(const FunctionIR& IR);
-FEATHER_API std::string FormatIr(const FunctionIR& IR);
+FEATHER_CODEGEN_API IrOptimizationStats OptimizeIr(FunctionIR& IR, const IrProfile& Profile = {},
+                                                   const InlineOptions& Inlining = {});
+FEATHER_CODEGEN_API void VerifyIr(const FunctionIR& IR);
+FEATHER_CODEGEN_API std::string FormatIr(const FunctionIR& IR);
 } // namespace Feather::Codegen

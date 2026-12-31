@@ -233,7 +233,7 @@ struct FunctionRuntime
 #if FEATHER_ENABLE_CODEGEN
     mutable std::vector<Codegen::AllocationSite> FastAllocations;
     mutable Codegen::SiteView Sites;
-    void BindSsaSites() const;
+    FEATHER_API void BindSsaSites() const;
 #endif
     // 冷元数据、反射、FFI 回调与 AOT 所有权字段。
     const Bytecode::VerifiedFunction& Verified;
@@ -252,13 +252,8 @@ struct FunctionRuntime
     Codegen::ForeignSite* ForeignSites = nullptr;
     std::vector<Codegen::TypeGuard*> ParameterGuards;
     void BindParameterGuards();
-#if FEATHER_ENABLE_JIT
     mutable unsigned Heat = 0;
     mutable bool CompileAttempted = false;
-#elif defined(FEATHER_CONFIG_JIT) && FEATHER_CONFIG_JIT
-    mutable unsigned HeatReserved = 0;
-    mutable bool CompileAttemptedReserved = false;
-#endif
 };
 
 class FunctionObject : public NativeObject

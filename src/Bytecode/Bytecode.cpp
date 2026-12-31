@@ -14,6 +14,7 @@
 #include <Feather/Utf8.hpp>
 #include "Instruction.h"
 #include "Verifier.h"
+#include "../Codegen/CodegenHooks.h"
 
 #include <algorithm>
 #include <unordered_set>
@@ -763,12 +764,8 @@ void Module::Validate(Module* Snapshot) const
     }
     if (Constants.size() > MaxConstants)
         Invalid("too many constants");
-#if FEATHER_ENABLE_INTERPRETER
-    std::shared_ptr<const Bytecode::VerificationTypes> TypesForAnalysis;
-    if (!BytecodeStripped)
-        TypesForAnalysis = std::make_shared<const Bytecode::VerificationTypes>(Program);
-#endif
     std::vector<std::shared_ptr<Bytecode::VerifiedFunction>> Functions(Snapshot ? Constants.size() : 0);
+    bool NeedsBytecodeVerification = false;
     for (unsigned Id = 0; Id < Constants.size(); ++Id)
     {
         const auto& Item = Constants[Id];
@@ -827,22 +824,26 @@ void Module::Validate(Module* Snapshot) const
             else
             {
 #if FEATHER_ENABLE_INTERPRETER
-                auto Verified =
-                    Bytecode::VerifyFunction(Program, *Item.Function, TypesForAnalysis, Snapshot != nullptr);
-                if (Snapshot)
-                    Functions[Id] = std::make_shared<Bytecode::VerifiedFunction>(std::move(Verified));
+                NeedsBytecodeVerification = true;
 #else
                 Invalid("interpreter is disabled; load a bytecode-free .fnc module");
 #endif
             }
         }
     }
+#if FEATHER_ENABLE_INTERPRETER
+    if (NeedsBytecodeVerification)
+    {
+        const auto& Hooks = Codegen::GetCodegenHooks();
+        if (!Hooks.VerifyModule)
+            Invalid("bytecode verifier is not loaded");
+        Hooks.VerifyModule(Program, Snapshot, Functions);
+    }
+#else
+    (void)NeedsBytecodeVerification;
+#endif
     if (!Snapshot)
         return;
-#if FEATHER_ENABLE_INTERPRETER
-    if (!BytecodeStripped)
-        Bytecode::SummarizeWrites(*Snapshot, Functions);
-#endif
     for (unsigned Id = 0; Id < Functions.size(); ++Id)
         if (Functions[Id])
             Snapshot->Verified.emplace(Constants[Id].Function.get(), std::move(Functions[Id]));

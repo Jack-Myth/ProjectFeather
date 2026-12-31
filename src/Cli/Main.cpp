@@ -4,6 +4,9 @@
 #include "ExternalLoader.h"
 #include "Support.h"
 #include "NativeModules.h"
+#if FEATHER_ENABLE_INTERPRETER
+#include "../Codegen/CodegenHooks.h"
+#endif
 #ifdef FEATHER_CLI_DEBUGGER
 #include "DebugHost.h"
 #endif
@@ -16,6 +19,9 @@
 #ifdef _WIN32
 int wmain(int ArgCount, wchar_t** Arguments)
 {
+#if FEATHER_ENABLE_INTERPRETER
+    Feather::Codegen::EnsureCodegenRegistered();
+#endif
     const bool IsRun = ArgCount >= 2 && std::wstring_view(Arguments[1]) == L"run";
 #ifdef FEATHER_CLI_DEBUGGER
     const bool IsDebug = ArgCount >= 2 && std::wstring_view(Arguments[1]) == L"debug";
@@ -25,6 +31,9 @@ int wmain(int ArgCount, wchar_t** Arguments)
 #else
 int main(int ArgCount, char** Arguments)
 {
+#if FEATHER_ENABLE_INTERPRETER
+    Feather::Codegen::EnsureCodegenRegistered();
+#endif
     const bool IsRun = ArgCount >= 2 && std::string_view(Arguments[1]) == "run";
 #ifdef FEATHER_CLI_DEBUGGER
     const bool IsDebug = ArgCount >= 2 && std::string_view(Arguments[1]) == "debug";
