@@ -1514,7 +1514,7 @@ IntegerRanges LowerCounters(FunctionIR& IR, IrOptimizationStats& Stats, bool Deo
         }
         if (!Valid || MinStart == MaxExact)
             continue;
-        IntegerRange Range{MinStart, std::max(MaxStart, int64_t(std::max(0., std::ceil(*Limit))))};
+        IntegerRange Range{MinStart, std::max(MaxStart, int64_t(std::max(0., std::ceil(*Limit) - 1.0)))};
         auto Phi = *P;
         auto Src = IR.Nodes[Phi];
         for (auto Pre : Outside)
@@ -1798,6 +1798,8 @@ void LowerAffineLoops(FunctionIR& IR, IntegerRanges& Exact, IrOptimizationStats&
                 for (auto Pred : IR.Blocks[Cur].Pred)
                     Work.push_back(Pred);
             }
+            if (LoopBlocks.size() > 24)
+                continue;
             const auto Unit = FloatLiteral(IR, Step) == 1.0;
             struct CursorPlan
             {
@@ -2341,7 +2343,7 @@ std::vector<IndexLoop> FindIndexLoops(const FunctionIR& IR, const Scope& S, cons
 std::optional<VersionedLoop> VersionLoop(FunctionIR& IR, BlockId Pre, BlockId Header,
                                          const std::set<BlockId>& LoopBlocks, const Values& Conds)
 {
-    if (Conds.empty() || LoopBlocks.empty() || LoopBlocks.size() > 8 || !LoopBlocks.contains(Header))
+    if (Conds.empty() || LoopBlocks.empty() || LoopBlocks.size() > 24 || !LoopBlocks.contains(Header))
         return std::nullopt;
     auto& PreBlock = IR.Blocks[Pre];
     if (PreBlock.End.Kind != Exit::Jump || PreBlock.End.Edges.size() != 1 || PreBlock.End.Edges[0].To != Header)
@@ -3207,6 +3209,7 @@ void SimplifyBounds(FunctionIR& IR, const IntegerRanges& Exact, bool DeoptFree =
         BlockId Header;
         Values Guards;
         std::set<std::tuple<ValueId, ValueId, bool>> Checks;
+        std::set<std::pair<int64_t, ValueId>> ConstChecks;
     };
     std::map<BlockId, BoundsVersionGroup> VersionGroups;
     for (BlockId B = 0; B < IR.Blocks.size(); ++B)
@@ -3240,6 +3243,7 @@ void SimplifyBounds(FunctionIR& IR, const IntegerRanges& Exact, bool DeoptFree =
                 Drop[V] = true;
                 continue;
             }
+            bool Handled = false;
             for (auto& C : IR.Blocks)
             {
                 auto& T = C.End;
@@ -3258,6 +3262,7 @@ void SimplifyBounds(FunctionIR& IR, const IntegerRanges& Exact, bool DeoptFree =
                                              IR.Nodes[Cap.Inputs[0]].Inputs[0] == Length)))
                     {
                         Drop[V] = true;
+                        Handled = true;
                         break;
                     }
                     auto H = S.Loc[T.Input].Block;
@@ -3280,12 +3285,14 @@ void SimplifyBounds(FunctionIR& IR, const IntegerRanges& Exact, bool DeoptFree =
                         Group.Header = H;
                         Group.Guards.push_back(V);
                         Group.Checks.emplace(Limit, Length, Inclusive);
+                        Handled = true;
                         break;
                     }
                     if (Cap.Op != K::Constant && Cap.Op != K::CounterStart)
                         continue;
                     EntryChecks.emplace(Pre, Limit, Length, Inclusive, Edges[0].State);
                     Drop[V] = true;
+                    Handled = true;
                     break;
                 }
                 if (Cmp.Key != unsigned(Op::Less))
@@ -3296,7 +3303,49 @@ void SimplifyBounds(FunctionIR& IR, const IntegerRanges& Exact, bool DeoptFree =
                     auto& Len = IR.Nodes[Cmp.Inputs[1]];
                     if (L.Op == K::I64ToF64 && Len.Op == K::I64ToF64 && L.Inputs[0] == N.Inputs[0] &&
                         Len.Inputs[0] == N.Inputs[1])
+                    {
                         Drop[V] = true;
+                        Handled = true;
+                    }
+                }
+            }
+            // 无去优化 AOT 下支持底测循环：当索引静态上界 Exact.Max 已知且数组长度在循环前置块外提稳定时，
+            // 对循环进行双版本化并在快速路径消除循环内 GuardBounds。
+            if (DeoptFree && !Handled && Range != Exact.end() && Range->second.Max < MaxExact &&
+                Limit.Op == K::LoadArrayLen && IR.Blocks[S.Loc[N.Inputs[1]].Block].Exceptions.empty() &&
+                S.Stable(N.Inputs[1], V, Limit))
+            {
+                auto Length = N.Inputs[1];
+                BlockId BestH = NoId, BestPre = NoId;
+                for (BlockId H = 0; H < IR.Blocks.size(); ++H)
+                {
+                    if (!S.Dom.Dominates(H, B))
+                        continue;
+                    const auto& Blk = IR.Blocks[H];
+                    if (Blk.Pred.size() != 2)
+                        continue;
+                    auto Pre = Blk.Pred.front();
+                    auto Back = Blk.Pred.back();
+                    if (S.Dom.Dominates(H, Pre))
+                        std::swap(Pre, Back);
+                    if (S.Dom.Dominates(H, Pre) || !S.Dom.Dominates(H, Back))
+                        continue;
+                    const auto& Edges = IR.Blocks[Pre].End.Edges;
+                    if (Edges.size() != 1 || Edges[0].To != H || Edges[0].State == NoId ||
+                        !S.Dom.Dominates(S.Loc[Length].Block, Pre))
+                        continue;
+                    if (BestH == NoId || S.Dom.Depth[H] > S.Dom.Depth[BestH])
+                    {
+                        BestH = H;
+                        BestPre = Pre;
+                    }
+                }
+                if (BestH != NoId)
+                {
+                    auto& Group = VersionGroups[BestPre];
+                    Group.Header = BestH;
+                    Group.Guards.push_back(V);
+                    Group.ConstChecks.emplace(Range->second.Max, Length);
                 }
             }
         }
@@ -3352,10 +3401,21 @@ void SimplifyBounds(FunctionIR& IR, const IntegerRanges& Exact, bool DeoptFree =
                 auto Ok = AddNode(IR, Pre, {K::I64Cmp, Repr::Bool, State.Function, State.Pc, {Limit, Length}, CmpOp});
                 Conds.push_back(Ok);
             }
+            for (auto [MaxVal, Length] : Group.ConstChecks)
+            {
+                auto MaxNode = AddNode(IR, Pre, {K::Constant, Repr::I64, State.Function, State.Pc, {}, uint64_t(MaxVal)});
+                auto Ok = AddNode(IR, Pre,
+                                  {K::I64Cmp, Repr::Bool, State.Function, State.Pc, {MaxNode, Length}, unsigned(Op::Less)});
+                Conds.push_back(Ok);
+            }
             auto Ver = VersionLoop(IR, Pre, Group.Header, LoopBlocks, Conds);
             if (!Ver)
                 continue;
+            const auto OldSize = Drop.size();
             Drop.resize(IR.Nodes.size());
+            for (auto [OrigV, FastV] : Ver->Values)
+                if (OrigV < OldSize && Drop[OrigV])
+                    Drop[FastV] = true;
             for (auto G : Group.Guards)
                 Drop[Ver->Values.at(G)] = true;
         }
