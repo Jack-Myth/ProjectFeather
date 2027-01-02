@@ -55,6 +55,7 @@ build.ps1 [-Debug] [-NoPgo] [-BuildDirectory PATH] [-Jobs N] [-WithoutDebugger]
   build_tests=true Build the project's tests and fixtures.
   jit=enabled      Build the AsmJit x86-64 JIT.
   aot=enabled      Build the .fnc loader and LLVM backend in featherc.
+  build_vm_aot=false  Build the optional standalone interpreter-free feathervm-aot runner.
   ffi=auto         Enable foreign calls on Windows x64.
   type_contracts=auto  Check VM call contracts in Debug.
                    Feature values: enabled, disabled, auto. Booleans: true, false.

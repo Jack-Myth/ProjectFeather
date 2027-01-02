@@ -126,7 +126,9 @@ function Collect-Build([string]$Build, [string]$Output, [bool]$UseVariantDirecto
     if ($UseVariantDirectory) { $Output = Join-Path $Output $Variant }
 
     $Executables = @('feathervm')
-    if ($Options['aot'] -eq 'enabled') { $Executables += 'feathervm-aot' }
+    if ($Options['aot'] -eq 'enabled' -and $Options.ContainsKey('build_vm_aot') -and $Options['build_vm_aot']) {
+        $Executables += 'feathervm-aot'
+    }
     if ($Options['compiler']) { $Executables += 'feather', 'featherc' }
     if ($Options['debugger']) { $Executables += 'featherdbg' }
     $Modules = @()

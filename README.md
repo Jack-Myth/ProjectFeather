@@ -29,7 +29,7 @@ build\native\featherc --build-standalone main.fe -o app.exe
 build\native\feather run main.fnc
 ```
 
-项目默认按职责拆分为多层共享库：`libfeather`（核心 VM、GC、解释器、对象、FFI 与 `.fnc` 加载绑定）、`feather_codegen`（字节码验证器、SSA IR、优化器与 AsmJit JIT）、`feather_compiler`（源码编译器与自定义语法）、`feather_debug`（调试器与 DAP）以及独立的 LLVM AOT 插件 **`feather_llvm.dll` / `libfeather_llvm.so`**。`featherc` 运行时按相对路径动态加载 `feather_llvm`（缺失时仅禁用 `--aot` / `--build-standalone`，其余编译与 LSP 功能不受影响）；`libfeather` 及全部 `.felib` 原生模块均无 LLVM 依赖。启用 AOT 时同时构建无解释器静态运行时 `libfeather_runtime.a` 与纯 AOT 执行器 `feathervm-aot`。
+项目默认按职责拆分为多层共享库：`libfeather`（核心 VM、GC、解释器、对象、FFI 与 `.fnc` 加载绑定）、`feather_codegen`（字节码验证器、SSA IR、优化器与 AsmJit JIT）、`feather_compiler`（源码编译器与自定义语法）、`feather_debug`（调试器与 DAP）以及独立的 LLVM AOT 插件 **`feather_llvm.dll` / `libfeather_llvm.so`**。`featherc` 运行时按相对路径动态加载 `feather_llvm`（缺失时仅禁用 `--aot` / `--build-standalone`，其余编译与 LSP 功能不受影响）；`libfeather` 及全部 `.felib` 原生模块均无 LLVM 依赖。启用 AOT 时同时构建无解释器静态运行时 `libfeather_runtime.a`；如需单独构建纯 AOT 执行器 `feathervm-aot`，可额外传入 `-Dbuild_vm_aot=true`（默认关闭）。
 
 `featherc --aot` 接受 `.fe` 和 `.fbc`，默认生成剥离字节码的同名 `.fnc`（零解释器回退，应仅加载可信产物）；多模块可分别编译后按原目录结构存放，支持热更新。若需要调试器或有限指令预算回退，可传入 `--keep-bytecode` 保留内嵌字节码。`featherc --build-standalone` 可将入口及所有本地脚本依赖静态链接进单个无解释器可执行文件（未打入静态包的相对 `.fnc` 仍可按需从磁盘动态加载）。JIT 模式 `off`、`auto`、`eager` 控制即时编译时机，详见 [JIT 与 AOT 规范](SPEC-jit-aot.md)。
 
@@ -74,7 +74,7 @@ build\debug\feathervm.exe hello.fbc
 
 - `feather run` 支持 `.fe`、`.fbc` 与 `.fnc`；源码模式会复用不早于源码、记录字节数匹配且验证通过的同名 `.fbc` 缓存。
 - `featherc` 逐文件编译源码（支持 `--aot`、`--keep-bytecode`、`--build-standalone`、`--symbols`、`--syntax` 与 `--lsp`）。
-- `feathervm` 是运行预编译 `.fbc` / `.fnc` 模块的精简运行器；`feathervm-aot` 是基于无解释器 `libfeather_runtime` 的纯 AOT 运行器。
+- `feathervm` 是运行预编译 `.fbc` / `.fnc` 模块的精简运行器；开启 `-Dbuild_vm_aot=true` 时还会额外构建基于无解释器 `libfeather_runtime` 的纯 AOT 运行器 `feathervm-aot`。
 
 运行器先执行顶层初始化，再调用可选的无参数 `main()`（返回值不自动打印）。脚本可通过 `os.Args()` 读取参数（例如 `feather run main.fe -- arg1`），通过 `os.SetExitCode(code)` 设置退出码。用法错误退出码为 2，读取、编译或运行失败退出码为 1。产物格式详见 [编译产物规范](SPEC-artifacts.md)。
 

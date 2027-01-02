@@ -8,7 +8,7 @@
 
 JIT 与 AOT 开关默认关闭，可独立启用：
 - **JIT**：`-Djit=enabled`，使用内置 pinned AsmJit 子项目静态编入 `libfeather`。
-- **AOT**：`-Daot=enabled`，在 `libfeather` 中启用 `.fnc` 加载与绑定（无 LLVM 依赖），并同时构建无解释器静态运行时 `libfeather_runtime` 与精简执行器 `feathervm-aot`（强制 `FEATHER_ENABLE_INTERPRETER=0`、`FEATHER_ENABLE_COMPILER=0`、`FEATHER_ENABLE_JIT=0`、`FEATHER_ENABLE_DEBUGGER=0`，移除解释器分派、字节码验证器、SSA IR 管线、AsmJit 与调试器，仅加载并运行无字节码 `.fnc`）；仅当同时启用 `compiler=true` 与 `build_cli=true` 时，单独构建动态加载插件 **`feather_llvm.dll` / `libfeather_llvm.so`**（通过纯 C ABI `FeatherQueryLlvmBackend` 链接 **LLVM 23+** 的 X86 后端及本机链接器）。`featherc` 本身不链接 LLVM，运行时按相对路径动态加载 `feather_llvm`；若缺失则仅禁用 `--aot` 与 `--build-standalone`，其余字节码编译与 LSP 功能正常可用。
+- **AOT**：`-Daot=enabled`，在 `libfeather` 中启用 `.fnc` 加载与绑定（无 LLVM 依赖），并同时构建无解释器静态运行时 `libfeather_runtime`（若额外启用 `-Dbuild_vm_aot=true`，则同时构建精简执行器 `feathervm-aot`，强制 `FEATHER_ENABLE_INTERPRETER=0`、`FEATHER_ENABLE_COMPILER=0`、`FEATHER_ENABLE_JIT=0`、`FEATHER_ENABLE_DEBUGGER=0`，移除解释器分派、字节码验证器、SSA IR 管线、AsmJit 与调试器，仅加载并运行无字节码 `.fnc`）；仅当同时启用 `compiler=true` 与 `build_cli=true` 时，单独构建动态加载插件 **`feather_llvm.dll` / `libfeather_llvm.so`**（通过纯 C ABI `FeatherQueryLlvmBackend` 链接 **LLVM 23+** 的 X86 后端及本机链接器）。`featherc` 本身不链接 LLVM，运行时按相对路径动态加载 `feather_llvm`；若缺失则仅禁用 `--aot` 与 `--build-standalone`，其余字节码编译与 LSP 功能正常可用。
 - **共享库分层**：默认 `default_library=shared`，拆分为 `libfeather`（核心 VM / GC / 解释器 / 对象 / FFI / `.fnc` 加载）、`feather_codegen`（字节码验证器 / SSA IR / 优化器 / AsmJit JIT，通过 `CodegenHooks` 注册进 `libfeather`）、`feather_compiler`（源码编译器与自定义语法）、`feather_debug`（`DebugTarget` 与 `DapAdapter`）以及按需动态加载的 `feather_llvm` 插件；全部 `.felib` 原生模块与 `featherdbg` 仅动态链接 `libfeather`。
 - **纯 AOT 运行时构建**：`-Dinterpreter=false -Dcompiler=false -Djit=disabled -Ddebugger=false -Daot=enabled` 可将整个构建配置为无解释器运行时。
 

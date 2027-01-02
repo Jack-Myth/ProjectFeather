@@ -21,6 +21,8 @@ option('type_contracts', type : 'feature', value : 'auto',
   description : 'Check script return contracts in the VM (auto enables checks in debug builds)')
 option('jit', type : 'feature', value : 'disabled', description : 'Enable the AsmJit native JIT backend')
 option('aot', type : 'feature', value : 'disabled', description : 'Enable the .fnc loader and, with compiler enabled, LLVM backend')
+option('build_vm_aot', type : 'boolean', value : false,
+  description : 'Build the standalone interpreter-free AOT runner (feathervm-aot)')
 option('interpreter', type : 'boolean', value : true,
   description : 'Build the bytecode interpreter, bytecode verifier, and SSA IR pipeline')
 option('llvm_prefix', type : 'string', value : '', description : 'Install prefix of LLVM used by the AOT backend')

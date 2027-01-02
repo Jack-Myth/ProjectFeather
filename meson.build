@@ -63,6 +63,10 @@ CustomSyntaxEnabled = CompilerEnabled and get_option('custom_syntax')
 InterpreterEnabled = get_option('interpreter')
 DebuggerEnabled = get_option('debugger')
 AotEnabled = get_option('aot').enabled()
+BuildVmAot = get_option('build_vm_aot')
+if BuildVmAot
+  assert(AotEnabled, 'Enabling build_vm_aot requires -Daot=enabled')
+endif
 JitEnabled = get_option('jit').require(host_machine.cpu_family() == 'x86_64',
   error_message : 'The AsmJit backend requires x86-64').allowed()
 
@@ -339,21 +343,23 @@ if get_option('build_cli')
         install_dir : IsWindows ? get_option('bindir') : get_option('libdir'))
     endif
     FeatherCompilerCli = executable('featherc', 'src/Cli/CompilerMain.cpp',
-      'src/Cli/File.cpp', 'src/Cli/ExternalLoader.cpp', 'src/Cli/LspServer.cpp', 'src/Cli/NativeModules.cpp', AotLoaderSources, CliResources,
+      'src/Cli/File.cpp', 'src/Cli/ExternalLoader.cpp', 'src/Cli/LspServer.cpp', 'src/Cli/NativeModules.cpp', AotLoaderSources,
       cpp_args : '-DFEATHER_CLI_SOURCE_LOADER=1',
       implicit_include_directories : false, link_args : PgoLinkArgs,
       dependencies : [FeatherCompilerDependency, NativeLoaderSystemDependency] + SocketSystemDependencies, install : true)
   endif
-  FeatherVmCli = executable('feathervm', 'src/Cli/VmMain.cpp', RunnerSources, CliResources,
+  FeatherVmCli = executable('feathervm', 'src/Cli/VmMain.cpp', RunnerSources,
     implicit_include_directories : false, link_args : PgoLinkArgs,
     dependencies : [InterpreterEnabled ? FeatherCodegenDependency : FeatherDependency, NativeLoaderSystemDependency],
     install : true)
 
   if AotEnabled
-    FeatherVmAotCli = executable('feathervm-aot', 'src/Cli/VmMain.cpp', RunnerSources, CliResources,
-      implicit_include_directories : false,
-      dependencies : [FeatherRuntimeDependency, NativeLoaderSystemDependency],
-      install : true)
+    if BuildVmAot
+      FeatherVmAotCli = executable('feathervm-aot', 'src/Cli/VmMain.cpp', RunnerSources,
+        implicit_include_directories : false,
+        dependencies : [FeatherRuntimeDependency, NativeLoaderSystemDependency],
+        install : true)
+    endif
     FeatherExeMainLibrary = static_library('libfeather_exe_main',
       files('src/Cli/StaticMain.cpp') + RunnerSources,
       name_prefix : '',
@@ -366,7 +372,7 @@ if get_option('build_cli')
 
   if DebuggerEnabled
     FeatherDebuggerCli = executable('featherdbg',
-      'src/Cli/DebuggerMain.cpp', 'src/Cli/Socket.cpp', CliResources,
+      'src/Cli/DebuggerMain.cpp', 'src/Cli/Socket.cpp',
       implicit_include_directories : false,
       dependencies : [FeatherDependency] + SocketSystemDependencies,
       install : true)
