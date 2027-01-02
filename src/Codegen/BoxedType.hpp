@@ -2,6 +2,7 @@
 // 供 Codegen 阶段生成内联类型检查（如 IsType / TypeGuard）与数组元素契约掩码。
 #pragma once
 #include "../Vm/VmValue.hpp"
+#include <algorithm>
 
 namespace Feather::Codegen
 {

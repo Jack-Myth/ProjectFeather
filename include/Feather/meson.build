@@ -4,7 +4,7 @@ Features.set10('FEATHER_ENABLE_CUSTOM_SYNTAX', CustomSyntaxEnabled)
 Features.set10('FEATHER_ENABLE_DEBUGGER', DebuggerEnabled)
 Features.set10('FEATHER_ENABLE_INTERPRETER', InterpreterEnabled)
 Features.set10('FEATHER_ENABLE_AOT', AotEnabled)
-Features.set10('FEATHER_ENABLE_JIT', JitEnabled)
+Features.set10('FEATHER_ENABLE_JIT', JitEnabled or ExternalJitEnabled)
 Features.set10('FEATHER_ENABLE_FFI_INT', FfiEnabled)
 Features.set10('FEATHER_SHARED', get_option('default_library') != 'static')
 configure_file(input : 'Config.h.in', output : 'Config.h', configuration : Features,

@@ -450,7 +450,7 @@ void PruneText(Device&);
 void ExportCanvas2D(NativeRegistry&);
 void ExportDraw(Class<Device>&);
 void ExportBuffers(NativeRegistry&);
-#ifdef _WIN32
+#if defined(_WIN32) || defined(FEATHER_HLSL_COMPILER)
 std::pair<std::string, std::string> CompileHlsl(const std::string& Vertex, const std::string& Fragment);
 #endif
 void ExportPipeline(NativeRegistry&);

@@ -395,17 +395,17 @@ inline double VmValue::NumericValue() const
 
 inline ScriptObject* VmValue::AsScriptObject() const
 {
-    return reinterpret_cast<ScriptObject*>(Bits & Payload);
+    return reinterpret_cast<ScriptObject*>(static_cast<std::uintptr_t>(Bits & Payload));
 }
 
 inline VmString* VmValue::StringBox() const
 {
-    return reinterpret_cast<VmString*>(Bits & Payload);
+    return reinterpret_cast<VmString*>(static_cast<std::uintptr_t>(Bits & Payload));
 }
 
 inline VmNativeBox* VmValue::NativeBox() const
 {
-    return reinterpret_cast<VmNativeBox*>(Bits & Payload);
+    return reinterpret_cast<VmNativeBox*>(static_cast<std::uintptr_t>(Bits & Payload));
 }
 
 inline std::string_view VmValue::AsString() const
@@ -471,12 +471,17 @@ inline std::uint64_t VmValue::Tag() const
 inline VmValue VmValue::Pointer(std::uint64_t Tag, const void* P)
 {
     auto Address = reinterpret_cast<std::uintptr_t>(P);
-    if (Address > (Payload >> 1) || !Address)
+    if constexpr (sizeof(void*) > 4)
+    {
+        if (Address > (Payload >> 1))
+            throw std::logic_error("pointer outside VM address range");
+    }
+    if (!Address)
         throw std::logic_error("pointer outside VM address range");
     return {Tag | Address};
 }
 
-static_assert(sizeof(void*) == 8 && std::numeric_limits<double>::is_iec559);
+static_assert((sizeof(void*) == 4 || sizeof(void*) == 8) && std::numeric_limits<double>::is_iec559);
 
 // 字段与数组的物理存储种类，依据编译期已验证的非空原语契约选择拆箱或装箱布局。
 enum class StorageKind : uint8_t

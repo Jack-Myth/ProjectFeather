@@ -45,7 +45,7 @@ if IsWindows
 endif
 
 if RenderModuleAvailable
-  ShaderDependencies = []
+  ShaderDependencies = RenderShaderExtraDeps
   if IsWindows
     ShaderDependencies += meson.get_compiler('cpp').find_library('d3dcompiler', required : true)
   endif
@@ -88,7 +88,7 @@ TextNativeModule = shared_module('text.felib', 'text/TextModule.cpp',
 SystemModules = []
 SystemModuleTargets = []
 ProcessPlatform = IsWindows ? 'process/Windows.cpp' : 'process/Posix.cpp'
-foreach Entry : [['math', ['math/Math.cpp', 'math/Random.cpp', 'math/LinearAlgebra.cpp']], ['json', ['json/Json.cpp']], ['os', ['os/Os.cpp']],
+foreach Entry : [['math', ['math/Math.cpp', 'math/Random.cpp']], ['json', ['json/Json.cpp']], ['os', ['os/Os.cpp']],
                  ['process', ['process/Process.cpp', ProcessPlatform]],
                  ['collections', ['collections/Collections.cpp', 'collections/Algorithms.cpp']]]
   Name = Entry[0]

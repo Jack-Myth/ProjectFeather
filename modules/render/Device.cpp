@@ -18,22 +18,30 @@ namespace
 std::atomic_flag InUse{};
 using Backend = bgfx::RendererType;
 constexpr std::pair<const char*, Backend::Enum> Backends[] = {
-    {"auto", Backend::Count},       {"noop", Backend::Noop},     {"d3d11", Backend::Direct3D11},
-    {"d3d12", Backend::Direct3D12}, {"vulkan", Backend::Vulkan}, {"opengl", Backend::OpenGL},
-    {"metal", Backend::Metal}};
+    {"auto", Backend::Count},       {"noop", Backend::Noop},         {"d3d11", Backend::Direct3D11},
+    {"d3d12", Backend::Direct3D12}, {"vulkan", Backend::Vulkan},     {"opengl", Backend::OpenGL},
+    {"opengles", Backend::OpenGLES},{"webgl2", Backend::OpenGLES},   {"metal", Backend::Metal}};
+
+#if defined(__EMSCRIPTEN__) || defined(FEATHER_STATIC)
+extern "C" std::uint32_t FeatherGetWindowSurfaceV1(const Value*, WindowSurfaceV1*, std::uint32_t) noexcept;
+#endif
 
 // 通过原生对象 type_info 所在模块地址反查窗口模块导出的 FeatherGetWindowSurfaceV1 函数指针。
 GetWindowSurfaceV1 ResolveWindow(const Value& W)
 {
     Check(W.GetType() == ValueType::Object && !W.IsScriptObject(), "expected window.Window");
+#if defined(__EMSCRIPTEN__) || defined(FEATHER_STATIC)
+    return &FeatherGetWindowSurfaceV1;
+#elif defined(_WIN32)
     // 定位该原生实例所属动态库（兼容 RTLD_LOCAL 加载的模块）。
     const void* Address = &typeid(*W.AsNativeObject());
-#ifdef _WIN32
     HMODULE Module{};
     if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                            reinterpret_cast<LPCWSTR>(Address), &Module))
         return reinterpret_cast<GetWindowSurfaceV1>(GetProcAddress(Module, WindowSurfaceEntry));
+    return nullptr;
 #else
+    const void* Address = &typeid(*W.AsNativeObject());
     Dl_info Info{};
     if (dladdr(Address, &Info))
     {
@@ -44,8 +52,8 @@ GetWindowSurfaceV1 ResolveWindow(const Value& W)
             return Fn;
         }
     }
-#endif
     return nullptr;
+#endif
 }
 
 WindowSurfaceV1 Surface(Device& D)

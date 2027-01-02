@@ -11,7 +11,6 @@
 namespace Feather
 {
 void ExportRandom(NativeRegistry& Registry);
-void ExportLinearAlgebra(NativeRegistry& Registry);
 } // namespace Feather
 
 namespace
@@ -175,5 +174,4 @@ extern "C" FEATHER_NATIVE_EXPORT void FeatherExportTypes(Feather::NativeRegistry
 {
     ExportMath(Registry);
     Feather::ExportRandom(Registry);
-    Feather::ExportLinearAlgebra(Registry);
 }

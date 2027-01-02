@@ -30,6 +30,7 @@
 #endif
 #include "LocalReference.hpp"
 #include "../Bytecode/Instruction.h"
+#include <cstdlib>
 #include "../Value/StringMembers.h"
 #include "../Value/BufferMembers.h"
 #include "../Value/ArrayMembers.h"
@@ -1498,7 +1499,7 @@ void Vm::BindImport(const Module& Importer, const std::string& Alias, VmValue Va
                             {
                                 const auto* Fast = Target.NativeBox()->FastNative;
                                 if (ScalarSig != UINT32_MAX && Fast->Signature == ScalarSig)
-                                    Site.FastEntry = Fast->Entry;
+                                    Site.FastEntry = reinterpret_cast<void*>(Fast->Entry);
                             }
                         }
                     }
@@ -1537,7 +1538,7 @@ void Vm::BindImport(const Module& Importer, const std::string& Alias, VmValue Va
                         BindOne(Pc, Importer.Constants[I.BC.C].Text, ScalarSig);
                     }
                     if (D.Control != Bytecode::Flow::Next)
-                        std::ranges::fill(IsAlias, false);
+                        std::fill(IsAlias.begin(), IsAlias.end(), false);
                     else if (D.A == Bytecode::Role::Destination)
                         IsAlias[I.A] = false;
                     else if (D.A == Bytecode::Role::PairDestination)
@@ -1837,7 +1838,7 @@ VmNativeBox* Vm::BoxNative(const std::shared_ptr<NativeObject>& Native, ModuleIn
                                     {
                                         const auto* Fast = Target.NativeBox()->FastNative;
                                         if (ScalarSig != UINT32_MAX && Fast->Signature == ScalarSig)
-                                            Site.FastEntry = Fast->Entry;
+                                            Site.FastEntry = reinterpret_cast<void*>(Fast->Entry);
                                     }
                                 }
                             }
@@ -1876,7 +1877,7 @@ VmNativeBox* Vm::BoxNative(const std::shared_ptr<NativeObject>& Native, ModuleIn
                                 BindOne(Pc, Importer.Constants[I.BC.C].Text, ScalarSig);
                             }
                             if (D.Control != Bytecode::Flow::Next)
-                                std::ranges::fill(IsAlias, false);
+                                std::fill(IsAlias.begin(), IsAlias.end(), false);
                             else if (D.A == Bytecode::Role::Destination)
                                 IsAlias[I.A] = false;
                             else if (D.A == Bytecode::Role::PairDestination)
@@ -6824,9 +6825,11 @@ template <bool SingleStep, bool UseNative> Value Vm::Dispatch::Run(bool OuterRun
         if constexpr (!UseNative)
             throw std::runtime_error(
                 "bytecode-free .fnc cannot run in interpreter/debugger mode; recompile with --keep-bytecode");
+#if FEATHER_ENABLE_CODEGEN
         else if (!HasNative(*Context))
             throw std::runtime_error(
                 "bytecode-free .fnc cannot run without AOT native entry; recompile with --keep-bytecode");
+#endif
     }
     bool Stepped = false;
 #if FEATHER_ENABLE_CODEGEN
@@ -6853,9 +6856,11 @@ ResumeFrame:
         if constexpr (!UseNative)
             throw std::runtime_error(
                 "bytecode-free .fnc cannot run in interpreter/debugger mode; recompile with --keep-bytecode");
+#if FEATHER_ENABLE_CODEGEN
         else if (!HasNative(*Context))
             throw std::runtime_error(
                 "bytecode-free .fnc cannot run without AOT native entry; recompile with --keep-bytecode");
+#endif
     }
     if constexpr (SingleStep)
     {
@@ -8676,7 +8681,7 @@ uint64_t RuntimeBridge::ResolveExportSlow(FeatherNativeActivation* A, uint32_t F
                         if (ScalarSig != UINT32_MAX)
                         {
                             if (Fast->Signature == ScalarSig)
-                                Site.FastEntry = Fast->Entry;
+                                Site.FastEntry = reinterpret_cast<void*>(Fast->Entry);
                         }
                         else if (!Fn->Body->Code.empty())
                         {
@@ -8686,7 +8691,7 @@ uint64_t RuntimeBridge::ResolveExportSlow(FeatherNativeActivation* A, uint32_t F
                                 if (N.Code == Op::CallScalar && N.A == I.A)
                                 {
                                     if (Fast->Signature == N.BC.B)
-                                        Site.FastEntry = Fast->Entry;
+                                        Site.FastEntry = reinterpret_cast<void*>(Fast->Entry);
                                     break;
                                 }
                                 if (Bytecode::Describe(N.Code).Control != Bytecode::Flow::Next)
@@ -9346,6 +9351,7 @@ uint32_t RuntimeBridge::PrepareTailCall(FeatherNativeActivation* A, uint32_t Fun
                     if (auto* FnObj = FunctionObject::FromObject(Native))
                     {
                         const auto& Callee = FnObj->Runtime;
+#if FEATHER_ENABLE_AOT
                         if (Callee.AotEntry && !Callee.Body->CaptureCount && ArgCount == Callee.SimpleArity)
                         {
                             if (Callee.CheckParameters && !(I.Flags & Instruction::ArgumentsProven))
@@ -9387,6 +9393,7 @@ uint32_t RuntimeBridge::PrepareTailCall(FeatherNativeActivation* A, uint32_t Fun
                             Outcome = FEATHER_NATIVE_TAIL_EXIT;
                             return 0;
                         }
+#endif
                     }
             }
 #endif

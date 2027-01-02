@@ -1,12 +1,13 @@
 import render;
 import math;
+import linalg;
 import window;
 import stdio;
 import os;
 import text;
 
 class ScriptMatrix {
-    def ToArray() { return math.Mat4.Ortho(0, 1280, 720, 0, 0, 1).ToArray(); }
+    def ToArray() { return linalg.Mat4.Ortho(0, 1280, 720, 0, 0, 1).ToArray(); }
 }
 
 def Check(ok: bool, message: string) {
@@ -432,14 +433,14 @@ def main() {
     d.SetViewTransform();
     d.SetViewTransform(null, ScriptMatrix());
     d.SetViewTransform(null, ByteBuffer(64));
-    d.SetViewTransform(null, math.Mat4.Ortho(0, 1280, 720, 0, 0, 1).ToArray());
+    d.SetViewTransform(null, linalg.Mat4.Ortho(0, 1280, 720, 0, 0, 1).ToArray());
     d.DrawText(face, "中文 AV", 4, 4, 23.5);
     i = 21;
     while (i < 32) { Reject(i, d, r); i = i + 1; }
     d.SetTexture(0, sampler, image);
     d.SetUniform(vec, ByteBuffer(32));
     d.SetUniform(mat4, ByteBuffer(64));
-    d.SetUniform(mat4, math.Mat4.Translate(math.Vec3.One()).ToArray());
+    d.SetUniform(mat4, linalg.Mat4.Translate(linalg.Vec3.One()).ToArray());
     var matrix = array();
     i = 0;
     while (i < 9) { matrix.Add(i); i = i + 1; }
@@ -449,9 +450,9 @@ def main() {
     d.Draw();
     d.SetTransform(ScriptMatrix());
     d.SetTransform(ByteBuffer(64));
-    d.SetTransform(math.Mat4.Identity().ToArray());
+    d.SetTransform(linalg.Mat4.Identity().ToArray());
     d.SetTransform();
-    d.SetTransform(math.Mat4.Translate(math.Vec3.One()));
+    d.SetTransform(linalg.Mat4.Translate(linalg.Vec3.One()));
     d.SetVertexBuffer(meshVB);
     d.SetIndexBuffer(meshIB);
     d.Draw();

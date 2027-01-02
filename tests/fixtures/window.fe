@@ -73,12 +73,38 @@ def Exercise() {
     var rejected = false;
     try { m.WindowWidth = 1; } catch (err) { rejected = true; }
     Check(rejected && m.WindowWidth == 120, "read-only metrics");
-    Check(KindName(w.WaitEvent()) == "Quit", "quit request");
+
+    var events: Array<window.WindowEvent> = array();
+    var state = { Frames: 0, Exited: false };
+    w.OnEvent(@[events](ev: window.WindowEvent) {
+        events.Add(ev);
+    });
+    window.Run({
+        OnDemand: true,
+        OnFrame: @[state](dt: number) {
+            var f = (state.Frames as number) + 1;
+            state.Frames = f;
+            Check(dt >= 0, "non-negative dt");
+            if (f == 1) {
+                window.RequestFrame();
+            } else {
+                window.Stop();
+            }
+        },
+        OnExit: @[state]() {
+            state.Exited = true;
+        },
+    });
+    Check((state.Frames as number) == 2, "expected two frames");
+    Check(state.Exited as bool, "expected OnExit");
     Check(w.IsOpen(), "quit preserves window");
-    var resize = w.PollEvent();
+    Check(events.Length == 15, "expected 15 events");
+
+    Check(KindName(events[0]) == "Quit", "quit request");
+    var resize = events[1];
     Check(KindName(resize) == "Resize", "resize event");
     Check((resize as window.ResizeEvent).Metrics.PixelWidth == 240, "resize metrics");
-    var e = w.PollEvent();
+    var e = events[2];
     Check(KindName(e) == "KeyDown", "key down");
     Check(e is window.KeyEvent && !(e is window.MouseEvent), "key subtype");
     rejected = false;
@@ -87,56 +113,54 @@ def Exercise() {
     Check((e as window.KeyEvent).Key == "Escape", "key down");
     Check((e as window.KeyEvent).Repeat, "key down");
     Check((e as window.KeyEvent).Ctrl && !(e as window.KeyEvent).Shift, "key down mods");
-    e = w.PollEvent();
+    e = events[3];
     Check(KindName(e) == "KeyUp", "key up");
     Check((e as window.KeyEvent).Repeat == false, "key up");
     Check(!(e as window.KeyEvent).Ctrl && (e as window.KeyEvent).Shift, "key up mods");
-    e = w.PollEvent();
+    e = events[4];
     Check(KindName(e) == "TextInput", "text input");
     Check((e as window.TextInputEvent).Text == "输入", "text input");
-    e = w.PollEvent();
+    e = events[5];
     Check(KindName(e) == "TextEditing", "text editing");
     var edit = e as window.TextEditingEvent;
     Check(edit.Text == "shuru" && edit.Start == 1 && edit.Length == 3, "text editing fields");
-    e = w.PollEvent();
+    e = events[6];
     Check(KindName(e) == "MouseMove", "motion");
     Check((e as window.MouseEvent).X == 12, "motion");
     Check((e as window.MouseEvent).Y == 14, "motion");
     Check((e as window.MouseEvent).DeltaX == -1, "motion");
     Check((e as window.MouseEvent).DeltaY == 2, "motion");
-    e = w.PollEvent();
+    e = events[7];
     Check(KindName(e) == "MouseDown", "button down");
     Check((e as window.MouseEvent).Button == 3, "button down");
     Check((e as window.MouseEvent).Clicks == 2, "double click");
     Check((e as window.MouseEvent).X == 12, "button down");
-    e = w.PollEvent();
+    e = events[8];
     Check(KindName(e) == "MouseUp", "button up");
     Check((e as window.MouseEvent).Button == 3, "button up");
     Check((e as window.MouseEvent).Y == 14, "button up");
-    e = w.PollEvent();
+    e = events[9];
     Check(KindName(e) == "MouseWheel", "wheel");
     Check((e as window.MouseEvent).DeltaX == -1, "wheel");
     Check((e as window.MouseEvent).DeltaY == 2, "wheel");
-    Check(KindName(w.PollEvent()) == "FocusGained", "focus gained");
-    Check(KindName(w.PollEvent()) == "FocusLost", "focus lost");
-    e = w.PollEvent();
+    Check(KindName(events[10]) == "FocusGained", "focus gained");
+    Check(KindName(events[11]) == "FocusLost", "focus lost");
+    e = events[12];
     Check(KindName(e) == "DropFile", "drop file");
     var drop = e as window.DropFileEvent;
     Check(drop.Path == "C:/demo.txt" && drop.X == 12 && drop.Y == 14, "drop file fields");
-    e = w.PollEvent();
+    e = events[13];
     Check(KindName(e) == "FileDialog", "file dialog");
     var dlg = e as window.FileDialogEvent;
     var paths: Array<string> = dlg.GetPaths();
     Check(dlg.RequestId == 7 && dlg.Error == "" && paths.Length == 2 && paths[0] == "a.txt" && paths[1] == "b.txt", "file dialog fields");
-    Check(KindName(w.PollEvent()) == "Wake", "wake event");
-    Check(w.WaitEvent(17) == null, "wait timeout");
-    Check(w.PollEvent() == null, "queue empty");
+    Check(KindName(events[14]) == "Wake", "wake event");
     w.Close();
     w.Close();
     Check(w.IsOpen() == false, "closed");
     rejected = false;
-    try { w.PollEvent(); } catch (err) { rejected = true; }
-    Check(rejected, "closed event queue");
+    try { w.OnEvent(null); } catch (err) { rejected = true; }
+    Check(rejected, "closed event handler");
     rejected = false;
     c.Height = 0.5;
     try { window.Create(c); } catch (err) { rejected = true; }

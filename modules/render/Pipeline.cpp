@@ -92,7 +92,7 @@ struct CompiledShader
 
 Value CompileHlslProgram(Frame& F)
 {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(FEATHER_HLSL_COMPILER)
     auto [VS, PS] = CompileHlsl(F.Argument(0).AsString(), F.Argument(1).AsString());
     return Wrap(F, std::make_shared<CompiledShader>(CompiledShader{std::move(VS), std::move(PS)}));
 #else
@@ -102,7 +102,7 @@ Value CompileHlslProgram(Frame& F)
 
 Value CreateHlsl(Frame& F)
 {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(FEATHER_HLSL_COMPILER)
     auto D = DeviceArg(F);
     auto [VS, PS] = CompileHlsl(F.Argument(1).AsString(), F.Argument(2).AsString());
     return CreateProgram(F, D, VS, PS);

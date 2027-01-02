@@ -97,6 +97,8 @@ void Export(NativeRegistry& Module)
                     {
 #ifdef _WIN32
                         return Value::String("windows");
+#elif defined(__EMSCRIPTEN__)
+        return Value::String("web");
 #elif defined(__APPLE__)
         return Value::String("macos");
 #elif defined(__linux__)
@@ -108,7 +110,9 @@ void Export(NativeRegistry& Module)
     Module.Function("Arch", {T::String, {}},
                     [](NativeCallFrame&)
                     {
-#if defined(_M_X64) || defined(__x86_64__)
+#if defined(__EMSCRIPTEN__)
+                        return Value::String("wasm32");
+#elif defined(_M_X64) || defined(__x86_64__)
                         return Value::String("x64");
 #elif defined(_M_ARM64) || defined(__aarch64__)
         return Value::String("arm64");

@@ -111,7 +111,23 @@ public:
     virtual void Wake() = 0;
 };
 
-// 窗口宿主工厂接口，负责创建窗口、全局等待事件与唤醒事件循环。
+// 跨平台事件循环驱动回调，由 WindowHost::RunLoop 在桌面阻塞循环或浏览器 rAF 中驱动。
+struct WindowLoopDriver
+{
+    // 分发全部存活窗口的待处理事件；返回本次是否处理了至少一个事件。
+    std::function<bool()> PumpEvents;
+    // 执行一帧回调（传入距上一帧的秒数 dt）；返回 false 表示请求退出循环。
+    std::function<bool(double)> TickFrame;
+    // 主循环结束时统一触发清理回调（保证桌面与 Web 生命周期一致）。
+    std::function<void()> Exit;
+    // 查询是否已请求停止或已无存活窗口。
+    std::function<bool()> ShouldStop;
+    // 查询 OnDemand 模式下是否请求了下一帧。
+    std::function<bool()> IsFrameRequested;
+    bool OnDemand = false;
+};
+
+// 窗口宿主工厂接口，负责创建窗口、全局等待事件与驱动事件循环。
 class WindowHost
 {
 public:
@@ -128,6 +144,19 @@ public:
 
     virtual void WakeAll()
     {
+    }
+
+    // 启动主事件循环：默认桌面实现阻塞等待事件并驱动帧回调；Web 宿主可覆写为非阻塞 rAF 驱动。
+    virtual void RunLoop(WindowLoopDriver Driver);
+
+    virtual void RequestFrame()
+    {
+        WakeAll();
+    }
+
+    virtual void StopLoop()
+    {
+        WakeAll();
     }
 };
 

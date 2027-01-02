@@ -1,4 +1,5 @@
 import math;
+import linalg;
 import time;
 
 def Check(ok: bool, message: string) {
@@ -39,65 +40,65 @@ def Reject(which: number) {
         if (which == 27) { time.ToUtc(math.Sqrt(-1)); }
         if (which == 28) { math.Random.Bool(math.Sqrt(-1)); }
         if (which == 29) { time.FromLocal(2000, 2.5, 1); }
-        if (which == 30) { math.Mat4.FromArray(array()); }
-        if (which == 31) { math.Mat4.Identity().Get(1.5, 0); }
-        if (which == 32) { math.Vec2.Zero().Normalize(); }
-        if (which == 33) { math.Quat.FromAxisAngle(math.Vec3.Zero(), 1); }
-        if (which == 34) { math.Mat4.LookAt(math.Vec3.Zero(), math.Vec3.UnitZ(), math.Vec3.UnitZ()); }
-        if (which == 35) { math.Mat4.Perspective(1, 0, 1, 10); }
-        if (which == 36) { math.Mat4.Ortho(-1, 1, -1, 1, 2, 2); }
+        if (which == 30) { linalg.Mat4.FromArray(array()); }
+        if (which == 31) { linalg.Mat4.Identity().Get(1.5, 0); }
+        if (which == 32) { linalg.Vec2.Zero().Normalize(); }
+        if (which == 33) { linalg.Quat.FromAxisAngle(linalg.Vec3.Zero(), 1); }
+        if (which == 34) { linalg.Mat4.LookAt(linalg.Vec3.Zero(), linalg.Vec3.UnitZ(), linalg.Vec3.UnitZ()); }
+        if (which == 35) { linalg.Mat4.Perspective(1, 0, 1, 10); }
+        if (which == 36) { linalg.Mat4.Ortho(-1, 1, -1, 1, 2, 2); }
     } catch (err) { return; }
     throw Error("expected invalid input to raise Error");
 }
 
 def CheckLinearAlgebra() {
-    var a = math.Vec2.Create(3, 4);
+    var a = linalg.Vec2.Create(3, 4);
     Check(a.Length() == 5, "Vec2 length");
     Check(a.LengthSquared() == 25, "Vec2 squared length");
-    Check(a.Distance(math.Vec2.Zero()) == 5, "Vec2 distance");
-    Check(a.Sub(math.Vec2.One()).Add(math.Vec2.One()).Dot(a) == 25, "Vec2 arithmetic");
-    Check(a.Lerp(math.Vec2.Zero(), 0.5).ToArray()[1] == 2, "Vec2 lerp");
+    Check(a.Distance(linalg.Vec2.Zero()) == 5, "Vec2 distance");
+    Check(a.Sub(linalg.Vec2.One()).Add(linalg.Vec2.One()).Dot(a) == 25, "Vec2 arithmetic");
+    Check(a.Lerp(linalg.Vec2.Zero(), 0.5).ToArray()[1] == 2, "Vec2 lerp");
     Check(a.X == 3, "Vec2 immutability");
-    var x = math.Vec3.UnitX();
-    var y = math.Vec3.UnitY();
-    var z = math.Vec3.UnitZ();
+    var x = linalg.Vec3.UnitX();
+    var y = linalg.Vec3.UnitY();
+    var z = linalg.Vec3.UnitZ();
     Check(x.Cross(y).Dot(z) == 1, "right-handed cross product");
     Check(z.Scale(5).Normalize().ToArray()[2] == 1, "Vec3 normalization");
-    var v = math.Vec4.Create(1, 2, 3, 4);
+    var v = linalg.Vec4.Create(1, 2, 3, 4);
     Check(v.Mul(v).ToArray()[3] == 16, "Vec4 component product");
-    Check(math.Vec4.One().Sub(math.Vec4.Zero()).Length() == 2, "Vec4 constants");
+    Check(linalg.Vec4.One().Sub(linalg.Vec4.Zero()).Length() == 2, "Vec4 constants");
 
-    var q = math.Quat.FromAxisAngle(z, math.Pi / 2);
+    var q = linalg.Quat.FromAxisAngle(z, math.Pi / 2);
     Check(Near(q.RotateVec3(x).Y, 1), "quaternion rotation");
-    Check(Near(math.Quat.Identity().Slerp(q, 0.5).RotateVec3(x).Y, math.Sqrt(0.5)), "short arc");
-    Check(Near(math.Quat.FromEuler(0, 0, math.Pi / 2).W, q.W), "Euler roll");
+    Check(Near(linalg.Quat.Identity().Slerp(q, 0.5).RotateVec3(x).Y, math.Sqrt(0.5)), "short arc");
+    Check(Near(linalg.Quat.FromEuler(0, 0, math.Pi / 2).W, q.W), "Euler roll");
     Check(Near(q.Mul(q.Inverse()).W, 1), "quaternion inverse");
     Check(Near(q.Conjugate().Z, -q.Z), "quaternion conjugate");
-    Check(math.Quat.Create().W == 1, "quaternion defaults");
+    Check(linalg.Quat.Create().W == 1, "quaternion defaults");
 
-    var p = math.Vec3.Create(4, 5, 6);
-    var s = math.Vec3.Create(2, 3, 4);
-    var m = math.Mat4.TRS(p, q, s);
+    var p = linalg.Vec3.Create(4, 5, 6);
+    var s = linalg.Vec3.Create(2, 3, 4);
+    var m = linalg.Mat4.TRS(p, q, s);
     var point = m.TransformPoint(x);
     Check(Near(point.Y, 7), "TRS point");
     Check(Near(m.TransformDirection(x).Y, 2), "TRS direction");
     Check(Near(m.Inverse().TransformPoint(point).Distance(x), 0), "inverse round trip");
-    Check(Near(math.Mat4.Translate(p).Mul(q.ToMat4()).Mul(math.Mat4.Scale(s)).TransformPoint(x).Distance(point), 0), "matrix composition");
+    Check(Near(linalg.Mat4.Translate(p).Mul(q.ToMat4()).Mul(linalg.Mat4.Scale(s)).TransformPoint(x).Distance(point), 0), "matrix composition");
     Check(m.ToArray()[13] == 5, "column-major translation");
-    Check(math.Mat4.FromArray(m.ToArray()).Transpose().Get(3, 2) == 6, "transpose and indexing");
-    Check(math.Mat4.Identity().TransformVec4(v).W == 4, "homogeneous vector");
-    Check(Near(math.Mat4.RotateAxis(z, math.Pi / 2).TransformDirection(x).Y, 1), "axis matrix");
-    Check(Near(math.Mat4.RotateX(math.Pi / 2).TransformPoint(y).Z, 1), "X rotation");
-    Check(Near(math.Mat4.RotateY(math.Pi / 2).TransformPoint(z).X, 1), "Y rotation");
-    Check(Near(math.Mat4.RotateZ(math.Pi / 2).TransformPoint(x).Y, 1), "Z rotation");
-    var view = math.Mat4.LookAt(z.Scale(3), math.Vec3.Zero(), y);
-    Check(view.TransformPoint(math.Vec3.Zero()).Z == -3, "view forward");
-    var proj = math.Mat4.Perspective(math.Pi / 2, 2, 1, 5);
+    Check(linalg.Mat4.FromArray(m.ToArray()).Transpose().Get(3, 2) == 6, "transpose and indexing");
+    Check(linalg.Mat4.Identity().TransformVec4(v).W == 4, "homogeneous vector");
+    Check(Near(linalg.Mat4.RotateAxis(z, math.Pi / 2).TransformDirection(x).Y, 1), "axis matrix");
+    Check(Near(linalg.Mat4.RotateX(math.Pi / 2).TransformPoint(y).Z, 1), "X rotation");
+    Check(Near(linalg.Mat4.RotateY(math.Pi / 2).TransformPoint(z).X, 1), "Y rotation");
+    Check(Near(linalg.Mat4.RotateZ(math.Pi / 2).TransformPoint(x).Y, 1), "Z rotation");
+    var view = linalg.Mat4.LookAt(z.Scale(3), linalg.Vec3.Zero(), y);
+    Check(view.TransformPoint(linalg.Vec3.Zero()).Z == -3, "view forward");
+    var proj = linalg.Mat4.Perspective(math.Pi / 2, 2, 1, 5);
     Check(Near(proj.TransformPoint(z.Scale(-1)).Z, -1), "near clip plane");
     Check(Near(proj.TransformPoint(z.Scale(-5)).Z, 1), "far clip plane");
-    var ortho = math.Mat4.Ortho(-2, 2, -1, 1, 1, 5);
-    Check(Near(ortho.TransformPoint(math.Vec3.Create(2, 1, -5)).Distance(math.Vec3.One()), 0), "orthographic corner");
-    try { math.Mat4.Scale(math.Vec3.Zero()).Inverse(); }
+    var ortho = linalg.Mat4.Ortho(-2, 2, -1, 1, 1, 5);
+    Check(Near(ortho.TransformPoint(linalg.Vec3.Create(2, 1, -5)).Distance(linalg.Vec3.One()), 0), "orthographic corner");
+    try { linalg.Mat4.Scale(linalg.Vec3.Zero()).Inverse(); }
     catch (err) { return; }
     throw Error("singular matrix inverse succeeded");
 }

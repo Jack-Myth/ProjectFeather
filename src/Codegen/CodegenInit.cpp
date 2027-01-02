@@ -1,7 +1,7 @@
 // feather_codegen 初始化入口：将字节码验证器、AsmJit JIT 引擎与 FFI 回调编译桩注册到 libfeather 的 Hook 表中。
 #include "CodegenHooks.h"
 #include "../Bytecode/Verifier.h"
-#if FEATHER_ENABLE_JIT
+#if FEATHER_ENABLE_JIT && !defined(FEATHER_EXTERNAL_JIT)
 #include "../Jit/JitEngine.h"
 #ifdef FEATHER_ENABLE_FFI
 #include "../Jit/Callback.h"
@@ -31,7 +31,7 @@ void VerifyModuleImpl(const Module& Program, Module* Snapshot,
         Bytecode::SummarizeWrites(*Snapshot, Functions);
 }
 
-#if FEATHER_ENABLE_JIT
+#if FEATHER_ENABLE_JIT && !defined(FEATHER_EXTERNAL_JIT)
 void* CreateJitEngineImpl()
 {
     return new Jit::Engine();
@@ -76,7 +76,7 @@ FEATHER_CODEGEN_API void EnsureCodegenRegistered() noexcept
                        CodegenHooks Hooks{};
                        Hooks.VerifyModule = &VerifyModuleImpl;
                        Hooks.RegisterAt = &Bytecode::RegisterAt;
-#if FEATHER_ENABLE_JIT
+#if FEATHER_ENABLE_JIT && !defined(FEATHER_EXTERNAL_JIT)
                        Hooks.CreateJitEngine = &CreateJitEngineImpl;
                        Hooks.DestroyJitEngine = &DestroyJitEngineImpl;
                        Hooks.JitModePtr = &JitModePtrImpl;

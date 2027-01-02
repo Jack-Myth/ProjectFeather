@@ -64,6 +64,7 @@ struct TypeGuard;
 struct ObjectShape;
 struct TypeDescriptor;
 class ClosureObject;
+class FunctionObject;
 
 // 128 位原生模块全局唯一标识。
 struct NativeModuleGuid

@@ -2,6 +2,8 @@
 // 并实现跨模块查询窗口表面信息的 C ABI 入口 FeatherGetWindowSurfaceV1。
 #include "Window.hpp"
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <limits>
 
@@ -83,16 +85,71 @@ WindowConfig ParseConfig(const Value& V)
     return C;
 }
 
-// 脚本侧 Window 对象包装，持有后端 HostWindow 并维护表面版本号以供 swapchain 感知尺寸/状态变化。
+struct Window;
+
+// 每个 VM 实例独立的窗口事件循环状态，管理多窗口注册表、帧调度与回调根引用。
+struct WindowLoopState
+{
+    std::vector<Window*> Windows;
+    bool Running = false;
+    bool StopRequested = false;
+    bool FrameRequested = false;
+    bool OnDemand = false;
+    bool ExitInvoked = false;
+    bool HasOnFrame = false;
+    bool HasOnExit = false;
+    RootHandle OnFrame;
+    RootHandle OnExit;
+    Value PendingError;
+
+    void Attach(Window* W)
+    {
+        if (std::find(Windows.begin(), Windows.end(), W) == Windows.end())
+            Windows.push_back(W);
+    }
+
+    void Detach(Window* W)
+    {
+        Windows.erase(std::remove(Windows.begin(), Windows.end(), W), Windows.end());
+    }
+
+    bool HasOpenWindow() const;
+};
+
+std::shared_ptr<WindowLoopState> GetLoopState(Vm& Machine)
+{
+    auto& Slot = Machine.ModuleState(WindowModuleGuid);
+    if (!Slot.has_value())
+        Slot = std::make_shared<WindowLoopState>();
+    return std::any_cast<std::shared_ptr<WindowLoopState>>(Slot);
+}
+
+// 脚本侧 Window 对象包装，持有后端 HostWindow、事件回调根引用并维护表面版本号。
 struct Window
 {
     std::unique_ptr<HostWindow> Backend;
+    std::weak_ptr<WindowLoopState> Loop;
+    RootHandle SelfRoot;
+    RootHandle OnEventCallback;
+    bool HasOnEvent = false;
     WindowSurfaceV1 Previous{};
 
-    explicit Window(std::unique_ptr<HostWindow> B) : Backend(std::move(B))
+    Window(std::unique_ptr<HostWindow> B, std::shared_ptr<WindowLoopState> State)
+        : Backend(std::move(B)), Loop(State)
     {
         if (!Backend)
             throw std::runtime_error("window creation failed");
+        if (State)
+            State->Attach(this);
+    }
+
+    ~Window()
+    {
+        if (auto State = Loop.lock())
+            State->Detach(this);
+        HasOnEvent = false;
+        OnEventCallback = {};
+        SelfRoot = {};
     }
 
     HostWindow& Require()
@@ -115,7 +172,12 @@ struct Window
 
     void Close()
     {
+        if (auto State = Loop.lock())
+            State->Detach(this);
+        HasOnEvent = false;
+        OnEventCallback = {};
         Backend.reset();
+        SelfRoot = {};
     }
 
     bool IsOpen() const
@@ -124,12 +186,57 @@ struct Window
     }
 };
 
+bool WindowLoopState::HasOpenWindow() const
+{
+    for (const auto* W : Windows)
+        if (W && W->IsOpen())
+            return true;
+    return false;
+}
+
 struct EventSnapshot
 {
     WindowEvent Event;
     Value Metrics;
 };
 } // namespace
+
+void WindowHost::RunLoop(WindowLoopDriver Driver)
+{
+    using Clock = std::chrono::steady_clock;
+    auto Last = Clock::now();
+    while (!Driver.ShouldStop())
+    {
+        bool HadEvents = Driver.PumpEvents();
+        if (Driver.ShouldStop())
+            break;
+        bool RunFrame = !Driver.OnDemand || Driver.IsFrameRequested() || HadEvents;
+        if (RunFrame)
+        {
+            auto Now = Clock::now();
+            double Dt = std::chrono::duration<double>(Now - Last).count();
+            Last = Now;
+            if (!Driver.TickFrame(Dt))
+                break;
+        }
+        if (Driver.ShouldStop())
+            break;
+        if (Driver.OnDemand && !Driver.IsFrameRequested())
+        {
+            if (!WaitEvents(-1) && !Driver.IsFrameRequested() && !Driver.ShouldStop())
+            {
+                // 若宿主不支持阻塞等待（如测试桩），再尝试一次事件分发后退出空转。
+                if (!Driver.PumpEvents())
+                    break;
+            }
+        }
+        else
+        {
+            WaitEvents(0);
+        }
+    }
+    Driver.Exit();
+}
 
 // C ABI 导出入口：验证脚本 Value 为 Window 原生实例后填充 WindowSurfaceV1。
 extern "C" FEATHER_NATIVE_EXPORT std::uint32_t FeatherGetWindowSurfaceV1(const Value* V, WindowSurfaceV1* Out,
@@ -284,16 +391,171 @@ void ExportWindow(NativeRegistry& Registry, std::shared_ptr<WindowHost> Host)
                                        {"ResizeNS", static_cast<int>(CursorKind::ResizeNS)},
                                    });
     auto WindowKey = W.Key;
-    Registry.Function("Create", {WindowKey.Id, {{"config", T::Dynamic, Value{}}}}, [WindowKey, Host](NativeCallFrame& F)
-                      { return WindowKey.In(F.Machine()).New(Host->Create(ParseConfig(F.ArgumentOrDefault(0)))); });
-    Registry.Function("WaitEvents", {T::Bool, {{"timeoutMs", T::Number, Value::Number(-1)}}}, [Host](NativeCallFrame& F)
-                      { return Value::Bool(Host->WaitEvents(Integer(F.ArgumentOrDefault(0), -1))); });
+    Registry.Function("Create", {WindowKey.Id, {{"config", T::Dynamic, Value{}}}},
+                      [WindowKey, Host](NativeCallFrame& F)
+                      {
+                          auto State = GetLoopState(F.Machine());
+                          auto& Class = WindowKey.In(F.Machine());
+                          auto V = Class.New(Host->Create(ParseConfig(F.ArgumentOrDefault(0))), std::move(State));
+                          Class.Get(V).SelfRoot = F.Machine().AddToRoot(V);
+                          return V;
+                      });
     Registry.Function("Wake", {T::Void, {}},
                       [Host](NativeCallFrame&)
                       {
                           Host->WakeAll();
                           return Value{};
                       });
+    Registry.Function("RequestFrame", {T::Void, {}},
+                      [Host](NativeCallFrame& F)
+                      {
+                          auto State = GetLoopState(F.Machine());
+                          State->FrameRequested = true;
+                          Host->RequestFrame();
+                          return Value{};
+                      });
+    Registry.Function("Stop", {T::Void, {}},
+                      [Host](NativeCallFrame& F)
+                      {
+                          auto State = GetLoopState(F.Machine());
+                          State->StopRequested = true;
+                          Host->StopLoop();
+                          return Value{};
+                      });
+    Registry.Function(
+        "Run", {T::Void, {{"config", T::Dynamic, Value{}}}},
+        [Host, EventValue](NativeCallFrame& F) -> Value
+        {
+            auto& Machine = F.Machine();
+            auto State = GetLoopState(Machine);
+            if (State->Running)
+                throw std::runtime_error("window event loop is already running");
+
+            const auto& Config = F.ArgumentOrDefault(0);
+            bool OnDemand = false;
+            Value OnFrameVal;
+            Value OnExitVal;
+            if (Config.GetType() != ValueType::Null)
+            {
+                if (!Config.IsScriptObject() || Config.AsScriptObject()->IsArray())
+                    throw std::invalid_argument("expected window.Run config object");
+                auto* Obj = Config.AsScriptObject();
+                if (auto V = Obj->GetRaw(Value::String("OnDemand")))
+                    OnDemand = V->AsBool();
+                if (auto V = Obj->GetRaw(Value::String("OnFrame")); V && V->GetType() != ValueType::Null)
+                    OnFrameVal = *V;
+                if (auto V = Obj->GetRaw(Value::String("OnExit")); V && V->GetType() != ValueType::Null)
+                    OnExitVal = *V;
+            }
+
+            State->Running = true;
+            State->StopRequested = false;
+            State->OnDemand = OnDemand;
+            State->FrameRequested = true; // 首帧总是触发一次
+            State->ExitInvoked = false;
+            State->PendingError = Value{};
+            State->HasOnFrame = false;
+            State->HasOnExit = false;
+            State->OnFrame = {};
+            State->OnExit = {};
+            if (OnFrameVal.GetType() != ValueType::Null)
+            {
+                State->OnFrame = Machine.AddToRoot(OnFrameVal);
+                State->HasOnFrame = true;
+            }
+            if (OnExitVal.GetType() != ValueType::Null)
+            {
+                State->OnExit = Machine.AddToRoot(OnExitVal);
+                State->HasOnExit = true;
+            }
+
+            WindowLoopDriver Driver;
+            Driver.OnDemand = OnDemand;
+            Driver.ShouldStop = [State]() -> bool
+            {
+                return State->StopRequested || State->PendingError.IsError() || !State->HasOpenWindow();
+            };
+            Driver.IsFrameRequested = [State]() -> bool { return State->FrameRequested; };
+            Driver.PumpEvents = [State, &Machine, EventValue]() -> bool
+            {
+                bool Any = false;
+                auto Snapshot = State->Windows;
+                for (Window* Win : Snapshot)
+                {
+                    if (!Win || !Win->IsOpen())
+                        continue;
+                    for (int Count = 0; Count < 256 && Win->IsOpen() && !State->StopRequested; ++Count)
+                    {
+                        auto Ev = Win->Backend->NextEvent(0);
+                        if (!Ev)
+                            break;
+                        Any = true;
+                        if (Win->HasOnEvent)
+                        {
+                            Value Cb = Win->OnEventCallback.Get();
+                            if (Cb.GetType() != ValueType::Null)
+                            {
+                                auto EvVal = EventValue(Machine, std::move(Ev));
+                                auto Res = Machine.Call(Cb, {std::move(EvVal)});
+                                if (Res.IsError())
+                                {
+                                    State->PendingError = std::move(Res);
+                                    State->StopRequested = true;
+                                    return Any;
+                                }
+                            }
+                        }
+                    }
+                    if (State->StopRequested)
+                        break;
+                }
+                return Any;
+            };
+            Driver.TickFrame = [State, &Machine](double Dt) -> bool
+            {
+                State->FrameRequested = false;
+                if (State->HasOnFrame)
+                {
+                    Value Cb = State->OnFrame.Get();
+                    if (Cb.GetType() != ValueType::Null)
+                    {
+                        auto Res = Machine.Call(Cb, {Value::Number(Dt)});
+                        if (Res.IsError())
+                        {
+                            State->PendingError = std::move(Res);
+                            State->StopRequested = true;
+                            return false;
+                        }
+                    }
+                }
+                return !State->StopRequested && State->HasOpenWindow();
+            };
+            Driver.Exit = [State, &Machine]()
+            {
+                if (State->ExitInvoked)
+                    return;
+                State->ExitInvoked = true;
+                Value ExitCb;
+                if (State->HasOnExit)
+                    ExitCb = State->OnExit.Get();
+                State->HasOnFrame = false;
+                State->HasOnExit = false;
+                State->OnFrame = {};
+                State->OnExit = {};
+                State->Running = false;
+                if (ExitCb.GetType() != ValueType::Null)
+                {
+                    auto Res = Machine.Call(ExitCb, {});
+                    if (Res.IsError() && !State->PendingError.IsError())
+                        State->PendingError = std::move(Res);
+                }
+            };
+
+            Host->RunLoop(std::move(Driver));
+            if (State->PendingError.IsError())
+                return State->PendingError;
+            return Value{};
+        });
     W.Method<&Window::IsOpen>("IsOpen");
     W.Method<&Window::Close>("Close");
     auto Method = [&](const char* Name, NativeSignature Signature, auto Body)
@@ -348,11 +610,23 @@ void ExportWindow(NativeRegistry& Registry, std::shared_ptr<WindowHost> Host)
            [ShowMessageBox](Window& W, NativeCallFrame& F) { return ShowMessageBox(W.Require(), F); });
     Method("GetMetrics", {Metrics.Key.Id, {}},
            [Key = Metrics.Key](Window& W, NativeCallFrame& F) { return Key.In(F.Machine()).New(W.Snapshot()); });
-    Method("PollEvent", {Base.Key.Id, {}},
-           [EventValue](Window& W, NativeCallFrame& F) { return EventValue(F.Machine(), W.Require().NextEvent(0)); });
-    Method("WaitEvent", {Base.Key.Id, {{"timeoutMs", T::Number, Value::Number(-1)}}},
-           [EventValue](Window& W, NativeCallFrame& F)
-           { return EventValue(F.Machine(), W.Require().NextEvent(Integer(F.ArgumentOrDefault(0), -1))); });
+    Method("OnEvent", {T::Void, {{"callback", T::Dynamic}}},
+           [](Window& W, NativeCallFrame& F)
+           {
+               W.Require();
+               const auto& Cb = F.Argument(0);
+               if (Cb.GetType() == ValueType::Null)
+               {
+                   W.HasOnEvent = false;
+                   W.OnEventCallback = {};
+               }
+               else
+               {
+                   W.OnEventCallback = F.Machine().AddToRoot(Cb);
+                   W.HasOnEvent = true;
+               }
+               return Value{};
+           });
     Method("SetSize", {T::Void, {{"width", T::Number}, {"height", T::Number}}},
            [](Window& W, NativeCallFrame& F)
            {

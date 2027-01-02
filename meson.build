@@ -69,6 +69,10 @@ if BuildVmAot
 endif
 JitEnabled = get_option('jit').require(host_machine.cpu_family() == 'x86_64',
   error_message : 'The AsmJit backend requires x86-64').allowed()
+ExternalJitEnabled = get_option('external_jit') and not JitEnabled
+if ExternalJitEnabled
+  add_project_arguments('-DFEATHER_EXTERNAL_JIT=1', language : 'cpp')
+endif
 
 if not InterpreterEnabled
   assert(AotEnabled, 'Disabling the interpreter requires -Daot=enabled')
@@ -102,7 +106,7 @@ if AotEnabled
     'AOT object emission and linking currently support Windows and Linux x64')
   FeatherSources += files('src/Aot/FncLoader.cpp')
 endif
-CodegenEnabled = JitEnabled or AotEnabled
+CodegenEnabled = JitEnabled or ExternalJitEnabled or AotEnabled
 if CodegenEnabled
   add_project_arguments('-DFEATHER_ENABLE_CODEGEN=1', language : 'cpp')
   FeatherSources += files('src/Codegen/RuntimeAbi.cpp')
@@ -166,7 +170,7 @@ if DebuggerEnabled
 endif
 
 subdir('include/Feather')
-ThreadDependency = dependency('threads')
+ThreadDependency = host_machine.system() == 'emscripten' ? [] : dependency('threads')
 RuntimeSystemDependencies = [NativeLoaderSystemDependency, ThreadDependency]
 RuntimeDependencies = []
 foreach Dep : FfiDependencies

@@ -20,6 +20,7 @@ option('ffi', type : 'feature', value : 'auto',
 option('type_contracts', type : 'feature', value : 'auto',
   description : 'Check script return contracts in the VM (auto enables checks in debug builds)')
 option('jit', type : 'feature', value : 'disabled', description : 'Enable the AsmJit native JIT backend')
+option('external_jit', type : 'boolean', value : false, description : 'Enable VM JIT hooks and RuntimeAbi for an externally registered JIT backend')
 option('aot', type : 'feature', value : 'disabled', description : 'Enable the .fnc loader and, with compiler enabled, LLVM backend')
 option('build_vm_aot', type : 'boolean', value : false,
   description : 'Build the standalone interpreter-free AOT runner (feathervm-aot)')

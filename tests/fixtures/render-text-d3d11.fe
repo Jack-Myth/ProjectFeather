@@ -1,5 +1,5 @@
 import render;
-import math;
+import linalg;
 import window;
 import os;
 
@@ -32,7 +32,7 @@ def main() {
         d.DrawText(font, "甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未申酉戌亥甲", 330, 0, 256);
         d.EndPass();
         d.BeginPass();
-        d.SetViewTransform(null, math.Mat4.Ortho(0, 640, 256, 0, -1, 1));
+        d.SetViewTransform(null, linalg.Mat4.Ortho(0, 640, 256, 0, -1, 1));
         d.DrawText(font, "逻辑坐标 AV", 324, 20, 40);
         d.EndPass();
         d.EndFrame();
