@@ -164,6 +164,7 @@ void Link(const std::filesystem::path& Object, const std::filesystem::path& Outp
             "/machine:x64",
             "/incremental:no",
             "/opt:ref",
+            "/opt:icf",
             "/out:" + FileModulePath::ToUtf8(Output),
             FileModulePath::ToUtf8(Object)};
     Args.insert(Args.end(), {"/dll", "/noentry", "/nodefaultlib", "/export:FeatherAotQueryModule"});
@@ -214,6 +215,7 @@ void LinkExecutable(const std::filesystem::path& Object, const std::filesystem::
             "/incremental:no",
             "/release",
             "/opt:ref",
+            "/opt:icf",
             GuiSubsystem ? "/subsystem:windows" : "/subsystem:console",
             GuiSubsystem ? "/include:wWinMain" : "/include:wmain",
             "/out:" + FileModulePath::ToUtf8(Output),

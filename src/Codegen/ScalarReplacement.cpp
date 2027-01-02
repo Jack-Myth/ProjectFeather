@@ -509,6 +509,17 @@ bool Replace(FunctionIR& IR, const ObjectUses& Uses, ValueId Object, bool DeoptF
                     return false;
                 A = IR.Nodes[A].Inputs.front();
             }
+            const auto Tag = IR.Nodes[A].Fact.Tag;
+            const bool KnownNonNull = Tag == Bytecode::Kind::NonNullClass || Tag == Bytecode::Kind::NonNullContract ||
+                                      Tag == Bytecode::Kind::String || Tag == Bytecode::Kind::Number ||
+                                      Tag == Bytecode::Kind::Bool || Tag == Bytecode::Kind::Byte ||
+                                      IR.Nodes[A].Op == K::NewInstance || IR.Nodes[A].Op == K::NewArray;
+            if (KnownNonNull)
+            {
+                Copies.emplace_back(V, N.Inputs.front());
+                Drop.push_back(V);
+                continue;
+            }
             if (std::ranges::any_of(IR.Blocks, [](auto& Block) { return !Block.Exceptions.empty(); }))
                 return false;
             Guards.emplace_back(V, A);

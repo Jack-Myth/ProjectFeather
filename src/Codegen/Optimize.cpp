@@ -593,6 +593,14 @@ void Inline(FunctionIR& IR, const IrProfile& Profile, const InlineOptions& Optio
             if (!Callback && CanCallDirect(IR, N) &&
                 std::ranges::any_of(F.Code, [](const auto& I) { return I.Code == Op::MakeClosure; }))
                 continue;
+            const auto HasInnerCall = std::ranges::any_of(
+                F.Code,
+                [](const auto& I)
+                {
+                    return I.Code == Feather::Op::Call || I.Code == Feather::Op::CallDirect ||
+                           I.Code == Feather::Op::CallVirtual || I.Code == Feather::Op::CallMethod ||
+                           I.Code == Feather::Op::CallGlobal;
+                });
             const auto Budget =
                 Callback ? Options.MaxCallbackNodes : (Exact != NoId ? Options.MaxExactMethodNodes : Options.MaxNodes);
             const auto GrowthLimit = Callback ? Options.MaxCallbackGrowth : Options.MaxGrowth;
@@ -632,6 +640,17 @@ void Inline(FunctionIR& IR, const IrProfile& Profile, const InlineOptions& Optio
             auto Child = BuildIr(IR.Owner, N.Target, IR.Owner->Verification(F), Profile);
             SimplifyPhis(Child);
             PackIr(Child, false);
+            // 含循环且内部有调用的非回调 worker 应保留独立的内联/去虚化/SROA 预算，避免被外层吞并后打爆预算导致内层热调用退化。
+            if (!Callback && CanCallDirect(IR, N) && HasInnerCall)
+            {
+                bool ChildHasLoop = false;
+                for (BlockId CB = 0; CB < Child.Blocks.size() && !ChildHasLoop; ++CB)
+                    for (const auto& E : Child.Blocks[CB].End.Edges)
+                        if (E.To <= CB)
+                            ChildHasLoop = true;
+                if (ChildHasLoop)
+                    continue;
+            }
             // 估算展开成本：入口/出口节点、按本地展开权重加权的克隆定义，以及每条返回路径的契约检查。
             size_t Count = InlineCost(Child, Options.CallWeight);
             if (Count > Budget || Growth + Count > GrowthLimit)
@@ -948,16 +967,40 @@ void SpecializeLocalArrays(FunctionIR& IR)
 // 对已有受守卫字段写入的脚本对象，为其同对象的无守卫动态字段读取补充 GuardShape 快速路径。
 void SpecializeScriptReads(FunctionIR& IR, bool DeoptFree = false)
 {
+    bool HasMetaIndex = false;
     if (DeoptFree)
     {
         for (const auto& Cls : IR.Owner->Classes)
             if (Cls.Methods.contains("meta:index"))
-                return;
+            {
+                HasMetaIndex = true;
+                break;
+            }
     }
+    auto SafeReceiver = [&](ValueId Id) -> bool
+    {
+        if (!HasMetaIndex)
+            return true;
+        const auto& Def = IR.Nodes[Id];
+        if (Def.Op == K::RuntimeOp && InstructionOf(IR, Def).Code == Feather::Op::NewObject)
+            return true;
+        if ((Def.Fact.Tag == Bytecode::Kind::NonNullClass || Def.Fact.Tag == Bytecode::Kind::Class) &&
+            Def.Fact.Id < IR.Owner->Classes.size())
+        {
+            const auto& Cls = IR.Owner->Classes[Def.Fact.Id];
+            if (!Cls.Methods.contains("meta:index"))
+                return true;
+        }
+        return false;
+    };
     std::set<ValueId> Receivers;
     for (const auto& N : IR.Nodes)
         if (N.Op == K::StoreDynField && N.Guarded)
-            Receivers.insert(Identity(IR, N.Inputs[0]));
+        {
+            auto Id = Identity(IR, N.Inputs[0]);
+            if (SafeReceiver(Id))
+                Receivers.insert(Id);
+        }
     if (Receivers.empty())
         return;
     for (auto& B : IR.Blocks)
@@ -3427,7 +3470,7 @@ void SimplifyBounds(FunctionIR& IR, const IntegerRanges& Exact, bool DeoptFree =
 
 // 当 ResolveScalar 对应的 LoadExport（及其输入 LoadGlobal）无其他外部使用者时，
 // 消除已冗余的全局/导出表查表与守卫（包括循环外提后被支配，以及同基本块内无副作用紧邻两种情况）。
-void EliminateBoundScalarLookups(FunctionIR& IR)
+void EliminateBoundScalarLookups(FunctionIR& IR, bool DeoptFree = false)
 {
     std::vector<ValueId> Resolvers;
     for (ValueId V = 0; V < IR.Nodes.size(); ++V)
@@ -3435,6 +3478,47 @@ void EliminateBoundScalarLookups(FunctionIR& IR)
             Resolvers.push_back(V);
     if (Resolvers.empty())
         return;
+    // 在 DeoptFree 下，绑定导入的 CallScalar 快慢路径均直接由 ExportSite 恢复，不读取 FrameState 中被消费的
+    // 窗口槽位 A+1（LoadExport 结果）；剔除该死窗口槽位可解除对已外提或紧邻 ResolveScalar 的 LoadExport/LoadGlobal 锁死。
+    if (DeoptFree)
+    {
+        for (ValueId V = 0; V < IR.Nodes.size(); ++V)
+        {
+            auto& N = IR.Nodes[V];
+            if (N.Op != K::CallScalar || N.State == NoId || N.Inputs.empty())
+                continue;
+            const auto& First = IR.Nodes[N.Inputs[0]];
+            if (First.Op != K::ResolveScalar)
+                continue;
+            const auto& CallI = InstructionOf(IR, N);
+            const unsigned TargetReg = CallI.A + 1;
+            const auto& OrigState = IR.States[N.State];
+            bool HasDeadExportSlot = false;
+            for (const auto& Slot : OrigState.Slots)
+            {
+                if (Slot.Register == TargetReg && !Slot.Home && Slot.Value != NoId &&
+                    IR.Nodes[Slot.Value].Op == K::LoadExport && IR.Nodes[Slot.Value].Function == First.Function &&
+                    IR.Nodes[Slot.Value].Pc == First.Key)
+                {
+                    HasDeadExportSlot = true;
+                    break;
+                }
+            }
+            if (!HasDeadExportSlot)
+                continue;
+            auto Cloned = OrigState;
+            std::erase_if(Cloned.Slots,
+                          [&](const FrameSlot& Slot)
+                          {
+                              return Slot.Register == TargetReg && !Slot.Home && Slot.Value != NoId &&
+                                     IR.Nodes[Slot.Value].Op == K::LoadExport &&
+                                     IR.Nodes[Slot.Value].Function == First.Function &&
+                                     IR.Nodes[Slot.Value].Pc == First.Key;
+                          });
+            N.State = static_cast<StateId>(IR.States.size());
+            IR.States.push_back(std::move(Cloned));
+        }
+    }
     Scope S(IR);
     std::vector<unsigned> Uses(IR.Nodes.size());
     std::vector<unsigned> StateUses(IR.Nodes.size());
@@ -3487,11 +3571,18 @@ void EliminateBoundScalarLookups(FunctionIR& IR)
         }
         return true;
     };
+    auto IsExceptionSite = [&](ValueId Id)
+    {
+        if (Id >= S.Loc.size())
+            return false;
+        const auto& Exc = IR.Blocks[S.Loc[Id].Block].Exceptions;
+        return std::ranges::any_of(Exc, [&](const ExceptionEdge& Edge) { return Edge.Site == Id; });
+    };
     std::vector<bool> Drop(IR.Nodes.size());
     for (ValueId E = 0; E < IR.Nodes.size(); ++E)
     {
         const auto& N = IR.Nodes[E];
-        if (N.Op != K::LoadExport || Uses[E] != 0)
+        if (N.Op != K::LoadExport || Uses[E] != 0 || IsExceptionSite(E))
             continue;
         CountState(N.State, -1);
         bool Dominated = std::ranges::any_of(Resolvers, [&](ValueId R)
@@ -3506,7 +3597,7 @@ void EliminateBoundScalarLookups(FunctionIR& IR)
             {
                 ValueId G = N.Inputs[0];
                 --Uses[G];
-                if (IR.Nodes[G].Op == K::LoadGlobal && Uses[G] == 0)
+                if (IR.Nodes[G].Op == K::LoadGlobal && Uses[G] == 0 && !IsExceptionSite(G))
                 {
                     CountState(IR.Nodes[G].State, -1);
                     if (StateUses[G] == 0 &&
@@ -3540,7 +3631,7 @@ void EliminateBoundScalarLookups(FunctionIR& IR)
             {
                 ValueId R = *It;
                 StateId OldState = IR.Nodes[R].State;
-                bool CanDropG = IR.Nodes[G].Op == K::LoadGlobal && Uses[G] == 1 &&
+                bool CanDropG = IR.Nodes[G].Op == K::LoadGlobal && Uses[G] == 1 && !IsExceptionSite(G) &&
                                 S.Loc[G].Block == S.Loc[E].Block && S.Loc[G].Index < S.Loc[E].Index &&
                                 IR.Nodes[G].State != NoId &&
                                 SideEffectFreeBetween(S.Loc[E].Block, S.Loc[G].Index, S.Loc[E].Index);
@@ -3763,6 +3854,88 @@ void PackIr(FunctionIR& IR, bool EliminateDead)
     RebuildLinks(IR);
 }
 
+// 消除无值使用者、无帧状态引用的只读顶层 def 全局加载（如 CallGlobal 内联/直调后残留的 LoadGlobal），
+// 避免其伪 MayThrow/MayDeopt 副作用阻碍循环内标量替换与代码清理。
+void EliminateDeadDefGlobals(FunctionIR& IR)
+{
+    if (IR.Owner->DeclarationInitializer && IR.Function == *IR.Owner->DeclarationInitializer)
+        return;
+    bool AnyLoadGlobal = false;
+    for (const auto& N : IR.Nodes)
+        if (N.Op == K::LoadGlobal)
+        {
+            AnyLoadGlobal = true;
+            break;
+        }
+    if (!AnyLoadGlobal)
+        return;
+    std::vector<unsigned> Uses(IR.Nodes.size());
+    std::vector<unsigned> StateUses(IR.Nodes.size());
+    auto CountState = [&](StateId Sid, int Delta)
+    {
+        for (; Sid != NoId; Sid = IR.States[Sid].Caller)
+        {
+            for (const auto& Slot : IR.States[Sid].Slots)
+            {
+                if (Slot.Value != NoId)
+                    StateUses[Slot.Value] += Delta;
+                if (Slot.Present != NoId)
+                    StateUses[Slot.Present] += Delta;
+            }
+            for (auto A : IR.States[Sid].Arguments)
+                if (A != NoId)
+                    StateUses[A] += Delta;
+        }
+    };
+    for (const auto& N : IR.Nodes)
+    {
+        for (auto A : N.Inputs)
+            ++Uses[A];
+        CountState(N.State, 1);
+        CountState(N.Committed, 1);
+    }
+    for (const auto& B : IR.Blocks)
+    {
+        if (B.End.Input != NoId)
+            ++Uses[B.End.Input];
+        CountState(B.End.State, 1);
+        for (const auto& E : B.End.Edges)
+        {
+            for (auto A : E.Args)
+                ++Uses[A];
+            CountState(E.State, 1);
+        }
+        for (const auto& E : B.Exceptions)
+            CountState(E.State, 1);
+    }
+    std::vector<bool> Drop(IR.Nodes.size());
+    bool Changed = false;
+    for (ValueId V = 0; V < IR.Nodes.size(); ++V)
+    {
+        const auto& N = IR.Nodes[V];
+        if (N.Op != K::LoadGlobal || Uses[V] != 0)
+            continue;
+        if (IR.Owner->DeclarationInitializer && N.Function == *IR.Owner->DeclarationInitializer)
+            continue;
+        if (N.Key >= IR.Owner->Constants.size() || IR.Owner->Constants[N.Key].Type != Constant::Kind::String)
+            continue;
+        const auto& Name = IR.Owner->Constants[N.Key].Text;
+        auto It = IR.Owner->Bindings.find(Name);
+        if (It == IR.Owner->Bindings.end() || It->second.Kind != BindingKind::Def)
+            continue;
+        CountState(N.State, -1);
+        if (StateUses[V] == 0)
+        {
+            Drop[V] = true;
+            Changed = true;
+        }
+        else
+            CountState(N.State, 1);
+    }
+    if (Changed)
+        RemoveNodes(IR, Drop);
+}
+
 // SSA IR 主优化管线入口：按阶段编排内联、特化、GVN、LICM、循环整数化、边界消除、SROA 与根图计算，并在首尾校验 IR。
 IrOptimizationStats OptimizeIr(FunctionIR& IR, const IrProfile& Profile, const InlineOptions& Inlining)
 {
@@ -3795,7 +3968,8 @@ IrOptimizationStats OptimizeIr(FunctionIR& IR, const IrProfile& Profile, const I
     NumberValues(IR, false, DeoptFree);
     NumberValues(IR, true, DeoptFree);
     Canonicalize(IR);
-    EliminateBoundScalarLookups(IR);
+    EliminateBoundScalarLookups(IR, DeoptFree);
+    EliminateDeadDefGlobals(IR);
     EliminateRedundantCheckStores(IR);
     PackIr(IR, true);
     LowerRecoveryPhis(IR);

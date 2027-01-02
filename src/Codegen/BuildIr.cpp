@@ -268,6 +268,13 @@ struct Builder
             return Number(V, IR.Nodes[V].Fact);
         };
         auto ProvenNumeric = [](Kind K) { return K == Kind::Number || K == Kind::Byte; };
+        auto ProvenNumericReg = [&](unsigned Reg)
+        {
+            if (ProvenNumeric(At(*Facts, Reg).Tag))
+                return true;
+            auto Val = Regs[Reg];
+            return Val != Absent && ProvenNumeric(IR.Nodes[Val].Fact.Tag);
+        };
         if (O == Op::Add &&
             ((At(*Facts, B).Tag == Kind::String && At(*Facts, C).Tag == Kind::String) ||
              (!DeoptFree && (At(*Facts, B).Tag == Kind::String || At(*Facts, C).Tag == Kind::String))))
@@ -289,8 +296,7 @@ struct Builder
         {
             const bool GuaranteedNumeric =
                 (O == Op::NumBin || O == Op::NumCmp) ||
-                (ProvenNumeric(At(*Facts, B).Tag) &&
-                 (Describe(O).C == Role::Numeric || ProvenNumeric(At(*Facts, C).Tag)));
+                (ProvenNumericReg(B) && (Describe(O).C == Role::Numeric || ProvenNumericReg(C)));
             if (DeoptFree && !GuaranteedNumeric)
             {
                 Write(A, Generic({Read(B), Describe(O).C == Role::Numeric ? Literal(C) : Read(C)}));
@@ -328,7 +334,8 @@ struct Builder
         case Op::Move:
         {
             auto V = Read(B);
-            if (At(*Facts, B).Tag == Kind::Dynamic || At(*Facts, B).Tag == Kind::Uninit)
+            if ((At(*Facts, B).Tag == Kind::Dynamic || At(*Facts, B).Tag == Kind::Uninit) &&
+                !Bytecode::PlainValue(IR.Nodes[V].Fact.Tag))
                 V = Emit(K::CheckValue, Repr::Boxed, {V}, 0, Out);
             Write(A, V);
             break;
@@ -349,7 +356,7 @@ struct Builder
             Write(A, Box(Emit(K::F64Neg, Repr::F64, {Num(B)}, 0, {Kind::Number})));
             break;
         case Op::Negate:
-            if (DeoptFree && !ProvenNumeric(At(*Facts, B).Tag))
+            if (DeoptFree && !ProvenNumericReg(B))
                 Write(A, Generic({Read(B)}));
             else
                 Write(A, Box(Emit(K::F64Neg, Repr::F64, {Num(B)}, 0, {Kind::Number})));

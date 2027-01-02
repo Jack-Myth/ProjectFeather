@@ -1,0 +1,5 @@
+#define IDI_FEATHER_APP  101
+#define IDI_FEATHER_FILE 102
+
+IDI_FEATHER_APP  ICON "feather-logo.ico"
+IDI_FEATHER_FILE ICON "feather-language-logo.ico"

@@ -196,7 +196,10 @@ struct Binary
                 Check(B.BindPoint == 0, "only one HLSL constant buffer at b0 is supported");
                 continue;
             }
-            Check(B.BindCount == 1 && B.BindPoint < bgfx::getCaps()->limits.maxTextureSamplers,
+            uint32_t MaxSamplers = bgfx::getCaps()->limits.maxTextureSamplers;
+            if (MaxSamplers == 0)
+                MaxSamplers = 16;
+            Check(B.BindCount == 1 && B.BindPoint < MaxSamplers,
                   "unsupported HLSL resource slot or array");
             if (B.Type == D3D_SIT_SAMPLER)
             {

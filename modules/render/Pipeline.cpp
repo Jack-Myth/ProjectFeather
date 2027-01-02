@@ -83,6 +83,23 @@ Value CreateShader(Frame& F)
     return CreateProgram(F, DeviceArg(F), Bytes(F.Argument(1)), Bytes(F.Argument(2)));
 }
 
+struct CompiledShader
+{
+    static constexpr auto Name = "CompiledShader";
+    std::string Vertex;
+    std::string Fragment;
+};
+
+Value CompileHlslProgram(Frame& F)
+{
+#ifdef _WIN32
+    auto [VS, PS] = CompileHlsl(F.Argument(0).AsString(), F.Argument(1).AsString());
+    return Wrap(F, std::make_shared<CompiledShader>(CompiledShader{std::move(VS), std::move(PS)}));
+#else
+    throw std::invalid_argument("HLSL requires Windows and Direct3D");
+#endif
+}
+
 Value CreateHlsl(Frame& F)
 {
 #ifdef _WIN32
@@ -154,9 +171,14 @@ Value CreateUniform(Frame& F)
 }
 } // namespace
 
-// 向 NativeRegistry 导出 Shader、Pipeline 与 Uniform 类。
+// 向 NativeRegistry 导出 Shader、CompiledShader、Pipeline 与 Uniform 类。
 void ExportPipeline(NativeRegistry& R)
 {
+    auto CS = R.Class<Ptr<CompiledShader>>(CompiledShader::Name);
+    Method(CS, "GetVertex", {T::Buffer, {}},
+           [](CompiledShader& P, Frame& F) { return ByteBufferLibrary(F.Machine()).Create(P.Vertex); });
+    Method(CS, "GetFragment", {T::Buffer, {}},
+           [](CompiledShader& P, Frame& F) { return ByteBufferLibrary(F.Machine()).Create(P.Fragment); });
     auto S = R.Class<Ptr<Shader>>(Shader::Name);
     S.StaticMethod("Create",
                    {S.Key.Id, {{"device", Key<Device>().Id}, {"vertexBytes", T::Buffer}, {"fragmentBytes", T::Buffer}}},
@@ -164,6 +186,7 @@ void ExportPipeline(NativeRegistry& R)
     S.StaticMethod("CreateHlsl",
                    {S.Key.Id, {{"device", Key<Device>().Id}, {"vertex", T::String}, {"fragment", T::String}}},
                    CreateHlsl);
+    S.StaticMethod("CompileHlsl", {CS.Key.Id, {{"vertex", T::String}, {"fragment", T::String}}}, CompileHlslProgram);
     Lifetime(S);
     auto P = R.Class<Ptr<Pipeline>>(Pipeline::Name);
     P.StaticMethod("Create", {P.Key.Id, {{"device", Key<Device>().Id}, {"config", T::Dynamic}}}, CreatePipeline);
