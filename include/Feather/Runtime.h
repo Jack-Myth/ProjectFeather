@@ -1493,6 +1493,8 @@ public:
     void RegisterNativeObject(const std::shared_ptr<NativeObject>& Input);
     // 在 VM 空闲时强制执行一次完整 GC（Major）；运行期间达到阈值时也会在安全指令边界自动触发。
     std::size_t CollectGarbage();
+    // 供宿主事件循环（如 window.Run）在每帧回调结束且 C++ 栈无未 Root 的 ScriptObject 时触发挂起 GC。
+    std::size_t CollectGarbageAtHostSafepoint();
     GcStatistics GetGcStatistics() const;
     void AdjustExternalMemory(std::int64_t Delta) noexcept;
 

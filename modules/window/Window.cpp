@@ -528,6 +528,7 @@ void ExportWindow(NativeRegistry& Registry, std::shared_ptr<WindowHost> Host)
                         }
                     }
                 }
+                Machine.CollectGarbageAtHostSafepoint();
                 return !State->StopRequested && State->HasOpenWindow();
             };
             Driver.Exit = [State, &Machine]()

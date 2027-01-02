@@ -200,6 +200,19 @@ std::size_t Vm::CollectGarbage()
     return CollectGarbageImpl(Collection::Major);
 }
 
+std::size_t Vm::CollectGarbageAtHostSafepoint()
+{
+    if (!CollectionPending || GcSuppressionDepth != 0)
+        return 0;
+    if (ActiveRuns != 1 || ActiveNativeCalls != 1 || !ActiveExecution)
+        return 0;
+#if FEATHER_ENABLE_DEBUGGER
+    if (DebugCallbackSuppression != 0)
+        return 0;
+#endif
+    return CollectGarbageImpl(MajorCollectionDue() ? Collection::Major : Collection::Minor);
+}
+
 // GC 主入口：收集根集（内置对象、模块全局/常量、宿主根、活跃执行栈与 JIT 根）、执行工作表标记，最后进入 Sweep。
 std::size_t Vm::CollectGarbageImpl(Collection Kind)
 {
